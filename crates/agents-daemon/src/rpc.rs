@@ -4220,7 +4220,8 @@ async fn dispatch_admitted_inner(
             ctx.core.refresh_external_state().await;
             let agents: Vec<Value> = ctx
                 .core
-                .list_snapshots(include_archived, include_background)
+                .list_snapshots_async(include_archived, include_background)
+                .await
                 .iter()
                 .map(agent_json)
                 .collect();
@@ -4447,7 +4448,7 @@ async fn dispatch_admitted_inner(
                             let _ = core.run_agent(&run_id, &prompt).await;
                         });
                     }
-                    let snapshot = ctx.core.snapshot(&agent_id);
+                    let snapshot = ctx.core.snapshot_async(&agent_id).await;
                     let payload = match snapshot {
                         Some(s) => json!({ "agent": agent_json(&s) }),
                         None => json!({ "agentId": agent_id }),
@@ -4674,7 +4675,7 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            if ctx.core.snapshot(&agent_id).is_none() {
+            if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
                     request_id,
@@ -4865,7 +4866,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            if ctx.core.snapshot(&agent_id).is_none() {
+            if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
                     request_id,
@@ -5165,7 +5166,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            if ctx.core.snapshot(&agent_id).is_none() {
+            if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
                     request_id,
@@ -5234,7 +5235,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            if ctx.core.snapshot(&agent_id).is_none() {
+            if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
                     request_id,
@@ -5389,7 +5390,7 @@ async fn dispatch_admitted_inner(
                 return;
             }
             let limit = limit as usize;
-            if ctx.core.snapshot(&agent_id).is_none() {
+            if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
                     request_id,
@@ -5515,7 +5516,7 @@ async fn dispatch_admitted_inner(
             };
             match ctx.core.set_agent_metadata(&agent_id, metadata).await {
                 Ok(record) => {
-                    let payload = match ctx.core.snapshot(&agent_id) {
+                    let payload = match ctx.core.snapshot_async(&agent_id).await {
                         Some(s) => json!({ "agent": agent_json(&s) }),
                         None => json!({ "agentId": record.id, "metadata": record.metadata }),
                     };
@@ -5596,7 +5597,7 @@ async fn dispatch_admitted_inner(
             };
             match result {
                 Ok(()) => {
-                    let payload = match ctx.core.snapshot(&agent_id) {
+                    let payload = match ctx.core.snapshot_async(&agent_id).await {
                         Some(s) => json!({ "agent": agent_json(&s) }),
                         None => json!({ "agentId": agent_id }),
                     };
@@ -5635,7 +5636,7 @@ async fn dispatch_admitted_inner(
             };
             match ctx.core.archive_agent(&agent_id).await {
                 Ok(record) => {
-                    let snapshot = ctx.core.snapshot(&agent_id);
+                    let snapshot = ctx.core.snapshot_async(&agent_id).await;
                     let payload = match snapshot {
                         Some(s) => json!({ "agent": agent_json(&s) }),
                         None => json!({ "agentId": record.id }),
@@ -5779,7 +5780,7 @@ async fn dispatch_admitted_inner(
             > = HashMap::new();
             for sub in &subscriptions {
                 if !facts.contains_key(&sub.agent_id) {
-                    let snapshot = ctx.core.snapshot(&sub.agent_id);
+                    let snapshot = ctx.core.snapshot_async(&sub.agent_id).await;
                     let head = ctx.core.timeline_head(&sub.agent_id).await;
                     facts.insert(sub.agent_id.clone(), (snapshot, head));
                 }

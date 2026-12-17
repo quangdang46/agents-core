@@ -2538,7 +2538,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Ls { all, background } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let agents = core.list_snapshots(all, background);
+            let agents = core.list_snapshots_async(all, background).await;
             if json_mode {
                 let rows: Vec<_> = agents.iter().map(agents_core::agent_wire_json).collect();
                 print_json(true, &rows);
@@ -2567,7 +2567,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             before_seq,
         } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            if core.snapshot(&agent_id).is_none() {
+            if core.snapshot_async(&agent_id).await.is_none() {
                 return Err(agents_core::AgentsError::AgentNotFound(agent_id));
             }
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -2674,7 +2674,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     // path, not a stale-file success. The stale
                     // file is reclaimed either way.
                     let core = build_core(home.clone(), StartMode::ReadOnly).await?;
-                    let exists = core.snapshot(&agent_id).is_some();
+                    let exists = core.snapshot_async(&agent_id).await.is_some();
                     let _ = std::fs::remove_file(&pid_file);
                     if !exists {
                         return Err(agents_core::AgentsError::AgentNotFound(agent_id));
@@ -3166,7 +3166,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Inspect { agent_id } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            match core.snapshot(&agent_id) {
+            match core.snapshot_async(&agent_id).await {
                 Some(snap) => {
                     if json_mode {
                         print_json(true, &agents_core::agent_wire_json(&snap));
@@ -3221,7 +3221,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // re-read the record each poll instead of watching
                 // the snapshot loaded at startup.
                 core.reload_state().await?;
-                let snapshot = core.snapshot(&agent_id);
+                let snapshot = core.snapshot_async(&agent_id).await;
                 let status = snapshot.as_ref().map(|s| s.record.last_status);
                 match status {
                     None => return Err(agents_core::AgentsError::AgentNotFound(agent_id)),
@@ -4128,7 +4128,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Status => {
             let core = build_core(home.clone(), StartMode::ReadOnly).await?;
-            let agents = core.list_snapshots(true, true);
+            let agents = core.list_snapshots_async(true, true).await;
             let running = agents
                 .iter()
                 .filter(|s| s.record.last_status == agents_core::AgentStatus::Running)

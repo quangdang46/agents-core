@@ -2685,7 +2685,16 @@ impl AgentsCore {
         let worker_shutdown = self.begin_worker_epoch();
         let home = self.home().clone();
         if !mode.is_read_only() {
-            crate::config::ensure_core_home(&home)?;
+            // Home creation/tightening is filesystem IO (a slow
+            // or wedged mount must not pin the worker holding
+            // the lifecycle lock); same for the layout dirs
+            // below and the store open/migration after them.
+            {
+                let home = home.clone();
+                tokio::task::spawn_blocking(move || crate::config::ensure_core_home(&home))
+                    .await
+                    .map_err(|e| AgentsError::Other(format!("home setup task failed: {e}")))??;
+            }
             // Daemon-global git process limits from persisted config
             // (env overrides win inside the limiter resolution).
             let git = match self.load_daemon_config_async().await {
@@ -2702,8 +2711,16 @@ impl AgentsCore {
                 git.max_processes_per_second,
                 git.max_process_concurrency,
             );
-            for dir in ["agents", "projects", "schedules", "timeline"] {
-                std::fs::create_dir_all(home.join(dir))?;
+            {
+                let home = home.clone();
+                tokio::task::spawn_blocking(move || {
+                    for dir in ["agents", "projects", "schedules", "timeline"] {
+                        std::fs::create_dir_all(home.join(dir))?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|e| AgentsError::Other(format!("home layout task failed: {e}")))??;
             }
         }
         #[cfg(feature = "sqlite")]
@@ -2721,8 +2738,29 @@ impl AgentsCore {
             // a writable start that expected the durable store
             // freezes queue admission (see `queue_store_error`)
             // instead of acking volatile-only queued messages.
+            // The open runs on the blocking pool: the writable
+            // path waits up to 10s on the migration flock and
+            // then imports every JSONL timeline inline, and the
+            // read-only open still touches the filesystem/SQLite
+            // headers. Neither may pin the async worker holding
+            // the lifecycle lock. Cancellation caveat (as with
+            // `registry_blocking`): dropping the start future
+            // leaves the blocking open running to completion;
+            // the migration flock + pending marker keep a
+            // concurrent retry from double-importing, and the
+            // store is only handed out on success either way.
             let opened = if mode.is_read_only() {
-                match crate::store::open_sqlite_store_read_only(&home) {
+                let store_home = home.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    crate::store::open_sqlite_store_read_only(&store_home)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(AgentsError::Other(format!(
+                        "durable store open task failed: {e}"
+                    )))
+                });
+                match opened {
                     Ok(opened) => opened,
                     Err(e) => {
                         eprintln!(
@@ -2734,8 +2772,18 @@ impl AgentsCore {
                     }
                 }
             } else {
-                match crate::store::ensure_sqlite_store(&home) {
-                    Ok(ensured) => Some(ensured.store),
+                let store_home = home.clone();
+                let ensured = tokio::task::spawn_blocking(move || {
+                    crate::store::ensure_sqlite_store(&store_home).map(|ensured| ensured.store)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(AgentsError::Other(format!(
+                        "durable store open task failed: {e}"
+                    )))
+                });
+                match ensured {
+                    Ok(store) => Some(store),
                     Err(e) => {
                         eprintln!(
                             "error: durable store in {} could not be opened: {e}; \
@@ -3878,53 +3926,40 @@ impl AgentsCore {
         }
     }
 
-    pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
-        // Sync in-memory read. This waits on the std lock
-        // behind an in-flight blocking-pool save (its flock
-        // wait included) rather than reporting the agent
-        // missing for the save's duration; the save completes
-        // independently on the blocking pool, so this cannot
-        // deadlock, but a caller on an async worker is pinned
-        // for the wait. Async callers that must not pin a
-        // worker need an async snapshot path instead.
-        let registry = self
-            .inner
-            .registry
-            .read()
-            .expect("agent registry lock poisoned");
-        let record = registry.get(id)?.clone();
-        let children = registry.children_of(id).len();
-        let pending = self
-            .inner
+    /// Pending-permission counts per agent, `try_lock` like
+    /// the sync snapshot paths always did: a contended lock
+    /// reads as zero rather than queueing the snapshot behind
+    /// whoever is mutating the map.
+    fn pending_permission_counts(&self) -> std::collections::HashMap<String, usize> {
+        self.inner
             .pending_permissions
             .try_lock()
-            .ok()
-            .and_then(|m| m.get(id).map(|v| v.len()))
-            .unwrap_or(0);
+            .map(|m| m.iter().map(|(id, v)| (id.clone(), v.len())).collect())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_from(
+        registry: &AgentRegistry,
+        pending: &std::collections::HashMap<String, usize>,
+        id: &str,
+    ) -> Option<AgentSnapshot> {
+        let record = registry.get(id)?.clone();
         Some(AgentSnapshot {
             runtime_info: record.runtime_info.clone(),
+            pending_permissions: pending.get(id).copied().unwrap_or(0),
+            children: registry.children_of(id).len(),
             record,
-            pending_permissions: pending,
-            children,
         })
     }
 
-    pub fn list_snapshots(
-        &self,
+    fn snapshots_from(
+        registry: &AgentRegistry,
+        pending: &std::collections::HashMap<String, usize>,
         include_archived: bool,
         include_background: bool,
     ) -> Vec<AgentSnapshot> {
-        // Waits behind an in-flight save, like `snapshot`:
-        // an empty list for a save's whole flock wait would
-        // read as every agent deleted.
-        let registry = self
-            .inner
-            .registry
-            .read()
-            .expect("agent registry lock poisoned");
-        // Precompute child counts and pending-permission counts
-        // once: children_of per agent was an O(n^2) registry
-        // scan+sort, and the pending lock was taken per row.
+        // Precompute child counts once: children_of per agent
+        // was an O(n^2) registry scan+sort.
         let mut child_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
         for record in registry.list(true, true) {
@@ -3934,22 +3969,85 @@ impl AgentsCore {
                 }
             }
         }
-        let pending_counts: std::collections::HashMap<String, usize> = self
-            .inner
-            .pending_permissions
-            .try_lock()
-            .map(|m| m.iter().map(|(id, v)| (id.clone(), v.len())).collect())
-            .unwrap_or_default();
         registry
             .list(include_archived, include_background)
             .iter()
             .map(|r| AgentSnapshot {
                 runtime_info: r.runtime_info.clone(),
                 record: (*r).clone(),
-                pending_permissions: pending_counts.get(&r.id).copied().unwrap_or(0),
+                pending_permissions: pending.get(&r.id).copied().unwrap_or(0),
                 children: child_counts.get(&r.id).copied().unwrap_or(0),
             })
             .collect()
+    }
+
+    pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
+        // Sync in-memory read for sync contexts (the
+        // `AgentsHandle` facade, tests). This waits on the std
+        // lock behind an in-flight blocking-pool save (its
+        // flock wait included) rather than reporting the agent
+        // missing for the save's duration; the save completes
+        // independently on the blocking pool, so this cannot
+        // deadlock, but a caller on an async worker is pinned
+        // for the wait — async callers use `snapshot_async`.
+        let registry = self
+            .inner
+            .registry
+            .read()
+            .expect("agent registry lock poisoned");
+        Self::snapshot_from(&registry, &self.pending_permission_counts(), id)
+    }
+
+    /// [`AgentsCore::snapshot`] for async callers: the
+    /// registry read goes through `registry_read`, so a
+    /// wedged in-flight save queues this future (tokio read
+    /// guard, then the blocking pool if the std lock is still
+    /// held) instead of pinning the async worker for the
+    /// save's whole flock wait. Same result, including
+    /// waiting out the save rather than reporting the agent
+    /// missing. Must not be called while holding the
+    /// registry-order guard (see `registry_read`).
+    pub async fn snapshot_async(&self, id: &str) -> Option<AgentSnapshot> {
+        let pending = self.pending_permission_counts();
+        let id = id.to_string();
+        self.registry_read(move |registry| Self::snapshot_from(registry, &pending, &id))
+            .await
+    }
+
+    pub fn list_snapshots(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<AgentSnapshot> {
+        // Waits behind an in-flight save, like `snapshot`:
+        // an empty list for a save's whole flock wait would
+        // read as every agent deleted. Sync contexts only;
+        // async callers use `list_snapshots_async`.
+        let registry = self
+            .inner
+            .registry
+            .read()
+            .expect("agent registry lock poisoned");
+        Self::snapshots_from(
+            &registry,
+            &self.pending_permission_counts(),
+            include_archived,
+            include_background,
+        )
+    }
+
+    /// [`AgentsCore::list_snapshots`] for async callers; see
+    /// [`AgentsCore::snapshot_async`].
+    pub async fn list_snapshots_async(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<AgentSnapshot> {
+        let pending = self.pending_permission_counts();
+        self.registry_read(move |registry| {
+            Self::snapshots_from(registry, &pending, include_archived, include_background)
+        })
+        .await
     }
 
     /// Per-session MCP servers: operator-configured servers from
@@ -6985,7 +7083,7 @@ impl AgentsCore {
         // Unknown agent is an error, not a silent "not running":
         // stop/cancel callers must distinguish a typo'd id from a
         // known idle agent (real-dogfood loop 25).
-        if self.snapshot(id).is_none() {
+        if self.snapshot_async(id).await.is_none() {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
         let session = self.inner.sessions.lock().await.get(id).cloned();
@@ -7976,7 +8074,7 @@ impl AgentsCore {
         // restarted, runtime collected) is not `agent_not_found`:
         // the agent exists, the permission request died with the
         // old process. Only a truly unknown agent is not-found.
-        if self.snapshot(id).is_none() {
+        if self.snapshot_async(id).await.is_none() {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
         let session = self
@@ -8611,7 +8709,7 @@ impl AgentsCore {
         // make its creation key reusable.
         self.inner.session_clients.lock().await.remove(id);
         self.inner.idle_collect_not_before.lock().await.remove(id);
-        self.clear_rewind_intent(id);
+        self.clear_rewind_intent_async(id).await;
         self.inner
             .receipt_claims
             .lock()
@@ -9037,15 +9135,34 @@ impl AgentsCore {
         write_json_atomic(&path, intent)
     }
 
-    fn clear_rewind_intent(&self, agent_id: &str) {
+    /// Clear a journaled rewind intent on the blocking pool
+    /// (durable remove = unlink + directory fsync).
+    async fn clear_rewind_intent_async(&self, agent_id: &str) {
         if let Some(path) = self.rewind_intent_path(agent_id) {
-            let _ = agents_fs::atomic_file::remove_file_durable(&path);
+            let _ = tokio::task::spawn_blocking(move || {
+                agents_fs::atomic_file::remove_file_durable(&path)
+            })
+            .await;
         }
     }
 
-    fn read_rewind_intent(&self, agent_id: &str) -> Option<RewindIntent> {
+    /// Read a journaled rewind intent on the blocking pool
+    /// (capped file read + parse).
+    async fn read_rewind_intent_async(&self, agent_id: &str) -> Option<RewindIntent> {
         let path = self.rewind_intent_path(agent_id)?;
-        let text = crate::read_to_string_capped(&path, crate::MAX_STATE_FILE_BYTES).ok()?;
+        tokio::task::spawn_blocking(move || Self::read_rewind_intent_at(&path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    fn read_rewind_intent(&self, agent_id: &str) -> Option<RewindIntent> {
+        Self::read_rewind_intent_at(&self.rewind_intent_path(agent_id)?)
+    }
+
+    fn read_rewind_intent_at(path: &Path) -> Option<RewindIntent> {
+        let text = crate::read_to_string_capped(path, crate::MAX_STATE_FILE_BYTES).ok()?;
         match serde_json::from_str(&text) {
             Ok(intent) => Some(intent),
             Err(e) => {
@@ -9059,11 +9176,11 @@ impl AgentsCore {
     /// `Ok(true)` when a `provider_done` intent was completed
     /// (rows retired); errors keep the journal for the next try.
     async fn reconcile_rewind_intent(&self, agent_id: &str) -> Result<bool> {
-        let Some(intent) = self.read_rewind_intent(agent_id) else {
+        let Some(intent) = self.read_rewind_intent_async(agent_id).await else {
             return Ok(false);
         };
         if intent.phase != "provider_done" {
-            self.clear_rewind_intent(agent_id);
+            self.clear_rewind_intent_async(agent_id).await;
             return Ok(false);
         }
         if let Some(handle) = &intent.handle {
@@ -9098,27 +9215,37 @@ impl AgentsCore {
                 seq: retirement_seq,
             });
         }
-        self.clear_rewind_intent(agent_id);
+        self.clear_rewind_intent_async(agent_id).await;
         Ok(true)
     }
 
     /// Startup reconciliation of every journaled rewind intent
     /// (primary only, before queue restore/resume).
     async fn reconcile_rewind_intents(&self) {
+        // Directory scan on the blocking pool: startup must
+        // not pin the worker holding the lifecycle lock on it.
         let dir = self.home().join("rewind-intents");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            // Exact UTF-8 name only: a lossy conversion invents
-            // a replacement-char id, and `.json` alone is the
-            // empty id — neither names an agent.
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
+        let agent_ids = tokio::task::spawn_blocking(move || {
+            let mut agent_ids = Vec::new();
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return agent_ids;
             };
-            let Some(agent_id) = name.strip_suffix(".json").filter(|id| !id.is_empty()) else {
-                continue;
-            };
+            for entry in entries.flatten() {
+                // Exact UTF-8 name only: a lossy conversion
+                // invents a replacement-char id, and `.json`
+                // alone is the empty id — neither names an agent.
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if let Some(agent_id) = name.strip_suffix(".json").filter(|id| !id.is_empty()) {
+                    agent_ids.push(agent_id.to_string());
+                }
+            }
+            agent_ids
+        })
+        .await
+        .unwrap_or_default();
+        for agent_id in &agent_ids {
             if let Err(e) = self.reconcile_rewind_intent(agent_id).await {
                 eprintln!(
                     "warning: rewind intent for agent {agent_id} could not be reconciled: {e}; \
@@ -9199,7 +9326,7 @@ impl AgentsCore {
         let handle = match session.rewind_conversation(&target).await {
             Ok(handle) => handle,
             Err(e) => {
-                self.clear_rewind_intent(id);
+                self.clear_rewind_intent_async(id).await;
                 return Err(e);
             }
         };
@@ -9229,7 +9356,7 @@ impl AgentsCore {
         let retirement_seq = self
             .retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
             .await?;
-        self.clear_rewind_intent(id);
+        self.clear_rewind_intent_async(id).await;
         // The interrupted turn settled under the lock; do not
         // leave a stale `running` status behind.
         let running = {
@@ -18557,6 +18684,111 @@ mod queue_track_tests {
             "list after merge sees the external record: {ids:?}"
         );
         assert!(ids.iter().any(|id| id == &f.agent_id), "{ids:?}");
+        core.stop().await.unwrap();
+    }
+
+    /// Startup store open/migration runs on the blocking
+    /// pool: with the JSONL-migration flock held by another
+    /// holder, a current-thread timer still fires while
+    /// `start` waits, and once released the migration lands
+    /// exactly as before (rows imported, pending marker
+    /// cleared, no re-migration on the next ensure).
+    #[cfg(feature = "sqlite")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn start_migration_flock_wait_does_not_block_async_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let timeline_dir = home.path().join("timeline");
+        std::fs::create_dir_all(&timeline_dir).unwrap();
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::UserMessage {
+                message_id: "m1".into(),
+                text: "do it".into(),
+            },
+        );
+        item.seq = 1;
+        std::fs::write(
+            timeline_dir.join("agent-7.jsonl"),
+            format!("{}\n", serde_json::to_string(&item).unwrap()),
+        )
+        .unwrap();
+        let marker = timeline_dir.join(".migration-pending");
+        // Another process mid-first-start holds the flock.
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &home.path().join(".jsonl-migration.lock"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let start_core = core.clone();
+        let start =
+            tokio::spawn(async move { start_core.start_with_mode(StartMode::Primary).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::time::sleep(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("timer starved by the migration flock wait");
+        assert!(
+            !start.is_finished(),
+            "start must wait out the held migration flock"
+        );
+        assert!(
+            !marker.exists(),
+            "marker is written only after the flock is held"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), start)
+            .await
+            .expect("start did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert!(!marker.exists(), "marker cleared after migration");
+        core.stop().await.unwrap();
+        // Rows imported once; a later ensure migrates nothing.
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        assert!(!ensured.created);
+        assert!(ensured.migrated.is_empty());
+        let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+        assert_eq!(timeline.load_items("agent-7").unwrap().len(), 1);
+    }
+
+    /// Async snapshot/list queue behind a wedged registry
+    /// save instead of pinning the worker: the std write lock
+    /// stands in for the save's flock wait, a current-thread
+    /// timer fires while both reads wait, and both then
+    /// answer with the record (never missing/empty).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_async_waits_out_wedged_save_without_blocking_worker() {
+        let f = fixture().await;
+        let core = f.core.clone();
+        let wedged = core.inner.registry.write().unwrap();
+        let snap_core = core.clone();
+        let snap_id = f.agent_id.clone();
+        let snap = tokio::spawn(async move { snap_core.snapshot_async(&snap_id).await });
+        let list_core = core.clone();
+        let list = tokio::spawn(async move { list_core.list_snapshots_async(true, true).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::time::sleep(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("timer starved behind the wedged save");
+        assert!(!snap.is_finished(), "snapshot must wait out the save");
+        assert!(!list.is_finished(), "list must wait out the save");
+        drop(wedged);
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), snap)
+            .await
+            .expect("snapshot did not finish after lock release")
+            .unwrap()
+            .expect("agent must not read as missing");
+        assert_eq!(snapshot.record.id, f.agent_id);
+        let agents = tokio::time::timeout(std::time::Duration::from_secs(5), list)
+            .await
+            .expect("list did not finish after lock release")
+            .unwrap();
+        assert!(agents.iter().any(|s| s.record.id == f.agent_id));
         core.stop().await.unwrap();
     }
 }

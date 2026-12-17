@@ -114,7 +114,7 @@ async fn main() {
     // checked against the loaded secondary snapshot before any
     // tool is served.
     if let Some(caller) = &cli.caller_agent {
-        if core.snapshot(caller).is_none() {
+        if core.snapshot_async(caller).await.is_none() {
             eprintln!(
                 "agents-mcp: --caller-agent {caller:?} does not name an existing agent in this home; refusing to serve tools stamped with an unknown caller"
             );

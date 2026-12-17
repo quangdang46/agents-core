@@ -950,17 +950,25 @@ async fn fanout_loop(
             // the workspace.read grant. Queued on the plugin manager's
             // bounded hook worker (try_send, drop + log when full):
             // fan-out to clients never awaits a plugin hook.
+            // Async snapshot: a wedged registry save must not
+            // pin the fan-out worker (see `snapshot_async`).
+            let hook_snapshot = match &event {
+                CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
+                    core.snapshot_async(agent_id).await
+                }
+                _ => None,
+            };
             let hook = match &event {
                 CoreEvent::AgentState { agent_id } => Some((
                     "agent.state",
-                    plugin_hook_payload(agent_id, core.snapshot(agent_id).as_ref(), None),
+                    plugin_hook_payload(agent_id, hook_snapshot.as_ref(), None),
                 )),
                 CoreEvent::AgentRemoved { agent_id } => {
                     Some(("agent.removed", plugin_hook_payload(agent_id, None, None)))
                 }
                 CoreEvent::Attention { agent_id, reason } => Some((
                     "agent.attention",
-                    plugin_hook_payload(agent_id, core.snapshot(agent_id).as_ref(), Some(reason)),
+                    plugin_hook_payload(agent_id, hook_snapshot.as_ref(), Some(reason)),
                 )),
                 _ => None,
             };
@@ -990,7 +998,7 @@ async fn fanout_loop(
                     "payload": { "agentId": agent_id, "event": event },
                 }),
                 CoreEvent::AgentState { agent_id } => {
-                    let Some(snapshot) = core.snapshot(agent_id) else {
+                    let Some(snapshot) = core.snapshot_async(agent_id).await else {
                         continue;
                     };
                     json!({
@@ -1076,10 +1084,13 @@ async fn fanout_loop(
                 let conns = registry.lock().await;
                 conns.values().cloned().collect()
             };
-            let agent_background = agent_id
-                .as_deref()
-                .and_then(|id| core.snapshot(id))
-                .is_some_and(|s| s.record.background == Some(true));
+            let agent_background = match agent_id.as_deref() {
+                Some(id) => core
+                    .snapshot_async(id)
+                    .await
+                    .is_some_and(|s| s.record.background == Some(true)),
+                None => false,
+            };
             for handle in handles {
                 let session = handle.session.lock().await;
                 let allowed = match &agent_id {
@@ -1698,7 +1709,8 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
                 let include_archived = parse_include_archived(_plugin_id, &params)?;
                 let agents: Vec<Value> = self
                     .core
-                    .list_snapshots(include_archived, false)
+                    .list_snapshots_async(include_archived, false)
+                    .await
                     .iter()
                     .map(agent_json)
                     .collect();
