@@ -92,6 +92,12 @@ pub struct CoreToolExecutor {
     /// the observer task ends, so a watch whose intent survived
     /// (dispatch consumed elsewhere, removal failed) can respawn.
     finish_observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Last resume scan: routed calls resume on every call,
+    /// but loading+parsing the whole store each time is
+    /// wasted work once observers are started; throttle
+    /// scans to one per few seconds (new intents from other
+    /// processes are picked up within the window).
+    finish_resume_last: std::sync::Mutex<Option<std::time::Instant>>,
     finish_poll_interval: std::time::Duration,
 }
 
@@ -102,6 +108,7 @@ impl CoreToolExecutor {
             caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
             finish_observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
         }
     }
@@ -138,6 +145,22 @@ impl CoreToolExecutor {
         let core = self.core.clone();
         let poll_interval = self.finish_poll_interval;
         tokio::spawn(async move {
+            // RAII: the started-mark leaves even if the
+            // observer panics, so a later resume can respawn
+            // this watch instead of skipping it forever.
+            struct ObserverGuard {
+                observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+                id: String,
+            }
+            impl Drop for ObserverGuard {
+                fn drop(&mut self) {
+                    self.observers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.id);
+                }
+            }
+            let _guard = ObserverGuard { observers, id };
             finish_subscriptions::observe_until_settled(
                 core,
                 host_links,
@@ -145,7 +168,6 @@ impl CoreToolExecutor {
                 poll_interval,
             )
             .await;
-            observers.lock().unwrap().remove(&id);
         });
     }
 
@@ -153,6 +175,16 @@ impl CoreToolExecutor {
     /// run. Called on first tool use; each stored intent observes
     /// once until it dispatches and is consumed.
     fn resume_finish_subscriptions(&self) {
+        {
+            let mut last = self
+                .finish_resume_last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
         match finish_subscriptions::load(self.core.home()) {
             Ok(subscriptions) => {
                 for subscription in subscriptions {

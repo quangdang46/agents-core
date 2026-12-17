@@ -97,6 +97,25 @@ impl FinishSubscription {
     }
 }
 
+/// Live finish-subscription cap. The store byte cap alone
+/// allows tens of thousands of tiny intents, each spawning
+/// an observer task on resume; coalescing an existing
+/// caller/child/host watch always passes, only new watches
+/// past the cap refuse.
+pub const MAX_FINISH_SUBSCRIPTIONS: usize = 1024;
+/// Consecutive terminal readings while the prompt is still
+/// unaccepted and the child was never seen running (the
+/// caller crashed between destination acceptance and
+/// mark_accepted, and the child settled before resume):
+/// past this, dispatch a status-unknown notice and consume
+/// instead of polling forever. Same bound as inconclusive
+/// readings.
+const MAX_UNACCEPTED_TERMINAL_READINGS: u32 = 120;
+/// Captured-outcome dispatch retries before the observer
+/// stops and leaves the intent for a later resume, instead
+/// of reloading the store and retrying every poll forever.
+const MAX_DISPATCH_ATTEMPTS: u32 = 120;
+
 pub fn store_path(home: &Path) -> PathBuf {
     home.join("finish-subscriptions.json")
 }
@@ -236,6 +255,11 @@ fn register_inner(
             return Ok((upgraded, false));
         }
         return Ok((existing.clone(), false));
+    }
+    if subscriptions.len() >= MAX_FINISH_SUBSCRIPTIONS {
+        return Err(format!(
+            "too many live finish subscriptions (cap {MAX_FINISH_SUBSCRIPTIONS});              refusing a new watch"
+        ));
     }
     let subscription = FinishSubscription {
         id: {
@@ -480,6 +504,8 @@ pub async fn observe_until_settled(
         .collect();
     let mut failures = 0u32;
     let mut pending_readings = 0u32;
+    let mut unaccepted_terminal = 0u32;
+    let mut dispatch_attempts = 0u32;
     let mut seen_running = false;
     let mut captured: Option<String> = None;
     loop {
@@ -495,6 +521,14 @@ pub async fn observe_until_settled(
                     return;
                 }
                 Err(_) => {
+                    dispatch_attempts += 1;
+                    if dispatch_attempts >= MAX_DISPATCH_ATTEMPTS {
+                        // Leave the intent stored: a later
+                        // resume retries dispatch. Polling
+                        // forever here reloads the store each
+                        // interval and pins the observer.
+                        return;
+                    }
                     tokio::time::sleep(poll_interval).await;
                     continue;
                 }
@@ -526,6 +560,7 @@ pub async fn observe_until_settled(
                     Observation::Running => {
                         seen_running = true;
                         pending_readings = 0;
+                        unaccepted_terminal = 0;
                     }
                     Observation::Pending => {
                         // Unknown status / malformed payload must
@@ -584,7 +619,18 @@ pub async fn observe_until_settled(
                 // running: this reading predates the turn (or
                 // the prompt never landed). Keep watching; the
                 // acceptance flip or a running sighting arms it.
+                // But not forever: if acceptance was lost to a
+                // crash and the child already settled, terminal
+                // readings repeat indefinitely — cap them and
+                // report status-unknown instead.
                 failures = 0;
+                unaccepted_terminal += 1;
+                if unaccepted_terminal >= MAX_UNACCEPTED_TERMINAL_READINGS {
+                    captured = Some(
+                        "could not be confirmed: the prompt acceptance was never                          recorded and the child was never observed running;                          its status is unknown"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -629,6 +675,28 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn register_cap_refuses_new_but_coalesces_existing() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded: Vec<FinishSubscription> = (0..MAX_FINISH_SUBSCRIPTIONS)
+            .map(|i| FinishSubscription {
+                id: format!("fin-seed-{i}"),
+                caller_agent_id: "parent".into(),
+                child_agent_id: format!("child-{i}"),
+                server_id: "dest".into(),
+                accepted: true,
+                extra: Default::default(),
+            })
+            .collect();
+        save(home.path(), &seeded).unwrap();
+        let err = register(home.path(), "parent", "child-new", "dest").unwrap_err();
+        assert!(err.contains("too many live finish subscriptions"), "{err}");
+        // Coalescing an existing watch still passes at the cap.
+        let existing = register(home.path(), "parent", "child-0", "dest").unwrap();
+        assert_eq!(existing.id, "fin-seed-0");
+        assert_eq!(load(home.path()).unwrap().len(), MAX_FINISH_SUBSCRIPTIONS);
     }
 
     #[test]
