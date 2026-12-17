@@ -61,6 +61,8 @@ plugin re-reads them on every status/open.
 | `sshHost` | string | unset | ssh mode only: hostname, `user@host`, or config alias. Flags/spaces/metacharacters are refused. |
 | `sshPort` | number | unset (22) | ssh mode only: SSH server port (`-p`). |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 Tunnel commands are daemon-backed, so the daemon must be running

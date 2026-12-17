@@ -79,11 +79,31 @@ enum Commands {
         /// Provider options as a JSON object (docs/custom-providers.md).
         #[arg(long)]
         provider_options: Option<String>,
+        /// Legacy feature values as a JSON object, folded under
+        /// --provider-options (explicit options win).
+        #[arg(long)]
+        feature_values: Option<String>,
+        /// Title for the new agent.
+        #[arg(long)]
+        title: Option<String>,
+        /// Workspace id for the new agent.
+        #[arg(long)]
+        workspace_id: Option<String>,
+        /// Background agent: hidden from default `ls` (see
+        /// `ls --background`); not the same as --detach.
+        #[arg(long)]
+        background: bool,
+        /// System prompt for the new agent.
+        #[arg(long)]
+        system_prompt: Option<String>,
+        /// MCP server configs as a JSON object for the new agent.
+        #[arg(long)]
+        mcp_servers: Option<String>,
         /// Run in the background (detached worker process).
         #[arg(long)]
         detach: bool,
         /// Run an existing agent instead of creating one.
-        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "provider_options"])]
+        #[arg(long, conflicts_with_all = ["provider", "cwd", "model", "mode", "thinking", "provider_options", "feature_values", "title", "workspace_id", "background", "system_prompt", "mcp_servers"])]
         agent_id: Option<String>,
         /// Internal: worker mode for --detach.
         #[arg(long, hide = true)]
@@ -107,12 +127,32 @@ enum Commands {
         /// Provider options as a JSON object (docs/custom-providers.md).
         #[arg(long)]
         provider_options: Option<String>,
+        /// Legacy feature values as a JSON object, folded under
+        /// --provider-options (explicit options win).
+        #[arg(long)]
+        feature_values: Option<String>,
+        /// Workspace id for the new agent.
+        #[arg(long)]
+        workspace_id: Option<String>,
+        /// Background agent: hidden from default `ls` (see
+        /// `ls --background`).
+        #[arg(long)]
+        background: bool,
+        /// System prompt for the new agent.
+        #[arg(long)]
+        system_prompt: Option<String>,
+        /// MCP server configs as a JSON object for the new agent.
+        #[arg(long)]
+        mcp_servers: Option<String>,
     },
     /// List agents.
     Ls {
         /// Include archived agents.
         #[arg(short, long)]
         all: bool,
+        /// Include background agents (hidden by default).
+        #[arg(long)]
+        background: bool,
     },
     /// Show an agent's most recent timeline rows, oldest first.
     Logs {
@@ -710,7 +750,11 @@ enum ProviderCommands {
 #[derive(Subcommand)]
 enum WorkspaceCommands {
     /// List workspaces.
-    Ls,
+    Ls {
+        /// Include background workspaces (hidden by default).
+        #[arg(long)]
+        background: bool,
+    },
     /// Archive a workspace (cascades to its agents; removes a
     /// clean core-owned worktree, refuses a dirty one).
     Archive { workspace_id: String },
@@ -920,6 +964,45 @@ fn parse_mcp_servers_flag(
             ))
         }),
     }
+}
+
+/// `--feature-values` folded under `--provider-options`
+/// (explicit options win), matching MCP `create_agent` and
+/// schedule runs: the core persists one provider-options map,
+/// so the legacy feature map never travels separately. Parsed
+/// before routing so a bad JSON object is exit 2 with no side
+/// effect on the local and daemon-routed paths alike.
+fn parse_create_provider_options(
+    provider_options: Option<String>,
+    feature_values: Option<String>,
+) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, agents_core::AgentsError>
+{
+    let feature = parse_json_object_flag("--feature-values", feature_values)?;
+    let explicit = parse_provider_options(provider_options)?;
+    match (feature, explicit) {
+        (None, explicit) => Ok(explicit),
+        (Some(mut merged), explicit) => {
+            if let Some(explicit) = explicit {
+                merged.extend(explicit);
+            }
+            Ok(Some(merged))
+        }
+    }
+}
+
+/// `--workspace-id` must name a workspace: a blank id is a
+/// usage error before routing, never a silently unassigned
+/// agent on one path and a stored blank on the other.
+fn validate_workspace_id(workspace_id: &Option<String>) -> Result<(), agents_core::AgentsError> {
+    if workspace_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(agents_core::AgentsError::InvalidConfig(
+            "--workspace-id must not be blank".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Does a daemon hold this home (exclusive flock on
@@ -1251,6 +1334,14 @@ fn init_plugin_dir(
     )
 }
 
+/// Scaffold written by `agents plugin init`. Frame handling
+/// mirrors `plugin-examples/echo-python`: a malformed line
+/// (non-JSON, non-object, wrong-typed params) is logged to
+/// stderr and skipped/errored, a notification (no `id`) is
+/// handled without a reply, and a reply frame (no `method`)
+/// is ignored — none of them kills the plugin or earns a
+/// spurious response. Only requests carrying an `id` are
+/// answered.
 const PLUGIN_SCAFFOLD_PY: &str = r#"#!/usr/bin/env python3
 """Minimal agents-core plugin: one echo tool, one hook.
 
@@ -1258,6 +1349,12 @@ Stdout is JSON-RPC only; log to stderr. For host calls
 (host.agent.list, host.settings.get/set, notifications) copy
 plugin-examples/reference-python instead: calling the host from
 a tool/hook needs a reader thread plus pending-id correlation.
+
+Robustness (same as plugin-examples/echo-python): a malformed
+line (non-JSON, non-object, wrong-typed params) is logged to
+stderr and skipped, and a notification (a request with no
+`id`) is handled without a reply -- neither kills the plugin.
+Only requests carrying an `id` get a response.
 """
 import json
 import sys
@@ -1268,18 +1365,21 @@ def send(message):
     sys.stdout.flush()
 
 
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        request = json.loads(line)
-    except ValueError:
-        continue
-    method, request_id = request.get("method"), request.get("id")
-    params = request.get("params") or {}
+def log(message):
+    print(f"plugin: {message}", file=sys.stderr, flush=True)
+
+
+def handle(request):
+    """Handle one request: return (result, error), exactly one
+    of which is not None; error is a (code, message) pair."""
+    method = request.get("method")
+    params = request.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return None, (-32602, "params must be an object")
     if method == "initialize":
-        result = {
+        return {
             "protocolVersion": 1,
             "capabilities": ["tools", "hooks"],
             "tools": [{
@@ -1289,26 +1389,50 @@ for line in sys.stdin:
                 "requiredPermissions": ["workspace.read"],
             }],
             "hooks": ["agent.state"],
-        }
-    elif method == "plugin.tool.call":
+        }, None
+    if method == "plugin.tool.call":
         if params.get("name") != "echo":
-            send({"jsonrpc": "2.0", "id": request_id, "error": {
-                "code": -32601, "message": "unknown tool"}})
+            return None, (-32601, f"unknown tool {params.get('name')}")
+        return params.get("arguments") or {}, None
+    if method == "plugin.hook.invoke":
+        log(f"hook {params.get('name')}: {params.get('payload')}")
+        return {}, None
+    return None, (-32601, f"unknown method {method}")
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
             continue
-        result = params.get("arguments") or {}
-    elif method == "plugin.hook.invoke":
-        print(f"hook {params.get('name')}: {params.get('payload')}",
-              file=sys.stderr, flush=True)
-        result = {}
-    elif method == "shutdown":
-        break
-    else:
-        if request_id is not None:
-            send({"jsonrpc": "2.0", "id": request_id, "error": {
-                "code": -32601, "message": f"unknown method {method}"}})
-        continue
-    if request_id is not None:
-        send({"jsonrpc": "2.0", "id": request_id, "result": result})
+        try:
+            request = json.loads(line)
+        except ValueError:
+            log(f"ignoring non-JSON stdin line: {line[:120]}")
+            continue
+        if not isinstance(request, dict):
+            log(f"ignoring non-object stdin frame: {line[:120]}")
+            continue
+        if request.get("method") == "shutdown":
+            break
+        if "method" not in request:
+            # A reply to a plugin -> host request; this plugin
+            # sends none, so there is nothing to correlate.
+            continue
+        result, error = handle(request)
+        if "id" not in request:
+            continue  # notification: handled, never answered
+        if error is not None:
+            code, message = error
+            send({"jsonrpc": "2.0", "id": request["id"],
+                  "error": {"code": code, "message": message}})
+        else:
+            send({"jsonrpc": "2.0", "id": request["id"],
+                  "result": result})
+
+
+if __name__ == "__main__":
+    main()
 "#;
 
 /// Stable CLI error surface: machine `code` for `--json` plus a
@@ -1748,6 +1872,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             mode,
             thinking,
             provider_options,
+            feature_values,
+            title,
+            workspace_id,
+            background,
+            system_prompt,
+            mcp_servers,
             detach,
             agent_id,
             worker,
@@ -1770,6 +1900,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             // agent (locally or via the daemon) and only then
             // failed in run_agent, leaving an orphan behind.
             agents_core::validate_prompt(&prompt)?;
+            // New-agent flags parse/validate before routing:
+            // bad JSON or a blank workspace id is exit 2 with
+            // no agent created, local and routed alike.
+            validate_workspace_id(&workspace_id)?;
+            let provider_options = parse_create_provider_options(provider_options, feature_values)?;
+            let mcp_servers = parse_mcp_servers_flag(mcp_servers)?;
             if daemon_holds_home(&home) {
                 // Live session/queue belong to the daemon: create
                 // + run/prompt there, never a second session here.
@@ -1782,11 +1918,14 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             "agent.create",
                             serde_json::json!({"provider": provider, "cwd": cwd,
                                 "model": model, "modeId": mode, "thinkingOptionId": thinking,
-                                "providerOptions": parse_provider_options(provider_options.clone())?}),
+                                "title": title, "workspaceId": workspace_id,
+                                "background": background.then_some(true),
+                                "systemPrompt": system_prompt,
+                                "mcpServers": mcp_servers.clone(),
+                                "providerOptions": provider_options.clone()}),
                             40,
                         )
-                        .await?
-                        ;
+                        .await?;
                         payload["agent"]["id"]
                             .as_str()
                             .unwrap_or_default()
@@ -1869,7 +2008,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             model,
                             mode_id: mode,
                             thinking_option_id: thinking,
-                            provider_options: parse_provider_options(provider_options.clone())?,
+                            title,
+                            workspace_id,
+                            background: background.then_some(true),
+                            system_prompt,
+                            mcp_servers,
+                            provider_options,
                             ..Default::default()
                         })
                         .await?;
@@ -2052,14 +2196,27 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             thinking,
             title,
             provider_options,
+            feature_values,
+            workspace_id,
+            background,
+            system_prompt,
+            mcp_servers,
         } => {
+            // Parse/validate before routing (see `run`).
+            validate_workspace_id(&workspace_id)?;
+            let provider_options = parse_create_provider_options(provider_options, feature_values)?;
+            let mcp_servers = parse_mcp_servers_flag(mcp_servers)?;
             if let Some(payload) = routed(
                 &home,
                 &daemon_url,
                 "agent.create",
                 serde_json::json!({"provider": provider, "cwd": cwd, "model": model,
                     "modeId": mode, "thinkingOptionId": thinking, "title": title,
-                    "providerOptions": parse_provider_options(provider_options.clone())?}),
+                    "workspaceId": workspace_id,
+                    "background": background.then_some(true),
+                    "systemPrompt": system_prompt,
+                    "mcpServers": mcp_servers.clone(),
+                    "providerOptions": provider_options.clone()}),
                 40,
             )
             .await?
@@ -2087,7 +2244,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     mode_id: mode,
                     thinking_option_id: thinking,
                     title,
-                    provider_options: parse_provider_options(provider_options)?,
+                    workspace_id,
+                    background: background.then_some(true),
+                    system_prompt,
+                    mcp_servers,
+                    provider_options,
                     ..Default::default()
                 })
                 .await?;
@@ -2103,9 +2264,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
-        Commands::Ls { all } => {
+        Commands::Ls { all, background } => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let agents = core.list_snapshots(all, false);
+            let agents = core.list_snapshots(all, background);
             if json_mode {
                 let rows: Vec<_> = agents.iter().map(|s| &s.record).collect();
                 print_json(true, &rows);
@@ -4243,9 +4404,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             print_json_always(&state);
             Ok(())
         }
-        Commands::Workspace(WorkspaceCommands::Ls) => {
+        Commands::Workspace(WorkspaceCommands::Ls { background }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let workspaces = core.list_workspaces(false).await;
+            let workspaces = core.list_workspaces_filtered(false, background).await;
             if json_mode {
                 print_json(true, &workspaces);
             } else if workspaces.is_empty() {

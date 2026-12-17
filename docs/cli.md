@@ -139,6 +139,30 @@ as a positional, so its paths below omit it; see
 | `workspace unpin` | in-process |
 <!-- cli-commands:end -->
 
+## Create/run flags
+
+`create` and `run` (new agent) accept these creation fields,
+with the same meaning as the daemon `agent.create` RPC and
+MCP `create_agent` fields of the same name, on the local and
+daemon-routed paths alike: `--provider`, `--cwd`, `--model`,
+`--mode`,
+`--thinking`, `--title`, `--workspace-id`, `--background`,
+`--system-prompt`, `--provider-options '<json object>'`,
+`--feature-values '<json object>'` (legacy feature values,
+folded under `--provider-options`; explicit options win),
+and `--mcp-servers '<json object>'` (MCP server configs for
+the new agent). `--background` marks a background agent,
+hidden from default listings; it is not `--detach` (which
+only backgrounds the `run` process/turn). `run --agent-id`
+conflicts with every new-agent flag. The JSON-object flags
+and a blank `--workspace-id` are validated before routing:
+exit `2`, no agent created, whichever path would have run.
+
+Background agents and workspaces are excluded from `ls` /
+`workspace ls` by default; `ls --background` and
+`workspace ls --background` include them (`ls --all` still
+means archived agents only).
+
 ## `--json`
 
 `--json` prints one machine-readable JSON document on stdout
@@ -240,7 +264,10 @@ The matrix in detail:
   under `--json`) plus empty
   `switch` prompt/provider, unparseable plugin JSON arguments
   (`plugin call`/`settings set`/`provider session-run`/`worktree`
-  requests, routed or local), `daemon pair` permission/kind/ttl
+  requests, routed or local), unparseable `create`/`run`
+  `--provider-options`/`--feature-values`/`--mcp-servers` JSON
+  or a blank `--workspace-id` (validated before routing, no
+  agent created), `daemon pair` permission/kind/ttl
   validation, forge repo/host/number trust-gate refusals,
   `host add --credential-env` naming an unset/empty variable,
   `workspace create --action` without `--kind worktree` and

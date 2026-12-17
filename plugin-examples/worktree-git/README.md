@@ -52,6 +52,8 @@ applies on first start only; afterwards use
 | --- | --- | --- | --- |
 | `root` | string (absolute) | unset | Managed root. Worktrees go to `<root>/<repo-name>/<slug>`. When unset, `<repo-parent>/.agents-core-worktrees/<repo-name>/<slug>`. |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 Branch names with `/` become `-` in the directory name
 (`feat/login` → `feat-login`); the branch itself is unchanged.
 

@@ -3829,6 +3829,17 @@ fn parse_initialize_declarations(
             false,
         )?;
         if let Some(schema) = &tool.input_schema {
+            // Tool arguments are an object (plugin.tool.call
+            // `arguments`), and consumers (MCP clients) require
+            // an object schema: a string/array schema, or
+            // `type` other than "object", is a declaration bug
+            // that must fail startup, not reach a client.
+            if schema.get("type").and_then(Value::as_str) != Some("object") {
+                return Err(invalid_declaration(
+                    plugin_id,
+                    format!("{field}.inputSchema must be an object with \"type\": \"object\""),
+                ));
+            }
             let bytes = json_serialized_len(schema);
             if bytes > MAX_TOOL_INPUT_SCHEMA_BYTES {
                 return Err(invalid_declaration(
@@ -6122,7 +6133,7 @@ for line in sys.stdin:
             "https://example.test/{}",
             "a".repeat(MAX_DECLARED_DOCS_URL_CHARS - "https://example.test/".len())
         );
-        let mut schema = json!({"pad": ""});
+        let mut schema = json!({"type": "object", "pad": ""});
         let overhead = serde_json::to_string(&schema).unwrap().len();
         schema["pad"] = json!("a".repeat(MAX_TOOL_INPUT_SCHEMA_BYTES - overhead));
         assert_eq!(
@@ -6249,7 +6260,25 @@ for line in sys.stdin:
             v["tools"][0]["inputSchema"] = Value::Null
         });
         case("tool inputSchema over 64KiB", &|v| {
-            v["tools"][0]["inputSchema"] = json!({"pad": "a".repeat(MAX_TOOL_INPUT_SCHEMA_BYTES)})
+            v["tools"][0]["inputSchema"] =
+                json!({"type": "object", "pad": "a".repeat(MAX_TOOL_INPUT_SCHEMA_BYTES)})
+        });
+        // inputSchema must be an object schema: arguments are
+        // an object and MCP consumers require type object.
+        case("tool inputSchema non-object", &|v| {
+            v["tools"][0]["inputSchema"] = json!("object")
+        });
+        case("tool inputSchema array", &|v| {
+            v["tools"][0]["inputSchema"] = json!([{"type": "object"}])
+        });
+        case("tool inputSchema missing type", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"properties": {}})
+        });
+        case("tool inputSchema type string", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "string"})
+        });
+        case("tool inputSchema type non-string", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": ["object"]})
         });
         case("tools over cap", &|v| {
             v["tools"] = json!((0..=MAX_DECLARED_TOOLS)
@@ -6398,7 +6427,7 @@ for line in sys.stdin:
             v["tools"] = json!((0..17)
                 .map(|i| json!({
                     "name": format!("tool-{i}"),
-                    "inputSchema": {"pad": "a".repeat(65_000)},
+                    "inputSchema": {"type": "object", "pad": "a".repeat(65_000)},
                     "requiredPermissions": []
                 }))
                 .collect::<Vec<_>>())

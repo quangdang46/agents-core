@@ -24,9 +24,17 @@ pub struct ToolDefinition {
     /// Tool group: `orchestration`, `schedules`, `change_requests`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Whether the tool needs a permission decision before running.
+    /// MCP `readOnlyHint`: the tool does not modify its
+    /// environment. Advisory only — never an authorization
+    /// decision (docs/mcp.md). Mutually exclusive with
+    /// `destructive` in the builtin catalog.
     #[serde(default)]
-    pub requires_permission: bool,
+    pub read_only: bool,
+    /// MCP `destructiveHint`: the tool may perform
+    /// destructive updates (delete, truncate, interrupt, run
+    /// arbitrary code). Advisory only, like `read_only`.
+    #[serde(default)]
+    pub destructive: bool,
 }
 
 /// The transport-neutral catalog.
@@ -220,13 +228,26 @@ impl ToolPolicy {
 /// the core itself offers to agents; provider/plugin tools register on top).
 pub fn builtin_tool_catalog() -> ToolCatalog {
     let mut catalog = ToolCatalog::new();
+    // (id, description, group, read_only, destructive): the
+    // hint pair is the MCP annotation classification
+    // (docs/mcp.md table, drift-tested). Read-only tools only
+    // list/read; destructive tools delete, truncate,
+    // interrupt, archive, or run arbitrary code / grant a
+    // permission. Everything else is a plain mutation.
     let tools = [
-        ("create_agent", "Create a new agent", "orchestration", true),
-        ("list_agents", "List agents", "orchestration", false),
+        (
+            "create_agent",
+            "Create a new agent",
+            "orchestration",
+            false,
+            false,
+        ),
+        ("list_agents", "List agents", "orchestration", true, false),
         (
             "send_agent_message",
             "Send a message to an agent",
             "orchestration",
+            false,
             false,
         ),
         (
@@ -234,102 +255,147 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             "Cancel an agent's running turn",
             "orchestration",
             false,
+            true,
         ),
-        ("archive_agent", "Archive an agent", "orchestration", true),
+        (
+            "archive_agent",
+            "Archive an agent",
+            "orchestration",
+            false,
+            true,
+        ),
         (
             "switch_provider",
             "Switch an agent to another provider with a prompt",
             "orchestration",
+            false,
             true,
         ),
         (
             "list_agent_queue",
             "List an agent's queued messages (held state, dispatching rows included)",
             "orchestration",
+            true,
             false,
         ),
         (
             "withdraw_queued_message",
             "Withdraw one queued message by messageId (the id stays spent)",
             "orchestration",
+            false,
             true,
         ),
         (
             "promote_queued_message",
             "Promote one queued message now (steer or interrupt; provider-switch rows delegate)",
             "orchestration",
-            true,
+            false,
+            false,
         ),
         (
             "rewind_agent",
             "Rewind an agent's conversation to before a user message",
             "orchestration",
+            false,
             true,
         ),
         (
             "fork_agent",
             "Fork an agent at its current context (native provider fork only)",
             "orchestration",
-            true,
+            false,
+            false,
         ),
         (
             "create_workspace",
             "Create a workspace",
             "orchestration",
-            true,
+            false,
+            false,
         ),
-        ("list_workspaces", "List workspaces", "orchestration", false),
+        (
+            "list_workspaces",
+            "List workspaces",
+            "orchestration",
+            true,
+            false,
+        ),
         (
             "workspace_status",
             "Workspace git/checkout status",
             "orchestration",
+            true,
             false,
         ),
         (
             "run_script",
             "Run a workspace script",
             "orchestration",
+            false,
             true,
         ),
         (
             "schedule_create",
             "Create a scheduled agent run",
             "schedules",
-            true,
+            false,
+            false,
         ),
-        ("schedule_list", "List schedules", "schedules", false),
-        ("schedule_pause", "Pause a schedule", "schedules", false),
+        ("schedule_list", "List schedules", "schedules", true, false),
+        (
+            "schedule_pause",
+            "Pause a schedule",
+            "schedules",
+            false,
+            false,
+        ),
         (
             "schedule_resume",
             "Resume a paused schedule",
             "schedules",
             false,
+            false,
         ),
-        ("schedule_delete", "Delete a schedule", "schedules", false),
+        (
+            "schedule_delete",
+            "Delete a schedule",
+            "schedules",
+            false,
+            true,
+        ),
         (
             "schedule_update",
             "Update a schedule prompt or cron",
             "schedules",
             false,
+            false,
         ),
-        ("list_hosts", "List connected hosts", "orchestration", false),
+        (
+            "list_hosts",
+            "List connected hosts",
+            "orchestration",
+            true,
+            false,
+        ),
         (
             "respond_to_permission",
             "Respond to a pending permission request",
             "orchestration",
+            false,
             true,
         ),
         // No browser tools: tabs are a UI-consumer surface and
         // this headless core has no browser to drive.
     ];
-    for (id, description, group, requires_permission) in tools {
+    for (id, description, group, read_only, destructive) in tools {
         catalog.register(ToolDefinition {
             id: id.to_string(),
             name: id.to_string(),
             description: description.to_string(),
             input_schema: None,
             group: Some(group.to_string()),
-            requires_permission,
+            read_only,
+            destructive,
         });
     }
     catalog
@@ -338,6 +404,30 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_hints_are_mutually_exclusive_and_classified() {
+        let catalog = builtin_tool_catalog();
+        for tool in catalog.list() {
+            assert!(
+                !(tool.read_only && tool.destructive),
+                "{} is both read-only and destructive",
+                tool.id
+            );
+        }
+        let hint = |id: &str| {
+            let tool = catalog.get(id).unwrap_or_else(|| panic!("{id}"));
+            (tool.read_only, tool.destructive)
+        };
+        // Reads, destructive mutations, plain mutations.
+        assert_eq!(hint("list_agents"), (true, false));
+        assert_eq!(hint("schedule_list"), (true, false));
+        assert_eq!(hint("schedule_delete"), (false, true));
+        assert_eq!(hint("rewind_agent"), (false, true));
+        assert_eq!(hint("run_script"), (false, true));
+        assert_eq!(hint("create_agent"), (false, false));
+        assert_eq!(hint("schedule_pause"), (false, false));
+    }
 
     #[test]
     fn catalog_filtering_by_policy() {

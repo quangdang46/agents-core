@@ -53,6 +53,8 @@ applies on first start only; afterwards use
 | `modes` | object[] | `[{id: "default"}]` | Catalog modes. |
 | `replyPrefix` | string | `"template reply: "` | Prefix for the template session reply. |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 ```bash

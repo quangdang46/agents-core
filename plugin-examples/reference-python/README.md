@@ -56,7 +56,10 @@ stored settings.
 | `notifyOnAttention` | bool | `false` | Send a `host.notification.send` frame on `agent.attention` (deduplicated per agent for 60s). |
 
 Any other keys are stored untouched; `settings-set` merges into
-them. Settings persist at
+them. This example is exempt from the unknown-settings-key
+rejection the other settings-reading examples apply, because
+arbitrary stored keys are the feature being demonstrated.
+Settings persist at
 `$AGENTS_CORE_HOME/plugin-settings/reference-python.json`
 (mode 0600, 64 KiB cap).
 

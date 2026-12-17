@@ -42,6 +42,8 @@ applies on first start only; afterwards use
 | `allowedRoots` | string[] | unset (any cwd) | When set, `cwd` must be under one of these roots. |
 | `maxOutputChars` | int | `20000` | Cap on git output returned, clamped to 1000–200000. |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 ```bash

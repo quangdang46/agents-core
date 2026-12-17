@@ -1580,3 +1580,182 @@ async fn wrong_typed_settings_fail_closed() {
     }
     h.manager.shutdown_all().await;
 }
+
+/// Unknown settings keys fail closed in every example that
+/// reads settings: a typo (`allowedRoot` for `allowedRoots`)
+/// must not silently fall back to a default or an
+/// unrestricted allowlist. The error names the unknown key
+/// and the known set, and fixing the settings object makes
+/// the next call work without a restart. Reference-python is
+/// the documented exemption: arbitrary stored keys are its
+/// feature.
+#[tokio::test]
+async fn unknown_settings_keys_fail_closed() {
+    // git-tools: the allowlist typo must not mean "any cwd".
+    let repo = init_repo();
+    let cwd = repo.path().to_string_lossy().into_owned();
+    let h = start("git-tools", Some(json!({"allowedRoot": [cwd]}))).await;
+    let err = h
+        .manager
+        .call_tool("git-tools", "status", json!({"cwd": cwd}), &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown settings key"), "{err}");
+    assert!(err.to_string().contains("allowedRoot"), "{err}");
+    assert!(err.to_string().contains("allowedRoots"), "{err}");
+    // Corrected settings apply on the next call, no restart.
+    set_settings(&h, "git-tools", json!({"allowedRoots": [cwd]})).await;
+    let status = h
+        .manager
+        .call_tool("git-tools", "status", json!({"cwd": cwd}), &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(status["branch"], "main");
+    h.manager.shutdown_all().await;
+
+    // auto-check: typo alongside otherwise-valid settings.
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().to_string_lossy().into_owned();
+    let h = start(
+        "auto-check",
+        Some(json!({
+            "command": ["python3", "-c", "print('ok')"],
+            "allowedRoots": [root],
+            "timeoutSecond": 5,
+        })),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool(
+            "auto-check",
+            "run-check",
+            json!({"cwd": root}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timeoutSecond"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // webhook-notify: a second, typo'd URL key must not be
+    // ignored while the real one delivers.
+    let h = start(
+        "webhook-notify",
+        Some(json!({
+            "webhookUrl": "https://example.invalid/hook",
+            "webhookURL": "https://example.invalid/other",
+        })),
+    )
+    .await;
+    let err = h
+        .manager
+        .call_tool("webhook-notify", "send-test", json!({}), &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("webhookURL"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // provider-template.
+    let h = start(
+        "provider-template",
+        Some(json!({"label": "Acme", "labe": "Acme"})),
+    )
+    .await;
+    let err = h
+        .manager
+        .provider_status("provider-template", "template", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("labe"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // usage-quota: check and record both refuse, and the
+    // refused record persists nothing.
+    let h = start(
+        "usage-quota",
+        Some(json!({"used": 10, "limit": 100, "limits": 100})),
+    )
+    .await;
+    let err = h
+        .manager
+        .check_usage("usage-quota", "quota", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limits"), "{err}");
+    let err = h
+        .manager
+        .call_tool(
+            "usage-quota",
+            "record-usage",
+            json!({"amount": 5}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("limits"), "{err}");
+    set_settings(&h, "usage-quota", json!({"used": 10, "limit": 100})).await;
+    let report = h
+        .manager
+        .check_usage("usage-quota", "quota", &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(report["used"], 10, "refused record must not persist");
+    h.manager.shutdown_all().await;
+
+    // worktree-git: `roots` typo must not fall back to the
+    // default managed segment.
+    let repo = init_repo();
+    let cwd = repo.path().to_string_lossy().into_owned();
+    let root = tempfile::tempdir().unwrap();
+    let h = start(
+        "worktree-git",
+        Some(json!({"roots": root.path().to_string_lossy()})),
+    )
+    .await;
+    let err = h
+        .manager
+        .worktree_create(
+            "worktree-git",
+            json!({"cwd": cwd, "action": "branch-off",
+                   "worktreeSlug": "feat/x"}),
+            &all_caller(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("roots"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // tunnel-ssh: status/open refuse; close stays available
+    // so an exposure can always be torn down.
+    let h = start("tunnel-ssh", Some(json!({"mode": "local", "modes": "ssh"}))).await;
+    let err = h
+        .manager
+        .tunnel_status("tunnel-ssh", "ssh", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("modes"), "{err}");
+    let err = h
+        .manager
+        .tunnel_close("tunnel-ssh", "ssh", "no-such-exposure", &all_caller())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown tunnel exposure"), "{err}");
+    assert!(!err.to_string().contains("unknown settings"), "{err}");
+    h.manager.shutdown_all().await;
+
+    // reference-python exempt: arbitrary keys round-trip.
+    let h = start(
+        "reference-python",
+        Some(json!({"notifyOnAttention": true, "theme": "dark", "anything": 1})),
+    )
+    .await;
+    let settings = h
+        .manager
+        .call_tool("reference-python", "settings-get", json!({}), &all_caller())
+        .await
+        .unwrap();
+    assert_eq!(settings["settings"]["theme"], "dark");
+    assert_eq!(settings["settings"]["anything"], 1);
+    h.manager.shutdown_all().await;
+}

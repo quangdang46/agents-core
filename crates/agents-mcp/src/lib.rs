@@ -2577,6 +2577,11 @@ impl McpServer {
     }
 
     /// `tools/list` payload: one entry per catalog tool, sorted by id.
+    /// `annotations` carries the catalog's advisory
+    /// `readOnlyHint`/`destructiveHint` classification
+    /// (docs/mcp.md); both are always explicit, so a custom
+    /// catalog tool defaults to neither hint rather than the
+    /// MCP spec's destructive-by-default reading.
     pub fn list_tools(&self) -> Vec<Value> {
         self.catalog
             .list()
@@ -2589,6 +2594,10 @@ impl McpServer {
                         .input_schema
                         .clone()
                         .unwrap_or_else(|| tool_input_schema(&t.id)),
+                    "annotations": {
+                        "readOnlyHint": t.read_only,
+                        "destructiveHint": t.destructive,
+                    },
                 })
             })
             .collect()
@@ -4427,7 +4436,8 @@ mod tests {
                 "required": ["q"],
             })),
             group: None,
-            requires_permission: false,
+            read_only: false,
+            destructive: false,
         });
         catalog.register(agents_core::tools::ToolDefinition {
             id: "bare_custom_tool".to_string(),
@@ -4435,7 +4445,8 @@ mod tests {
             description: "bare".to_string(),
             input_schema: None,
             group: None,
-            requires_permission: false,
+            read_only: false,
+            destructive: false,
         });
         let server = McpServer::with_catalog(
             catalog,
@@ -4454,6 +4465,13 @@ mod tests {
             .find(|t| t["name"] == "bare_custom_tool")
             .unwrap();
         assert_eq!(bare["inputSchema"], json!({ "type": "object" }));
+        // Annotations are always explicit: a custom tool
+        // with no classification is neither hint, never
+        // destructive-by-default.
+        assert_eq!(
+            bare["annotations"],
+            json!({ "readOnlyHint": false, "destructiveHint": false })
+        );
     }
 
     #[test]
@@ -4841,8 +4859,8 @@ mod tests {
 
     /// Drift test for docs/mcp.md: the marker table must list
     /// exactly the builtin catalog (via `list_tools`), with each
-    /// tool's required arguments and `serverId` mark matching its
-    /// input schema.
+    /// tool's required arguments, `serverId` mark, and
+    /// annotation hint matching its input schema / annotations.
     #[test]
     fn mcp_doc_table_matches_catalog_and_schemas() {
         let doc = include_str!("../../../docs/mcp.md");
@@ -4853,7 +4871,7 @@ mod tests {
             .find("<!-- mcp-tools:end -->")
             .expect("mcp-tools:end marker");
         assert!(begin < end, "mcp-tools markers out of order");
-        let rows: Vec<(String, String, String)> = doc[begin..end]
+        let rows: Vec<(String, String, String, String)> = doc[begin..end]
             .lines()
             .filter(|line| line.starts_with("| `"))
             .map(|line| {
@@ -4861,17 +4879,18 @@ mod tests {
                 // column separator.
                 let unescaped = line.replace("\\|", "\u{1}");
                 let cells: Vec<&str> = unescaped.split('|').map(str::trim).collect();
-                assert_eq!(cells.len(), 5, "malformed mcp doc row: {line}");
+                assert_eq!(cells.len(), 6, "malformed mcp doc row: {line}");
                 (
                     cells[1].trim_matches('`').to_string(),
                     cells[2].replace('\u{1}', "\\|"),
                     cells[3].to_string(),
+                    cells[4].to_string(),
                 )
             })
             .collect();
 
         let tools = mock_server().list_tools();
-        let mut expected: Vec<(String, String, String)> = tools
+        let mut expected: Vec<(String, String, String, String)> = tools
             .iter()
             .map(|tool| {
                 let name = tool["name"].as_str().unwrap().to_string();
@@ -4913,7 +4932,27 @@ mod tests {
                 } else {
                     "no"
                 };
-                (name, required, server_id.to_string())
+                // Annotations are always explicit booleans and
+                // never both hints at once.
+                let annotations = &tool["annotations"];
+                let read_only = annotations["readOnlyHint"].as_bool().unwrap_or_else(|| {
+                    panic!("{name}: readOnlyHint must be an explicit boolean: {tool}")
+                });
+                let destructive = annotations["destructiveHint"].as_bool().unwrap_or_else(|| {
+                    panic!("{name}: destructiveHint must be an explicit boolean: {tool}")
+                });
+                assert!(
+                    !(read_only && destructive),
+                    "{name}: both annotation hints set"
+                );
+                let hint = if read_only {
+                    "read-only"
+                } else if destructive {
+                    "destructive"
+                } else {
+                    "—"
+                };
+                (name, required, server_id.to_string(), hint.to_string())
             })
             .collect();
         expected.sort();
