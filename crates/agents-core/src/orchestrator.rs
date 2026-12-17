@@ -7493,7 +7493,12 @@ impl AgentsCore {
         // Caller (`run_agent`) already holds the operation lock;
         // the workspace archive itself is deferred to the caller
         // after that lock drops (see `AutoArchive`).
-        if !opted_in || self.archive_agent_locked(id).await.is_err() {
+        if !opted_in
+            || self
+                .archive_agent_locked(id, &mut [id.to_string()].into_iter().collect())
+                .await
+                .is_err()
+        {
             return AutoArchive::NotArchived;
         }
         if let Some(workspace_id) = workspace_id {
@@ -7529,17 +7534,37 @@ impl AgentsCore {
     /// Serialized against turn/switch dispatch for the same agent
     /// by the operation lock (a running turn is interrupted first).
     pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
+        let mut visiting = std::collections::HashSet::new();
+        self.archive_agent_visiting(id, &mut visiting).await
+    }
+
+    async fn archive_agent_visiting(
+        &self,
+        id: &str,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("archive_agent")?;
+        // Parent-label cycle (corrupt/foreign labels): refuse
+        // re-entry instead of deadlocking on our own op lock.
+        if !visiting.insert(id.to_string()) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "agent parent cycle detected at '{id}'"
+            )));
+        }
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
-        self.archive_agent_locked(id).await
+        self.archive_agent_locked(id, visiting).await
     }
 
     /// Archive body; caller holds the agent's operation lock.
     /// Children archive through the public path (their own locks).
-    async fn archive_agent_locked(&self, id: &str) -> Result<AgentRecord> {
+    async fn archive_agent_locked(
+        &self,
+        id: &str,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         let (workspace_id, children) = {
             let registry = self.inner.registry.read().await;
@@ -7563,7 +7588,7 @@ impl AgentsCore {
             if open_tab || child_ws != workspace_id {
                 self.detach_agent(&child_id).await?;
             } else {
-                let _ = Box::pin(self.archive_agent(&child_id)).await;
+                let _ = Box::pin(self.archive_agent_visiting(&child_id, visiting)).await;
             }
         }
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
@@ -8148,7 +8173,11 @@ impl AgentsCore {
                 .filter(|c| c.created_at >= cut_at)
                 .map(|c| c.id.clone())
                 .collect();
+            let mut seen = std::collections::HashSet::new();
             while let Some(child) = stack.pop() {
+                if !seen.insert(child.clone()) {
+                    continue;
+                }
                 stack.extend(
                     registry
                         .children_of(&child)
@@ -9991,6 +10020,12 @@ impl AgentsCore {
             let weak = self.downgrade();
             tokio::spawn(async move {
                 let _running_guard = running_guard;
+                // Bound concurrent schedule provider runs: N due
+                // schedules must not spawn N providers at once.
+                static SCHEDULE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+                let Ok(_permit) = SCHEDULE_RUNS.acquire().await else {
+                    return;
+                };
                 let Some(core) = AgentsCore::from_weak(&weak) else {
                     return;
                 };
