@@ -1130,6 +1130,14 @@ fn plugin_rpc_error(
         PluginError::PermissionDenied { message, .. } => {
             err(out, request_id, "permission_denied", message)
         }
+        // Invalid params keep their taxonomy routed: CLI
+        // presents invalid_request as invalid_config exit 2,
+        // matching the local plugin commands.
+        PluginError::Rpc {
+            code: -32602,
+            message,
+            ..
+        } => err(out, request_id, "invalid_request", message),
         _ => err(out, request_id, fallback, &error.to_string()),
     }
 }

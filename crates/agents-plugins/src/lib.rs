@@ -2237,6 +2237,16 @@ impl PluginManager {
         arguments: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        // Tool arguments are an object (docs/plugins.md);
+        // reject before spawn/authorize so a non-object never
+        // reaches the plugin as a generic -32000 failure.
+        if !arguments.is_object() {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.to_string(),
+                code: -32602,
+                message: "tool arguments must be a JSON object".to_string(),
+            });
+        }
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<()> {
             let definition = declared
@@ -7031,6 +7041,19 @@ for line in sys.stdin:
         }
         assert!(rate_limited > 200, "only {rate_limited} rate_limited");
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_rejects_non_object_arguments_before_lookup() {
+        let manager = PluginManager::new(None, None);
+        let err = manager
+            .call_tool("nope", "echo", json!([]), &HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32602, .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

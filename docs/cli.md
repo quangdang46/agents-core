@@ -289,9 +289,11 @@ The matrix in detail:
   prefix maps back to `3`).
 - CLI validation is `2`: clap usage errors (`code: "usage"`
   under `--json`) plus empty
-  `switch` prompt/provider, unparseable plugin JSON arguments
-  (`plugin call`/`settings set`/`provider session-run`/`worktree`
-  requests, routed or local), unparseable `create`/`run`
+  `switch` prompt/provider, unparseable or invalid-params
+  (`-32602`, e.g. non-object tool arguments) plugin JSON
+  arguments (`plugin call`/`settings set`/`provider
+  session-run`/`worktree` requests, routed or local),
+  unparseable `create`/`run`
   `--provider-options`/`--feature-values`/`--mcp-servers` JSON
   or a blank `--workspace-id` (validated before routing, no
   agent created), `daemon pair` permission/kind/ttl/label/external-subject
