@@ -855,6 +855,13 @@ mod tests {
         assert!(cron("61 * * * *").validate().is_err());
         assert!(cron("*/0 * * * *").validate().is_err());
         assert!(cron("0 25 * * *").validate().is_err());
+        // Impossible dates are rejected at admission instead of
+        // being stored and silently never firing; leap day and
+        // the either-day form stay valid.
+        assert!(cron("0 0 31 4 *").validate().is_err());
+        assert!(cron("0 0 30 2 *").validate().is_err());
+        assert!(cron("0 0 29 2 *").validate().is_ok());
+        assert!(cron("0 0 31 4 1").validate().is_ok());
     }
 
     #[test]
@@ -873,6 +880,23 @@ mod tests {
         assert_eq!(
             cadence.next_after(from2).unwrap(),
             Utc.with_ymd_and_hms(2026, 12, 12, 10, 0, 0).unwrap()
+        );
+        // Leap day more than a year out, and across the non-leap
+        // century year 2100 (2096 -> 2104): the next-run horizon
+        // must cover at least 8 years.
+        let leap = ScheduleCadence::Cron {
+            expression: "0 0 29 2 *".into(),
+            timezone: None,
+        };
+        assert_eq!(
+            leap.next_after(Utc.with_ymd_and_hms(2025, 3, 1, 0, 0, 0).unwrap())
+                .unwrap(),
+            Utc.with_ymd_and_hms(2028, 2, 29, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            leap.next_after(Utc.with_ymd_and_hms(2096, 2, 29, 0, 0, 0).unwrap())
+                .unwrap(),
+            Utc.with_ymd_and_hms(2104, 2, 29, 0, 0, 0).unwrap()
         );
     }
 

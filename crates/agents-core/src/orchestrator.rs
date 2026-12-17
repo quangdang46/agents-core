@@ -8770,14 +8770,21 @@ impl AgentsCore {
         Ok(schedule)
     }
 
+    /// All schedules in deterministic order: creation time,
+    /// then id. The backing map's iteration order changes per
+    /// process, which reshuffled CLI/daemon/MCP listings (and
+    /// same-tick firing order in `due_schedules`) between runs.
     pub async fn list_schedules(&self) -> Vec<Schedule> {
-        self.inner
+        let mut schedules: Vec<Schedule> = self
+            .inner
             .schedules
             .lock()
             .await
             .values()
             .cloned()
-            .collect()
+            .collect();
+        sort_schedules(&mut schedules);
+        schedules
     }
 
     pub async fn get_schedule(&self, id: &str) -> Option<Schedule> {
@@ -9274,9 +9281,12 @@ impl AgentsCore {
         }
     }
 
-    /// Schedules due to fire at `now`.
+    /// Schedules due to fire at `now`, in the same deterministic
+    /// order as `list_schedules` so same-tick firing order does
+    /// not follow HashMap iteration.
     pub async fn due_schedules(&self, now: DateTime<Utc>) -> Vec<Schedule> {
-        self.inner
+        let mut due: Vec<Schedule> = self
+            .inner
             .schedules
             .lock()
             .await
@@ -9287,7 +9297,9 @@ impl AgentsCore {
                     .unwrap_or(false)
             })
             .cloned()
-            .collect()
+            .collect();
+        sort_schedules(&mut due);
+        due
     }
 
     // -- daemon config -------------------------------------------------------
@@ -9336,6 +9348,16 @@ impl AgentsCore {
     pub fn mark_provider_config_live_applied(&self) -> Result<()> {
         self.inner.config_store.mark_providers_live_applied()
     }
+}
+
+/// Deterministic schedule order: creation time, then id (see
+/// `list_schedules`).
+fn sort_schedules(schedules: &mut [Schedule]) {
+    schedules.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Schedule ids become file names under `schedules/`, so an id
@@ -10826,6 +10848,38 @@ mod schedule_safety_tests {
         assert_eq!(loaded[0].id, good.id);
         assert!(dir.join("broken.json").exists());
         assert!(dir.join("badtarget.json").exists());
+    }
+
+    #[tokio::test]
+    async fn list_schedules_order_is_created_then_id() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let schedule = core
+                .create_schedule(
+                    "hi".into(),
+                    ScheduleCadence::Every { every_ms: 60_000 },
+                    target(),
+                )
+                .await
+                .unwrap();
+            ids.push(schedule.id);
+        }
+        // Equalize creation times so only the id tie-break can
+        // order the listing; HashMap order must not leak through.
+        let stamp = Utc::now();
+        for schedule in core.inner.schedules.lock().await.values_mut() {
+            schedule.created_at = stamp;
+        }
+        ids.sort();
+        let listed: Vec<String> = core
+            .list_schedules()
+            .await
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(listed, ids);
     }
 
     #[tokio::test]

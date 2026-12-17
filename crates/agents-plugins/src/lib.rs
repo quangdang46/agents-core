@@ -1721,8 +1721,12 @@ impl PluginManager {
             .ok_or_else(|| PluginError::NotFound(id.to_string()))
     }
 
+    /// Plugins in deterministic id order. The backing map's
+    /// iteration order changes per process, which reshuffled
+    /// `plugin.list` output between runs.
     pub async fn list(&self) -> Vec<PluginInfo> {
-        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        processes.sort_by(|a, b| a.id.cmp(&b.id));
         let mut out = Vec::new();
         for p in processes {
             out.push(p.info().await);
@@ -2002,7 +2006,11 @@ impl PluginManager {
     /// error entry for that source and does not stop the others;
     /// an empty result is an empty list.
     pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
-        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        // Deterministic report order — plugin id, then source id
+        // (below) — instead of HashMap iteration order, which
+        // reshuffled reports (and check side effects) per process.
+        let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        processes.sort_by(|a, b| a.id.cmp(&b.id));
         let mut reports = Vec::new();
         for process in processes {
             // Reap-check first: a leader that exited while a
@@ -2014,7 +2022,7 @@ impl PluginManager {
             if process.terminal.load(Ordering::SeqCst) {
                 continue;
             }
-            let sources = {
+            let mut sources = {
                 let inner = process.inner.lock().await;
                 match status {
                     PluginStatus::Running => inner.declarations.usage_sources.clone(),
@@ -2025,6 +2033,7 @@ impl PluginManager {
                     PluginStatus::Stopped => continue,
                 }
             };
+            sources.sort_by(|a, b| a.id.cmp(&b.id));
             for source in sources {
                 match self
                     .check_usage(&process.id, &source.id, caller_permissions)
@@ -4774,6 +4783,30 @@ for line in sys.stdin:
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn plugin_list_and_usage_reports_are_id_ordered() {
+        // Start in reverse id order; listings must follow plugin
+        // id, not start/HashMap order.
+        let dirs: Vec<_> = ["c-plugin", "b-plugin", "a-plugin"]
+            .iter()
+            .map(|id| write_plugin_with_id("usage", &["daemon.read"], id))
+            .collect();
+        let manager = PluginManager::new(None, None);
+        for dir in &dirs {
+            manager.start_plugin(dir.path(), None).await.unwrap();
+        }
+        let listed: Vec<String> = manager.list().await.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(listed, vec!["a-plugin", "b-plugin", "c-plugin"]);
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        let reported: Vec<&str> = reports
+            .iter()
+            .map(|r| r["pluginId"].as_str().unwrap())
+            .collect();
+        assert_eq!(reported, vec!["a-plugin", "b-plugin", "c-plugin"]);
+        assert!(reports.iter().all(|r| r["sourceId"] == "quota"));
         manager.shutdown_all().await;
     }
 
