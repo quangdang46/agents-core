@@ -381,7 +381,7 @@ impl SqliteTimelineBackend {
 
     pub fn create(&self, scope: &TimelineScope, seed: TimelineSeed) -> Result<TimelineHead> {
         let tx = self.begin()?;
-        let head = describe(&create_scope(&tx, scope, seed)?);
+        let head = describe(&create_scope(&tx, scope, seed)?)?;
         tx.commit()?;
         Ok(head)
     }
@@ -404,7 +404,9 @@ impl SqliteTimelineBackend {
     }
 
     pub fn head(&self, scope: &TimelineScope) -> Result<Option<TimelineHead>> {
-        Ok(find_scope(&self.conn, scope)?.map(|r| describe(&r)))
+        find_scope(&self.conn, scope)?
+            .map(|r| describe(&r))
+            .transpose()
     }
 
     pub fn append(&self, scope: &TimelineScope, entries: &[TimelineEntry]) -> Result<AppendResult> {
@@ -430,7 +432,7 @@ impl SqliteTimelineBackend {
             rows.push(row);
         }
         save_scope_counters(&tx, &record)?;
-        let head = describe(&record);
+        let head = describe(&record)?;
         tx.commit()?;
         Ok(AppendResult { rows, head })
     }
@@ -473,7 +475,7 @@ impl SqliteTimelineBackend {
             "UPDATE timeline_scopes SET rewind = ?1 WHERE id = ?2",
             params![record.rewind, record.id],
         )?;
-        let head = describe(&record);
+        let head = describe(&record)?;
         tx.commit()?;
         Ok(head)
     }
@@ -490,7 +492,7 @@ impl SqliteTimelineBackend {
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
             params![record.provider_switch, record.id],
         )?;
-        let head = describe(&record);
+        let head = describe(&record)?;
         tx.commit()?;
         Ok(head)
     }
@@ -529,7 +531,7 @@ impl SqliteTimelineBackend {
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
             params![record.provider_switch, record.id],
         )?;
-        let head = describe(&record);
+        let head = describe(&record)?;
         tx.commit()?;
         Ok(CommitProviderSwitchResult { row, head })
     }
@@ -608,7 +610,7 @@ impl SqliteTimelineBackend {
             "UPDATE timeline_scopes SET rewind = NULL WHERE id = ?1",
             params![record.id],
         )?;
-        let head = describe(&record);
+        let head = describe(&record)?;
         tx.commit()?;
         Ok(RetireResult {
             retirement,
@@ -626,7 +628,9 @@ impl SqliteTimelineBackend {
         let Some(subagent_id) = scope.subagent_id.as_deref() else {
             return Ok(None);
         };
-        Ok(find_scope(&self.conn, scope)?.map(|record| to_child(subagent_id, &record)))
+        find_scope(&self.conn, scope)?
+            .map(|record| to_child(subagent_id, &record))
+            .transpose()
     }
 
     pub fn set_child(&self, scope: &TimelineScope, descriptor: Value) -> Result<()> {
@@ -874,8 +878,9 @@ fn json_string(value: &Value) -> String {
     serde_json::to_string(value).expect("json value serializes")
 }
 
-fn parse_json(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or(Value::Null)
+fn parse_json(text: &str) -> Result<Value> {
+    serde_json::from_str(text)
+        .map_err(|e| TimelineError::Message(format!("corrupt timeline scope JSON: {e}")))
 }
 
 /// Fail-closed parse for stored timeline rows: corrupt JSON (or
@@ -892,8 +897,8 @@ fn parse_row_json(text: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn describe(record: &ScopeRecord) -> TimelineHead {
-    TimelineHead {
+fn describe(record: &ScopeRecord) -> Result<TimelineHead> {
+    Ok(TimelineHead {
         epoch: record.epoch.clone(),
         seq: record.next_seq.saturating_sub(1),
         min_seq: record.min_seq,
@@ -901,17 +906,21 @@ fn describe(record: &ScopeRecord) -> TimelineHead {
         size: record.active_count,
         retirement_count: record.retirement_count,
         active_segment_start_seq: record.active_segment_start_seq,
-        rewind: record.rewind.as_deref().map(parse_json),
-        provider_switch: record.provider_switch.as_deref().map(parse_json),
-    }
+        rewind: record.rewind.as_deref().map(parse_json).transpose()?,
+        provider_switch: record
+            .provider_switch
+            .as_deref()
+            .map(parse_json)
+            .transpose()?,
+    })
 }
 
-fn to_child(subagent_id: &str, record: &ScopeRecord) -> TimelineChild {
-    TimelineChild {
+fn to_child(subagent_id: &str, record: &ScopeRecord) -> Result<TimelineChild> {
+    Ok(TimelineChild {
         subagent_id: subagent_id.to_string(),
-        descriptor: record.descriptor.as_deref().map(parse_json),
+        descriptor: record.descriptor.as_deref().map(parse_json).transpose()?,
         retired: record.child_retired == 1,
-    }
+    })
 }
 
 fn read_scope_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeRecord> {
@@ -939,14 +948,33 @@ fn find_scope(sql: &Connection, scope: &TimelineScope) -> Result<Option<ScopeRec
             "SELECT {SCOPE_COLUMNS} FROM timeline_scopes WHERE agent_id = ?1 AND subagent_id = ?2"
         )
     };
-    match &scope.subagent_id {
-        None => Ok(sql
+    let record = match &scope.subagent_id {
+        None => sql
             .query_row(&query, params![scope.agent_id], read_scope_row)
-            .optional()?),
-        Some(subagent_id) => Ok(sql
+            .optional()?,
+        Some(subagent_id) => sql
             .query_row(&query, params![scope.agent_id, subagent_id], read_scope_row)
-            .optional()?),
+            .optional()?,
+    };
+    if let Some(record) = &record {
+        // Corrupt counters fail closed (queue store parity):
+        // appending on a negative next_seq would reuse seqs.
+        let valid = record.next_seq >= 1
+            && record.min_seq >= 0
+            && (record.min_seq == 0 || record.min_seq < record.next_seq)
+            && record.active_count >= 0
+            && record.active_max_seq_end >= 0
+            && record.retirement_count >= 0
+            && record.active_segment_start_seq >= 0
+            && matches!(record.child_retired, 0 | 1);
+        if !valid {
+            return Err(TimelineError::Message(format!(
+                "corrupt timeline scope counters for '{}'",
+                scope.agent_id
+            )));
+        }
     }
+    Ok(record)
 }
 
 fn require_scope(sql: &Connection, scope: &TimelineScope) -> Result<ScopeRecord> {
@@ -963,7 +991,7 @@ fn list_children(sql: &Connection, agent_id: &str) -> Result<Vec<TimelineChild>>
     let mut out = Vec::new();
     for row in rows {
         let (record, subagent_id) = row?;
-        out.push(to_child(&subagent_id, &record));
+        out.push(to_child(&subagent_id, &record)?);
     }
     Ok(out)
 }
