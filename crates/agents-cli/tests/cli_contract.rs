@@ -61,6 +61,101 @@ fn bare_and_group_commands_print_help() {
 }
 
 #[test]
+fn help_text_matches_home_daemon_stop_logs_and_schedule_semantics() {
+    let home = TempHome::new();
+    let help = |args: &[&str]| -> String {
+        let out = agents(home.path(), args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Clap wraps help; compare on normalized whitespace.
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // --home names the SQLite store, not the legacy timeline dir
+    // as if it were the timeline; --daemon-url covers the
+    // daemon-backed plugin reload/stop commands too.
+    let root = help(&["--help"]);
+    assert!(
+        root.contains("agents-core.db SQLite timeline/queue"),
+        "{root}"
+    );
+    assert!(
+        root.contains("timeline/ is the legacy JSONL fallback"),
+        "{root}"
+    );
+    assert!(
+        root.contains("plugin logs/restart/reload/stop/tunnel"),
+        "{root}"
+    );
+
+    // stop routes to the daemon first when it holds the home.
+    let stop = help(&["stop", "--help"]);
+    assert!(stop.contains("routed to the daemon first"), "{stop}");
+
+    // logs shows the most recent rows; --limit 0 is a usage
+    // error at parse time, not an empty page.
+    let logs = help(&["logs", "--help"]);
+    assert!(logs.contains("most recent timeline rows"), "{logs}");
+    assert!(logs.contains("Most-recent rows to show"), "{logs}");
+    let out = agents(home.path(), &["logs", "some-agent", "--limit", "0"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--limit"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Schedule create: one cadence (--cron or --every-ms), cron
+    // is UTC-only and a non-UTC timezone is rejected, not stored.
+    let create = help(&["schedule", "create", "--help"]);
+    assert!(create.contains("--cron or --every-ms"), "{create}");
+    assert!(create.contains("evaluated in UTC only"), "{create}");
+    assert!(
+        create.contains("non-UTC --timezone is rejected"),
+        "{create}"
+    );
+    let out = agents(
+        home.path(),
+        &[
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--cron",
+            "0 9 * * *",
+            "--timezone",
+            "Europe/Berlin",
+            "--provider",
+            "mock",
+            "--cwd",
+            home.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cron schedules run in UTC"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn enumerated_flag_typos_are_usage_errors_without_side_effects() {
     let home = TempHome::new();
     let scratch = home.path().join("ws");

@@ -34,7 +34,9 @@ use std::time::Duration;
     arg_required_else_help = true
 )]
 struct Cli {
-    /// Core home directory (state: agents/, timeline/, projects/, schedules/).
+    /// Core home directory (state: agents/, projects/, schedules/,
+    /// config.json, agents-core.db SQLite timeline/queue;
+    /// timeline/ is the legacy JSONL fallback only).
     /// Default: $AGENTS_CORE_HOME, else legacy $PASEO_HOME, else
     /// ~/.agents-core (resolved in core so CLI/daemon/MCP agree;
     /// clap `env` here would shadow the legacy alias with a
@@ -47,9 +49,10 @@ struct Cli {
     json: bool,
 
     /// Running daemon WebSocket URL for daemon-backed commands
-    /// (plugin logs/restart/tunnel, queue, and live-agent/workspace
-    /// mutations routed to a daemon holding the home). Loopback
-    /// only: the local credential is owner-equivalent.
+    /// (plugin logs/restart/reload/stop/tunnel, queue, and
+    /// live-agent/workspace mutations routed to a daemon holding
+    /// the home). Loopback only: the local credential is
+    /// owner-equivalent.
     #[arg(long, global = true, env = "AGENTS_DAEMON_URL")]
     daemon_url: Option<String>,
 
@@ -112,14 +115,17 @@ enum Commands {
         #[arg(short, long)]
         all: bool,
     },
-    /// Show an agent's timeline.
+    /// Show an agent's most recent timeline rows, oldest first.
     Logs {
         agent_id: String,
-        /// Number of rows (default 200, the daemon's fetch page).
-        #[arg(long, default_value = "200")]
-        limit: usize,
+        /// Most-recent rows to show, oldest first (default 200,
+        /// the daemon's fetch page; must be at least 1).
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: u64,
     },
-    /// Stop an agent's running turn (detached worker or this process).
+    /// Stop an agent's running turn: routed to the daemon first
+    /// when it holds the home, otherwise the detached worker's
+    /// pid file, then an in-process interrupt.
     Stop { agent_id: String },
     /// Archive an agent (soft delete; cascades to managed children).
     Archive { agent_id: String },
@@ -779,18 +785,23 @@ enum ScheduleCommands {
     /// List schedules.
     #[command(visible_alias = "list")]
     Ls,
-    /// Create a schedule (cron cadence; target an existing agent
-    /// with --agent-id, or spawn a new agent per run).
+    /// Create a schedule with one cadence (--cron or --every-ms);
+    /// target an existing agent with --agent-id, or spawn a new
+    /// agent per run.
     #[command(group(clap::ArgGroup::new("cadence").args(["cron", "every_ms"]).required(true)))]
     Create {
         #[arg(long)]
         prompt: String,
-        /// Five-field cron expression (UTC; timezone stored).
+        /// Five-field cron expression, evaluated in UTC only:
+        /// a non-UTC --timezone is rejected.
         #[arg(long, conflicts_with = "every_ms")]
         cron: Option<String>,
-        /// Rolling interval cadence in milliseconds.
+        /// Rolling interval cadence in milliseconds (the
+        /// alternative to --cron).
         #[arg(long)]
         every_ms: Option<u64>,
+        /// Cron timezone, UTC only (UTC, Etc/UTC, GMT, or
+        /// Etc/GMT); any other value is rejected. Omit for UTC.
         #[arg(long, requires = "cron")]
         timezone: Option<String>,
         /// Display name for the schedule.
@@ -839,10 +850,16 @@ enum ScheduleCommands {
         id: String,
         #[arg(long)]
         prompt: Option<String>,
+        /// Five-field cron expression, evaluated in UTC only:
+        /// a non-UTC --timezone is rejected.
         #[arg(long, conflicts_with = "every_ms")]
         cron: Option<String>,
+        /// Rolling interval cadence in milliseconds (the
+        /// alternative to --cron).
         #[arg(long)]
         every_ms: Option<u64>,
+        /// Cron timezone, UTC only (UTC, Etc/UTC, GMT, or
+        /// Etc/GMT); any other value is rejected. Omit for UTC.
         #[arg(long, requires = "cron")]
         timezone: Option<String>,
         #[arg(long, conflicts_with = "clear_name")]
@@ -1974,7 +1991,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if core.snapshot(&agent_id).is_none() {
                 return Err(agents_core::AgentsError::AgentNotFound(agent_id));
             }
-            let rows = core.fetch_timeline(&agent_id, 0, limit).await;
+            let rows = core
+                .fetch_timeline(&agent_id, 0, usize::try_from(limit).unwrap_or(usize::MAX))
+                .await;
             if json_mode {
                 print_json(true, &rows);
             } else if rows.is_empty() {
