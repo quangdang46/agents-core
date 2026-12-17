@@ -61,6 +61,14 @@ pub use registry::{
 /// flood.
 pub(crate) const TRANSPORT_INCOMING_CAPACITY: usize = 1024;
 
+/// Cap on in-flight requests awaiting a response on one
+/// provider transport (JSON-RPC, Pi). A wedged child plus
+/// callers spawning requests without bound otherwise pins one
+/// pending waiter per call forever; past the cap a request is
+/// refused before anything is sent. Matches the plugin
+/// runtime's pending cap.
+pub(crate) const MAX_PENDING_REQUESTS: usize = 256;
+
 /// Queued-byte budget for the same incoming channels, charged on
 /// the raw line / serialized event size. 64 MiB is the scale the
 /// daemon outbound budget and the turn-event budget already use;

@@ -744,23 +744,28 @@ impl CodexSession {
     /// Idle control-plane request with a deadline: drain and
     /// discard queued incoming while awaiting, so an idle flood
     /// filling the bounded channel cannot strand the response
-    /// behind it. The deadline runs inside the drain so the
-    /// receiver is restored even when it fires. During a turn
-    /// `run` holds the receiver and drains it, so go direct.
+    /// behind it. The deadline is `request_timeout`'s
+    /// response-wait deadline, never a `timeout()` around the
+    /// whole request: dropping the send future mid-frame would
+    /// leave a partial line in the pipe and corrupt the next
+    /// frame (the send has its own no-progress deadline, which
+    /// kills the child). During a turn `run` holds the receiver
+    /// and drains it, so go direct. The receiver is restored on
+    /// every outcome, timeout included.
     async fn request_draining(
         &self,
         method: &str,
         params: Value,
         limit: Duration,
-    ) -> std::result::Result<Result<Value>, tokio::time::error::Elapsed> {
+    ) -> Result<Value> {
         let transport = self.transport();
         let mut incoming = self.incoming.lock().unwrap().take();
         let result = match incoming.as_mut() {
             Some(rx) => {
-                crate::jsonrpc::drain_while(rx, timeout(limit, transport.request(method, params)))
+                crate::jsonrpc::drain_while(rx, transport.request_timeout(method, params, limit))
                     .await
             }
-            None => timeout(limit, transport.request(method, params)).await,
+            None => transport.request_timeout(method, params, limit).await,
         };
         if incoming.is_some() {
             *self.incoming.lock().unwrap() = incoming;
@@ -1489,8 +1494,7 @@ impl AgentSession for CodexSession {
                 json!({ "threadId": thread_id, "includeTurns": true }),
                 Duration::from_secs(30),
             )
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+            .await?;
         let turns = thread_turn_user_texts(&read);
         let (cut_index, turn_id) = resolve_rewind_turn(&turns, target)?;
         // Fork before the target turn: the fork keeps every turn
@@ -1520,8 +1524,7 @@ impl AgentSession for CodexSession {
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = self
             .request_draining("thread/fork", params, Duration::from_secs(30))
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+            .await?;
         let new_thread_id = forked
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -1538,8 +1541,7 @@ impl AgentSession for CodexSession {
                 json!({ "threadId": new_thread_id, "includeTurns": true }),
                 Duration::from_secs(30),
             )
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+            .await?;
         let fork_turns = thread_turn_user_texts(&verify);
         let expected: Vec<&str> = turns[..cut_index]
             .iter()
@@ -1579,8 +1581,7 @@ impl AgentSession for CodexSession {
                 json!({ "threadId": thread_id, "includeTurns": true }),
                 Duration::from_secs(30),
             )
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+            .await?;
         let turns = thread_turn_user_texts(&read);
         // No `beforeTurnId`: clone the whole thread. The parent
         // session keeps its thread; verify the fork history equals
@@ -1604,8 +1605,7 @@ impl AgentSession for CodexSession {
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = self
             .request_draining("thread/fork", params, Duration::from_secs(30))
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/fork timed out"))??;
+            .await?;
         let new_thread_id = forked
             .get("thread")
             .and_then(|t| t.get("id"))
@@ -1620,8 +1620,7 @@ impl AgentSession for CodexSession {
                 json!({ "threadId": new_thread_id, "includeTurns": true }),
                 Duration::from_secs(30),
             )
-            .await
-            .map_err(|_| AgentsError::provider(&self.provider_id, "thread/read timed out"))??;
+            .await?;
         let fork_turns = thread_turn_user_texts(&verify);
         let texts = |turns: &[(String, Vec<String>)]| -> Vec<String> {
             turns
@@ -1733,13 +1732,11 @@ pub fn resolve_rewind_turn(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn can_stop_vetoes_active_turn_and_pending_permission() {
-        let (transport, incoming) =
-            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "codex-test")
-                .await
-                .unwrap();
-        let session = CodexSession {
+    fn test_session(
+        transport: Arc<JsonRpcTransport>,
+        incoming: crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    ) -> CodexSession {
+        CodexSession {
             provider_id: "codex".into(),
             label: "Codex".into(),
             env: HashMap::new(),
@@ -1761,7 +1758,56 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             mcp_servers: None,
             provider_options: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn request_draining_timeout_keeps_transport_usable() {
+        // The deadline is the response-wait deadline
+        // (`request_timeout`), not a timeout around the whole
+        // request: a silent method times out, its pending entry
+        // is removed, the incoming receiver is restored, and
+        // the next frame is not appended to a partial one.
+        const SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"echo"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"echoed\":true}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-codex-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock.sh", SCRIPT);
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "codex-test")
+            .await
+            .unwrap();
+        let session = test_session(transport.clone(), incoming);
+        let err = session
+            .request_draining("thread/read", json!({}), Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(session.incoming.lock().unwrap().is_some());
+        let result = session
+            .request_draining("echo", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "echoed": true }));
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn can_stop_vetoes_active_turn_and_pending_permission() {
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "codex-test")
+                .await
+                .unwrap();
+        let session = test_session(transport, incoming);
         assert!(session.can_stop_runtime().await.unwrap());
         *session.active_turn_id.lock().unwrap() = Some("turn-1".into());
         assert!(!session.can_stop_runtime().await.unwrap());
