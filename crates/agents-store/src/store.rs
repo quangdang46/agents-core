@@ -41,6 +41,10 @@ fn preflight_schema_versions(path: &Path, writable: bool) -> Result<(), StoreErr
     }
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // A peer first-opening the same file may hold the writer
+    // lock through its migration; wait like every other
+    // connection instead of failing busy on the read.
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions')",
         [],
