@@ -1333,6 +1333,13 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
                 .split_once(": ")
                 .map(|(code, _)| code)
                 .unwrap_or("");
+            // An older/host-linked daemon answers a settled
+            // session-open failure as RPC `agent_run_failed`;
+            // the turn still settled in error, so the CLI
+            // code is `turn_failed` like the local path.
+            if wire == "agent_run_failed" {
+                return ("turn_failed", 1);
+            }
             for (known, exit) in [
                 ("agent_not_found", 3),
                 ("agent_archived", 1),
@@ -1852,6 +1859,34 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         std::process::exit(1);
                     }
                     Ok(())
+                }
+                // Session-open provider failure (bad model,
+                // missing provider binary): the core settled
+                // the agent in `error`; present the same
+                // settled shape as a turn-stage failure and
+                // the routed path, not a bare `provider_error`
+                // document without the agent id.
+                Err(
+                    e @ (agents_core::AgentsError::Provider { .. }
+                    | agents_core::AgentsError::ProviderUnavailable(_)
+                    | agents_core::AgentsError::StaleSessionHandle { .. }),
+                ) => {
+                    if json_mode {
+                        print_json(
+                            true,
+                            &serde_json::json!({
+                                "agentId": agent_id,
+                                "finalText": "",
+                                "canceled": false,
+                                "error": e.to_string(),
+                                "code": "turn_failed",
+                                "usage": null,
+                            }),
+                        );
+                    } else {
+                        eprintln!("agents: error: {e}");
+                    }
+                    std::process::exit(1);
                 }
                 Err(e) => Err(e),
             }
@@ -4833,6 +4868,16 @@ mod cli_taxonomy_tests {
         assert_eq!(
             error_code_exit(&E::Other("provider said agent_not_found: nope".into())),
             ("error", 1)
+        );
+        // Routed session-open failure from an older/host-linked
+        // daemon (`agent_run_failed` RPC error) is the settled
+        // `turn_failed` code, exit 1 — not flattened `error`.
+        assert_eq!(
+            error_code_exit(&E::Other(
+                "daemon holds this home but routing agent.run failed (agent_run_failed: provider unavailable: bad model); check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback"
+                    .into()
+            )),
+            ("turn_failed", 1)
         );
     }
 

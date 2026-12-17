@@ -3671,6 +3671,33 @@ async fn dispatch_admitted_inner(
                 Err(e @ agents_core::AgentsError::AgentNotFound(_)) => {
                     err(out, request_id, "agent_not_found", &e.to_string())
                 }
+                // A provider/session-open failure (bad model,
+                // missing provider binary, resume auth) settles
+                // the turn in `error` in the core; answer with
+                // the same settled payload a turn-stage failure
+                // carries (`error` + `code: "turn_failed"`), not
+                // an RPC error the routed CLI flattened to
+                // `code: "error"` (dogfood loop 33).
+                Err(
+                    e @ (agents_core::AgentsError::Provider { .. }
+                    | agents_core::AgentsError::ProviderUnavailable(_)
+                    | agents_core::AgentsError::StaleSessionHandle { .. }),
+                ) => send(
+                    out,
+                    rpc_response(
+                        "agent.run",
+                        request_id,
+                        json!({
+                            "agentId": agent_id,
+                            "finalText": "",
+                            "canceled": false,
+                            "error": e.to_string(),
+                            "code": "turn_failed",
+                            "usage": null,
+                            "timelineCount": ctx.core.fetch_timeline(&agent_id, 0, 10_000).await.len(),
+                        }),
+                    ),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
