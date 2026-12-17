@@ -2919,7 +2919,8 @@ async fn handle_pairing_create(
         return;
     }
     match auth_store_blocking(ctx, move |auth| {
-        auth.create_invitation_typed(
+        auth.create_invitation_from_issuer(
+            issuer_principal,
             &issuer,
             requested,
             ttl_secs,
