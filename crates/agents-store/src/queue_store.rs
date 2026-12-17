@@ -449,7 +449,7 @@ impl SqliteAgentMessageQueueStore {
             ));
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let result = self.enqueue_in_tx(&tx, &input)?;
         tx.commit()?;
         Ok(result)
@@ -529,7 +529,7 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let has_items: bool = tx
             .query_row(
                 "SELECT 1 FROM agent_message_queue_items WHERE recipient_id = ?1 LIMIT 1",
@@ -581,7 +581,7 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -603,7 +603,7 @@ impl SqliteAgentMessageQueueStore {
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE agent_message_queue_items SET held = 1, urgency = NULL \
              WHERE recipient_id = ?1 AND (held = 0 OR urgency IS NOT NULL)",
@@ -628,7 +628,7 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -652,7 +652,7 @@ impl SqliteAgentMessageQueueStore {
         urgency: QueuedMessageUrgency,
     ) -> Result<PromoteStoreResult, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let target: Option<(i64, String)> = tx
             .query_row(
                 "SELECT seq, state FROM agent_message_queue_items WHERE recipient_id = ?1 AND id_json = ?2",
@@ -689,7 +689,7 @@ impl SqliteAgentMessageQueueStore {
         id: &str,
     ) -> Result<WithdrawStoreResult, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let candidate: Option<RowParts> = tx
             .query_row(
                 &format!(
@@ -721,7 +721,7 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -754,7 +754,7 @@ impl SqliteAgentMessageQueueStore {
                 ));
             }
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let outcome = self.replace_recipient_in_tx(&tx, recipient_id, inputs)?;
         if outcome.is_none() {
             tx.commit()?;
@@ -792,7 +792,7 @@ impl SqliteAgentMessageQueueStore {
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let items = query_items_tx(&tx, recipient_id)?;
         if items.is_empty() {
             tx.commit()?;
