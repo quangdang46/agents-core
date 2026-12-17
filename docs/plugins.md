@@ -22,7 +22,8 @@ Runnable examples live in
 an annotated Python reference (reader thread, host calls from
 tools and hooks, settings), webhook notify, auto-check,
 git tools, usage quota, provider template, worktree manager,
-and a POSIX sh plugin. Start from the reference example for a
+an SSH tunnel provider, and a POSIX sh plugin. Start from the
+reference example for a
 real plugin.
 
 ## Install a directory source
