@@ -8708,6 +8708,7 @@ impl AgentsCore {
             ref_name,
             action,
             None,
+            None,
             false,
         )
         .await
@@ -8733,6 +8734,7 @@ impl AgentsCore {
         ref_name: Option<&str>,
         action: &str,
         background: Option<bool>,
+        parent_workspace_id: Option<String>,
         key: &str,
     ) -> Result<(Workspace, bool)> {
         self.require_writable("create_workspace")?;
@@ -8751,6 +8753,12 @@ impl AgentsCore {
             ref_name.unwrap_or(""),
             action,
             tri_state(background),
+            if parent_workspace_id.is_some() {
+                "1"
+            } else {
+                ""
+            },
+            parent_workspace_id.as_deref().unwrap_or(""),
         ]);
         let (assigned_id, existing) = self
             .claim_creation(
@@ -8785,6 +8793,7 @@ impl AgentsCore {
                 ref_name,
                 action,
                 background,
+                parent_workspace_id,
                 existing,
             )
             .await
@@ -8818,6 +8827,7 @@ impl AgentsCore {
         ref_name: Option<&str>,
         action: &str,
         background: Option<bool>,
+        parent_workspace_id: Option<String>,
         reuse_existing: bool,
     ) -> Result<Workspace> {
         let root = self.native_worktrees_root()?;
@@ -8853,6 +8863,7 @@ impl AgentsCore {
                 base,
                 main_root.clone(),
                 background,
+                parent_workspace_id,
             );
         match created {
             Ok(workspace) => {
@@ -15475,11 +15486,13 @@ mod queue_track_tests {
                 None,
                 "branch-off",
                 None,
+                Some("parent-ws".to_string()),
                 "native-key",
             )
             .await
             .unwrap();
         assert!(!duplicate);
+        assert_eq!(first.parent_workspace_id.as_deref(), Some("parent-ws"));
         // Retry from the other core: same workspace, still one
         // worktree for the branch.
         let (retry, duplicate) = secondary
@@ -15490,6 +15503,7 @@ mod queue_track_tests {
                 None,
                 "branch-off",
                 None,
+                Some("parent-ws".to_string()),
                 "native-key",
             )
             .await
@@ -15507,6 +15521,7 @@ mod queue_track_tests {
                 None,
                 "branch-off",
                 None,
+                Some("parent-ws".to_string()),
                 "native-key",
             )
             .await
@@ -15528,6 +15543,8 @@ mod queue_track_tests {
             "",
             "",
             "branch-off",
+            "",
+            "",
             "",
         ]);
         let (assigned, existing) = core
@@ -15561,6 +15578,7 @@ mod queue_track_tests {
                 "feat-c",
                 None,
                 "branch-off",
+                None,
                 None,
                 "native-crash",
             )

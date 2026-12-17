@@ -1971,6 +1971,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             validate_workspace_id(&workspace_id)?;
             let provider_options = parse_create_provider_options(provider_options, feature_values)?;
             let mcp_servers = parse_mcp_servers_flag(mcp_servers)?;
+            // Absolutize relative --cwd against the CLI
+            // caller's cwd before routing (workspace create
+            // parity): the daemon would otherwise store "."
+            // or resolve it against its own cwd.
+            let cwd = agents_core::canonical_workspace_path(&cwd);
             if daemon_holds_home(&home) {
                 // Live session/queue belong to the daemon: create
                 // + run/prompt there, never a second session here.
@@ -2275,6 +2280,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             validate_workspace_id(&workspace_id)?;
             let provider_options = parse_create_provider_options(provider_options, feature_values)?;
             let mcp_servers = parse_mcp_servers_flag(mcp_servers)?;
+            let cwd = agents_core::canonical_workspace_path(&cwd);
             if let Some(payload) = routed(
                 &home,
                 &daemon_url,
@@ -4645,6 +4651,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         ref_name.as_deref(),
                         &action,
                         None,
+                        None,
                         key,
                     )
                     .await?
@@ -4807,11 +4814,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             "schedule create requires --agent-id or --provider with --cwd".into(),
                         )
                     })?,
-                    cwd: cwd.ok_or_else(|| {
+                    cwd: agents_core::canonical_workspace_path(&cwd.ok_or_else(|| {
                         agents_core::AgentsError::InvalidConfig(
                             "schedule create requires --agent-id or --provider with --cwd".into(),
                         )
-                    })?,
+                    })?),
                     model,
                     mode_id: mode,
                     thinking_option_id: thinking,
@@ -4871,9 +4878,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }),
                 (None, Some(every_ms), _) => Some(ScheduleCadence::Every { every_ms }),
                 (None, None, Some(timezone)) => {
-                    let existing = core.get_schedule(&id).await.ok_or_else(|| {
-                        agents_core::AgentsError::Other(format!("schedule not found: {id}"))
-                    })?;
+                    let existing = core
+                        .get_schedule(&id)
+                        .await
+                        .ok_or_else(|| agents_core::AgentsError::ScheduleNotFound(id.clone()))?;
                     match existing.cadence {
                         ScheduleCadence::Cron { expression, .. } => Some(ScheduleCadence::Cron {
                             expression,

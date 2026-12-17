@@ -1955,6 +1955,7 @@ impl ToolExecutor for CoreToolExecutor {
                                 arg(&args, "refName"),
                                 action,
                                 background,
+                                parent.clone(),
                                 key,
                             )
                             .await

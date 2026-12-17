@@ -2372,3 +2372,90 @@ fn missing_env_pass_through_silent_on_unrelated_commands() {
         );
     }
 }
+
+#[test]
+fn relative_cwd_absolutized_and_schedule_timezone_unknown_id_exit3() {
+    let home = TempHome::new();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    // create --cwd sub from caller cwd `work`: stored cwd is
+    // the caller's sub, never "." or a daemon-relative path.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["--json", "create", "--provider", "mock", "--cwd", "sub"])
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let agent: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        agent["cwd"].as_str().unwrap(),
+        std::fs::canonicalize(work.join("sub"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    // schedule create target cwd likewise.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args([
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--provider",
+            "mock",
+            "--cwd",
+            "sub",
+        ])
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let schedule: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cwd = schedule["target"]["config"]["cwd"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        cwd.ends_with("/work/sub") && cwd.starts_with('/'),
+        "schedule target cwd absolutized: {schedule}"
+    );
+    // schedule update --timezone on unknown id: exit 3
+    // schedule_not_found, not generic error.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "schedule",
+            "update",
+            "no-such-id",
+            "--timezone",
+            "UTC",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("schedule_not_found"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
