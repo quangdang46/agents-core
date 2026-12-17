@@ -82,10 +82,13 @@ impl QueuedMessageState {
         }
     }
 
-    fn from_str(s: &str) -> Self {
+    fn from_str(s: &str) -> Result<Self, QueueStoreError> {
         match s {
-            "dispatching" => QueuedMessageState::Dispatching,
-            _ => QueuedMessageState::Queued,
+            "queued" => Ok(QueuedMessageState::Queued),
+            "dispatching" => Ok(QueuedMessageState::Dispatching),
+            other => Err(QueueStoreError::Message(format!(
+                "corrupt queue row: unknown state {other:?}"
+            ))),
         }
     }
 }
@@ -105,11 +108,13 @@ impl QueuedMessageUrgency {
         }
     }
 
-    fn from_str(s: &str) -> Self {
-        if s == "interrupt" {
-            QueuedMessageUrgency::Interrupt
-        } else {
-            QueuedMessageUrgency::Steer
+    fn from_str(s: &str) -> Result<Self, QueueStoreError> {
+        match s {
+            "steer" => Ok(QueuedMessageUrgency::Steer),
+            "interrupt" => Ok(QueuedMessageUrgency::Interrupt),
+            other => Err(QueueStoreError::Message(format!(
+                "corrupt queue row: unknown urgency {other:?}"
+            ))),
         }
     }
 }
@@ -206,8 +211,36 @@ fn encode_text(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
 }
 
-fn decode_text(json: &str) -> String {
-    serde_json::from_str(json).unwrap_or_else(|_| json.to_string())
+fn decode_text(json: &str, field: &str) -> Result<String, QueueStoreError> {
+    serde_json::from_str(json).map_err(|e| {
+        QueueStoreError::Message(format!(
+            "corrupt queue row: {field} is not a JSON string: {e}"
+        ))
+    })
+}
+
+fn decode_value(json: &str, field: &str) -> Result<Value, QueueStoreError> {
+    serde_json::from_str(json).map_err(|e| {
+        QueueStoreError::Message(format!("corrupt queue row: {field} is not valid JSON: {e}"))
+    })
+}
+
+fn decode_opt_value(json: Option<&str>, field: &str) -> Result<Option<Value>, QueueStoreError> {
+    json.map(|s| decode_value(s, field)).transpose()
+}
+
+fn decode_opt_text(json: Option<&str>, field: &str) -> Result<Option<String>, QueueStoreError> {
+    json.map(|s| decode_text(s, field)).transpose()
+}
+
+fn decode_bool(value: i64, field: &str) -> Result<bool, QueueStoreError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(QueueStoreError::Message(format!(
+            "corrupt queue row: {field} must be 0 or 1, got {other}"
+        ))),
+    }
 }
 
 struct RowParts {
@@ -229,31 +262,35 @@ struct RowParts {
     fingerprint_json: Option<String>,
 }
 
-fn row_to_message(row: &RowParts) -> PersistedQueuedMessage {
-    PersistedQueuedMessage {
-        id: decode_text(&row.id_json),
+fn row_to_message(row: &RowParts) -> Result<PersistedQueuedMessage, QueueStoreError> {
+    Ok(PersistedQueuedMessage {
+        id: decode_text(&row.id_json, "id_json")?,
         recipient_id: row.recipient_id.clone(),
         seq: row.seq,
         enqueued_at: row.enqueued_at.clone(),
-        text: decode_text(&row.text_json),
-        attachments: serde_json::from_str(&row.attachments_json).unwrap_or(Value::Null),
-        source: row
-            .source_json
+        text: decode_text(&row.text_json, "text_json")?,
+        attachments: decode_value(&row.attachments_json, "attachments_json")?,
+        source: decode_opt_value(row.source_json.as_deref(), "source_json")?,
+        session_mode: decode_opt_text(row.session_mode_json.as_deref(), "session_mode_json")?,
+        provider_switch: decode_opt_value(
+            row.provider_switch_json.as_deref(),
+            "provider_switch_json",
+        )?,
+        unarchive: decode_bool(row.unarchive, "unarchive")?,
+        clear_pending_permissions: decode_bool(
+            row.clear_pending_permissions,
+            "clear_pending_permissions",
+        )?,
+        urgency: row
+            .urgency
             .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        session_mode: row.session_mode_json.as_deref().map(decode_text),
-        provider_switch: row
-            .provider_switch_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok()),
-        unarchive: row.unarchive == 1,
-        clear_pending_permissions: row.clear_pending_permissions == 1,
-        urgency: row.urgency.as_deref().map(QueuedMessageUrgency::from_str),
-        held: row.held == 1,
-        state: QueuedMessageState::from_str(&row.state),
+            .map(QueuedMessageUrgency::from_str)
+            .transpose()?,
+        held: decode_bool(row.held, "held")?,
+        state: QueuedMessageState::from_str(&row.state)?,
         dispatch_attempted_at: row.dispatch_attempted_at.clone(),
-        fingerprint: row.fingerprint_json.as_deref().map(decode_text),
-    }
+        fingerprint: decode_opt_text(row.fingerprint_json.as_deref(), "fingerprint_json")?,
+    })
 }
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowParts> {
@@ -281,7 +318,7 @@ fn query_items(
     conn: &Connection,
     where_clause: &str,
     params: &[&dyn rusqlite::ToSql],
-) -> rusqlite::Result<Vec<PersistedQueuedMessage>> {
+) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
     let sql = format!(
         "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items {where_clause} ORDER BY seq ASC"
     );
@@ -289,7 +326,7 @@ fn query_items(
     let rows = stmt.query_map(params, read_row)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row_to_message(&row?));
+        out.push(row_to_message(&row?)?);
     }
     Ok(out)
 }
@@ -409,7 +446,7 @@ impl SqliteAgentMessageQueueStore {
         let rows = stmt.query_map([], read_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row_to_message(&row?));
+            out.push(row_to_message(&row?)?);
         }
         Ok(out)
     }
@@ -459,9 +496,9 @@ impl SqliteAgentMessageQueueStore {
                 params![input.recipient_id, encode_text(&input.id)],
                 read_row,
             )
-            .ok();
+            .optional()?;
         if let Some(existing) = existing {
-            let record = row_to_message(&existing);
+            let record = row_to_message(&existing)?;
             if record.fingerprint != input.fingerprint {
                 return Ok(EnqueueStoreResult::Conflict);
             }
@@ -527,6 +564,7 @@ impl SqliteAgentMessageQueueStore {
                 params![recipient_id],
                 |_| Ok(true),
             )
+            .optional()?
             .unwrap_or(false);
         if !has_items {
             tx.commit()?;
@@ -553,9 +591,9 @@ impl SqliteAgentMessageQueueStore {
                     params![attempted_at, recipient_id, encode_text(id)],
                     read_row,
                 )
-                .ok();
+                .optional()?;
             if let Some(updated) = updated {
-                transitioned.push(row_to_message(&updated));
+                transitioned.push(row_to_message(&updated)?);
             }
         }
         sort_by_seq(&mut transitioned);
@@ -650,12 +688,13 @@ impl SqliteAgentMessageQueueStore {
                 params![recipient_id, encode_text(target_id)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let Some((target_seq, target_state)) = target else {
             tx.commit()?;
             return Ok(PromoteStoreResult::NotFound);
         };
-        if target_state == QueuedMessageState::Dispatching.as_str() {
+        let target_state = QueuedMessageState::from_str(&target_state)?;
+        if target_state == QueuedMessageState::Dispatching {
             tx.commit()?;
             return Ok(PromoteStoreResult::AlreadyDispatching);
         }
@@ -689,12 +728,12 @@ impl SqliteAgentMessageQueueStore {
                 params![recipient_id, encode_text(id)],
                 read_row,
             )
-            .ok();
+            .optional()?;
         let Some(candidate) = candidate else {
             tx.commit()?;
             return Ok(WithdrawStoreResult::NotFound);
         };
-        let item = row_to_message(&candidate);
+        let item = row_to_message(&candidate)?;
         if item.state == QueuedMessageState::Dispatching {
             tx.commit()?;
             return Ok(WithdrawStoreResult::AlreadyDispatching);
@@ -808,7 +847,7 @@ fn query_items_tx(
     let rows = stmt.query_map(params![recipient_id], read_row)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row_to_message(&row?));
+        out.push(row_to_message(&row?)?);
     }
     Ok(out)
 }
@@ -824,6 +863,7 @@ fn allocate_sequence(
             params![recipient_id],
             |row| row.get(0),
         )
+        .optional()?
         .unwrap_or(1);
     // Checked seq allocation: a stored counter at i64::MAX (or a
     // corrupt non-positive one) fails the enqueue closed instead
@@ -847,7 +887,7 @@ fn allocate_sequence(
             params![recipient_id, encode_text(insert_before_id)],
             |row| row.get(0),
         )
-        .ok();
+        .optional()?;
     let Some(target_seq) = target_seq else {
         return Ok((current_next_seq, after_current));
     };
@@ -947,5 +987,71 @@ impl std::error::Error for QueueStoreError {}
 impl From<rusqlite::Error> for QueueStoreError {
     fn from(error: rusqlite::Error) -> Self {
         QueueStoreError::Sqlite(error)
+    }
+}
+
+#[cfg(test)]
+mod corrupt_row_tests {
+    use super::*;
+
+    fn input(id: &str) -> EnqueueStoreInput {
+        EnqueueStoreInput {
+            id: id.into(),
+            recipient_id: "agent1".into(),
+            enqueued_at: "2026-12-17T00:00:00Z".into(),
+            text: "hello".into(),
+            attachments: Value::Array(vec![]),
+            source: None,
+            session_mode: None,
+            provider_switch: Some(serde_json::json!({"provider": "pi"})),
+            unarchive: false,
+            clear_pending_permissions: false,
+            urgency: None,
+            held: false,
+            fingerprint: None,
+            insert_before_id: None,
+        }
+    }
+
+    #[test]
+    fn corrupt_json_fields_fail_closed_instead_of_dispatching_wrong() {
+        for (column, value) in [
+            ("provider_switch_json", "{bad"),
+            ("attachments_json", "x"),
+            ("source_json", "{bad"),
+            ("text_json", "not-json-string"),
+            ("state", "bogus"),
+            ("urgency", "bogus"),
+        ] {
+            let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+            store.enqueue(input("m1")).unwrap();
+            // Bypass CHECK constraints the way a foreign/corrupt writer could.
+            store
+                .connection()
+                .execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    &format!("UPDATE agent_message_queue_items SET {column} = ?1"),
+                    params![value],
+                )
+                .unwrap();
+            assert!(
+                store.list_by_recipient("agent1").is_err(),
+                "{column} corrupt must error, not silently default"
+            );
+            assert!(store.withdraw("agent1", "m1").is_err(), "{column}");
+            assert!(store.enqueue(input("m1")).is_err(), "{column}");
+        }
+    }
+
+    #[test]
+    fn valid_row_still_round_trips() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        store.enqueue(input("m1")).unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].provider_switch.as_ref().unwrap()["provider"], "pi");
     }
 }
