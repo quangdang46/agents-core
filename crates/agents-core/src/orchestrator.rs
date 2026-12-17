@@ -726,6 +726,22 @@ impl WorkspaceLane {
 /// abandoned (its child is kill-on-drop / die-with-parent).
 const STOP_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Concurrent startup-recovery provider runs (resume-on-startup
+/// turns + restored-queue dispatch), matching the schedule-run
+/// cap: a crash that left many agents `running` (or many queues
+/// persisted) must not spawn every provider turn at once on the
+/// next start. Jobs past the cap wait in start order; none are
+/// dropped while this start epoch is live.
+const MAX_STARTUP_RECOVERY_RUNS: usize = 4;
+
+/// One startup-recovery job, in the order `start` queues them:
+/// resume turns first, then restored-queue dispatch (the op
+/// lock still serializes the two for the same agent).
+enum StartupRecoveryJob {
+    Resume { agent_id: String, prompt: String },
+    RestoredQueue { agent_id: String },
+}
+
 async fn close_sessions_parallel(sessions: Vec<Arc<dyn AgentSession>>) {
     let mut tasks = tokio::task::JoinSet::new();
     for session in sessions {
@@ -2072,6 +2088,77 @@ impl AgentsCore {
         weak.upgrade().map(|inner| AgentsCore { inner })
     }
 
+    /// Run startup-recovery jobs (resume turns, then
+    /// restored-queue dispatch) with at most
+    /// [`MAX_STARTUP_RECOVERY_RUNS`] provider runs in flight.
+    /// One coordinator acquires each permit in job order before
+    /// spawning that job's worker, so starts keep the queued
+    /// order and a job past the cap waits instead of being
+    /// dropped. Weak throughout: waiting for a permit (or, for
+    /// a restored queue, its op lock) must not keep a dropped
+    /// core alive, and a stop+restart supersedes the remaining
+    /// jobs — the new epoch's start decides recovery again and
+    /// restored queues stay persisted for it.
+    fn spawn_startup_recovery(&self, generation: u64, jobs: Vec<StartupRecoveryJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let weak = self.downgrade();
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_STARTUP_RECOVERY_RUNS));
+        tokio::spawn(async move {
+            for job in jobs {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    return;
+                };
+                let Some(core) = AgentsCore::from_weak(&weak) else {
+                    return;
+                };
+                if !core.is_current_generation(generation) {
+                    return;
+                }
+                match job {
+                    StartupRecoveryJob::Resume { agent_id, prompt } => {
+                        let weak = weak.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let Some(core) = AgentsCore::from_weak(&weak) else {
+                                return;
+                            };
+                            if !core.is_current_generation(generation) {
+                                return;
+                            }
+                            let _ = core.run_agent(&agent_id, &prompt).await;
+                        });
+                    }
+                    StartupRecoveryJob::RestoredQueue { agent_id } => {
+                        // Op lock taken up front, as before:
+                        // waiting on it holds the recovery slot
+                        // (dispatch starts are what the cap
+                        // bounds) but not the core.
+                        let lock = core.agent_op_lock(&agent_id).await;
+                        drop(core);
+                        let weak = weak.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = lock.lock().await;
+                            let Some(core) = AgentsCore::from_weak(&weak) else {
+                                return;
+                            };
+                            if !core.is_current_generation(generation) {
+                                return;
+                            }
+                            if let Err(e) = core.drain_queue_locked(&agent_id, generation).await {
+                                eprintln!(
+                                    "warning: restored queue dispatch for agent {agent_id} failed: {e}"
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
     /// Mint this start epoch's worker shutdown token, signalling
     /// any previous epoch's token left unsignalled (defensive:
     /// stop/failed-start already signal theirs).
@@ -2878,6 +2965,7 @@ impl AgentsCore {
                 Default::default()
             }
         };
+        let mut recovery_jobs: Vec<StartupRecoveryJob> = Vec::new();
         if config.agents.resume_on_startup.unwrap_or(false) {
             let prompt = config
                 .agents
@@ -2893,27 +2981,13 @@ impl AgentsCore {
                         .collect()
                 })
                 .await;
-            let stale: Vec<String> = recovered_running
+            for agent_id in recovered_running
                 .into_iter()
                 .filter(|id| visible.contains(id))
-                .collect();
-            for id in stale {
-                // Weak: a resume spawn that has not started yet
-                // must not keep a dropped core alive (or run
-                // after the embedder dropped it).
-                let weak = self.downgrade();
-                let prompt = prompt.clone();
-                tokio::spawn(async move {
-                    let Some(core) = AgentsCore::from_weak(&weak) else {
-                        return;
-                    };
-                    // A stop+restart supersedes this epoch: its
-                    // own start decides resume again, this spawn
-                    // must not also run the turn.
-                    if !core.is_current_generation(generation) {
-                        return;
-                    }
-                    let _ = core.run_agent(&id, &prompt).await;
+            {
+                recovery_jobs.push(StartupRecoveryJob::Resume {
+                    agent_id,
+                    prompt: prompt.clone(),
                 });
             }
         }
@@ -2921,24 +2995,9 @@ impl AgentsCore {
         // (held queues stay held until reopened). The operation
         // lock serializes against restart-resume turns above.
         for agent_id in restored_queues {
-            // Weak, with the op lock taken up front: waiting on
-            // the lock must not keep a dropped core alive; the
-            // restored queue stays persisted for the next start.
-            let weak = self.downgrade();
-            let lock = self.agent_op_lock(&agent_id).await;
-            tokio::spawn(async move {
-                let _guard = lock.lock().await;
-                let Some(core) = AgentsCore::from_weak(&weak) else {
-                    return;
-                };
-                if !core.is_current_generation(generation) {
-                    return;
-                }
-                if let Err(e) = core.drain_queue_locked(&agent_id, generation).await {
-                    eprintln!("warning: restored queue dispatch for agent {agent_id} failed: {e}");
-                }
-            });
+            recovery_jobs.push(StartupRecoveryJob::RestoredQueue { agent_id });
         }
+        self.spawn_startup_recovery(generation, recovery_jobs);
         // Schedule runner: due_schedules existed but nothing ever
         // fired it (dogfood 2026-12-13: an MCP-created cron schedule
         // never ran). Tick periodically; each tick reloads schedule
@@ -8009,23 +8068,33 @@ impl AgentsCore {
 
     fn descendant_veto_in(registry: &AgentRegistry, id: &str) -> (Vec<String>, bool) {
         let records = registry.list(true, true);
+        // Children by parent label, in registry order per
+        // parent, so the walk stays linear instead of
+        // rescanning every record (with a linear `contains`)
+        // per frontier node. The stack walk and descendant
+        // order match the previous scan exactly.
+        let mut children: HashMap<&str, Vec<&AgentRecord>> = HashMap::new();
+        for record in &records {
+            if let Some(parent) = record
+                .labels
+                .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
+            {
+                children.entry(parent.as_str()).or_default().push(record);
+            }
+        }
         let mut descendants: Vec<String> = Vec::new();
-        let mut frontier: Vec<String> = vec![id.to_string()];
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut frontier: Vec<&str> = vec![id];
         while let Some(parent) = frontier.pop() {
-            for record in &records {
-                if record
-                    .labels
-                    .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
-                    .is_some_and(|label| label == &parent)
-                    && !descendants.contains(&record.id)
-                {
+            for record in children.get(parent).into_iter().flatten() {
+                if seen.insert(record.id.as_str()) {
                     descendants.push(record.id.clone());
-                    frontier.push(record.id.clone());
+                    frontier.push(record.id.as_str());
                 }
             }
         }
         let working = records.iter().any(|record| {
-            descendants.contains(&record.id)
+            seen.contains(record.id.as_str())
                 && record.archived_at.is_none()
                 && matches!(
                     record.last_status,
@@ -8508,7 +8577,9 @@ impl AgentsCore {
         .await
     }
 
-    /// Delete an agent entirely (record + timeline + queue).
+    /// Delete an agent entirely (record + timeline + queue +
+    /// per-agent residue: prompt receipts, rewind intent,
+    /// session-client and idle-collection entries).
     ///
     /// Order: the registry record goes first, under the op
     /// lock. If removal refuses (another process changed the
@@ -8530,6 +8601,33 @@ impl AgentsCore {
         };
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
+        }
+        // Per-agent residue goes with the agent (ids are never
+        // reused): the session's client instance (else it keeps
+        // a retired client alive), the idle-collection deferral,
+        // any journaled rewind intent, and the agent-scoped
+        // prompt receipts + their in-process claims. Daemon-wide
+        // creation receipts stay: deleting the agent must not
+        // make its creation key reusable.
+        self.inner.session_clients.lock().await.remove(id);
+        self.inner.idle_collect_not_before.lock().await.remove(id);
+        self.clear_rewind_intent(id);
+        self.inner
+            .receipt_claims
+            .lock()
+            .await
+            .retain(|(_, scope_id, _)| scope_id != id);
+        #[cfg(feature = "sqlite")]
+        {
+            let id_owned = id.to_string();
+            if let Some(Err(e)) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.delete_receipt_scope(PROMPT_RECEIPT_NAMESPACE, &id_owned)
+                })
+                .await
+            {
+                eprintln!("warning: prompt receipt cleanup for agent {id} failed: {e}");
+            }
         }
         // Before `AgentRemoved`: subscribers drop the pending
         // prompts, and the entry does not leak for a gone id.
@@ -14858,6 +14956,251 @@ mod start_mode_tests {
         core.stop().await.unwrap();
     }
 
+    /// Provider whose turns block until released, tracking how
+    /// many run at once, for the startup-recovery cap test.
+    struct GatedClient {
+        entered: Arc<AtomicUsize>,
+        current: Arc<AtomicUsize>,
+        max_current: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    struct GatedSession {
+        entered: Arc<AtomicUsize>,
+        current: Arc<AtomicUsize>,
+        max_current: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for GatedSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("gated".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            _e: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_current.fetch_max(now, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            self.current.fetch_sub(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                session_id: "gated".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline: vec![],
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for GatedClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(GatedSession {
+                entered: self.entered.clone(),
+                current: self.current.clone(),
+                max_current: self.max_current.clone(),
+                release: self.release.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn startup_recovery_caps_concurrent_runs_and_loses_none() {
+        // Crash-recovery fan-out: 6 stale-running agents to
+        // resume plus 4 restored queues to dispatch must share
+        // one cap of 4 concurrent provider runs, and every job
+        // must still run once slots free up.
+        let home = tempfile::tempdir().unwrap();
+        for dir in ["agents", "projects", "schedules", "timeline"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"resumeOnStartup":true}}"#,
+        )
+        .unwrap();
+        let mut registry = AgentRegistry::new(home.path().to_path_buf());
+        for i in 0..6 {
+            let mut record = AgentRecord::new(
+                format!("stale-running-{i}"),
+                "mock".into(),
+                home.path().to_string_lossy().into_owned(),
+            );
+            record.last_status = AgentStatus::Running;
+            registry.insert(record).unwrap();
+        }
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+        for i in 0..4 {
+            let agent_id = format!("queued-agent-{i}");
+            registry
+                .insert(AgentRecord::new(
+                    agent_id.clone(),
+                    "mock".into(),
+                    home.path().to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+            timeline
+                .sync_queue(
+                    &agent_id,
+                    &[QueuedMessage {
+                        message_id: format!("queued-{i}"),
+                        text: "follow up".into(),
+                        sender: MessageSenderKind::Human,
+                        behavior: ActiveTurnBehavior::Queue,
+                        seq: 0,
+                        provider_switch: None,
+                        dispatching: false,
+                        has_receipt: false,
+                    }],
+                    false,
+                )
+                .unwrap();
+        }
+        drop(timeline);
+        drop(registry);
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_current = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(GatedClient {
+            entered: entered.clone(),
+            current: current.clone(),
+            max_current: max_current.clone(),
+            release: release.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+
+        for _ in 0..250 {
+            if entered.load(Ordering::SeqCst) >= MAX_STARTUP_RECOVERY_RUNS {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            MAX_STARTUP_RECOVERY_RUNS,
+            "recovery runs up to the cap"
+        );
+        // Held at the cap: no further job starts while the
+        // first runs are blocked.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            MAX_STARTUP_RECOVERY_RUNS,
+            "recovery must not start past the cap"
+        );
+        assert!(max_current.load(Ordering::SeqCst) <= MAX_STARTUP_RECOVERY_RUNS);
+
+        release.store(true, Ordering::SeqCst);
+        for _ in 0..250 {
+            if entered.load(Ordering::SeqCst) >= 10 && current.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            10,
+            "6 resume turns + 4 restored-queue turns, none lost"
+        );
+        assert!(
+            max_current.load(Ordering::SeqCst) <= MAX_STARTUP_RECOVERY_RUNS,
+            "concurrency stayed capped: {}",
+            max_current.load(Ordering::SeqCst)
+        );
+        core.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn concurrent_starts_run_recovery_once() {
         // Eight racing starts: exactly one runs recovery
@@ -16503,6 +16846,142 @@ mod pending_permission_settle_tests {
             resolved_denies(&mut events),
             vec![("perm-delete".to_string(), Some("turn-1".to_string()))]
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_agent_clears_its_residue() {
+        let (core, agent_id, home) = fixture().await;
+        // Plant every per-agent residue kind: session-client
+        // entry, idle-collection deferral, journaled rewind
+        // intent, in-process receipt claim, and (sqlite) the
+        // agent-scoped prompt receipts. A second agent's prompt
+        // receipt and the daemon-wide creation receipt must
+        // survive: only the deleted agent's own scope goes.
+        core.inner.session_clients.lock().await.insert(
+            agent_id.clone(),
+            Arc::new(UnansweredPermissionClient {
+                session: Arc::new(UnansweredPermissionSession {
+                    flags: Default::default(),
+                }),
+                flags: Default::default(),
+            }),
+        );
+        core.inner
+            .idle_collect_not_before
+            .lock()
+            .await
+            .insert(agent_id.clone(), Utc::now());
+        core.write_rewind_intent(&RewindIntent {
+            agent_id: agent_id.clone(),
+            message_id: "m1".into(),
+            cut_seq: 1,
+            child_ids: vec![],
+            phase: "prepared".into(),
+            handle: None,
+        })
+        .unwrap();
+        assert!(core.read_rewind_intent(&agent_id).is_some());
+        core.inner.receipt_claims.lock().await.insert((
+            PROMPT_RECEIPT_NAMESPACE.to_string(),
+            agent_id.clone(),
+            "msg-1".to_string(),
+        ));
+        #[cfg(feature = "sqlite")]
+        {
+            let now = Utc::now().to_rfc3339();
+            let agent_owned = agent_id.clone();
+            core.sqlite_blocking(move |sqlite| {
+                for (namespace, scope, key) in [
+                    (PROMPT_RECEIPT_NAMESPACE, agent_owned.as_str(), "msg-1"),
+                    (PROMPT_RECEIPT_NAMESPACE, agent_owned.as_str(), "msg-2"),
+                    (PROMPT_RECEIPT_NAMESPACE, "other-agent", "msg-1"),
+                    (
+                        AGENT_CREATE_RECEIPT_NAMESPACE,
+                        CREATION_RECEIPT_SCOPE,
+                        "create-1",
+                    ),
+                ] {
+                    sqlite
+                        .claim_receipt(namespace, scope, key, "hash", None, &now)
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        core.delete_agent(&agent_id).await.unwrap();
+
+        assert!(
+            !core
+                .inner
+                .session_clients
+                .lock()
+                .await
+                .contains_key(&agent_id),
+            "delete leaked the session_clients entry"
+        );
+        assert!(
+            !core
+                .inner
+                .idle_collect_not_before
+                .lock()
+                .await
+                .contains_key(&agent_id),
+            "delete leaked the idle_collect_not_before entry"
+        );
+        assert!(
+            core.read_rewind_intent(&agent_id).is_none(),
+            "delete leaked the rewind intent"
+        );
+        assert!(
+            !home
+                .path()
+                .join("rewind-intents")
+                .join(format!("{agent_id}.json"))
+                .exists(),
+            "rewind intent file still on disk"
+        );
+        assert!(
+            core.inner
+                .receipt_claims
+                .lock()
+                .await
+                .iter()
+                .all(|(_, scope, _)| scope != &agent_id),
+            "delete leaked an in-process receipt claim"
+        );
+        #[cfg(feature = "sqlite")]
+        {
+            let agent_owned = agent_id.clone();
+            let (own, other, creation) = core
+                .sqlite_blocking(move |sqlite| {
+                    (
+                        sqlite
+                            .get_receipt(PROMPT_RECEIPT_NAMESPACE, &agent_owned, "msg-1")
+                            .unwrap(),
+                        sqlite
+                            .get_receipt(PROMPT_RECEIPT_NAMESPACE, "other-agent", "msg-1")
+                            .unwrap(),
+                        sqlite
+                            .get_receipt(
+                                AGENT_CREATE_RECEIPT_NAMESPACE,
+                                CREATION_RECEIPT_SCOPE,
+                                "create-1",
+                            )
+                            .unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(own.is_none(), "delete leaked the agent's prompt receipts");
+            assert!(other.is_some(), "another agent's receipt was deleted");
+            assert!(
+                creation.is_some(),
+                "creation receipt deleted: the key would become reusable"
+            );
+        }
         core.stop().await.unwrap();
     }
 }

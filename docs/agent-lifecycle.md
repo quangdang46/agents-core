@@ -25,7 +25,9 @@ agents or workspaces, private helpers and Hub-owned executions retain their own 
 Explicit creation environment overrides are saved with the agent and reapplied when reopening.
 
 Startup chooses candidates before anything else reads or repairs persisted running state, then
-opens connections and resumes every candidate in the background. A provider that is slow to reopen
+opens connections and resumes every candidate in the background. Resume turns and restored-queue
+dispatch share a cap of four concurrent provider runs; further candidates wait in order and
+still run. A provider that is slow to reopen
 holds back only its own agent; a failed reopen is logged. Graceful shutdown records intent before
 closing runtimes.
 
@@ -275,8 +277,10 @@ of resubmitting. A prompt rejected before handoff — unknown agent, empty text,
 `messageId`/`activeTurnBehavior`, full queue — leaves no receipt, so retrying its id submits it.
 A lone dispatched prompt records its canonical user timeline row under the `messageId`; a prompt
 joined into a multi-message batch or steered into a running turn records no row under that id.
-Receipts are not deleted when an agent is archived or deleted, and a queued prompt withdrawn
-before dispatch keeps its `admitted` receipt, so its id stays spent. The queue itself is durable: every queue mutation mirrors the recipient's queue into
+Receipts are not deleted when an agent is archived, and a queued prompt withdrawn
+before dispatch keeps its `admitted` receipt, so its id stays spent. Deleting an agent
+deletes its own prompt receipts (the id is never reused); daemon-wide creation receipts
+stay, so a creation key does not become reusable. The queue itself is durable: every queue mutation mirrors the recipient's queue into
 `agent_message_queue_items`, and startup restores it (held queues stay held) and drains
 non-held queues. An `admitted` receipt found after a restart answers `duplicate` without
 resubmitting; the restored queued copy is what dispatches. A receipted item left
