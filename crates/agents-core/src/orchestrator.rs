@@ -5839,7 +5839,7 @@ impl AgentsCore {
             }
             // No SQLite handle for this process: JSONL fallback below.
         }
-        let stored = {
+        {
             let mut projections = self.inner.projections.lock().await;
             if !projections.contains_key(agent_id) {
                 // Seed the sequence from the durable JSONL rows so a
@@ -5858,13 +5858,22 @@ impl AgentsCore {
                     TimelineProjection::with_next_seq(seed),
                 );
             }
+            // Durable append while holding the projection lock,
+            // rolling the mirror back on failure: advancing the
+            // mirror/seq before the JSONL write left a ghost row
+            // and a seq gap when the write failed (the SQLite
+            // path already refuses to advance on commit error).
+            let snapshot = projections.get(agent_id).unwrap().clone();
             let projection = projections.get_mut(agent_id).unwrap();
-            projection.append(item).clone()
-        };
-        self.inner
-            .timelines
-            .append(agent_id, &stored)
-            .map_err(AgentsError::from)
+            let stored = projection.append(item).clone();
+            match self.inner.timelines.append(agent_id, &stored) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    *projections.get_mut(agent_id).unwrap() = snapshot;
+                    Err(AgentsError::from(e))
+                }
+            }
+        }
     }
 
     /// Timeline head for a freshness compare, reusing
@@ -8997,18 +9006,25 @@ impl AgentsCore {
                 self.unarchive_stamped_agents(workspace_id).await?;
                 return Err(AgentsError::WorkspaceArchiveCanceled);
             }
-            self.archive_agent(agent_id).await?;
-            let mut registry = self.inner.registry.write().await;
-            if let Some(record) = registry.get_mut(agent_id) {
-                label_insert_both(
-                    &mut record.labels,
-                    "archived-by-workspace",
-                    workspace_id.to_string(),
-                );
-                record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
+            // Stamp provenance BEFORE archiving: a crash
+            // between the two saves then leaves an active
+            // stamped agent (restore clears the stamp, retry
+            // re-includes it) instead of an archived agent with
+            // no provenance restore can never unarchive.
+            {
+                let mut registry = self.inner.registry.write().await;
+                if let Some(record) = registry.get_mut(agent_id) {
+                    label_insert_both(
+                        &mut record.labels,
+                        "archived-by-workspace",
+                        workspace_id.to_string(),
+                    );
+                    record.touch();
+                    let snapshot = record.clone();
+                    registry.save(&snapshot)?;
+                }
             }
+            self.archive_agent(agent_id).await?;
         }
         // Unsubscribe barrier: no observed-status event can
         // publish after archive resolves.

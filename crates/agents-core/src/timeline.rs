@@ -309,7 +309,7 @@ fn approx_item_bytes(item: &TimelineItem) -> usize {
     payload + 256
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TimelineProjection {
     rows: Vec<TimelineItem>,
     next_seq: u64,
