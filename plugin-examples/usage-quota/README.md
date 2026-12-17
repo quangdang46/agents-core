@@ -53,6 +53,8 @@ through the tools below or `agents plugin settings set`.
 | `unit` | string | `"units"` | Unit label. |
 | `resetsAt` | string | `null` | Passed through unchanged. |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 ```bash

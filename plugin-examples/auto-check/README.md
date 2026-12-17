@@ -58,6 +58,8 @@ applies on first start only; afterwards use
 | `timeoutSeconds` | number | `20` | Kill the check after this long, clamped to 1–25s (host hook timeout is 30s). |
 | `notifyOnFailure` | bool | `true` | Notify via `host.notification.send` when the check fails. Needs `daemon.manage`. |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 ```bash

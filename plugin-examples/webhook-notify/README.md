@@ -70,6 +70,8 @@ on the next hook, no restart).
 | `timeoutSeconds` | number | `5` | Per-POST timeout, clamped to 0.5–10s. |
 | `headers` | object | `{}` | Extra request headers (string values). |
 
+Unknown settings keys fail closed (`-32602`, naming the key and the known set) instead of being ignored, so a typo cannot silently fall back to a default.
+
 ## Try it
 
 ```bash

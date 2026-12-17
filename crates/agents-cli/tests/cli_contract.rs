@@ -1948,3 +1948,364 @@ fn json_output_never_prints_planted_secrets() {
     let principals = assert_clean(&["--json", "daemon", "principals"]);
     assert!(!principals.contains(&code), "{principals}");
 }
+
+/// `create`/`run` creation flags (workspace, background,
+/// system prompt, MCP servers, feature values folded under
+/// provider options, run title) apply on the local path, and
+/// background agents/workspaces stay out of default listings
+/// until `--background`. Bad JSON / blank workspace id is
+/// exit 2 with no agent created.
+#[test]
+fn create_run_flags_and_background_ls_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let json = |args: &[&str]| -> (Output, serde_json::Value) {
+        let out = agents(home.path(), args);
+        let doc = serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+        (out, doc)
+    };
+
+    let (out, ws) = json(&["--json", "workspace", "create", &cwd]);
+    assert!(out.status.success(), "{ws}");
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    let (out, created) = json(&[
+        "--json",
+        "create",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+        "--title",
+        "Bg agent",
+        "--workspace-id",
+        &workspace_id,
+        "--background",
+        "--system-prompt",
+        "be terse",
+        "--feature-values",
+        r#"{"fast":true,"theme":"feature"}"#,
+        "--provider-options",
+        r#"{"theme":"explicit"}"#,
+        "--mcp-servers",
+        r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
+    ]);
+    assert!(
+        out.status.success(),
+        "{created} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["workspaceId"], workspace_id, "{created}");
+    assert_eq!(created["background"], true, "{created}");
+    assert_eq!(created["title"], "Bg agent", "{created}");
+    assert_eq!(created["config"]["systemPrompt"], "be terse", "{created}");
+    // Feature values fold under provider options: explicit wins.
+    assert_eq!(
+        created["config"]["featureValues"]["fast"], true,
+        "{created}"
+    );
+    assert_eq!(
+        created["config"]["featureValues"]["theme"], "explicit",
+        "{created}"
+    );
+    assert_eq!(
+        created["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
+        "{created}"
+    );
+
+    // Default ls and --all (archived only) hide it; --background shows it.
+    for args in [vec!["--json", "ls"], vec!["--json", "ls", "--all"]] {
+        let (out, rows) = json(&args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != created_id),
+            "{args:?}: {rows}"
+        );
+    }
+    let (out, rows) = json(&["--json", "ls", "--background"]);
+    assert!(out.status.success());
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == created_id),
+        "{rows}"
+    );
+
+    // `run` takes the same flags plus --title.
+    let (out, ran) = json(&[
+        "--json",
+        "run",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+        "--title",
+        "Run title",
+        "--workspace-id",
+        &workspace_id,
+        "--background",
+        "--system-prompt",
+        "run prompt",
+        "--feature-values",
+        r#"{"fast":false}"#,
+        "--mcp-servers",
+        r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
+        "hi",
+    ]);
+    assert!(
+        out.status.success(),
+        "{ran} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run_id = ran["agentId"].as_str().unwrap().to_string();
+    let (_out, rows) = json(&["--json", "ls", "--background"]);
+    let run_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == run_id)
+        .unwrap_or_else(|| panic!("run agent missing from ls --background: {rows}"));
+    assert_eq!(run_row["title"], "Run title", "{run_row}");
+    assert_eq!(run_row["workspaceId"], workspace_id, "{run_row}");
+    assert_eq!(run_row["background"], true, "{run_row}");
+    assert_eq!(run_row["config"]["systemPrompt"], "run prompt", "{run_row}");
+    assert_eq!(
+        run_row["config"]["featureValues"]["fast"], false,
+        "{run_row}"
+    );
+    assert_eq!(
+        run_row["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
+        "{run_row}"
+    );
+
+    // Invalid creation flags: exit 2, no agent created.
+    let before = rows.as_array().unwrap().len();
+    for args in [
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--feature-values",
+            "[1]",
+        ],
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--mcp-servers",
+            r#"{"x":{"type":"stdio"}}"#,
+        ],
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--workspace-id",
+            "  ",
+        ],
+        vec![
+            "--json",
+            "run",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--feature-values",
+            "nope",
+            "hi",
+        ],
+        vec!["--json", "run", "--workspace-id", "", "hi"],
+    ] {
+        let (out, doc) = json(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {doc}");
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    // New-agent flags conflict with --agent-id.
+    for flag in ["--background", "--title", "--workspace-id"] {
+        let mut args = vec!["run", "hi", "--agent-id", "x", flag];
+        if flag != "--background" {
+            args.push("y");
+        }
+        let out = agents(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    let (_out, rows) = json(&["--json", "ls", "--background"]);
+    assert_eq!(rows.as_array().unwrap().len(), before, "{rows}");
+
+    // Background workspace: hidden from `workspace ls` until
+    // `--background` (seeded directly; CLI workspace create
+    // has no background flag).
+    let workspaces_path = home.path().join("projects/workspaces.json");
+    let mut workspaces: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&workspaces_path).unwrap()).unwrap();
+    workspaces[0]["background"] = serde_json::json!(true);
+    std::fs::write(&workspaces_path, workspaces.to_string()).unwrap();
+    let (out, rows) = json(&["--json", "workspace", "ls"]);
+    assert!(out.status.success());
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["workspaceId"] != workspace_id),
+        "{rows}"
+    );
+    let (out, rows) = json(&["--json", "workspace", "ls", "--background"]);
+    assert!(out.status.success());
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["workspaceId"] == workspace_id),
+        "{rows}"
+    );
+}
+
+/// The same creation flags routed through a daemon holding
+/// the home: the daemon record carries workspace/background/
+/// title/merged options, system prompt and MCP servers land
+/// in the persisted config, and invalid flags are exit 2
+/// before routing with no agent created.
+#[test]
+fn routed_create_run_flags_match_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "workspace", "create", &cwd]);
+    assert!(out.status.success());
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let created = routed(&[
+        "--json",
+        "create",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+        "--title",
+        "Routed bg",
+        "--workspace-id",
+        &workspace_id,
+        "--background",
+        "--system-prompt",
+        "be terse",
+        "--feature-values",
+        r#"{"fast":true,"theme":"feature"}"#,
+        "--provider-options",
+        r#"{"theme":"explicit"}"#,
+        "--mcp-servers",
+        r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
+    ]);
+    let created_doc: serde_json::Value =
+        serde_json::from_slice(&created.stdout).unwrap_or(serde_json::Value::Null);
+    let ran = routed(&[
+        "--json",
+        "run",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+        "--title",
+        "Routed run",
+        "--workspace-id",
+        &workspace_id,
+        "--background",
+        "--system-prompt",
+        "run prompt",
+        "hi",
+    ]);
+    let ran_doc: serde_json::Value =
+        serde_json::from_slice(&ran.stdout).unwrap_or(serde_json::Value::Null);
+    // Invalid flags fail before routing, creating nothing.
+    let bad_feature = routed(&[
+        "--json",
+        "create",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+        "--feature-values",
+        "nope",
+    ]);
+    let bad_workspace = routed(&["--json", "run", "--workspace-id", "  ", "hi"]);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    assert!(
+        created.status.success(),
+        "{created_doc} {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert_eq!(created_doc["workspaceId"], workspace_id, "{created_doc}");
+    assert_eq!(created_doc["background"], true, "{created_doc}");
+    assert_eq!(created_doc["title"], "Routed bg", "{created_doc}");
+    assert_eq!(
+        created_doc["providerOptions"]["fast"], true,
+        "{created_doc}"
+    );
+    assert_eq!(
+        created_doc["providerOptions"]["theme"], "explicit",
+        "{created_doc}"
+    );
+    assert!(
+        ran.status.success(),
+        "{ran_doc} {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    for out in [&bad_feature, &bad_workspace] {
+        assert_eq!(out.status.code(), Some(2));
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{doc}");
+    }
+
+    // Persisted records (read back in-process) carry the
+    // system prompt / MCP servers the routed agent view omits,
+    // and exactly the two valid agents exist.
+    let out = agents(home.path(), &["--json", "ls", "--background"]);
+    assert!(out.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let created_row = rows
+        .iter()
+        .find(|row| row["id"] == created_doc["id"])
+        .unwrap();
+    assert_eq!(
+        created_row["config"]["systemPrompt"], "be terse",
+        "{created_row}"
+    );
+    assert_eq!(
+        created_row["config"]["mcpServers"]["docs"]["command"], "docs-mcp",
+        "{created_row}"
+    );
+    let run_row = rows
+        .iter()
+        .find(|row| row["id"] == ran_doc["agentId"])
+        .unwrap();
+    assert_eq!(run_row["title"], "Routed run", "{run_row}");
+    assert_eq!(run_row["background"], true, "{run_row}");
+    assert_eq!(run_row["config"]["systemPrompt"], "run prompt", "{run_row}");
+}

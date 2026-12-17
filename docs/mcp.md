@@ -106,39 +106,50 @@ host; omission — or this daemon's own id — selects local
 execution, and an unknown id errors, never falls back to local.
 See [connected-hosts.md](connected-hosts.md) for routing semantics
 (forwarded RPCs, grant intersection, finish notifications).
+`Annotations` is the MCP `annotations` object on each
+`tools/list` entry: `read-only` means
+`{readOnlyHint: true, destructiveHint: false}` (the tool only
+lists/reads), `destructive` means
+`{readOnlyHint: false, destructiveHint: true}` (delete,
+truncate, interrupt, archive, arbitrary script, or granting a
+permission), and `—` means both hints are `false` (a plain
+mutation). Both hints are always explicit booleans, including
+for custom catalog tools (neither hint by default). Hints are
+advisory client metadata, never an authorization decision:
+tool policy and daemon permissions still decide what runs.
 
 This table is kept honest by a drift test in
 `crates/agents-mcp/src/lib.rs`: it builds the server over the
 builtin catalog, reads `list_tools()` and each tool's input
-schema, and fails if the table's tool set, required arguments, or
-`serverId` marks diverge.
+schema, and fails if the table's tool set, required arguments,
+`serverId` marks, or annotation hints diverge.
 
 <!-- mcp-tools:begin -->
-| Tool | Required | `serverId` |
-| --- | --- | --- |
-| `archive_agent` | `agentId` | yes |
-| `cancel_agent` | `agentId` | yes |
-| `create_agent` | `provider`, `cwd` | yes |
-| `create_workspace` | `cwd` | yes |
-| `fork_agent` | `agentId` | yes |
-| `list_agent_queue` | `agentId` | yes |
-| `list_agents` | — | yes |
-| `list_hosts` | — | no |
-| `list_workspaces` | — | yes |
-| `promote_queued_message` | `agentId`, `messageId` | yes |
-| `respond_to_permission` | `agentId`, `requestId`, `behavior` | no |
-| `rewind_agent` | `agentId`, `messageId` | yes |
-| `run_script` | `workspaceId`, `script` | no |
-| `schedule_create` | `prompt` | yes |
-| `schedule_delete` | `scheduleId` | yes |
-| `schedule_list` | — | yes |
-| `schedule_pause` | `scheduleId` | yes |
-| `schedule_resume` | `scheduleId` | yes |
-| `schedule_update` | `scheduleId` | yes |
-| `send_agent_message` | `agentId`, `message` | yes |
-| `switch_provider` | `agentId`, `provider`, `prompt\|message` | yes |
-| `withdraw_queued_message` | `agentId`, `messageId` | yes |
-| `workspace_status` | `cwd` | yes |
+| Tool | Required | `serverId` | Annotations |
+| --- | --- | --- | --- |
+| `archive_agent` | `agentId` | yes | destructive |
+| `cancel_agent` | `agentId` | yes | destructive |
+| `create_agent` | `provider`, `cwd` | yes | — |
+| `create_workspace` | `cwd` | yes | — |
+| `fork_agent` | `agentId` | yes | — |
+| `list_agent_queue` | `agentId` | yes | read-only |
+| `list_agents` | — | yes | read-only |
+| `list_hosts` | — | no | read-only |
+| `list_workspaces` | — | yes | read-only |
+| `promote_queued_message` | `agentId`, `messageId` | yes | — |
+| `respond_to_permission` | `agentId`, `requestId`, `behavior` | no | destructive |
+| `rewind_agent` | `agentId`, `messageId` | yes | destructive |
+| `run_script` | `workspaceId`, `script` | no | destructive |
+| `schedule_create` | `prompt` | yes | — |
+| `schedule_delete` | `scheduleId` | yes | destructive |
+| `schedule_list` | — | yes | read-only |
+| `schedule_pause` | `scheduleId` | yes | — |
+| `schedule_resume` | `scheduleId` | yes | — |
+| `schedule_update` | `scheduleId` | yes | — |
+| `send_agent_message` | `agentId`, `message` | yes | — |
+| `switch_provider` | `agentId`, `provider`, `prompt\|message` | yes | destructive |
+| `withdraw_queued_message` | `agentId`, `messageId` | yes | destructive |
+| `workspace_status` | `cwd` | yes | read-only |
 <!-- mcp-tools:end -->
 
 A routed result has the local result's key set plus

@@ -25,6 +25,28 @@ class PluginError(Exception):
         self.message = message
 
 
+# Settings keys this example reads. An unknown key is almost
+# always a typo (allowedRoot for allowedRoots) that would
+# otherwise silently fall back to the default -- or, for an
+# allowlist, to no restriction at all -- so it fails closed
+# on use, like a wrong-typed value. Fix it with
+# `agents plugin settings set auto-check '{...}'`; the next
+# call re-reads settings, no restart needed.
+KNOWN_SETTINGS = frozenset({"allowedRoots", "command", "notifyOnFailure", "timeoutSeconds", "triggerStatuses"})
+
+
+def check_settings(settings):
+    if not isinstance(settings, dict):
+        raise PluginError(-32602, "settings must be an object")
+    unknown = sorted(set(settings) - KNOWN_SETTINGS)
+    if unknown:
+        raise PluginError(
+            -32602,
+            "unknown settings key(s): " + ", ".join(unknown)
+            + " (known: " + ", ".join(sorted(KNOWN_SETTINGS)) + ")")
+    return settings
+
+
 class Plugin:
     """Reader thread + pending host-call correlation.
 
@@ -126,11 +148,11 @@ class Plugin:
             result = self.host_call("host.settings.get", {})
         except PluginError as e:
             self.log(f"settings refresh failed: {e.message}")
-            return self.settings
+            return check_settings(self.settings)
         if isinstance(result, dict) and isinstance(
                 result.get("settings"), dict):
             self.settings = result["settings"]
-        return self.settings
+        return check_settings(self.settings)
 
     def find_agent(self, agent_id):
         result = self.host_call("host.agent.list", {})

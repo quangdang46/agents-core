@@ -284,6 +284,11 @@ defaulted, deduplicated, or truncated. That covers
 - Caps: 128 tools, 64 hooks, 64 capabilities, 32 usage sources,
   32 tunnel providers, 32 providers, 1 MiB total serialized
   declarations, 64 KiB per tool `inputSchema`.
+- A tool `inputSchema`, when present, must be a JSON object
+  with `"type": "object"`: tool arguments are an object, and
+  consumers (MCP clients) require an object schema. A
+  string/array schema, a missing `type`, or another `type`
+  fails startup; omit `inputSchema` for an undeclared schema.
 - Tool names, hook names, capabilities, and contribution ids
   are unique within their collection, 1–128 chars of
   `[A-Za-z0-9._-]` starting alphanumeric. `description` and
@@ -445,6 +450,20 @@ written once on first start, and a stored object is never
 overwritten by config afterwards. Operators read/replace settings
 over the daemon RPCs below; a replace takes effect on the plugin's
 next `host.settings.get` and next initialize.
+
+The host stores settings opaquely; key validation is the
+plugin's job. The shipped examples that read settings
+(auto-check, git-tools, provider-template, tunnel-ssh,
+usage-quota, webhook-notify, worktree-git) fail closed on an
+unknown settings key at use time (`-32602`, naming the key
+and the known set), the same way they reject wrong-typed
+values: a typo such as `allowedRoot` for `allowedRoots` must
+not silently fall back to a default or an unrestricted
+allowlist. Fix the object with `agents plugin settings set`;
+the next call re-reads it. The exemptions are deliberate:
+reference-python stores arbitrary keys (its `settings-set`
+tool is the feature), and echo-python / notify-shell read no
+settings at all.
 
 ## Permissions
 
