@@ -99,6 +99,19 @@ catalog per session: a disabled tool is absent from `tools/list`
 and rejected by `tools/call` as unknown. The table below is the
 unfiltered builtin catalog.
 
+Config is live, not a startup snapshot: each `tools/list` and
+`tools/call` fingerprints `config.json`, and on change the server
+reloads it, replaces the provider registry, and re-resolves the
+policy (enforced at the executor, routed calls included). A
+daemon config patch that adds or disables a provider, or changes
+`daemon.tools` / a provider's `agentsTools`, applies to an
+already-injected server without restarting the agent session. A
+config that no longer parses — or a `--provider` that is no
+longer a registered provider or `agents.providers` key — refuses
+tools (`-32603` on `tools/list`, `isError` on `tools/call`) until
+the config is fixed, instead of serving the startup registry or
+falling back to the global policy.
+
 ## Tools
 
 `Required` is the input schema's required arguments (`a|b` means
