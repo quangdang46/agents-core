@@ -842,8 +842,16 @@ impl Daemon {
         // local credential, then stop the core. Connection tasks end when
         // their senders drop.
         {
-            let mut conns = registry.lock().await;
-            conns.clear();
+            // Evict every session (channels are registry
+            // entries too) so detached long RPCs abort instead
+            // of mutating during/after core stop.
+            let sessions: Vec<_> = {
+                let mut conns = registry.lock().await;
+                conns.drain().map(|(_, handle)| handle.session).collect()
+            };
+            for session in &sessions {
+                crate::rpc::evict_session_state(session).await;
+            }
         }
         conns.abort_all();
         while conns.join_next().await.is_some() {}
