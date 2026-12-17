@@ -45,6 +45,45 @@ pub fn validate_schedule_prompt(prompt: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bound for one run's stored `error`/`output` text: 50 kept
+/// runs of unbounded provider error text would push the
+/// record past the state-file cap and lose the schedule on
+/// restart. Truncation keeps a marker naming the original size.
+pub const MAX_SCHEDULE_RUN_TEXT_BYTES: usize = 4096;
+
+fn bound_run_text(text: &mut Option<String>) {
+    if let Some(value) = text {
+        if value.len() > MAX_SCHEDULE_RUN_TEXT_BYTES {
+            let original = value.len();
+            let mut end = MAX_SCHEDULE_RUN_TEXT_BYTES;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+            value.push_str(&format!("…[truncated, {original} bytes total]"));
+        }
+    }
+}
+
+/// Admission headroom: the whole serialized record (prompt +
+/// target/providerOptions/mcpServers + name) must leave room
+/// for a full bounded run history inside the state-file cap,
+/// so a schedule admitted today still persists after 50 runs
+/// instead of failing its tick writes at the cap.
+pub fn validate_schedule_admission(schedule: &Schedule) -> Result<()> {
+    let headroom = MAX_SCHEDULE_RUNS_KEPT * (2 * MAX_SCHEDULE_RUN_TEXT_BYTES + 512);
+    let limit = (crate::MAX_STATE_FILE_BYTES as usize).saturating_sub(headroom);
+    let size = serde_json::to_vec(schedule)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if size > limit {
+        return Err(AgentsError::InvalidConfig(format!(
+            "schedule record is {size} bytes serialized, over the {limit} byte admission limit (state-file cap minus run-history headroom)"
+        )));
+    }
+    Ok(())
+}
+
 /// Run history records kept per schedule (the newest ones).
 /// The schedule file is rewritten per run and read back capped,
 /// so history is bounded; [`Schedule::total_runs`] is the
@@ -112,9 +151,10 @@ pub enum ScheduleTarget {
 }
 
 impl ScheduleTarget {
-    /// Structural validation for newly created schedules. Disk
-    /// records are not re-validated on load (a target agent may
-    /// have been deleted since; its run then fails explicitly),
+    /// Structural validation for newly created schedules and
+    /// for disk records on load (existence is not checked: a
+    /// target agent may have been deleted since; its run then
+    /// fails explicitly),
     /// but a new schedule must name a non-empty prompt target:
     /// provider/cwd for `new-agent`, agent id for `agent`.
     /// Existence of the target agent is checked by the core,
@@ -495,7 +535,9 @@ impl Schedule {
     /// records. The counter is seeded from the retained history
     /// first, so a legacy record's first counted run continues
     /// from its retained length instead of restarting at 1.
-    pub fn record_run(&mut self, run: ScheduleRun) {
+    pub fn record_run(&mut self, mut run: ScheduleRun) {
+        bound_run_text(&mut run.error);
+        bound_run_text(&mut run.output);
         self.total_runs = self.run_count().saturating_add(1);
         self.runs.push(run);
         if self.runs.len() > MAX_SCHEDULE_RUNS_KEPT {
@@ -768,6 +810,33 @@ mod tests {
             output: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn run_text_bounded_and_admission_headroom() {
+        let mut s = schedule_at_t0();
+        let mut r = run("r1", t0());
+        r.error = Some("e".repeat(100_000));
+        r.output = Some("o".repeat(100_000));
+        s.record_run(r);
+        let stored = &s.runs[0];
+        assert!(stored.error.as_ref().unwrap().len() < 4200);
+        assert!(stored.error.as_ref().unwrap().contains("truncated"));
+        assert!(stored.output.as_ref().unwrap().len() < 4200);
+        // Admission: a record near the state cap (huge prompt
+        // within the prompt cap) leaves no run-history headroom.
+        let mut big = schedule_at_t0();
+        big.prompt = "x".repeat(MAX_SCHEDULE_PROMPT_BYTES);
+        assert!(validate_schedule_admission(&big).is_err());
+        assert!(validate_schedule_admission(&schedule_at_t0()).is_ok());
+        // Cadence load validation shapes.
+        assert!(ScheduleCadence::Every { every_ms: 0 }.validate().is_err());
+        assert!(ScheduleCadence::Cron {
+            expression: "0 9 * * *".into(),
+            timezone: Some("Europe/Berlin".into()),
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
