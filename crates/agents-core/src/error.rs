@@ -219,6 +219,14 @@ pub enum AgentsError {
 
 pub type Result<T> = std::result::Result<T, AgentsError>;
 
+/// CLI alias for the canonical wire code `invalid_request`
+/// ([`AgentsError::InvalidConfig`]): daemon RPC and MCP report
+/// `invalid_request`, the CLI `--json` surface has always
+/// reported `invalid_config` (docs/cli.md exit `2`), local and
+/// daemon-routed alike. One alias, defined here; no other
+/// surface invents its own spelling.
+pub const INVALID_CONFIG_CLI_ALIAS: &str = "invalid_config";
+
 impl AgentsError {
     pub fn provider(provider: impl Into<String>, message: impl Into<String>) -> Self {
         AgentsError::Provider {
@@ -241,5 +249,328 @@ impl AgentsError {
 
     pub fn storage(message: impl Into<String>) -> Self {
         AgentsError::Storage(message.into())
+    }
+    /// Canonical machine code for this error on every wire
+    /// surface (daemon `rpc_error.code`, MCP `isError` text
+    /// prefix, CLI `--json` `code` modulo the one documented
+    /// alias [`INVALID_CONFIG_CLI_ALIAS`]). Exhaustive on
+    /// purpose: a new variant does not compile until it picks
+    /// a code here, instead of each surface flattening it into
+    /// its own fallback. Codes already on the wire keep their
+    /// spelling (`resource_limit`, `message_not_found`,
+    /// `agent_request_outcome_unknown`, `canceled`, ...).
+    pub fn wire_code(&self) -> &'static str {
+        match self {
+            AgentsError::NotStarted => "core_not_started",
+            AgentsError::AlreadyStarted => "core_already_started",
+            AgentsError::ReadOnly(_) => "read_only",
+            AgentsError::AgentNotFound(_) => "agent_not_found",
+            AgentsError::AgentArchived(_) => "agent_archived",
+            AgentsError::AgentAlreadyExists(_) => "agent_already_exists",
+            AgentsError::AgentRecordCorrupt { .. } => "agent_record_corrupt",
+            AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
+            AgentsError::ProjectNotFound(_) => "project_not_found",
+            AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
+            AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
+            AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
+            AgentsError::WorkspaceLabelStorageUncertain => "workspace_label_storage_uncertain",
+            AgentsError::ScheduleNotFound(_) => "schedule_not_found",
+            AgentsError::HostNotFound(_) => "host_not_found",
+            AgentsError::PluginNotFound(_) => "plugin_not_found",
+            AgentsError::InvalidTransition { .. } => "invalid_transition",
+            // Canonical wire spelling; CLI presents the
+            // documented `invalid_config` alias (cli_code).
+            AgentsError::InvalidConfig(_) => "invalid_request",
+            AgentsError::Provider { .. } => "provider_error",
+            AgentsError::ProviderUnavailable(_) => "provider_unavailable",
+            AgentsError::StaleSessionHandle { .. } => "stale_session_handle",
+            AgentsError::PermissionDenied(_) => "permission_denied",
+            AgentsError::PermissionRequestNotFound(_) => "permission_request_not_found",
+            AgentsError::QueueFull { .. } => "queue_full",
+            AgentsError::DuplicateMessage(_) => "duplicate_message",
+            AgentsError::QueueBytesExceeded { .. } => "resource_limit",
+            AgentsError::QueuedMessageNotFound { .. } => "queue_message_not_found",
+            AgentsError::QueuedMessageDispatching { .. } => "queue_message_dispatching",
+            AgentsError::MessageIdConflict { .. } => "message_id_conflict",
+            AgentsError::RequestOutcomeUnknown { .. } => "agent_request_outcome_unknown",
+            AgentsError::Timeout { .. } => "timeout",
+            AgentsError::TurnStartCanceled => "canceled",
+            AgentsError::WorkspaceArchiveCanceled => "canceled",
+            AgentsError::RewindNotApplied => "rewind_not_applied",
+            AgentsError::RewindUnsupported { .. } => "rewind_unsupported",
+            AgentsError::ForkUnsupported { .. } => "fork_unsupported",
+            AgentsError::RewindMessageNotFound { .. } => "message_not_found",
+            AgentsError::RewindAmbiguous { .. } => "rewind_ambiguous",
+            AgentsError::Io(_) => "io_error",
+            AgentsError::Serde(_) => "serialization_error",
+            AgentsError::Storage(_) => "storage_error",
+            AgentsError::Other(_) => "error",
+        }
+    }
+
+    /// Wire code for a daemon RPC reply: typed domain errors
+    /// keep [`AgentsError::wire_code`]; the generic bucket
+    /// (`Other`/`Io`/`Serde`/`Storage`) keeps the caller's
+    /// per-operation `fallback` (`agent_create_failed`, ...)
+    /// that existing RPC clients already branch on.
+    pub fn wire_code_or(&self, fallback: &'static str) -> &'static str {
+        match self {
+            AgentsError::Io(_)
+            | AgentsError::Serde(_)
+            | AgentsError::Storage(_)
+            | AgentsError::Other(_) => fallback,
+            _ => self.wire_code(),
+        }
+    }
+
+    /// Code the CLI prints in `--json` errors: the wire code,
+    /// except `InvalidConfig` keeps its documented
+    /// [`INVALID_CONFIG_CLI_ALIAS`] spelling.
+    pub fn cli_code(&self) -> &'static str {
+        match self {
+            AgentsError::InvalidConfig(_) => INVALID_CONFIG_CLI_ALIAS,
+            _ => self.wire_code(),
+        }
+    }
+
+    /// CLI process exit for this error (docs/cli.md matrix):
+    /// `2` usage/invalid, `3` not found, `124` timeout (GNU
+    /// `timeout`), `130` canceled (128+SIGINT), `1` otherwise.
+    /// Exhaustive alongside `wire_code`.
+    pub fn cli_exit_code(&self) -> i32 {
+        match self {
+            AgentsError::AgentNotFound(_)
+            | AgentsError::WorkspaceNotFound(_)
+            | AgentsError::ProjectNotFound(_)
+            | AgentsError::WorkspaceLabelNotFound(_)
+            | AgentsError::ScheduleNotFound(_)
+            | AgentsError::HostNotFound(_)
+            | AgentsError::PluginNotFound(_)
+            | AgentsError::PermissionRequestNotFound(_)
+            | AgentsError::QueuedMessageNotFound { .. }
+            | AgentsError::RewindMessageNotFound { .. } => 3,
+            AgentsError::WorkspaceLabelInvalid(_) | AgentsError::InvalidConfig(_) => 2,
+            AgentsError::Timeout { .. } => 124,
+            AgentsError::TurnStartCanceled | AgentsError::WorkspaceArchiveCanceled => 130,
+            AgentsError::NotStarted
+            | AgentsError::AlreadyStarted
+            | AgentsError::ReadOnly(_)
+            | AgentsError::AgentArchived(_)
+            | AgentsError::AgentAlreadyExists(_)
+            | AgentsError::AgentRecordCorrupt { .. }
+            | AgentsError::WorkspaceLabelAlreadyExists(_)
+            | AgentsError::WorkspaceLabelStorageUncertain
+            | AgentsError::InvalidTransition { .. }
+            | AgentsError::Provider { .. }
+            | AgentsError::ProviderUnavailable(_)
+            | AgentsError::StaleSessionHandle { .. }
+            | AgentsError::PermissionDenied(_)
+            | AgentsError::QueueFull { .. }
+            | AgentsError::DuplicateMessage(_)
+            | AgentsError::QueueBytesExceeded { .. }
+            | AgentsError::QueuedMessageDispatching { .. }
+            | AgentsError::MessageIdConflict { .. }
+            | AgentsError::RequestOutcomeUnknown { .. }
+            | AgentsError::RewindNotApplied
+            | AgentsError::RewindUnsupported { .. }
+            | AgentsError::ForkUnsupported { .. }
+            | AgentsError::RewindAmbiguous { .. }
+            | AgentsError::Io(_)
+            | AgentsError::Serde(_)
+            | AgentsError::Storage(_)
+            | AgentsError::Other(_) => 1,
+        }
+    }
+
+    /// Reverse lookup for a routed error flattened to
+    /// `code: message`: the canonical `(&'static str, exit)`
+    /// for a known wire code, accepting the CLI alias
+    /// `invalid_config` as `invalid_request`. `None` for
+    /// anything else (per-operation `*_failed` fallbacks and
+    /// prose are not typed codes). Kept in sync with
+    /// `wire_code`/`cli_exit_code` by the table test below.
+    pub fn from_wire_code(code: &str) -> Option<(&'static str, i32)> {
+        let found = match code {
+            "core_not_started" => ("core_not_started", 1),
+            "core_already_started" => ("core_already_started", 1),
+            "read_only" => ("read_only", 1),
+            "agent_not_found" => ("agent_not_found", 3),
+            "agent_archived" => ("agent_archived", 1),
+            "agent_already_exists" => ("agent_already_exists", 1),
+            "agent_record_corrupt" => ("agent_record_corrupt", 1),
+            "workspace_not_found" => ("workspace_not_found", 3),
+            "project_not_found" => ("project_not_found", 3),
+            "workspace_label_not_found" => ("workspace_label_not_found", 3),
+            "workspace_label_already_exists" => ("workspace_label_already_exists", 1),
+            "workspace_label_invalid" => ("workspace_label_invalid", 2),
+            "workspace_label_storage_uncertain" => ("workspace_label_storage_uncertain", 1),
+            "schedule_not_found" => ("schedule_not_found", 3),
+            "host_not_found" => ("host_not_found", 3),
+            "plugin_not_found" => ("plugin_not_found", 3),
+            "invalid_transition" => ("invalid_transition", 1),
+            "invalid_request" | INVALID_CONFIG_CLI_ALIAS => ("invalid_request", 2),
+            "provider_error" => ("provider_error", 1),
+            "provider_unavailable" => ("provider_unavailable", 1),
+            "stale_session_handle" => ("stale_session_handle", 1),
+            "permission_denied" => ("permission_denied", 1),
+            "permission_request_not_found" => ("permission_request_not_found", 3),
+            "queue_full" => ("queue_full", 1),
+            "duplicate_message" => ("duplicate_message", 1),
+            "resource_limit" => ("resource_limit", 1),
+            "queue_message_not_found" => ("queue_message_not_found", 3),
+            "queue_message_dispatching" => ("queue_message_dispatching", 1),
+            "message_id_conflict" => ("message_id_conflict", 1),
+            "agent_request_outcome_unknown" => ("agent_request_outcome_unknown", 1),
+            "timeout" => ("timeout", 124),
+            "canceled" => ("canceled", 130),
+            "rewind_not_applied" => ("rewind_not_applied", 1),
+            "rewind_unsupported" => ("rewind_unsupported", 1),
+            "fork_unsupported" => ("fork_unsupported", 1),
+            "message_not_found" => ("message_not_found", 3),
+            "rewind_ambiguous" => ("rewind_ambiguous", 1),
+            "io_error" => ("io_error", 1),
+            "serialization_error" => ("serialization_error", 1),
+            "storage_error" => ("storage_error", 1),
+            "error" => ("error", 1),
+            _ => return None,
+        };
+        Some(found)
+    }
+}
+
+#[cfg(test)]
+mod wire_code_tests {
+    use super::AgentsError as E;
+    use super::*;
+
+    /// One instance of every variant: the exit/wire table
+    /// test below fails if a variant is added here without a
+    /// `from_wire_code` row (and `wire_code`/`cli_exit_code`
+    /// will not compile at all until it is mapped there).
+    fn every_variant() -> Vec<AgentsError> {
+        vec![
+            E::NotStarted,
+            E::AlreadyStarted,
+            E::ReadOnly("op".into()),
+            E::AgentNotFound("a".into()),
+            E::AgentArchived("a".into()),
+            E::AgentAlreadyExists("a".into()),
+            E::AgentRecordCorrupt {
+                id: "a".into(),
+                path: "p".into(),
+                reason: "r".into(),
+            },
+            E::WorkspaceNotFound("w".into()),
+            E::ProjectNotFound("p".into()),
+            E::WorkspaceLabelNotFound("l".into()),
+            E::WorkspaceLabelAlreadyExists("l".into()),
+            E::WorkspaceLabelInvalid("l".into()),
+            E::WorkspaceLabelStorageUncertain,
+            E::ScheduleNotFound("s".into()),
+            E::HostNotFound("h".into()),
+            E::PluginNotFound("p".into()),
+            E::InvalidTransition {
+                from: "a".into(),
+                to: "b".into(),
+            },
+            E::InvalidConfig("x".into()),
+            E::provider("mock", "boom"),
+            E::ProviderUnavailable("mock".into()),
+            E::stale_session_handle("mock", "gone"),
+            E::PermissionDenied("no".into()),
+            E::PermissionRequestNotFound("r".into()),
+            E::QueueFull {
+                agent_id: "a".into(),
+                max: 1,
+            },
+            E::DuplicateMessage("m".into()),
+            E::QueueBytesExceeded { max_bytes: 1 },
+            E::QueuedMessageNotFound {
+                agent_id: "a".into(),
+                message_id: "m".into(),
+            },
+            E::QueuedMessageDispatching {
+                agent_id: "a".into(),
+                message_id: "m".into(),
+            },
+            E::MessageIdConflict {
+                message_id: "m".into(),
+            },
+            E::RequestOutcomeUnknown {
+                message_id: "m".into(),
+            },
+            E::Timeout {
+                operation: "op".into(),
+                waited_ms: 1,
+            },
+            E::TurnStartCanceled,
+            E::WorkspaceArchiveCanceled,
+            E::RewindNotApplied,
+            E::RewindUnsupported {
+                provider: "mock".into(),
+            },
+            E::ForkUnsupported {
+                provider: "mock".into(),
+            },
+            E::RewindMessageNotFound {
+                message_id: "m".into(),
+            },
+            E::RewindAmbiguous { matches: 2 },
+            E::Io(std::io::Error::other("io")),
+            E::Serde(serde_json::from_str::<serde_json::Value>("x").unwrap_err()),
+            E::Storage("db".into()),
+            E::Other("boom".into()),
+        ]
+    }
+
+    #[test]
+    fn wire_code_exit_table_round_trips_every_variant() {
+        for error in every_variant() {
+            assert_eq!(
+                AgentsError::from_wire_code(error.wire_code()),
+                Some((error.wire_code(), error.cli_exit_code())),
+                "{error:?}"
+            );
+            // CLI code is the wire code except the one alias.
+            if error.wire_code() == "invalid_request" {
+                assert_eq!(error.cli_code(), INVALID_CONFIG_CLI_ALIAS);
+            } else {
+                assert_eq!(error.cli_code(), error.wire_code(), "{error:?}");
+            }
+        }
+        // The alias resolves back to the canonical wire code.
+        assert_eq!(
+            AgentsError::from_wire_code(INVALID_CONFIG_CLI_ALIAS),
+            Some(("invalid_request", 2))
+        );
+        // Per-operation fallbacks / prose are not typed codes.
+        assert_eq!(AgentsError::from_wire_code("agent_create_failed"), None);
+        assert_eq!(AgentsError::from_wire_code(""), None);
+    }
+
+    #[test]
+    fn generic_bucket_keeps_operation_fallback() {
+        for error in [
+            E::Other("boom".into()),
+            E::Storage("db".into()),
+            E::Io(std::io::Error::other("io")),
+        ] {
+            assert_eq!(
+                error.wire_code_or("agent_create_failed"),
+                "agent_create_failed"
+            );
+        }
+        assert_eq!(
+            E::AgentNotFound("a".into()).wire_code_or("agent_create_failed"),
+            "agent_not_found"
+        );
+        assert_eq!(
+            E::InvalidConfig("x".into()).wire_code_or("workspace_create_failed"),
+            "invalid_request"
+        );
+        assert_eq!(
+            E::WorkspaceLabelInvalid("l".into()).wire_code_or("workspace_create_failed"),
+            "workspace_label_invalid"
+        );
     }
 }

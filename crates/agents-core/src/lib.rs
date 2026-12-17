@@ -80,7 +80,7 @@ pub use config::{
     PROVIDER_OVERRIDE_KEYS,
 };
 pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
-pub use error::{AgentsError, Result};
+pub use error::{AgentsError, Result, INVALID_CONFIG_CLI_ALIAS};
 pub use events::{CoreEvent, EventBus, EventReceiver};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
 pub use forge_web::ForgeWeb;

@@ -189,6 +189,16 @@ not on the message text.
 | `124` | timeout (GNU `timeout` convention) |
 | `130` | canceled turn (128+SIGINT convention) |
 
+The code/exit taxonomy is defined once in
+`agents_core::AgentsError::wire_code` / `cli_exit_code` and
+consumed by the CLI, daemon RPC, and MCP surfaces. One
+documented alias: the canonical wire code for invalid
+config/request is `invalid_request` (daemon/MCP); the CLI
+`--json` surface reports it as `invalid_config`, local and
+daemon-routed alike. Provider failures keep distinct codes
+(`provider_error`, `provider_unavailable`,
+`stale_session_handle`), all exit `1`.
+
 The matrix in detail:
 
 - A turn that settles in error is `1` (canceled: `130`) on every

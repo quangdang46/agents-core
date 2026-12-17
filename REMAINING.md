@@ -251,7 +251,6 @@ Summarized to maintainer 2026-12-13, still open:
   wrappers / CoreConfig gates wire-vs-remove, deeper trim of
   the four large contract docs.
 - File logging `log.file` rotation/retention.
-- Error/exit-code taxonomy compatibility (CLI/daemon/MCP).
 - Fork handoff-seed/checkpoint, attachment storage/capability,
   workspace icon upload format/caps.
 - `workspace.create` permission gate intent (above).

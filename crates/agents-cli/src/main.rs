@@ -1311,86 +1311,47 @@ for line in sys.stdin:
 "#;
 
 /// Stable CLI error surface: machine `code` for `--json` plus a
-/// process exit code scripts can branch on. 0 success, 1 generic
-/// failure, 2 usage (clap), 3 not found, 124 timeout (GNU
-/// timeout convention), 130 canceled (128+SIGINT convention).
-/// Routed daemon errors arrive flattened as `code: message`
-/// strings; the known wire codes map back to the same exits.
+/// process exit code scripts can branch on. The taxonomy itself
+/// lives in `agents_core::AgentsError::wire_code` /
+/// `cli_code` / `cli_exit_code` (single source; docs/cli.md
+/// matrix) — this only adds the routed-string parsing:
+/// daemon errors arrive flattened as `code: message`, the
+/// routed wrapper embeds it as `routing <rpc> failed (code:
+/// message)`. Parse only those positions — a message that
+/// merely mentions a code in prose is not that error.
 fn error_code_exit(e: &agents_core::AgentsError) -> (&'static str, i32) {
     use agents_core::AgentsError as E;
-    match e {
-        E::AgentNotFound(_) => ("agent_not_found", 3),
-        E::AgentArchived(_) => ("agent_archived", 1),
-        E::WorkspaceNotFound(_) => ("workspace_not_found", 3),
-        E::ProjectNotFound(_) => ("project_not_found", 3),
-        E::ScheduleNotFound(_) => ("schedule_not_found", 3),
-        E::HostNotFound(_) => ("host_not_found", 3),
-        E::PluginNotFound(_) => ("plugin_not_found", 3),
-        E::PermissionRequestNotFound(_) => ("permission_request_not_found", 3),
-        E::WorkspaceLabelNotFound(_) => ("workspace_label_not_found", 3),
-        E::QueuedMessageNotFound { .. } => ("queue_message_not_found", 3),
-        E::RewindMessageNotFound { .. } => ("message_not_found", 3),
-        E::WorkspaceLabelInvalid(_) => ("workspace_label_invalid", 2),
-        E::WorkspaceLabelAlreadyExists(_) => ("workspace_label_already_exists", 1),
-        E::Timeout { .. } => ("timeout", 124),
-        E::TurnStartCanceled | E::WorkspaceArchiveCanceled => ("canceled", 130),
-        E::InvalidConfig(_) => ("invalid_config", 2),
-        E::PermissionDenied(_) => ("permission_denied", 1),
-        E::Provider { .. } | E::ProviderUnavailable(_) | E::StaleSessionHandle { .. } => {
-            ("provider_error", 1)
+    if let E::Other(message) = e {
+        let wire = message
+            .split_once("failed (")
+            .map(|(_, rest)| rest)
+            .unwrap_or(message.as_str())
+            .split_once(": ")
+            .map(|(code, _)| code)
+            .unwrap_or("");
+        // An older/host-linked daemon answers a settled
+        // session-open failure as RPC `agent_run_failed`;
+        // the turn still settled in error, so the CLI
+        // code is `turn_failed` like the local path.
+        if wire == "agent_run_failed" {
+            return ("turn_failed", 1);
         }
-        E::Other(message) => {
-            // Routed RPC errors keep their wire code as a
-            // prefix: direct daemon calls flatten to
-            // `code: message`, the routed wrapper embeds it as
-            // `routing <rpc> failed (code: message)`. Parse
-            // only those positions — a message that merely
-            // mentions a code in prose is not that error.
-            let wire = message
-                .split_once("failed (")
-                .map(|(_, rest)| rest)
-                .unwrap_or(message.as_str())
-                .split_once(": ")
-                .map(|(code, _)| code)
-                .unwrap_or("");
-            // An older/host-linked daemon answers a settled
-            // session-open failure as RPC `agent_run_failed`;
-            // the turn still settled in error, so the CLI
-            // code is `turn_failed` like the local path.
-            if wire == "agent_run_failed" {
-                return ("turn_failed", 1);
+        if let Some((code, exit)) = E::from_wire_code(wire) {
+            // Canonical wire `invalid_request` presents as
+            // the documented CLI alias, routed and local
+            // alike (`AgentsError::cli_code`).
+            if code == "invalid_request" {
+                return (agents_core::INVALID_CONFIG_CLI_ALIAS, exit);
             }
-            for (known, exit) in [
-                ("agent_not_found", 3),
-                ("agent_archived", 1),
-                ("workspace_not_found", 3),
-                ("project_not_found", 3),
-                ("schedule_not_found", 3),
-                ("host_not_found", 3),
-                ("plugin_not_found", 3),
-                ("permission_request_not_found", 3),
-                ("workspace_label_not_found", 3),
-                ("queue_message_not_found", 3),
-                ("message_not_found", 3),
-                ("invalid_request", 2),
-                ("workspace_label_invalid", 2),
-                ("permission_denied", 1),
-                ("provider_unavailable", 1),
-                ("queue_message_dispatching", 1),
-                ("workspace_label_already_exists", 1),
-                ("resource_limit", 1),
-                ("canceled", 130),
-                ("timeout", 124),
-            ] {
-                if wire == known {
-                    // Leak-free &'static str: `known` is one.
-                    return (known, exit);
-                }
+            // `error` is the generic bucket, not a typed
+            // routed code worth preserving over the fallback.
+            if code != "error" {
+                return (code, exit);
             }
-            ("error", 1)
         }
-        _ => ("error", 1),
+        return ("error", 1);
     }
+    (e.cli_code(), e.cli_exit_code())
 }
 
 /// Normalize a routed plugin payload to the local CLI shape:
@@ -1658,7 +1619,7 @@ async fn main() {
             if json_mode {
                 println!(
                     "{}",
-                    serde_json::json!({ "error": message, "code": "invalid_config" })
+                    serde_json::json!({ "error": message, "code": agents_core::INVALID_CONFIG_CLI_ALIAS })
                 );
             } else {
                 eprintln!("agents: error: {}", display_text(&message));
@@ -5110,9 +5071,19 @@ mod cli_taxonomy_tests {
             error_code_exit(&E::Other("agent_archived: agent a is archived".into())),
             ("agent_archived", 1)
         );
+        // Routed canonical `invalid_request` presents as the
+        // documented CLI alias, same as local InvalidConfig.
         assert_eq!(
             error_code_exit(&E::Other("invalid_request: bad".into())),
-            ("invalid_request", 2)
+            ("invalid_config", 2)
+        );
+        assert_eq!(
+            error_code_exit(&E::InvalidConfig("bad".into())),
+            ("invalid_config", 2)
+        );
+        assert_eq!(
+            error_code_exit(&E::ProviderUnavailable("mock".into())),
+            ("provider_unavailable", 1)
         );
         // Prose mentioning a code is not that error.
         assert_eq!(

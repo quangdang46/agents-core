@@ -48,6 +48,19 @@ impl std::fmt::Display for ToolCallError {
 
 impl std::error::Error for ToolCallError {}
 
+/// Core failures carry their canonical wire code as a
+/// `code: message` prefix (`AgentsError::wire_code`, the same
+/// taxonomy daemon RPC and CLI report), so MCP clients can
+/// branch on the code instead of matching prose. Tool
+/// argument/validation errors constructed in this crate stay
+/// plain text (they are `-32602` or executor refusals, not
+/// core domain failures).
+impl From<agents_core::AgentsError> for ToolCallError {
+    fn from(error: agents_core::AgentsError) -> Self {
+        ToolCallError(format!("{}: {error}", error.wire_code()))
+    }
+}
+
 /// Executes one catalog tool. Implementations return the JSON result
 /// (serialized as the tool's text content plus `structuredContent`).
 #[async_trait]
@@ -195,8 +208,7 @@ impl CoreToolExecutor {
     }
 
     fn self_server_id(&self) -> Result<String, ToolCallError> {
-        agents_core::load_or_create_server_id(self.core.home())
-            .map_err(|e| ToolCallError(e.to_string()))
+        agents_core::load_or_create_server_id(self.core.home()).map_err(ToolCallError::from)
     }
 
     fn host_links(&self) -> Result<Arc<agents_host_link::HostLinkManager>, ToolCallError> {
@@ -1562,7 +1574,7 @@ impl ToolExecutor for CoreToolExecutor {
             self.core
                 .reload_state()
                 .await
-                .map_err(|e| ToolCallError(e.to_string()))?;
+                .map_err(ToolCallError::from)?;
         }
         match name {
             "list_agents" => {
@@ -1644,7 +1656,7 @@ impl ToolExecutor for CoreToolExecutor {
                     }
                     None => self.core.agents().create(config).await,
                 }
-                .map_err(|e| ToolCallError(e.to_string()))?;
+                .map_err(ToolCallError::from)?;
                 if let Some(prompt) = arg(&args, "prompt") {
                     let core = self.core.clone();
                     let agent_id = record.id.clone();
@@ -1667,7 +1679,7 @@ impl ToolExecutor for CoreToolExecutor {
                     self.core
                         .set_notify_on_finish(agent_id, notify)
                         .await
-                        .map_err(|e| ToolCallError(e.to_string()))?;
+                        .map_err(ToolCallError::from)?;
                 }
                 let behavior = match arg(&args, "activeTurnBehavior") {
                     None => None,
@@ -1684,7 +1696,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .admit_message(agent_id, message, sender, behavior, arg(&args, "messageId"))
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 let receipt = admission.receipt.clone();
                 tokio::spawn(async move {
                     if let Err(e) = admission.wait().await {
@@ -1704,7 +1716,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .interrupt_agent(agent_id)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({ "agentId": agent_id, "interrupted": interrupted }))
             }
             "archive_agent" => {
@@ -1713,7 +1725,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .archive_agent(agent_id)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({ "agentId": record.id, "archived": true }))
             }
             "switch_provider" => {
@@ -1745,12 +1757,12 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .queue_provider_switch(&agent_id, &provider, settings, &prompt, behavior)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 let receipt = if promote && receipt.queued {
                     self.core
                         .promote_provider_switch(&agent_id, &receipt.message_id)
                         .await
-                        .map_err(|e| ToolCallError(e.to_string()))?
+                        .map_err(ToolCallError::from)?
                 } else {
                     receipt
                 };
@@ -1779,7 +1791,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .queue_snapshot(agent_id)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 if arg(&args, "sinceCursor") == Some(snapshot.cursor.as_str()) {
                     return Ok(json!({
                         "agentId": snapshot.agent_id,
@@ -1814,7 +1826,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .withdraw_queued(agent_id, message_id)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({
                     "agentId": agent_id,
                     "messageId": message_id,
@@ -1835,7 +1847,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .promote_queued(agent_id, message_id, behavior)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 // Settled outcome, same keys as switch_provider
                 // and the routed promote shape (+ serverId).
                 Ok(json!({
@@ -1863,7 +1875,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .rewind_agent(agent_id, message_id)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({ "agentId": agent_id, "retired": retired }))
             }
             "fork_agent" => {
@@ -1875,7 +1887,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .fork_agent(agent_id, arg(&args, "title").map(str::to_string))
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({
                     "agentId": forked.id,
                     "sourceAgentId": agent_id,
@@ -1894,7 +1906,7 @@ impl ToolExecutor for CoreToolExecutor {
                             .core
                             .create_project(cwd)
                             .await
-                            .map_err(|e| ToolCallError(e.to_string()))?
+                            .map_err(ToolCallError::from)?
                             .project_id;
                         &project_id_owned
                     }
@@ -1972,13 +1984,13 @@ impl ToolExecutor for CoreToolExecutor {
                         }
                     }
                 }
-                .map_err(|e| ToolCallError(e.to_string()))?;
+                .map_err(ToolCallError::from)?;
                 let ws = match parent.filter(|parent| parent != &ws.workspace_id) {
                     Some(parent) if key.is_none() => self
                         .core
                         .set_workspace_parent(&ws.workspace_id, &parent)
                         .await
-                        .map_err(|e| ToolCallError(e.to_string()))?,
+                        .map_err(ToolCallError::from)?,
                     _ => ws,
                 };
                 let ws = match background {
@@ -1986,7 +1998,7 @@ impl ToolExecutor for CoreToolExecutor {
                         .core
                         .set_workspace_background(&ws.workspace_id, background)
                         .await
-                        .map_err(|e| ToolCallError(e.to_string()))?,
+                        .map_err(ToolCallError::from)?,
                     _ => ws,
                 };
                 Ok(
@@ -2022,7 +2034,7 @@ impl ToolExecutor for CoreToolExecutor {
                         opt_u32_arg(&args, "maxRuns")?,
                     )
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(
                     json!({ "scheduleId": schedule.id, "schedule": agents_core::schedule_wire_json(&schedule) }),
                 )
@@ -2056,7 +2068,7 @@ impl ToolExecutor for CoreToolExecutor {
                         .await
                         .map(|()| json!({ "scheduleId": id })),
                 };
-                result.map_err(|e| ToolCallError(e.to_string()))
+                result.map_err(ToolCallError::from)
             }
             "schedule_update" => {
                 let id = required_arg(&args, "scheduleId")?.to_string();
@@ -2064,10 +2076,11 @@ impl ToolExecutor for CoreToolExecutor {
                 let cadence = match schedule_cadence_arg(&args)? {
                     Some(cadence) => Some(cadence),
                     None if arg(&args, "timezone").is_some() => {
-                        let existing =
-                            self.core.get_schedule(&id).await.ok_or_else(|| {
-                                ToolCallError(format!("schedule '{id}' not found"))
-                            })?;
+                        let existing = self.core.get_schedule(&id).await.ok_or_else(|| {
+                            ToolCallError::from(agents_core::AgentsError::ScheduleNotFound(
+                                id.clone(),
+                            ))
+                        })?;
                         match existing.cadence {
                             ScheduleCadence::Cron { expression, .. } => {
                                 Some(ScheduleCadence::Cron {
@@ -2103,7 +2116,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .update_schedule(&id, update)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({ "schedule": agents_core::schedule_wire_json(&schedule) }))
             }
             "respond_to_permission" => {
@@ -2132,14 +2145,14 @@ impl ToolExecutor for CoreToolExecutor {
                     .core
                     .respond_to_permission(&agent_id, &request_id, response)
                     .await
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({ "agentId": agent_id, "requestId": request_id, "followUp": follow_up }))
             }
             "list_hosts" => {
                 let registry = agents_core::HostRegistry::new(self.core.home());
-                let hosts = registry.list().map_err(|e| ToolCallError(e.to_string()))?;
+                let hosts = registry.list().map_err(ToolCallError::from)?;
                 let self_id = agents_core::load_or_create_server_id(self.core.home())
-                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    .map_err(ToolCallError::from)?;
                 Ok(json!({
                     "self": { "serverId": self_id },
                     "hosts": serde_json::to_value(hosts).unwrap_or_default(),
@@ -2160,7 +2173,11 @@ impl ToolExecutor for CoreToolExecutor {
                     .await
                     .into_iter()
                     .find(|w| w.workspace_id == workspace_id)
-                    .ok_or_else(|| ToolCallError(format!("no workspace '{workspace_id}'")))?;
+                    .ok_or_else(|| {
+                        ToolCallError::from(agents_core::AgentsError::WorkspaceNotFound(
+                            workspace_id.clone(),
+                        ))
+                    })?;
                 let cwd = workspace.cwd.clone();
                 tokio::task::spawn_blocking(move || run_workspace_script(&cwd, &script))
                     .await
@@ -2176,8 +2193,7 @@ impl ToolExecutor for CoreToolExecutor {
 /// shared with the daemon RPC). Non-git directories report
 /// `isGitRepository: false`.
 pub fn workspace_status(cwd: &str) -> Result<Value, ToolCallError> {
-    let status =
-        agents_core::workspace_git_status(cwd).map_err(|e| ToolCallError(e.to_string()))?;
+    let status = agents_core::workspace_git_status(cwd).map_err(ToolCallError::from)?;
     serde_json::to_value(status).map_err(|e| ToolCallError(e.to_string()))
 }
 
@@ -2824,6 +2840,14 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| ToolCallError(format!("mock has no result for '{name}'")))
         }
+    }
+
+    #[test]
+    fn core_errors_carry_wire_code_prefix() {
+        let err = ToolCallError::from(agents_core::AgentsError::AgentNotFound("a".into()));
+        assert_eq!(err.0, "agent_not_found: agent not found: a");
+        let err = ToolCallError::from(agents_core::AgentsError::InvalidConfig("x".into()));
+        assert!(err.0.starts_with("invalid_request: "), "{}", err.0);
     }
 
     fn mock_server() -> McpServer {

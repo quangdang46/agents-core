@@ -277,5 +277,8 @@ include `unknown_rpc` (unrecognized `type`), `invalid_json`,
 never flattened into a per-operation failure code —
 `provider_unavailable`, `forge_error`, `host_error`,
 `plugin_error`, `schedule_error`, `skills_error`, and
-per-operation `*_failed` codes for unmapped failures). Branch on `code`, not on
+per-operation `*_failed` codes for unmapped failures). Typed
+core failures use `AgentsError::wire_code` (single source,
+shared with CLI/MCP); only generic io/storage/other failures
+keep the per-operation fallback. Branch on `code`, not on
 the human-readable `message`.
