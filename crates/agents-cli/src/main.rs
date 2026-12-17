@@ -2942,7 +2942,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             match core.snapshot(&agent_id) {
                 Some(snap) => {
                     if json_mode {
-                        print_json(true, &snap.record);
+                        print_json(true, &agents_core::agent_wire_json(&snap));
                     } else {
                         let r = &snap.record;
                         outln!("id:         {}", display_field(&r.id));

@@ -3765,12 +3765,24 @@ mod tests {
         core.register_provider(Arc::new(agents_providers::MockClient::new()))
             .await;
         core.start().await.unwrap();
+        let project = core
+            .create_project(&home.path().to_string_lossy())
+            .await
+            .unwrap();
+        let parent_ws = core
+            .create_workspace(
+                &project.project_id,
+                home.path().to_string_lossy().into_owned(),
+                WorkspaceKind::LocalCheckout,
+            )
+            .await
+            .unwrap();
         let parent = core
             .agents()
             .create(AgentSessionConfig {
                 provider: "mock".to_string(),
                 cwd: home.path().to_string_lossy().into_owned(),
-                workspace_id: Some("ws-parent".to_string()),
+                workspace_id: Some(parent_ws.workspace_id.clone()),
                 ..Default::default()
             })
             .await
@@ -3790,7 +3802,10 @@ mod tests {
         let child_id = out["agentId"].as_str().unwrap();
         let child = core.snapshot(child_id).unwrap().record;
         assert_eq!(child.parent_agent_id(), Some(parent.id.as_str()));
-        assert_eq!(child.workspace_id.as_deref(), Some("ws-parent"));
+        assert_eq!(
+            child.workspace_id.as_deref(),
+            Some(parent_ws.workspace_id.as_str())
+        );
         // notifyOnFinish:false stamps the opt-out label; the
         // parent finish notice is suppressed for that child.
         let out = executor

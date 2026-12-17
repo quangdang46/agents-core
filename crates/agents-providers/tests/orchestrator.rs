@@ -142,12 +142,22 @@ async fn archive_cascades_to_children_but_detaches_cross_workspace() {
         .await
         .unwrap();
     // Cross-workspace child: detached instead of archived.
+    // (workspaceId must name a real workspace at create.)
+    let project = core.create_project("/var/tmp").await.unwrap();
+    let other_ws = core
+        .create_workspace(
+            &project.project_id,
+            "/var/tmp".into(),
+            agents_core::WorkspaceKind::LocalCheckout,
+        )
+        .await
+        .unwrap();
     let other = core
         .agents()
         .create(AgentSessionConfig {
             provider: "mock".into(),
             cwd: "/var/tmp".into(),
-            workspace_id: Some("wks_other".into()),
+            workspace_id: Some(other_ws.workspace_id.clone()),
             parent_agent_id: Some(parent.id.clone()),
             ..Default::default()
         })
@@ -160,6 +170,35 @@ async fn archive_cascades_to_children_but_detaches_cross_workspace() {
     let other_snap = core.snapshot(&other.id).unwrap();
     assert!(!other_snap.record.is_archived());
     assert!(other_snap.record.parent_agent_id().is_none());
+}
+
+#[tokio::test]
+async fn create_with_unknown_or_blank_workspace_id_fails() {
+    let (core, _dir) = started_core().await;
+    for workspace_id in [Some("wks_nope".to_string()), Some("  ".to_string())] {
+        let err = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: "/tmp".into(),
+                workspace_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                agents_core::AgentsError::WorkspaceNotFound(_)
+                    | agents_core::AgentsError::InvalidConfig(_)
+            ),
+            "{err:?}"
+        );
+    }
+    assert!(
+        core.list_snapshots(true, true).is_empty(),
+        "no dangling record created"
+    );
 }
 
 #[tokio::test]

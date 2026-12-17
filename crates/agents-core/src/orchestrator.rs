@@ -2941,6 +2941,27 @@ impl AgentsCore {
                     config.provider
                 ))
             })?;
+        // workspaceId must name an existing workspace: a typo
+        // previously created a dangling agent no cascade or
+        // workspace status ever touches. Refresh external state
+        // first so a secondary core sees daemon-created
+        // workspaces.
+        if let Some(workspace_id) = config.workspace_id.as_deref() {
+            if workspace_id.trim().is_empty() {
+                return Err(AgentsError::InvalidConfig(
+                    "workspaceId must not be empty".into(),
+                ));
+            }
+            self.refresh_external_state().await;
+            let exists = self
+                .list_workspaces(true)
+                .await
+                .iter()
+                .any(|w| w.workspace_id == workspace_id);
+            if !exists {
+                return Err(AgentsError::WorkspaceNotFound(workspace_id.to_string()));
+            }
+        }
         let merged =
             self.merged_provider_options(&config.provider, config.provider_options.as_ref());
         client.validate_provider_options(merged.as_ref())?;
