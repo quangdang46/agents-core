@@ -145,7 +145,12 @@ pub async fn call_daemon_gated_with_updates(
     .map_err(|e| err(format!("daemon hello send failed: {e}")))?;
     // Read until server_info (session-wrapped) or rejection.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut hello_frames = 0usize;
     loop {
+        hello_frames += 1;
+        if hello_frames > 100 {
+            return Err(err("daemon sent too many frames before server_info"));
+        }
         let frame = next_frame(&mut ws, deadline).await?;
         if frame["type"] == "hello.rejected" {
             return Err(err(format!(
@@ -169,6 +174,7 @@ pub async fn call_daemon_gated_with_updates(
         .map_err(|e| err(format!("daemon request send failed: {e}")))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(response_timeout_secs);
     let mut updates = Vec::new();
+    let mut update_bytes = 0usize;
     loop {
         let frame = next_frame(&mut ws, deadline).await?;
         let inner = if frame["type"] == "session" {
@@ -189,6 +195,12 @@ pub async fn call_daemon_gated_with_updates(
         if inner["type"] == format!("{rpc}.update") {
             let mut update = inner["payload"].clone();
             strip_request_id(&mut update);
+            // Bound accumulation: a flooding daemon must not OOM
+            // the CLI over a long response timeout.
+            update_bytes = update_bytes.saturating_add(update.to_string().len());
+            if updates.len() >= 10_000 || update_bytes > 64 * 1024 * 1024 {
+                return Err(err("daemon sent too many update frames"));
+            }
             updates.push(update);
             continue;
         }
