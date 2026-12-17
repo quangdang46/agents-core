@@ -41,7 +41,15 @@ pub fn is_secret_key(key: &str) -> bool {
     let key = normalized(key);
     if matches!(
         key.as_str(),
-        "auth" | "authorization" | "bearer" | "cookie" | "setcookie" | "tokenhash" | "codehash"
+        "auth"
+            | "authorization"
+            | "authorizationheader"
+            | "bearer"
+            | "cookie"
+            | "setcookie"
+            | "sessioncookie"
+            | "tokenhash"
+            | "codehash"
     ) {
         return true;
     }
@@ -87,14 +95,48 @@ fn is_secret_param(name: &str) -> bool {
 }
 
 fn redact_params(params: &str) -> String {
-    params
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if is_secret_param(name) => format!("{name}={REDACTED}"),
-            _ => pair.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+    // `&` and `;` both separate params; a percent-encoded
+    // name (`%74oken`) is decoded before the secret check.
+    let mut out = String::with_capacity(params.len());
+    let mut offset = 0;
+    for (index, pair) in params.split(['&', ';']).enumerate() {
+        if index > 0 {
+            out.push(params.as_bytes()[offset - 1] as char);
+        }
+        offset += pair.len() + 1;
+        match pair.split_once('=') {
+            Some((name, _)) if is_secret_param(&percent_decode_name(name)) => {
+                out.push_str(name);
+                out.push('=');
+                out.push_str(REDACTED);
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
+}
+
+fn percent_decode_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        } else {
+            None
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Redact URL userinfo and secret-named query/fragment
@@ -276,6 +318,85 @@ pub fn redact_secret_text(text: &str) -> String {
                         out.push_str(REDACTED);
                         i += token_len;
                         continue 'outer;
+                    }
+                }
+            }
+            // Secret-named assignment in JSON / header shape:
+            // `{"apiKey": "…"}`, `{'password': '…'}`, `x-api-key: …`,
+            // `Authorization: <raw>`, `Cookie: session=…`. The
+            // name may be quoted and contain `-`/`_`; separator
+            // is `:` or `=` with optional whitespace. Harmless
+            // fields (`tokenCount: 5`, `authKind: oauth`,
+            // `author: …`) do not match is_secret_key.
+            {
+                let (quote, name_start) = match rest.chars().next() {
+                    Some(q @ ('"' | '\'')) => (Some(q), q.len_utf8()),
+                    _ => (None, 0),
+                };
+                let name_rest = &rest[name_start..];
+                let name_len = name_rest
+                    .char_indices()
+                    .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if name_len >= 3 && is_secret_key(&name_rest[..name_len]) {
+                    let mut cursor = name_start + name_len;
+                    if let Some(q) = quote {
+                        if rest[cursor..].starts_with(q) {
+                            cursor += q.len_utf8();
+                        } else {
+                            cursor = usize::MAX;
+                        }
+                    }
+                    if cursor != usize::MAX {
+                        let after_name = &rest[cursor..];
+                        let ws =
+                            after_name.len() - after_name.trim_start_matches([' ', '\t']).len();
+                        let after_ws = &after_name[ws..];
+                        if after_ws.starts_with([':', '=']) {
+                            let after_sep = &after_ws[1..];
+                            let ws2 =
+                                after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+                            let value = &after_sep[ws2..];
+                            // `Authorization: Bearer <token>`:
+                            // consume scheme + token, not just
+                            // the scheme word.
+                            let lower = value.get(..7).map(|head| head.to_ascii_lowercase());
+                            let value_len = if matches!(
+                                lower.as_deref(),
+                                Some("bearer ") | Some("bearer\t") | Some("basic  ")
+                            ) || value
+                                .get(..6)
+                                .is_some_and(|h| h.eq_ignore_ascii_case("basic "))
+                            {
+                                let scheme_len =
+                                    if lower.as_deref().is_some_and(|h| h.starts_with("bearer")) {
+                                        7
+                                    } else {
+                                        6
+                                    };
+                                scheme_len + flag_value_len(&value[scheme_len..])
+                            } else {
+                                flag_value_len(value)
+                            };
+                            if value_len > 0 {
+                                let head_len = cursor + ws + 1 + ws2;
+                                out.push_str(&rest[..head_len]);
+                                // Keep surrounding quotes on a
+                                // quoted value.
+                                if value.starts_with(['"', '\'']) {
+                                    let q = &value[..1];
+                                    out.push_str(q);
+                                    out.push_str(REDACTED);
+                                    out.push_str(q);
+                                } else {
+                                    out.push_str(REDACTED);
+                                }
+                                i += head_len + value_len;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -539,6 +660,27 @@ mod tests {
         assert_eq!(value["tokenCount"], 3);
         assert!(value["urls"].as_str().unwrap().contains("mode=fast"));
         assert!(value["env"][1].as_str().unwrap().starts_with("PLAIN="));
+    }
+
+    #[test]
+    fn json_and_colon_assignments_redacted_in_free_text() {
+        let fake = concat!("PLA", "NTED");
+        for input in [
+            format!(r#"{{"apiKey": "{fake}-JSON"}}"#),
+            format!("{{'password': '{fake}-SINGLE'}}"),
+            format!("x-api-key: {fake}-HEADER"),
+            format!("Authorization: {fake}-RAW"),
+            format!("Cookie: session={fake}-COOKIE; theme=dark"),
+            format!("sessionCookie: {fake}-SC"),
+            format!("https://example.com/?mode=fast;token={fake}-SEMI"),
+            format!("https://example.com/?%74oken={fake}-PCT&mode=fast"),
+        ] {
+            let out = redact_free_text(&input);
+            assert!(!out.contains(fake), "{input} -> {out}");
+        }
+        // Harmless fields survive.
+        let out = redact_free_text("tokenCount: 5 authKind: oauth author: someone");
+        assert_eq!(out, "tokenCount: 5 authKind: oauth author: someone");
     }
 
     #[test]
