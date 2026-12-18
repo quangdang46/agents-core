@@ -1019,6 +1019,22 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// Move a batch of receipts all-or-none in one transaction
+    /// (see `agents_store::receipts::ReceiptStore::transition_many`):
+    /// `Ok(false)` means at least one item was not in its `from`
+    /// state and none of them moved.
+    pub fn transition_receipts(
+        &self,
+        namespace: &str,
+        transitions: &[agents_store::ReceiptTransition],
+        now: &str,
+    ) -> Result<bool> {
+        self.store
+            .receipts()
+            .transition_many(namespace, transitions, now)
+            .map_err(store_error)
+    }
+
     /// Read one receipt row, if present.
     pub fn get_receipt(
         &self,

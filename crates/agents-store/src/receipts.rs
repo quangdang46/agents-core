@@ -94,6 +94,18 @@ pub enum ReceiptClaim {
     Existing(ReceiptRecord),
 }
 
+/// One guarded receipt move inside a [`ReceiptStore::transition_many`]
+/// batch. `result_json` replaces the stored result when `Some`,
+/// per item, exactly as [`ReceiptStore::transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptTransition {
+    pub scope_id: String,
+    pub key: String,
+    pub from: Vec<ReceiptState>,
+    pub to: ReceiptState,
+    pub result_json: Option<String>,
+}
+
 /// The receipt journal over one SQLite connection to `paseo.db`.
 pub struct ReceiptStore {
     conn: Connection,
@@ -315,29 +327,53 @@ impl ReceiptStore {
         result_json: Option<&str>,
         now: &str,
     ) -> Result<bool, StoreError> {
-        if from.is_empty() {
-            return Ok(false);
+        transition_on(
+            &self.conn,
+            namespace,
+            scope_id,
+            key,
+            from,
+            to,
+            result_json,
+            now,
+        )
+    }
+
+    /// Move a batch of receipts in one IMMEDIATE transaction,
+    /// all-or-none: every item must move from one of its `from`
+    /// states or none of them move (`Ok(false)`, rolled back).
+    /// Batch dispatch used to transition receipts one by one, so
+    /// a failure part-way left the head of the batch
+    /// `dispatching` (outcome-unknown on restart) while the
+    /// batch itself was held and never handed to the provider.
+    /// An empty batch trivially succeeds.
+    pub fn transition_many(
+        &self,
+        namespace: &str,
+        transitions: &[ReceiptTransition],
+        now: &str,
+    ) -> Result<bool, StoreError> {
+        if transitions.is_empty() {
+            return Ok(true);
         }
-        // `from` placeholders start after ?6.
-        let from_placeholders = (0..from.len())
-            .map(|i| format!("?{}", i + 7))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "UPDATE agent_request_receipts \
-             SET state = ?4, updated_at = ?5, result_json = COALESCE(?6, result_json) \
-             WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3 \
-               AND state IN ({from_placeholders})"
-        );
-        let to_str = to.as_str();
-        let mut values: Vec<&dyn rusqlite::ToSql> =
-            vec![&namespace, &scope_id, &key, &to_str, &now, &result_json];
-        let from_strs: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
-        for value in &from_strs {
-            values.push(value);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for item in transitions {
+            let moved = transition_on(
+                &tx,
+                namespace,
+                &item.scope_id,
+                &item.key,
+                &item.from,
+                item.to,
+                item.result_json.as_deref(),
+                now,
+            )?;
+            if !moved {
+                return Ok(false); // drop tx: whole batch rolls back
+            }
         }
-        let changed = self.conn.execute(&sql, values.as_slice())?;
-        Ok(changed == 1)
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Roll back a claim that was rejected before handoff: deletes
@@ -474,6 +510,42 @@ fn get_on(
         })),
         None => Ok(None),
     }
+}
+
+#[allow(clippy::too_many_arguments)] // key triple + from/to + result + clock, mirrors the row
+fn transition_on(
+    conn: &Connection,
+    namespace: &str,
+    scope_id: &str,
+    key: &str,
+    from: &[ReceiptState],
+    to: ReceiptState,
+    result_json: Option<&str>,
+    now: &str,
+) -> Result<bool, StoreError> {
+    if from.is_empty() {
+        return Ok(false);
+    }
+    // `from` placeholders start after ?6.
+    let from_placeholders = (0..from.len())
+        .map(|i| format!("?{}", i + 7))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "UPDATE agent_request_receipts \
+         SET state = ?4, updated_at = ?5, result_json = COALESCE(?6, result_json) \
+         WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3 \
+           AND state IN ({from_placeholders})"
+    );
+    let to_str = to.as_str();
+    let mut values: Vec<&dyn rusqlite::ToSql> =
+        vec![&namespace, &scope_id, &key, &to_str, &now, &result_json];
+    let from_strs: Vec<&str> = from.iter().map(|s| s.as_str()).collect();
+    for value in &from_strs {
+        values.push(value);
+    }
+    let changed = conn.execute(&sql, values.as_slice())?;
+    Ok(changed == 1)
 }
 
 /// Claim on any connection/transaction to the database file, so
@@ -623,6 +695,70 @@ mod tests {
                 .unwrap(),
             ReceiptClaim::Claimed(_)
         ));
+    }
+
+    #[test]
+    fn transition_many_is_all_or_none() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        for key in ["m1", "m2"] {
+            store
+                .claim("agent.prompt", "agt-1", key, "hash", None, NOW)
+                .unwrap();
+        }
+        let batch = |second_from: ReceiptState| {
+            vec![
+                ReceiptTransition {
+                    scope_id: "agt-1".into(),
+                    key: "m1".into(),
+                    from: vec![ReceiptState::Admitted],
+                    to: ReceiptState::Dispatching,
+                    result_json: Some("{\"status\":\"dispatched\",\"n\":1}".into()),
+                },
+                ReceiptTransition {
+                    scope_id: "agt-1".into(),
+                    key: "m2".into(),
+                    from: vec![second_from],
+                    to: ReceiptState::Dispatching,
+                    result_json: Some("{\"status\":\"dispatched\",\"n\":2}".into()),
+                },
+            ]
+        };
+        // Second item in the wrong state: neither moves, and no
+        // result_json is written for the first either.
+        assert!(!store
+            .transition_many("agent.prompt", &batch(ReceiptState::Dispatching), NOW)
+            .unwrap());
+        for key in ["m1", "m2"] {
+            let record = store.get("agent.prompt", "agt-1", key).unwrap().unwrap();
+            assert_eq!(record.state, ReceiptState::Admitted, "{key}");
+            assert_eq!(record.result_json, None, "{key}");
+        }
+        // Both admissible: both move, per-item result preserved.
+        assert!(store
+            .transition_many("agent.prompt", &batch(ReceiptState::Admitted), NOW)
+            .unwrap());
+        let first = store.get("agent.prompt", "agt-1", "m1").unwrap().unwrap();
+        let second = store.get("agent.prompt", "agt-1", "m2").unwrap().unwrap();
+        assert_eq!(first.state, ReceiptState::Dispatching);
+        assert_eq!(second.state, ReceiptState::Dispatching);
+        assert!(first.result_json.as_deref().unwrap().contains("\"n\":1"));
+        assert!(second.result_json.as_deref().unwrap().contains("\"n\":2"));
+        // Empty batch trivially succeeds; a missing row fails
+        // the whole batch.
+        assert!(store.transition_many("agent.prompt", &[], NOW).unwrap());
+        assert!(!store
+            .transition_many(
+                "agent.prompt",
+                &[ReceiptTransition {
+                    scope_id: "agt-1".into(),
+                    key: "missing".into(),
+                    from: vec![ReceiptState::Admitted],
+                    to: ReceiptState::Dispatching,
+                    result_json: None,
+                }],
+                NOW,
+            )
+            .unwrap());
     }
 
     #[test]
