@@ -59,7 +59,12 @@ closes the socket (4002); a malformed hello (wrong-typed known
 field) also closes 4002 with reason `invalid_hello` and never
 falls back to the upgrade bearer token. Auth failure closes 4401
 (preceded by `hello.rejected` when the client can parse it), a full verify
-queue closes 1013, and a hello that never arrives closes 4001.
+queue closes 1013, and a hello that never arrives closes 4001. The
+verify wait itself (failure backoff plus queue) is bounded by the
+remaining hello deadline for both the password hello and pairing
+redeem — the reader timer cannot fire while a frame is being handled —
+and expiry closes 1013 like a full queue; authenticated password
+changes carry no such deadline.
 After admission the daemon sends the session-wrapped `status` /
 `server_info` message (features, permissions, principal), and
 every method below checks the session's effective permissions.

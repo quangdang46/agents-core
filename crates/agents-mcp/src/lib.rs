@@ -79,6 +79,14 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
+/// Detached `create_agent` initial turns in flight per
+/// executor, matching the stdio in-flight request bound: the
+/// turn outlives the request that spawned it, so the
+/// request's in-flight/byte permits and parse guard (all
+/// released when the handler returns) never bounded it and
+/// create+prompt churn spawned unbounded hanging turns.
+const MAX_DETACHED_INITIAL_TURNS: usize = 32;
+
 /// Production executor: catalog tools backed by `AgentsCore`.
 ///
 /// Tools that accept `serverId` route to a connected host through the
@@ -110,6 +118,17 @@ pub struct CoreToolExecutor {
     /// processes are picked up within the window).
     finish_resume_last: std::sync::Mutex<Option<std::time::Instant>>,
     finish_poll_interval: std::time::Duration,
+    /// Admission for detached `create_agent` initial turns
+    /// (see [`MAX_DETACHED_INITIAL_TURNS`]): one permit plus a
+    /// shared-parse-budget charge for the retained prompt,
+    /// acquired before the agent is created and held by the
+    /// spawned turn until it settles. Past either bound the
+    /// create refuses `resource_limit` and creates no agent,
+    /// mirroring the daemon `agent.create` admission. Routed
+    /// creates need neither: the destination daemon admits
+    /// its own initial turn under its long-RPC caps.
+    detached_initial_turns: Arc<tokio::sync::Semaphore>,
+    detached_parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
     /// Live `config.json` reload (injected/secondary server):
     /// provider registry + tool policy follow daemon config
     /// patches instead of the startup snapshot. `None` is the
@@ -330,6 +349,10 @@ impl CoreToolExecutor {
             finish_observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
+            detached_initial_turns: Arc::new(tokio::sync::Semaphore::new(
+                MAX_DETACHED_INITIAL_TURNS,
+            )),
+            detached_parse_budget: agents_core::parse_budget::shared_parse_budget(),
             live_config: None,
         }
     }
@@ -1973,7 +1996,48 @@ impl ToolExecutor for CoreToolExecutor {
                 // for a prompt that can never run.
                 if let Some(prompt) = arg(&args, "prompt") {
                     agents_core::validate_prompt(prompt).map_err(ToolCallError::from)?;
+                    if arg(&args, "idempotencyKey").is_some() {
+                        return Err(ToolCallError(
+                            "create_agent with 'idempotencyKey' must omit 'prompt'".into(),
+                        ));
+                    }
                 }
+                // Admit the detached initial turn before
+                // creating anything (see
+                // `detached_initial_turns`): the spawned run
+                // holds the permit and the retained-prompt
+                // parse charge until it settles, so churn
+                // cannot spawn turns past either bound. No
+                // slot or no budget refuses `resource_limit`
+                // with no agent created, instead of an agent
+                // whose prompt runs unbounded (or never).
+                let detached_admission = match arg(&args, "prompt") {
+                    None => None,
+                    Some(prompt) => {
+                        let permit = self
+                            .detached_initial_turns
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| {
+                                ToolCallError(
+                                    "resource_limit: too many detached initial turns \
+                                     in flight; retry"
+                                        .into(),
+                                )
+                            })?;
+                        let parse_guard = self
+                            .detached_parse_budget
+                            .try_acquire(prompt.len().saturating_add(64))
+                            .ok_or_else(|| {
+                                ToolCallError(
+                                    "resource_limit: retained initial prompt exceeds \
+                                     the shared parse budget; retry"
+                                        .into(),
+                                )
+                            })?;
+                        Some((permit, parse_guard))
+                    }
+                };
                 // Agent-scoped creation stamps the caller as
                 // parent and inherits its workspace when the
                 // caller did not pick one (docs/agent-lifecycle.md).
@@ -2029,11 +2093,19 @@ impl ToolExecutor for CoreToolExecutor {
                     None => self.core.agents().create(config).await,
                 }
                 .map_err(ToolCallError::from)?;
-                if let Some(prompt) = arg(&args, "prompt") {
+                if let (Some(prompt), Some((permit, parse_guard))) =
+                    (arg(&args, "prompt"), detached_admission)
+                {
                     let core = self.core.clone();
                     let agent_id = record.id.clone();
                     let prompt = prompt.to_string();
                     tokio::spawn(async move {
+                        // Held until the turn settles (or the
+                        // task is aborted at process exit):
+                        // the accounting the request handler
+                        // released on return.
+                        let _permit = permit;
+                        let _parse_guard = parse_guard;
                         let _ = core.run_agent(&agent_id, &prompt).await;
                     });
                 }
@@ -5047,6 +5119,91 @@ mod tests {
             .unwrap_err();
         assert!(err.0.contains("must be non-empty"), "{}", err.0);
         assert!(core.list_snapshots(true, true).is_empty());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_agent_detached_initial_turn_admitted_under_slot_and_parse_budget() {
+        // The initial turn outlives the create request, so it
+        // is admitted before creation under its own slot plus
+        // a retained-prompt parse charge, both held by the
+        // spawned run: past either bound the create refuses
+        // `resource_limit` and creates no agent.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(
+            agents_providers::MockClient::new()
+                .with_run_delay(std::time::Duration::from_millis(1500)),
+        ))
+        .await;
+        core.start().await.unwrap();
+        let mut executor = CoreToolExecutor::new(core.clone());
+        executor.detached_initial_turns = Arc::new(tokio::sync::Semaphore::new(1));
+        let budget = agents_core::parse_budget::ParseBudget::new(4096);
+        executor.detached_parse_budget = budget.clone();
+        let create_with_prompt = |prompt: &str| {
+            json!({
+                "provider": "mock",
+                "cwd": home.path().to_string_lossy(),
+                "prompt": prompt,
+            })
+        };
+
+        // Retained prompt past the parse budget: refused
+        // before creation, slot untouched.
+        executor.detached_parse_budget = agents_core::parse_budget::ParseBudget::new(16);
+        let err = executor
+            .call("create_agent", create_with_prompt("hang please"))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("resource_limit"), "{}", err.0);
+        assert!(core.list_snapshots(true, true).is_empty());
+        assert_eq!(executor.detached_initial_turns.available_permits(), 1);
+        executor.detached_parse_budget = budget.clone();
+
+        // First create+prompt admits and hangs in its turn,
+        // holding the only slot and the prompt charge.
+        let created = executor
+            .call("create_agent", create_with_prompt("hang please"))
+            .await
+            .unwrap();
+        assert!(created["agentId"].is_string(), "{created}");
+        assert_eq!(executor.detached_initial_turns.available_permits(), 0);
+        assert_eq!(budget.used_bytes(), "hang please".len() + 64);
+
+        // Second create+prompt cannot admit its detached
+        // turn: refused, and no second agent is created.
+        let err = executor
+            .call("create_agent", create_with_prompt("hang again"))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("resource_limit"), "{}", err.0);
+        assert_eq!(core.list_snapshots(true, true).len(), 1);
+
+        // A create without a prompt needs no admission.
+        let created = executor
+            .call(
+                "create_agent",
+                json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(created["agentId"].is_string(), "{created}");
+
+        // The turn settles and releases slot + charge.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while executor.detached_initial_turns.available_permits() != 1 || budget.used_bytes() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached admission never released: permits={} used={}",
+                executor.detached_initial_turns.available_permits(),
+                budget.used_bytes()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         core.stop().await.unwrap();
     }
 

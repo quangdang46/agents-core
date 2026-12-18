@@ -561,6 +561,15 @@ pub struct SessionState {
     /// Peer IP of the physical socket (attempt-limiter
     /// per-source accounting); `None` for virtual channels.
     pub peer_ip: Option<std::net::IpAddr>,
+    /// Admission deadline for this physical socket (set by
+    /// the reader loop, same instant its hello timer uses).
+    /// Pre-admission limiter waits (hello password, pairing
+    /// redeem) pass the remainder so the wait cannot outlive
+    /// the deadline the reader timer cannot enforce while a
+    /// frame is being handled. `None` on virtual channels
+    /// (already admitted) and in tests that do not set it;
+    /// authenticated callers ignore it either way.
+    pub hello_deadline: Option<tokio::time::Instant>,
     /// Admission completed (hello accepted, or auth disabled).
     pub authenticated: bool,
     pub principal_id: Option<String>,
@@ -631,6 +640,7 @@ impl std::fmt::Debug for SessionState {
             .field("subscriptions", &self.subscriptions)
             .field("conn_id", &self.conn_id)
             .field("peer_ip", &self.peer_ip)
+            .field("hello_deadline", &self.hello_deadline)
             .field("authenticated", &self.authenticated)
             .field("principal_id", &self.principal_id)
             .field("source_id", &self.source_id)
@@ -2424,13 +2434,21 @@ fn owner_identity(kind: &'static str) -> Authenticated {
 }
 
 /// Verify a password under the attempt limiter (bcrypt on a blocking
-/// thread). `Err(())` means throttled.
+/// thread). `Err(())` means throttled. `deadline` bounds the
+/// limiter wait only: hello passes the remaining hello
+/// deadline, the authenticated password-change path passes
+/// `None` and waits as before.
 async fn verify_password_limited(
     ctx: &RpcContext,
     candidate: String,
     peer_ip: Option<std::net::IpAddr>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<bool, ()> {
-    let _permit = ctx.auth.password_limiter.acquire_from(peer_ip).await?;
+    let _permit = ctx
+        .auth
+        .password_limiter
+        .acquire_from(peer_ip, deadline)
+        .await?;
     let auth = ctx.auth.clone();
     let (ok, epoch) =
         tokio::task::spawn_blocking(move || auth.verify_password_with_epoch(&candidate))
@@ -2449,6 +2467,22 @@ async fn verify_password_limited(
 
 async fn session_peer_ip(session: &Arc<Mutex<SessionState>>) -> Option<std::net::IpAddr> {
     session.lock().await.peer_ip
+}
+
+/// The limiter wait deadline for a pre-admission attempt on
+/// this session: the remaining hello deadline while
+/// unauthenticated, `None` once admitted (an authenticated
+/// pairing redeem or password change is not racing the
+/// hello timer and waits as before).
+async fn session_limiter_deadline(
+    session: &Arc<Mutex<SessionState>>,
+) -> Option<tokio::time::Instant> {
+    let s = session.lock().await;
+    if s.authenticated {
+        None
+    } else {
+        s.hello_deadline
+    }
 }
 
 /// Credential authentication off the async workers, bounded
@@ -2710,8 +2744,13 @@ async fn handle_hello(
                 .await;
                 return;
             };
-            match verify_password_limited(ctx, password.to_string(), session_peer_ip(session).await)
-                .await
+            match verify_password_limited(
+                ctx,
+                password.to_string(),
+                session_peer_ip(session).await,
+                session_limiter_deadline(session).await,
+            )
+            .await
             {
                 Err(()) => {
                     close_session(
@@ -2824,7 +2863,14 @@ async fn handle_hello(
                 admit_credential_or_reject(ctx, session, out, &hello, who, session_permissions)
                     .await;
             } else {
-                match verify_password_limited(ctx, token, session_peer_ip(session).await).await {
+                match verify_password_limited(
+                    ctx,
+                    token,
+                    session_peer_ip(session).await,
+                    session_limiter_deadline(session).await,
+                )
+                .await
+                {
                     Err(()) => {
                         close_session(
                             &ctx.registry,
@@ -2886,7 +2932,13 @@ async fn handle_pairing_redeem(
         return;
     };
     let peer_ip = session_peer_ip(session).await;
-    let _permit = match ctx.auth.pairing_limiter.acquire_from(peer_ip).await {
+    let deadline = session_limiter_deadline(session).await;
+    let _permit = match ctx
+        .auth
+        .pairing_limiter
+        .acquire_from(peer_ip, deadline)
+        .await
+    {
         Ok(permit) => permit,
         Err(()) => {
             close_session(
@@ -3425,7 +3477,7 @@ async fn handle_password_set(
             );
             return;
         };
-        match verify_password_limited(ctx, current, session_peer_ip(session).await).await {
+        match verify_password_limited(ctx, current, session_peer_ip(session).await, None).await {
             Err(()) => {
                 err(out, request_id, "throttled", "too many auth attempts");
                 return;
@@ -9673,6 +9725,86 @@ mod bounds_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
+    async fn hello_and_pairing_limiter_waits_expire_at_hello_deadline() {
+        // The reader loop's hello timer cannot fire while a
+        // frame is being handled, so the limiter wait itself
+        // is bounded by the remaining hello deadline: with a
+        // 500ms failure backoff recorded and 50ms of deadline
+        // left, both pre-admission paths throttle (close
+        // 1013, like a full queue) at the deadline instead of
+        // sleeping the backoff out past it.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 2, std::time::Duration::ZERO).await;
+        for limiter in [&ctx.auth.password_limiter, &ctx.auth.pairing_limiter] {
+            for _ in 0..crate::auth::FREE_FAILURES {
+                limiter.record_failure();
+            }
+        }
+        let pre_admission_session = || {
+            Arc::new(Mutex::new(SessionState {
+                hello_deadline: Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+                ),
+                ..Default::default()
+            }))
+        };
+
+        let session = pre_admission_session();
+        let mut channel = Out::channel(1 << 20);
+        let started = std::time::Instant::now();
+        handle_hello(
+            &ctx,
+            &session,
+            &channel.out,
+            &json!({ "auth": { "kind": "password", "password": "wrong" } }),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "hello wait ended at the deadline: {:?}",
+            started.elapsed()
+        );
+        match channel.rx.recv().await {
+            Some(Outbound::Close(code, _)) => assert_eq!(code, close_code::THROTTLED),
+            other => panic!("expected throttled close, got {other:?}"),
+        }
+
+        let session = pre_admission_session();
+        let mut channel = Out::channel(1 << 20);
+        let started = std::time::Instant::now();
+        handle_pairing_redeem(
+            &ctx,
+            &session,
+            &channel.out,
+            Some("r-pair"),
+            &json!({ "code": "pair_nope" }),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "pairing wait ended at the deadline: {:?}",
+            started.elapsed()
+        );
+        match channel.rx.recv().await {
+            Some(Outbound::Close(code, _)) => assert_eq!(code, close_code::THROTTLED),
+            other => panic!("expected throttled close, got {other:?}"),
+        }
+
+        // Authenticated sessions carry no limiter deadline:
+        // the password-change path waits as before.
+        let admitted = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            hello_deadline: Some(tokio::time::Instant::now()),
+            ..Default::default()
+        }));
+        assert_eq!(session_limiter_deadline(&admitted).await, None);
+        assert!(session_limiter_deadline(&pre_admission_session())
+            .await
+            .is_some());
         let _ = ctx.core.stop().await;
     }
 
