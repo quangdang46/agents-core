@@ -366,6 +366,9 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
         // No proven MSP system prompt shape is wired
         // in-tree: reject, never silently drop.
         supports_system_prompt: Some(false),
+        // No proven MSP thinking/reasoning shape is wired
+        // in-tree: reject, never silently drop.
+        supports_thinking_option: Some(false),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -384,6 +387,11 @@ impl AgentClient for MspClient {
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            None,
+        )?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -465,6 +473,11 @@ impl AgentClient for MspClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            None,
+        )?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),

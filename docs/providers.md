@@ -48,21 +48,21 @@ the constructors (`capability_matrix_matches_constructors` in
 `crates/agents-providers/src/registry.rs`): change a flag and this
 table in the same commit.
 
-| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `mock` | yes | yes | yes | yes | yes | no | no |
-| `claude` | no | no | yes | yes | yes | yes | yes |
-| `codex` | yes | yes | yes | yes | yes | yes | no |
-| `opencode` | no | no | yes | no | yes | yes | yes |
-| `pi` | yes | yes | no | no | yes | yes | no |
-| `muse` | no | no | no | no | no | no | no |
-| `cursor` | no | unknown | yes | yes | unknown | yes | no |
-| `kimi` | no | unknown | yes | yes | unknown | yes | no |
-| `kiro` | no | unknown | yes | yes | unknown | yes | no |
-| `trae` | no | unknown | yes | yes | unknown | yes | no |
-| `copilot` | no | unknown | yes | yes | unknown | yes | no |
-| `antigravity` | no | unknown | yes | yes | unknown | yes | no |
-| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no |
+| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt | Thinking option |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mock` | yes | yes | yes | yes | yes | no | no | yes |
+| `claude` | no | no | yes | yes | yes | yes | yes | yes |
+| `codex` | yes | yes | yes | yes | yes | yes | no | yes |
+| `opencode` | no | no | yes | no | yes | yes | yes | no |
+| `pi` | yes | yes | no | no | yes | yes | no | yes |
+| `muse` | no | no | no | no | no | no | no | no |
+| `cursor` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `kimi` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `kiro` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `trae` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `copilot` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `antigravity` | no | unknown | yes | yes | unknown | yes | no | yes |
+| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no | yes |
 
 Notes:
 
@@ -97,6 +97,39 @@ Notes:
   `new-agent` target is not provider-checked at schedule creation
   (the provider may register later), so an unsupported target fails
   each run's agent creation with the same error.
+- Thinking option (`supportsThinkingOption`): Claude delivers
+  `thinkingOptionId` as `--effort` on every spawn/respawn (only
+  `low`/`medium`/`high`/`xhigh`/`max`; a live change respawns
+  with `--resume`), Codex as thread config
+  `model_reasoning_effort` on `thread/start`/`thread/resume`/
+  `thread/fork` (a live change respawns and `thread/resume`s),
+  Pi as `--thinking` at spawn (no live shape is wired, so
+  changing it on a live Pi session refuses; it applies at the
+  next create/resume), and ACP as `session/set_config_option`
+  on the advertised `thought_level` select (OpenCode's
+  `effort` id included) — an ACP agent that does not advertise
+  that select, or advertises values not containing the id,
+  rejects the selection at session creation. The one-shot CLI
+  fallback delivers it for Claude/Codex bases only. OpenCode
+  serve, Muse, and every other driver reject a non-blank
+  `thinkingOptionId` at agent creation and again at session
+  creation/resume: `providerOptions.variant` is a proven
+  OpenCode field, but nothing in-tree proves its
+  model-specific values are the catalog `thinkingOptionId`s,
+  so it stays a provider option, not the thinking selection.
+  When the selected model's catalog entry declares
+  `thinkingOptions`, the id must be one of them (checked at
+  creation and switch dispatch); a model the catalog does not
+  describe, or one declaring none, passes through to the
+  driver. An explicit provider option wins over the
+  selection (`providerOptions.effort` over Claude thinking,
+  `providerOptions.model_reasoning_effort` over Codex
+  thinking, matching the mode-preset override pattern), and
+  runtime info reports the effective value actually applied.
+  Custom providers inherit their base driver's answer through
+  `extends`. A schedule `new-agent` target is not
+  provider-checked at schedule creation, so an unsupported
+  target fails each run's agent creation with the same error.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

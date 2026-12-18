@@ -1612,6 +1612,13 @@ fn opencode_caps() -> &'static AgentCapabilityFlags {
         // Composed system prompt rides the prompt body
         // `system` field, merged with the `system` option.
         supports_system_prompt: Some(true),
+        // No proven mapping from thinkingOptionId to the
+        // serve prompt body is wired in-tree: `variant` is a
+        // proven providerOptions field, but nothing proves
+        // its model-specific values are the catalog
+        // thinkingOptionIds, so the selection rejects
+        // explicitly (use providerOptions.variant directly).
+        supports_thinking_option: Some(false),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -1639,6 +1646,11 @@ impl AgentClient for OpenCodeClient {
             config.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let http = self.ensure_http(&config.cwd).await?;
         // `title` option names the serve session at creation.
         let mut create_body = json!({});
@@ -1674,6 +1686,11 @@ impl AgentClient for OpenCodeClient {
             overrides.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let http = self.ensure_http(&overrides.cwd).await?;
         let (status, value, _parse_guard) = http
             .request(

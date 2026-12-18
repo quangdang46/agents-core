@@ -251,6 +251,13 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
         // support is the serve driver's prompt body, not
         // this fallback): reject instead of dropping.
         supports_system_prompt: Some(spec.base_id == "claude"),
+        // One-shot thinking: Claude `--effort` argv and
+        // Codex `-c model_reasoning_effort=...` are proven
+        // shapes; OpenCode `--variant` is a proven
+        // providerOptions field but not a proven
+        // thinkingOptionId mapping (serve driver rejects
+        // likewise), and other bases have no shape wired.
+        supports_thinking_option: Some(matches!(spec.base_id, "claude" | "codex")),
         // One-shot CLIs (Claude included) have no wired
         // conversation rewind.
         supports_rewind_conversation: Some(false),
@@ -298,9 +305,39 @@ impl AgentClient for CliProviderClient {
         crate::common::validate_provider_options(self.spec.base_id, &self.spec.id, options)
     }
 
+    fn validate_thinking_option(
+        &self,
+        thinking_option_id: Option<&str>,
+        model: Option<&str>,
+        catalog: Option<&ProviderCatalog>,
+    ) -> Result<()> {
+        agents_core::provider::validate_thinking_option(
+            &self.spec.id,
+            &self.capabilities,
+            thinking_option_id,
+        )?;
+        if let Some(catalog) = catalog {
+            agents_core::provider::validate_thinking_option_catalog(
+                &self.spec.id,
+                catalog,
+                model,
+                thinking_option_id,
+            )?;
+        }
+        if self.spec.base_id == "claude" {
+            crate::claude::validate_claude_thinking(&self.spec.id, thinking_option_id)?;
+        }
+        Ok(())
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.spec.models)),
+        )?;
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -321,6 +358,11 @@ impl AgentClient for CliProviderClient {
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.spec.models)),
+        )?;
         // One-shot CLIs have no interactive resume in v1; a resume degrades
         // to a fresh session carrying the same config (the durable provider
         // history stays in the provider's own session files). Exception:
@@ -394,6 +436,23 @@ pub fn one_shot_extra_args_with_options(
     cwd: &str,
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
 ) -> Vec<String> {
+    one_shot_extra_args_with_thinking(provider, model, mode, cwd, options, None)
+}
+
+/// [`one_shot_extra_args_with_options`] plus the thinking
+/// selection: Codex rides `-c model_reasoning_effort=...`
+/// when the explicit option is unset (option wins). Claude
+/// thinking rides `claude::print_args_with_thinking`
+/// instead; OpenCode/other bases reject the selection at
+/// session creation, so nothing is mapped here.
+pub fn one_shot_extra_args_with_thinking(
+    provider: &str,
+    model: Option<&str>,
+    mode: &str,
+    cwd: &str,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    thinking_option_id: Option<&str>,
+) -> Vec<String> {
     use crate::common::option_value;
     let mut args = Vec::new();
     match provider {
@@ -433,6 +492,14 @@ pub fn one_shot_extra_args_with_options(
                 }
                 if let Some(plan) = option_value(Some(options), "plan_mode") {
                     overrides.push(("features.plan_mode".to_string(), plan.clone()));
+                }
+            }
+            if option_value(options, "model_reasoning_effort").is_none() {
+                if let Some(thinking) = thinking_option_id.filter(|id| !id.trim().is_empty()) {
+                    overrides.push((
+                        "model_reasoning_effort".to_string(),
+                        serde_json::json!(thinking),
+                    ));
                 }
             }
             overrides.sort_by(|a, b| a.0.cmp(&b.0));
@@ -588,6 +655,7 @@ pub struct CliSession {
     active: AtomicBool,
     mode: Mutex<String>,
     model: Mutex<Option<String>>,
+    thinking_option_id: Mutex<Option<String>>,
     turn_counter: std::sync::atomic::AtomicU64,
     /// Provider session id captured from a previous run (Claude
     /// stream-json `session_id`); passed back as `--resume <id>`.
@@ -601,6 +669,7 @@ impl CliSession {
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let model = config.model.clone();
+        let thinking_option_id = config.thinking_option_id.clone();
         let capabilities = cli_capabilities(&spec);
         CliSession {
             spec,
@@ -611,6 +680,7 @@ impl CliSession {
             active: AtomicBool::new(false),
             mode: Mutex::new(mode),
             model: Mutex::new(model),
+            thinking_option_id: Mutex::new(thinking_option_id),
             turn_counter: std::sync::atomic::AtomicU64::new(0),
             session_id: Mutex::new(None),
         }
@@ -635,12 +705,13 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = crate::claude::print_args_with_system_prompt(
+        let mut argv = crate::claude::print_args_with_thinking(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
             self.config.provider_options.as_ref(),
             self.config.system_prompt.as_deref(),
+            self.thinking_option_id.lock().unwrap().as_deref(),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
         let mut mcp_config_file = None;
@@ -841,12 +912,13 @@ impl AgentSession for CliSession {
             }
         }
         argv.extend(self.spec.extra_args.iter().cloned());
-        argv.extend(one_shot_extra_args_with_options(
+        argv.extend(one_shot_extra_args_with_thinking(
             self.spec.base_id,
             self.model.lock().unwrap().as_deref(),
             &self.mode.lock().unwrap().clone(),
             &self.config.cwd,
             self.config.provider_options.as_ref(),
+            self.thinking_option_id.lock().unwrap().as_deref(),
         ));
         if self.spec.base_id == "codex" {
             argv.extend(codex_endpoint_args(&self.spec));
@@ -1010,11 +1082,26 @@ impl AgentSession for CliSession {
     }
 
     async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+        // Effective thinking actually launched with: Claude
+        // --effort / Codex model_reasoning_effort after the
+        // explicit-option override; other bases reject a
+        // selection at creation and report none.
+        let thinking = match self.spec.base_id {
+            "claude" => crate::claude::claude_effective_effort(
+                self.config.provider_options.as_ref(),
+                self.thinking_option_id.lock().unwrap().as_deref(),
+            ),
+            "codex" => crate::codex::codex_effective_reasoning_effort(
+                self.config.provider_options.as_ref(),
+                self.thinking_option_id.lock().unwrap().as_deref(),
+            ),
+            _ => None,
+        };
         Ok(crate::common::runtime_info(
             self.spec.id.to_string(),
             None,
             self.model.lock().unwrap().clone(),
-            None,
+            thinking,
             Some(self.mode.lock().unwrap().clone()),
         ))
     }
@@ -1034,6 +1121,22 @@ impl AgentSession for CliSession {
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
         *self.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        // One-shot argv is built per turn, so a live change
+        // applies from the next turn for the bases that
+        // deliver it; other bases refuse explicitly.
+        agents_core::provider::validate_thinking_option(
+            &self.spec.id,
+            &self.capabilities,
+            thinking_option_id,
+        )?;
+        if self.spec.base_id == "claude" {
+            crate::claude::validate_claude_thinking(&self.spec.id, thinking_option_id)?;
+        }
+        *self.thinking_option_id.lock().unwrap() = thinking_option_id.map(str::to_string);
         Ok(())
     }
 
@@ -1146,6 +1249,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn one_shot_fallback_thinking_only_for_claude_codex_bases() {
+        for (base, supported) in [
+            ("claude", true),
+            ("codex", true),
+            ("opencode", false),
+            ("muse", false),
+        ] {
+            let mut spec = builtin_specs()
+                .into_iter()
+                .find(|spec| spec.base_id == base)
+                .unwrap();
+            spec.binary = std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz");
+            let client = CliProviderClient::new(spec);
+            assert_eq!(
+                client.capabilities().supports_thinking_option,
+                Some(supported),
+                "{base}"
+            );
+            let config = AgentSessionConfig {
+                provider: base.into(),
+                cwd: "/tmp".into(),
+                thinking_option_id: Some("high".into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            if supported {
+                assert!(
+                    matches!(err, AgentsError::ProviderUnavailable(_)),
+                    "{base}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_))
+                        && err.to_string().contains("thinkingOptionId"),
+                    "{base}: {err:?}"
+                );
+            }
+        }
+        // Codex one-shot argv carries the selection as -c
+        // config; explicit option wins.
+        let args =
+            one_shot_extra_args_with_thinking("codex", None, "auto", "/work", None, Some("high"));
+        assert!(
+            args.join(" ")
+                .contains(r#"-c model_reasoning_effort="high""#),
+            "{args:?}"
+        );
+        let options: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "model_reasoning_effort": "low" })).unwrap();
+        let args = one_shot_extra_args_with_thinking(
+            "codex",
+            None,
+            "auto",
+            "/work",
+            Some(&options),
+            Some("high"),
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(r#"model_reasoning_effort="low""#),
+            "{joined}"
+        );
+        assert!(!joined.contains("high"), "{joined}");
     }
 
     #[test]

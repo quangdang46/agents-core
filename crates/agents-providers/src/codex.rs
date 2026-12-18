@@ -139,6 +139,20 @@ pub fn codex_thread_config(
     options: Option<&HashMap<String, Value>>,
     mcp_servers: Option<&HashMap<String, McpServerConfig>>,
 ) -> Option<Value> {
+    codex_thread_config_with_thinking(options, mcp_servers, None)
+}
+
+/// [`codex_thread_config`] plus the thinking selection as
+/// thread config `model_reasoning_effort` (the proven
+/// `providerOptions.model_reasoning_effort` shape). An
+/// explicit `model_reasoning_effort` option wins, matching
+/// the provider-option override pattern; the selection fills
+/// it only when the option is unset.
+pub fn codex_thread_config_with_thinking(
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+    thinking_option_id: Option<&str>,
+) -> Option<Value> {
     let mut config = serde_json::Map::new();
     if let Some(options) = options {
         for key in crate::common::CODEX_OPTION_KEYS {
@@ -162,6 +176,11 @@ pub fn codex_thread_config(
                     .or_insert(plan.clone());
             }
         }
+    }
+    if let Some(thinking) = thinking_option_id.filter(|id| !id.trim().is_empty()) {
+        config
+            .entry("model_reasoning_effort".to_string())
+            .or_insert_with(|| json!(thinking));
     }
     if let Some(servers) = mcp_servers {
         if !servers.is_empty() {
@@ -187,15 +206,45 @@ pub fn apply_codex_options(
     options: Option<&HashMap<String, Value>>,
     mcp_servers: Option<&HashMap<String, McpServerConfig>>,
 ) {
+    apply_codex_options_with_thinking(params, options, mcp_servers, None)
+}
+
+/// [`apply_codex_options`] plus the thinking selection in
+/// the thread `config` (see
+/// [`codex_thread_config_with_thinking`]).
+pub fn apply_codex_options_with_thinking(
+    params: &mut Value,
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+    thinking_option_id: Option<&str>,
+) {
     if let Some(approval) = crate::common::option_value(options, "approval_policy") {
         params["approvalPolicy"] = approval.clone();
     }
     if let Some(sandbox) = crate::common::option_value(options, "sandbox_mode") {
         params["sandbox"] = sandbox.clone();
     }
-    if let Some(config) = codex_thread_config(options, mcp_servers) {
+    if let Some(config) =
+        codex_thread_config_with_thinking(options, mcp_servers, thinking_option_id)
+    {
         params["config"] = config;
     }
+}
+
+/// Effective `model_reasoning_effort` actually sent: the
+/// explicit option when set, else the thinking selection.
+pub fn codex_effective_reasoning_effort(
+    options: Option<&HashMap<String, Value>>,
+    thinking_option_id: Option<&str>,
+) -> Option<String> {
+    crate::common::option_value(options, "model_reasoning_effort")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            thinking_option_id
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// Custom OpenAI-compatible endpoint from the provider `env`
@@ -283,13 +332,39 @@ pub fn thread_resume_params(
     label: &str,
     env: &HashMap<String, String>,
 ) -> Value {
+    thread_resume_params_with_thinking(
+        thread_id,
+        mode,
+        options,
+        mcp_servers,
+        provider_id,
+        label,
+        env,
+        None,
+    )
+}
+
+/// [`thread_resume_params`] plus the thinking selection in
+/// the thread `config`, so a resumed/respawned thread keeps
+/// the selected reasoning effort.
+#[allow(clippy::too_many_arguments)]
+pub fn thread_resume_params_with_thinking(
+    thread_id: &str,
+    mode: Option<&str>,
+    options: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+    provider_id: &str,
+    label: &str,
+    env: &HashMap<String, String>,
+    thinking_option_id: Option<&str>,
+) -> Value {
     let (approval, sandbox) = mode_policy(mode);
     let mut params = json!({
         "threadId": thread_id,
         "approvalPolicy": approval,
         "sandbox": sandbox,
     });
-    apply_codex_options(&mut params, options, mcp_servers);
+    apply_codex_options_with_thinking(&mut params, options, mcp_servers, thinking_option_id);
     apply_codex_endpoint(&mut params, provider_id, label, env);
     params
 }
@@ -565,6 +640,7 @@ impl CodexClient {
             pending_permissions: Mutex::new(HashMap::new()),
             mcp_servers: config.mcp_servers.clone(),
             provider_options: config.provider_options.clone(),
+            thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
         })
     }
 
@@ -575,16 +651,22 @@ impl CodexClient {
             config.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let (transport, mut incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
             &config.cwd,
             config.mode_id.as_deref(),
         );
-        apply_codex_options(
+        apply_codex_options_with_thinking(
             &mut params,
             config.provider_options.as_ref(),
             config.mcp_servers.as_ref(),
+            config.thinking_option_id.as_deref(),
         );
         apply_codex_endpoint(&mut params, &self.id, &self.label, &self.env);
         let started = crate::jsonrpc::drain_while(
@@ -624,6 +706,10 @@ fn codex_caps() -> &'static AgentCapabilityFlags {
         // No proven AppServer system/developer prompt shape
         // is wired in-tree: reject, never silently drop.
         supports_system_prompt: Some(false),
+        // Thinking selection rides thread config
+        // `model_reasoning_effort` on start/resume/fork; a
+        // live change respawns + thread/resumes.
+        supports_thinking_option: Some(true),
         // Rewind via `thread/fork { beforeTurnId }`, proven
         // against codex-cli 0.164 on 2026-12-13 (alpha kept,
         // beta cut; first-turn cut forks an empty thread).
@@ -665,8 +751,13 @@ impl AgentClient for CodexClient {
             overrides.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
-        let resume_params = thread_resume_params(
+        let resume_params = thread_resume_params_with_thinking(
             &handle.session_id,
             overrides.mode_id.as_deref(),
             overrides.provider_options.as_ref(),
@@ -674,6 +765,7 @@ impl AgentClient for CodexClient {
             &self.id,
             &self.label,
             &self.env,
+            overrides.thinking_option_id.as_deref(),
         );
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
@@ -743,8 +835,9 @@ pub struct CodexSession {
     thread_id: Mutex<String>,
     /// Swapped by the mode-change respawn (next turn).
     transport: Mutex<Arc<JsonRpcTransport>>,
-    /// `set_mode` changed the mode: respawn + `thread/resume`
-    /// with the new preset before the next turn.
+    /// `set_mode`/`set_thinking_option` changed the mode or
+    /// reasoning effort: respawn + `thread/resume` with the
+    /// new preset/config before the next turn.
     respawn_needed: AtomicBool,
     incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
     cancelled: AtomicBool,
@@ -765,6 +858,11 @@ pub struct CodexSession {
     /// Merged `providerOptions` from creation/resume, re-applied
     /// to forked threads and the turn `serviceTier`.
     provider_options: Option<HashMap<String, Value>>,
+    /// Thinking selection from creation/resume or a live
+    /// `set_thinking_option`, re-applied as thread config
+    /// `model_reasoning_effort` on resume/fork (explicit
+    /// option wins).
+    thinking_option_id: Mutex<Option<String>>,
 }
 
 impl CodexSession {
@@ -808,7 +906,7 @@ impl CodexSession {
         result
     }
 
-    /// Mode-change respawn (Claude pattern): kill the AppServer
+    /// Mode/thinking-change respawn (Claude pattern): kill the AppServer
     /// child first so the thread has one owner, spawn a fresh
     /// process, and `thread/resume` the same thread with the
     /// new mode preset. The caller (`run`) already holds the
@@ -833,7 +931,7 @@ impl CodexSession {
         )
         .await?;
         let thread_id = self.thread_id.lock().unwrap().clone();
-        let params = thread_resume_params(
+        let params = thread_resume_params_with_thinking(
             &thread_id,
             Some(&self.mode.lock().unwrap().clone()),
             self.provider_options.as_ref(),
@@ -841,6 +939,7 @@ impl CodexSession {
             &self.provider_id,
             &self.label,
             &self.env,
+            self.thinking_option_id.lock().unwrap().as_deref(),
         );
         let resumed = crate::jsonrpc::drain_while(
             &mut incoming,
@@ -1429,7 +1528,10 @@ impl AgentSession for CodexSession {
             self.provider_id.clone(),
             Some(self.thread_id.lock().unwrap().clone()),
             self.model.lock().unwrap().clone(),
-            None,
+            codex_effective_reasoning_effort(
+                self.provider_options.as_ref(),
+                self.thinking_option_id.lock().unwrap().as_deref(),
+            ),
             Some(self.mode.lock().unwrap().clone()),
         ))
     }
@@ -1458,6 +1560,20 @@ impl AgentSession for CodexSession {
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
         *self.model.lock().unwrap() = model_id.map(str::to_string);
+        Ok(())
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        let mut thinking = self.thinking_option_id.lock().unwrap();
+        let next = thinking_option_id.map(str::to_string);
+        if *thinking != next {
+            *thinking = next;
+            // Reasoning effort is thread config (start/
+            // resume/fork), no turn/start shape is used:
+            // respawn + thread/resume before the next turn,
+            // like set_mode. A running turn keeps its effort.
+            self.respawn_needed.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1557,10 +1673,11 @@ impl AgentSession for CodexSession {
         if let Some(model) = self.model.lock().unwrap().clone() {
             params["model"] = json!(model);
         }
-        apply_codex_options(
+        apply_codex_options_with_thinking(
             &mut params,
             self.provider_options.as_ref(),
             self.mcp_servers.as_ref(),
+            self.thinking_option_id.lock().unwrap().as_deref(),
         );
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = self
@@ -1638,10 +1755,11 @@ impl AgentSession for CodexSession {
         if let Some(model) = self.model.lock().unwrap().clone() {
             params["model"] = json!(model);
         }
-        apply_codex_options(
+        apply_codex_options_with_thinking(
             &mut params,
             self.provider_options.as_ref(),
             self.mcp_servers.as_ref(),
+            self.thinking_option_id.lock().unwrap().as_deref(),
         );
         apply_codex_endpoint(&mut params, &self.provider_id, &self.label, &self.env);
         let forked = self
@@ -1799,6 +1917,7 @@ mod tests {
             pending_permissions: Mutex::new(HashMap::new()),
             mcp_servers: None,
             provider_options: None,
+            thinking_option_id: Mutex::new(None),
         }
     }
 
@@ -1885,6 +2004,57 @@ done
         assert_eq!(turn["input"][0]["text"], "hi");
         assert_eq!(turn["effort"], "high");
         assert_eq!(turn["serviceTier"], "default");
+    }
+
+    #[tokio::test]
+    async fn thinking_option_rides_thread_config_and_respawns_live() {
+        // thinkingOptionId -> config.model_reasoning_effort
+        // on start/resume; explicit option wins.
+        let mut params = thread_start_params_for_mode(None, "/work", None);
+        apply_codex_options_with_thinking(&mut params, None, None, Some("high"));
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
+        let options: HashMap<String, Value> =
+            serde_json::from_value(json!({ "model_reasoning_effort": "low" })).unwrap();
+        let mut params = thread_start_params_for_mode(None, "/work", None);
+        apply_codex_options_with_thinking(&mut params, Some(&options), None, Some("high"));
+        assert_eq!(params["config"]["model_reasoning_effort"], "low");
+        assert_eq!(
+            codex_effective_reasoning_effort(Some(&options), Some("high")).as_deref(),
+            Some("low")
+        );
+        let resume = thread_resume_params_with_thinking(
+            "thread-1",
+            None,
+            None,
+            None,
+            "codex",
+            "Codex",
+            &HashMap::new(),
+            Some("medium"),
+        );
+        assert_eq!(resume["config"]["model_reasoning_effort"], "medium");
+        // Live change flags respawn+resume; same value does not.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "mock.sh", "#!/bin/sh\ncat\n");
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "codex-test")
+            .await
+            .unwrap();
+        let session = test_session(transport, incoming);
+        session.set_thinking_option(Some("high")).await.unwrap();
+        assert!(session.respawn_needed.load(Ordering::SeqCst));
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("high")
+        );
+        session.respawn_needed.store(false, Ordering::SeqCst);
+        session.set_thinking_option(Some("high")).await.unwrap();
+        assert!(!session.respawn_needed.load(Ordering::SeqCst));
+        session.close().await.unwrap();
     }
 
     #[test]

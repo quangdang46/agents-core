@@ -199,7 +199,11 @@ target. A direct provider switch queues right behind any items queued for the cu
 those items dispatch first; a switch admitted mid-turn stays queued whatever the behaviour and
 dispatches when the turn settles. Promoting the switch preflights the target (registered and
 available) before cutting the running turn, then dispatches in queue order. A chat already on the
-target takes the message and its settings as a plain prompt, with no marker and no handoff. A
+target takes the message and its settings as a plain prompt, with no marker and no handoff. A switch
+`thinkingOptionId` is validated against the target driver and catalog at dispatch and applied to the
+live session (respawn/reconfigure per driver; Pi refuses a change on a live session) or at target
+session creation; an undeliverable or undeclared id fails before the swap with the queue held,
+instead of stamping runtime info the session never applied (see [providers.md](providers.md)). A
 cross-provider switch builds the handoff from the timeline, creates the target session, swaps the
 record (provider/config, persistence cleared), closes the old session, appends a `provider_switch`
 timeline marker, and runs the prompt with the handoff prepended; the timeline user row keeps the

@@ -257,6 +257,18 @@ fn find_option<'a>(options: &'a [AcpConfigOption], kind: &str) -> Option<&'a Acp
     options.iter().find(|o| o.is(kind))
 }
 
+/// The advertised thinking select: category/id `thought_level`
+/// (ACP session-config-options), or OpenCode's `effort` id
+/// when it carries no category. An `effort` option tagged
+/// with another category is not the thinking select.
+fn find_thought_option(options: &[AcpConfigOption]) -> Option<&AcpConfigOption> {
+    find_option(options, "thought_level").or_else(|| {
+        options
+            .iter()
+            .find(|o| o.id == "effort" && o.category.is_none())
+    })
+}
+
 /// Real catalog from advertised config options; `None` when the agent
 /// advertised neither a model nor a mode select (caller falls back to
 /// the synthetic catalog).
@@ -266,6 +278,30 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
     if model.is_none() && mode.is_none() {
         return None;
     }
+    // The thought_level select is session-level, not
+    // per-model; the catalog shape carries thinking options
+    // per model, so every advertised model carries the same
+    // list and the select's current value as default. This
+    // is what core catalog validation checks a selection
+    // against before dispatch.
+    let thought = find_thought_option(options);
+    let thinking_options: Option<Vec<agents_core::agent::AgentSelectOption>> = thought
+        .filter(|option| !option.values.is_empty())
+        .map(|option| {
+            option
+                .values
+                .iter()
+                .map(
+                    |(value, label, description)| agents_core::agent::AgentSelectOption {
+                        id: value.clone(),
+                        label: label.clone(),
+                        description: description.clone(),
+                        is_default: option.current.as_deref() == Some(value.as_str()),
+                    },
+                )
+                .collect()
+        });
+    let default_thinking_option_id = thought.and_then(|option| option.current.clone());
     let models: Vec<AgentModelDefinition> = model
         .map(|option| {
             option
@@ -280,8 +316,8 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
                     description: description.clone(),
                     is_default: Some(option.current.as_deref() == Some(value.as_str())),
                     context_window_max_tokens: None,
-                    thinking_options: None,
-                    default_thinking_option_id: None,
+                    thinking_options: thinking_options.clone(),
+                    default_thinking_option_id: default_thinking_option_id.clone(),
                     legacy: None,
                 })
                 .collect()
@@ -548,6 +584,12 @@ fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFl
         // system prompt field in-tree (opencode-acp included:
         // it is not the serve driver): reject, never drop.
         supports_system_prompt: Some(false),
+        // Thinking selection rides
+        // `session/set_config_option` on the advertised
+        // `thought_level` select; an agent that does not
+        // advertise it rejects the selection at session
+        // creation (apply_config), never drops it.
+        supports_thinking_option: Some(true),
         supports_reasoning_stream: true,
         supports_tool_invocations: true,
         // No ACP rewind/fork-to-message is wired (session/fork
@@ -739,6 +781,11 @@ impl AgentClient for AcpClient {
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.spec.models)),
+        )?;
         let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
@@ -778,7 +825,7 @@ impl AgentClient for AcpClient {
             learned,
             parse_config_options(&new_session),
         );
-        // Requested model/mode apply through set_config_option; a
+        // Requested model/mode/thinking apply through set_config_option; a
         // rejection fails session creation instead of silently
         // running on the agent's defaults.
         if let Err(e) = session.apply_config(config).await {
@@ -794,6 +841,11 @@ impl AgentClient for AcpClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.spec.models)),
+        )?;
         // ACP `session/load` replays the previous session as
         // `session/update` notifications before responding; the
         // drain below discards that replay (the owned timeline
@@ -1009,16 +1061,30 @@ impl AcpSession {
     }
 
     fn current_value(&self, kind: &str) -> Option<String> {
-        find_option(&self.config_options.lock().unwrap(), kind).and_then(|o| o.current.clone())
+        let options = self.config_options.lock().unwrap();
+        let option = if kind == "thought_level" {
+            find_thought_option(&options)
+        } else {
+            find_option(&options, kind)
+        };
+        option.and_then(|o| o.current.clone())
     }
 
     /// `session/set_config_option {sessionId, configId, value}` for the
     /// model/mode select. The response carries the complete option
     /// list, which replaces ours; a rejection propagates.
     async fn set_config_option(&self, kind: &str, value: &str) -> Result<()> {
-        let config_id = find_option(&self.config_options.lock().unwrap(), kind)
-            .map(|o| o.id.clone())
-            .unwrap_or_else(|| kind.to_string());
+        let config_id = {
+            let options = self.config_options.lock().unwrap();
+            let option = if kind == "thought_level" {
+                find_thought_option(&options)
+            } else {
+                find_option(&options, kind)
+            };
+            option
+                .map(|o| o.id.clone())
+                .unwrap_or_else(|| kind.to_string())
+        };
         let result = self
             .request_draining(
                 "session/set_config_option",
@@ -1033,7 +1099,13 @@ impl AcpSession {
         if options.is_empty() {
             // Agent answered without the list: track the value locally.
             let mut held = self.config_options.lock().unwrap();
-            match held.iter_mut().find(|o| o.is(kind)) {
+            let existing = if kind == "thought_level" {
+                held.iter_mut()
+                    .find(|o| o.is("thought_level") || (o.id == "effort" && o.category.is_none()))
+            } else {
+                held.iter_mut().find(|o| o.is(kind))
+            };
+            match existing {
                 Some(option) => option.current = Some(value.to_string()),
                 None => held.push(AcpConfigOption {
                     id: config_id,
@@ -1049,8 +1121,55 @@ impl AcpSession {
         Ok(())
     }
 
-    /// Apply requested model/mode from session config, skipping values
-    /// the agent already reports as current.
+    /// Apply a thinking selection through the advertised
+    /// `thought_level` select. No advertised select, or an
+    /// id outside its declared values, is an explicit
+    /// refusal: the selection must never stamp runtime info
+    /// the agent did not apply. `None` clears nothing (ACP
+    /// has no clear; the agent keeps its current level).
+    async fn apply_thinking_option(&self, thinking: Option<&str>) -> Result<()> {
+        let Some(thinking) = thinking.filter(|id| !id.trim().is_empty()) else {
+            return Ok(());
+        };
+        let (advertised, values) = {
+            let options = self.config_options.lock().unwrap();
+            match find_thought_option(&options) {
+                Some(option) => (
+                    true,
+                    option
+                        .values
+                        .iter()
+                        .map(|(value, _, _)| value.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                None => (false, Vec::new()),
+            }
+        };
+        if !advertised {
+            return Err(AgentsError::InvalidConfig(format!(
+                "thinkingOptionId '{thinking}' is not supported by provider '{}' \
+                 (the ACP agent does not advertise a thought_level config \
+                 option): remove thinkingOptionId or choose a provider \
+                 that supports it (docs/providers.md capability matrix)",
+                self.provider
+            )));
+        }
+        if !values.is_empty() && !values.iter().any(|value| value == thinking) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "unknown thinkingOptionId '{thinking}' for provider '{}' \
+                 (advertised thought_level values: {})",
+                self.provider,
+                values.join(", ")
+            )));
+        }
+        if self.current_value("thought_level").as_deref() != Some(thinking) {
+            self.set_config_option("thought_level", thinking).await?;
+        }
+        Ok(())
+    }
+
+    /// Apply requested model/mode/thinking from session config,
+    /// skipping values the agent already reports as current.
     async fn apply_config(&self, config: &AgentSessionConfig) -> Result<()> {
         if let Some(model) = config
             .model
@@ -1066,7 +1185,8 @@ impl AcpSession {
                 self.set_config_option("mode", mode).await?;
             }
         }
-        Ok(())
+        self.apply_thinking_option(config.thinking_option_id.as_deref())
+            .await
     }
 
     /// Send `session/cancel` as a notification, once per turn.
@@ -1565,6 +1685,10 @@ impl AgentSession for AcpSession {
             return Ok(());
         }
         self.set_config_option("model", model_id).await
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        self.apply_thinking_option(thinking_option_id).await
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
@@ -2264,6 +2388,152 @@ done
         let result = session.run("hello", &tx).await.unwrap();
         assert_eq!(result.final_text, "partial");
         assert!(!result.canceled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_thinking_option_applies_via_thought_level() {
+        // Advertised thought_level select: create applies
+        // the selection via set_config_option, runtime and
+        // catalog report it, a live change goes through the
+        // same method, an undeclared value refuses.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      thought=$(cat "$MOCK_LOG.thought" 2>/dev/null || printf 'low')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"m1\",\"options\":[{\"value\":\"m1\",\"name\":\"M1\"}]},{\"id\":\"thought\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":\"$thought\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]}]}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      printf '%s' "$val" > "$MOCK_LOG.thought"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"m1\",\"options\":[{\"value\":\"m1\",\"name\":\"M1\"}]},{\"id\":\"thought\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":\"$val\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]}]}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-thinking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let log = dir.join("mock.log");
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            thinking_option_id: Some("high".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("high")
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(
+                r#""method":"session/set_config_option","params":{"sessionId":"acp-sess-1","configId":"thought","value":"high"}"#
+            ),
+            "{logged}"
+        );
+        // Catalog carries the advertised values per model.
+        let catalog = client.fetch_catalog().await.unwrap();
+        let thinking = catalog.models[0].thinking_options.as_ref().unwrap();
+        assert_eq!(
+            thinking.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+        assert_eq!(
+            catalog.models[0].default_thinking_option_id.as_deref(),
+            Some("high")
+        );
+        // Live change + undeclared refusal.
+        session.set_thinking_option(Some("low")).await.unwrap();
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("low")
+        );
+        let err = session
+            .set_thinking_option(Some("turbo"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown thinkingOptionId 'turbo'"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("low, high"), "{err}");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_thinking_option_rejected_without_thought_level() {
+        // No advertised thought_level: creation refuses the
+        // selection instead of running on the agent default
+        // while stamping the requested value.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"m1\",\"options\":[{\"value\":\"m1\",\"name\":\"M1\"}]}]}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-nothought-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            thinking_option_id: Some("high".into()),
+            ..Default::default()
+        };
+        let err = client.create_session(&config).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert!(err.to_string().contains("thought_level"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

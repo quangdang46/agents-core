@@ -288,6 +288,51 @@ pub fn print_args(
     print_args_with_options(resume_session_id, model, mode, None)
 }
 
+/// Claude `--effort` levels: the only thinking ids this
+/// driver can deliver (same set `providerOptions.effort`
+/// validation accepts, common.rs). A catalog may declare
+/// other ids for a custom model; selecting one rejects
+/// explicitly instead of passing an unknown level to argv.
+pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Reject a thinking id outside [`CLAUDE_EFFORT_LEVELS`].
+pub fn validate_claude_thinking(provider: &str, thinking: Option<&str>) -> Result<()> {
+    match thinking {
+        Some(id) if !id.trim().is_empty() && !CLAUDE_EFFORT_LEVELS.contains(&id) => {
+            Err(AgentsError::InvalidConfig(format!(
+                "thinkingOptionId '{id}' is not supported by provider '{provider}' \
+                 (Claude --effort levels: {})",
+                CLAUDE_EFFORT_LEVELS.join(", ")
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Effective `--effort` value: explicit
+/// `providerOptions.effort` wins (the provider-option
+/// override pattern mode presets already follow), then the
+/// `thinkingOptionId` selection, then `ultracode: true`
+/// raising to `xhigh` (legacy thinking-option conversion).
+pub fn claude_effective_effort(
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    thinking_option_id: Option<&str>,
+) -> Option<String> {
+    use crate::common::option_value;
+    option_value(options, "effort")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            thinking_option_id
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            (option_value(options, "ultracode") == Some(&serde_json::Value::Bool(true)))
+                .then(|| "xhigh".to_string())
+        })
+}
+
 /// Launch argv from `providerOptions` (docs/custom-providers.md):
 /// `effort` -> `--effort` (`ultracode: true` raises effort to
 /// `xhigh` when no explicit effort is set, matching the legacy
@@ -315,15 +360,20 @@ pub fn claude_option_args_with_system_prompt(
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
     system_prompt: Option<&str>,
 ) -> Vec<String> {
+    claude_option_args_with_thinking(options, system_prompt, None)
+}
+
+/// [`claude_option_args_with_system_prompt`] plus the
+/// thinking selection riding `--effort` (precedence:
+/// [`claude_effective_effort`]).
+pub fn claude_option_args_with_thinking(
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
+    thinking_option_id: Option<&str>,
+) -> Vec<String> {
     use crate::common::option_value;
     let mut args = Vec::new();
-    let effort = option_value(options, "effort")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            (option_value(options, "ultracode") == Some(&serde_json::Value::Bool(true)))
-                .then(|| "xhigh".to_string())
-        });
+    let effort = claude_effective_effort(options, thinking_option_id);
     if let Some(effort) = effort {
         args.extend(["--effort".to_string(), effort]);
     }
@@ -380,6 +430,19 @@ pub fn print_args_with_system_prompt(
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
     system_prompt: Option<&str>,
 ) -> Vec<String> {
+    print_args_with_thinking(resume_session_id, model, mode, options, system_prompt, None)
+}
+
+/// [`print_args_with_system_prompt`] plus the thinking
+/// selection riding `--effort`.
+pub fn print_args_with_thinking(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
+    thinking_option_id: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
         "--output-format".to_string(),
@@ -401,9 +464,10 @@ pub fn print_args_with_system_prompt(
     if let Some(permission_mode) = permission_mode {
         args.extend(["--permission-mode".into(), permission_mode]);
     }
-    args.extend(claude_option_args_with_system_prompt(
+    args.extend(claude_option_args_with_thinking(
         options,
         system_prompt,
+        thinking_option_id,
     ));
     if let Some(id) = resume_session_id {
         args.push("--resume".to_string());
@@ -1038,8 +1102,27 @@ pub fn interactive_args_with_system_prompt(
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
     system_prompt: Option<&str>,
 ) -> Vec<String> {
-    let mut args =
-        print_args_with_system_prompt(resume_session_id, model, mode, options, system_prompt);
+    interactive_args_with_thinking(resume_session_id, model, mode, options, system_prompt, None)
+}
+
+/// [`interactive_args_with_system_prompt`] plus the thinking
+/// selection riding `--effort` on every (re)spawn.
+pub fn interactive_args_with_thinking(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
+    thinking_option_id: Option<&str>,
+) -> Vec<String> {
+    let mut args = print_args_with_thinking(
+        resume_session_id,
+        model,
+        mode,
+        options,
+        system_prompt,
+        thinking_option_id,
+    );
     args.extend(["--input-format".to_string(), "stream-json".to_string()]);
     args
 }
@@ -1070,6 +1153,9 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
         // Composed system prompt rides --append-system-prompt
         // on every (re)spawn, merged with appendSystemPrompt.
         supports_system_prompt: Some(true),
+        // Thinking selection rides `--effort` on every
+        // (re)spawn; a live change respawns with --resume.
+        supports_thinking_option: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -1196,6 +1282,11 @@ impl ClaudeClient {
             config.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -1216,6 +1307,7 @@ impl ClaudeClient {
             mcp_servers: config.mcp_servers.clone(),
             provider_options: config.provider_options.clone(),
             system_prompt: config.system_prompt.clone(),
+            thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
             stdin: tokio::sync::Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
             lines: Mutex::new(None),
@@ -1261,6 +1353,27 @@ impl AgentClient for ClaudeClient {
         options: Option<&HashMap<String, serde_json::Value>>,
     ) -> Result<()> {
         crate::common::validate_provider_options("claude", &self.id, options)
+    }
+    fn validate_thinking_option(
+        &self,
+        thinking_option_id: Option<&str>,
+        model: Option<&str>,
+        catalog: Option<&ProviderCatalog>,
+    ) -> Result<()> {
+        agents_core::provider::validate_thinking_option(
+            &self.id,
+            &self.capabilities_snapshot(),
+            thinking_option_id,
+        )?;
+        if let Some(catalog) = catalog {
+            agents_core::provider::validate_thinking_option_catalog(
+                &self.id,
+                catalog,
+                model,
+                thinking_option_id,
+            )?;
+        }
+        validate_claude_thinking(&self.id, thinking_option_id)
     }
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         Ok(self.make_session(config, None)?)
@@ -1340,6 +1453,10 @@ pub struct ClaudeSession {
     /// Composed system prompt from creation/resume, merged
     /// into `--append-system-prompt` on every (re)spawn.
     system_prompt: Option<String>,
+    /// Thinking selection from creation/resume or a live
+    /// `set_thinking_option`, riding `--effort` on every
+    /// (re)spawn (explicit `effort` option wins).
+    thinking_option_id: Mutex<Option<String>>,
     /// Stdin tagged with its spawn generation: a writer (or
     /// reader) from a superseded generation must never
     /// poison/kill the successor a respawn published while it
@@ -1453,12 +1570,13 @@ impl ClaudeSession {
         // whatever the new process still knows about.
         *self.task_state.lock().unwrap() = ClaudeTaskState::default();
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = interactive_args_with_system_prompt(
+        let mut argv = interactive_args_with_thinking(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
             self.provider_options.as_ref(),
             self.system_prompt.as_deref(),
+            self.thinking_option_id.lock().unwrap().as_deref(),
         );
         argv.extend(self.extra_args.iter().cloned());
         if let Some(servers) = &self.mcp_servers {
@@ -2077,7 +2195,12 @@ impl AgentSession for ClaudeSession {
             self.provider_id.clone(),
             self.session_id.lock().unwrap().clone(),
             self.model.lock().unwrap().clone(),
-            None,
+            // Effective --effort actually launched with, not
+            // the raw selection an explicit option overrode.
+            claude_effective_effort(
+                self.provider_options.as_ref(),
+                self.thinking_option_id.lock().unwrap().as_deref(),
+            ),
             Some(self.mode.lock().unwrap().clone()),
         ))
     }
@@ -2101,6 +2224,17 @@ impl AgentSession for ClaudeSession {
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
         *self.model.lock().unwrap() = model_id.map(str::to_string);
+        if self.stdin.lock().await.is_some() {
+            self.respawn_needed.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        validate_claude_thinking(&self.provider_id, thinking_option_id)?;
+        *self.thinking_option_id.lock().unwrap() = thinking_option_id.map(str::to_string);
+        // Effort is launch argv; respawn with --resume on
+        // next turn, like set_mode/set_model.
         if self.stdin.lock().await.is_some() {
             self.respawn_needed.store(true, Ordering::SeqCst);
         }
@@ -2311,6 +2445,76 @@ mod tests {
             events,
             vec![ClaudeStreamEvent::PartialAssistantText { text: "Hel".into() }]
         );
+    }
+
+    #[tokio::test]
+    async fn thinking_option_rides_effort_argv_and_validates() {
+        // thinkingOptionId -> --effort; explicit effort option
+        // wins, thinking wins over ultracode.
+        let args = interactive_args_with_thinking(None, None, None, None, None, Some("high"));
+        assert!(args.join(" ").contains("--effort high"), "{args:?}");
+        let options: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "effort": "low", "ultracode": true }))
+                .unwrap();
+        assert_eq!(
+            claude_effective_effort(Some(&options), Some("high")).as_deref(),
+            Some("low")
+        );
+        let ultracode: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "ultracode": true })).unwrap();
+        assert_eq!(
+            claude_effective_effort(Some(&ultracode), Some("medium")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            claude_effective_effort(Some(&ultracode), None).as_deref(),
+            Some("xhigh")
+        );
+        // Session: runtime reports the effective effort, a
+        // live change updates it, an unknown level refuses
+        // at creation and on the setter.
+        let client = ClaudeClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            thinking_option_id: Some("high".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("high")
+        );
+        session.set_thinking_option(Some("max")).await.unwrap();
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("max")
+        );
+        let err = session
+            .set_thinking_option(Some("turbo"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("thinkingOptionId 'turbo'"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("--effort levels"), "{err}");
+        let bad = AgentSessionConfig {
+            thinking_option_id: Some("turbo".into()),
+            ..config.clone()
+        };
+        let err = client.create_session(&bad).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
     }
 
     #[test]

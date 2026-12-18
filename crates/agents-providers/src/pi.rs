@@ -728,6 +728,11 @@ impl PiClient {
         resume: Option<PersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&self.models)),
+        )?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -777,6 +782,7 @@ impl PiClient {
             dead: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(effective_model),
+            thinking_option_id: config.thinking_option_id.clone(),
             synthetic_model: self.models.is_empty(),
             modes: self.modes.clone(),
             session_id: Mutex::new(session_id),
@@ -801,6 +807,12 @@ fn pi_caps() -> &'static AgentCapabilityFlags {
         // No proven Pi RPC/argv system prompt shape is wired
         // in-tree: reject, never silently drop.
         supports_system_prompt: Some(false),
+        // Thinking selection rides `--thinking` at spawn.
+        // No live Pi RPC shape is wired in-tree, so a live
+        // change to a different value refuses explicitly
+        // (set_thinking_option); it applies at next
+        // create/resume when no live session is attached.
+        supports_thinking_option: Some(true),
         supports_rewind_conversation: Some(true),
         supports_fork_current: Some(true),
         ..Default::default()
@@ -895,6 +907,9 @@ pub struct PiSession {
     dead: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Thinking selection this process was launched with
+    /// (`--thinking`); immutable for the session's life.
+    thinking_option_id: Option<String>,
     /// Catalog was the synthetic `pi-default` entry (no
     /// configured models): `set_model` normalizes it to
     /// no override instead of forwarding a bare id Pi
@@ -1523,7 +1538,7 @@ impl AgentSession for PiSession {
             self.provider_id.clone(),
             self.session_id.lock().unwrap().clone(),
             self.model.lock().unwrap().clone(),
-            None,
+            self.thinking_option_id.clone(),
             Some("default".into()),
         ))
     }
@@ -1579,6 +1594,28 @@ impl AgentSession for PiSession {
         }
         *self.model.lock().unwrap() = model_id.map(str::to_string);
         Ok(())
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        // `--thinking` is launch argv and no live Pi RPC
+        // shape is proven in-tree: the already-applied value
+        // is a no-op success, a different value (or clearing
+        // an applied one) refuses instead of stamping a
+        // selection this process does not run with. The new
+        // value applies when the session is next
+        // created/resumed with no live session attached.
+        let next = thinking_option_id.filter(|id| !id.trim().is_empty());
+        if next == self.thinking_option_id.as_deref() {
+            return Ok(());
+        }
+        Err(AgentsError::InvalidConfig(format!(
+            "thinkingOptionId cannot be changed on a live session of \
+             provider '{}' (Pi applies --thinking at session creation; \
+             no proven live shape is wired): stop the runtime or \
+             switch with no live session so the new value applies \
+             at resume (docs/providers.md capability matrix)",
+            self.provider_id
+        )))
     }
 
     fn is_dead(&self) -> bool {
@@ -1861,10 +1898,27 @@ done
         let config = AgentSessionConfig {
             provider: "pi-ultra".into(),
             cwd: "/tmp".into(),
+            thinking_option_id: Some("high".into()),
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
         assert_eq!(session.provider(), "pi-ultra");
+        // --thinking applied at spawn: runtime reports it, a
+        // live change to a different value refuses (no proven
+        // live RPC shape), the same value is a no-op.
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("high")
+        );
+        session.set_thinking_option(Some("high")).await.unwrap();
+        let err = session.set_thinking_option(Some("low")).await.unwrap_err();
+        assert!(err.to_string().contains("thinkingOptionId"), "{err}");
+        assert!(err.to_string().contains("pi-ultra"), "{err}");
         // Session-level refusals name the custom id too.
         let err = session.set_mode("plan").await.unwrap_err();
         assert!(

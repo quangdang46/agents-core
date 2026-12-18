@@ -811,7 +811,7 @@ mod tests {
                 .split('|')
                 .map(|cell| cell.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 8, "matrix row: {line}");
+            assert_eq!(cells.len(), 9, "matrix row: {line}");
             rows.insert(cells[0].clone(), cells[1..].to_vec());
         }
         let registry = builtin_registry();
@@ -857,6 +857,11 @@ mod tests {
                 caps.supports_system_prompt,
                 opt(&row[6]),
                 "{id} system prompt"
+            );
+            assert_eq!(
+                caps.supports_thinking_option,
+                opt(&row[7]),
+                "{id} thinking option"
             );
         }
         // Acceptance spot-checks, spelled out.
@@ -1004,6 +1009,115 @@ mod tests {
             assert!(
                 err.to_string().contains("systemPrompt"),
                 "{id} resume: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_extends_inherits_thinking_option_capability() {
+        // `extends` inherits the base driver's thinking
+        // surface: claude/codex/pi/acp/mock profiles accept a
+        // selection, opencode/muse profiles reject it
+        // (opencode-acp accepts via thought_level, unlike
+        // the serve driver).
+        let mut overrides = HashMap::new();
+        for (id, extends) in [
+            ("my-claude", "claude"),
+            ("my-codex", "codex"),
+            ("my-pi", "pi"),
+            ("my-mock", "mock"),
+            ("my-opencode", "opencode"),
+            ("my-muse", "muse"),
+            ("my-cursor", "cursor"),
+            ("my-opencode-acp", "opencode-acp"),
+        ] {
+            overrides.insert(
+                id.to_string(),
+                ProviderOverride {
+                    extends: Some(extends.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        overrides.insert(
+            "my-acp".to_string(),
+            ProviderOverride {
+                extends: Some("acp".to_string()),
+                command: Some(agents_core::ProviderCommand::Argv(vec![
+                    "my-agent".into(),
+                    "acp".into(),
+                ])),
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        for (id, expected) in [
+            ("my-claude", Some(true)),
+            ("my-codex", Some(true)),
+            ("my-pi", Some(true)),
+            ("my-mock", Some(true)),
+            ("my-opencode", Some(false)),
+            ("my-muse", Some(false)),
+            ("my-cursor", Some(true)),
+            ("my-opencode-acp", Some(true)),
+            ("my-acp", Some(true)),
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert_eq!(
+                client.capabilities_snapshot().supports_thinking_option,
+                expected,
+                "{id}"
+            );
+            assert_eq!(
+                client
+                    .validate_thinking_option(Some("high"), None, None)
+                    .is_ok(),
+                expected == Some(true),
+                "{id} validate"
+            );
+            assert!(
+                client.validate_thinking_option(None, None, None).is_ok(),
+                "{id} absent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_builtins_reject_thinking_option_at_session_creation() {
+        // OpenCode serve and Muse have no proven thinking
+        // shape wired: explicit InvalidConfig at create AND
+        // resume, before any spawn/server contact.
+        let registry = builtin_registry();
+        for id in ["opencode", "muse"] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            let config = agents_core::AgentSessionConfig {
+                provider: id.to_string(),
+                cwd: "/tmp".into(),
+                thinking_option_id: Some("high".into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("thinkingOptionId")
+                    && err.to_string().contains(&format!("'{id}'")),
+                "{id} create: {err:?}"
+            );
+            let handle = agents_core::PersistenceHandle {
+                provider: id.to_string(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("thinkingOptionId"),
+                "{id} resume: {err:?}"
             );
         }
     }

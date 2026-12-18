@@ -757,6 +757,8 @@ async fn provider_switch_same_provider_applies_settings_plain_prompt() {
     assert!(a.closed_sessions().is_empty());
     assert_eq!(a.modes_set.lock().unwrap().len(), 1);
     assert_eq!(a.models_set.lock().unwrap()[0].1.as_deref(), Some("a-2"));
+    // Thinking applied to the live session, not just stamped.
+    assert_eq!(a.thinking_set.lock().unwrap()[0].1.as_deref(), Some("high"));
     let snapshot = core.snapshot(&agent.id).unwrap();
     assert_eq!(snapshot.record.provider, "mock-a");
     let config = snapshot.record.config.unwrap();

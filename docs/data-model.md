@@ -146,7 +146,7 @@ orphaned rows, never a record whose history was deleted under it.
 | `title`            | `string?`                  | Configured title             |
 | `modeId`           | `string?`                  | Configured mode              |
 | `model`            | `string?`                  | Configured model             |
-| `thinkingOptionId` | `string?`                  | Thinking/reasoning level     |
+| `thinkingOptionId` | `string?`                  | Thinking/reasoning level; delivered only by drivers with `supportsThinkingOption` (Claude, Codex, Pi, ACP with an advertised `thought_level`), rejected at creation otherwise, and validated against the selected model's catalog `thinkingOptions` when declared — see [providers.md](providers.md) |
 | `featureValues`    | `Record<string, unknown>?` | Feature preference overrides |
 | `extra`            | `Record<string, any>?`     | Provider-specific config     |
 | `systemPrompt`     | `string?`                  | Custom system prompt; delivered only by drivers with `supportsSystemPrompt` (Claude, OpenCode serve), rejected at creation otherwise — see [providers.md](providers.md) |
@@ -159,7 +159,7 @@ orphaned rows, never a record whose history was deleted under it.
 | `provider`         | `string`                   | Active provider                |
 | `sessionId`        | `string?`                  | Active session ID              |
 | `model`            | `string?`                  | Active model                   |
-| `thinkingOptionId` | `string?`                  | Active thinking option         |
+| `thinkingOptionId` | `string?`                  | Effective thinking option the session applied (after any explicit provider-option override) |
 | `modeId`           | `string?`                  | Active mode                    |
 | `extra`            | `Record<string, unknown>?` | Provider-specific runtime data |
 
