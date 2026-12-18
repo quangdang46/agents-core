@@ -815,6 +815,23 @@ impl Link {
         state.outstanding_channel_closes.clear();
         state.pending.drain().map(|(_, entry)| entry.tx).collect()
     }
+
+    /// Synchronous close for RAII guard drops, where awaiting is
+    /// impossible: mark dead + drain, signal the writer, kill
+    /// the transport group, fail pending calls. Idempotent, so
+    /// a guard dropped after (or during) the async
+    /// `close_link` is harmless. Marking dead is what stops
+    /// keepalive; the close signal makes the writer send the
+    /// WebSocket close frame and exit, and the reader exits on
+    /// the resulting socket close / keepalive timeout.
+    fn close_sync(&self, reason: &str) {
+        let pending = self.close_state();
+        let _ = self.close_tx.send(true);
+        kill_transport_sync(&self.transport_child);
+        for tx in pending {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
 }
 
 /// RAII: a cancelled caller must not leak its pending entry
@@ -844,6 +861,94 @@ async fn kill_transport(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
     }
 }
 
+/// Synchronous transport kill for RAII guard drops: SIGKILL
+/// the whole process group now, without awaiting the reap
+/// (dropping the `Child` hands reaping to tokio's orphan
+/// queue; `kill_on_drop` is also set at spawn). `try_lock`
+/// contention can only mean the async `kill_transport` is
+/// already in progress — it holds the lock across its wait,
+/// after taking the child and group-killing it — so the
+/// transport is already dying and there is nothing to add.
+/// The only other lock holder is the brief ssh exited-check
+/// before a link exists, which never awaits while holding it.
+fn kill_transport_sync(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
+    if let Ok(mut guard) = child.try_lock() {
+        if let Some(mut child) = guard.take() {
+            agents_core::subprocess::kill_tokio_child_group(&mut child);
+        }
+    }
+}
+
+/// RAII: a caller aborted after hello but before the link is
+/// inserted into the manager's map must not leak it. The
+/// writer/keepalive/reader tasks hold `Arc<Link>`, so without
+/// this guard the link would ping forever, unreachable by
+/// `invalidate`/`disconnect_all` (they only drain the map),
+/// and its SSH transport would never be killed. Dropping an
+/// un-disarmed guard closes the link synchronously; the
+/// guard is disarmed once the map owns the link (or the
+/// registration-changed path has closed it explicitly).
+struct ConnectGuard {
+    link: Option<Arc<Link>>,
+}
+
+impl ConnectGuard {
+    fn new(link: Arc<Link>) -> Self {
+        ConnectGuard { link: Some(link) }
+    }
+
+    fn disarm(&mut self) {
+        self.link = None;
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.close_sync("host connect aborted (outcome unknown)");
+        }
+    }
+}
+
+/// RAII for the SSH transport before a link exists to own it
+/// (handshake, hello, identity pin): a caller aborted in
+/// that window drops the future that would have reaped the
+/// child, and `kill_on_drop` alone would orphan a
+/// ProxyCommand grandchild. Dropping an un-disarmed guard
+/// group-kills synchronously; disarmed when ownership passes
+/// to the next stage (`finish_connect`, then the `Link`).
+struct TransportGuard {
+    child: Option<Arc<Mutex<Option<tokio::process::Child>>>>,
+}
+
+impl TransportGuard {
+    fn new(child: Arc<Mutex<Option<tokio::process::Child>>>) -> Self {
+        TransportGuard { child: Some(child) }
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for TransportGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            kill_transport_sync(&child);
+        }
+    }
+}
+
+/// Test-only gate that parks `link_for` between a completed
+/// connect (hello done, link tasks spawned) and the registry
+/// re-read / map insert, so a test can abort the caller in
+/// exactly that window.
+#[cfg(test)]
+struct ConnectRegistrationGate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 pub struct HostLinkManager {
     registry: Arc<HostRegistry>,
     self_server_id: String,
@@ -863,6 +968,9 @@ pub struct HostLinkManager {
     /// Bumped by `disconnect_all`: a connect in flight across
     /// it must not insert a live link after shutdown.
     disconnect_epoch: std::sync::atomic::AtomicU64,
+    /// See [`ConnectRegistrationGate`]; test-only.
+    #[cfg(test)]
+    connect_registration_gate: StdMutex<Option<Arc<ConnectRegistrationGate>>>,
 }
 
 impl HostLinkManager {
@@ -886,6 +994,23 @@ impl HostLinkManager {
                 agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
             call_timeout: CALL_TIMEOUT,
             disconnect_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            connect_registration_gate: StdMutex::new(None),
+        }
+    }
+
+    /// Park at the test gate, if one is installed. Called by
+    /// `link_for` after connect, before the registry re-read.
+    #[cfg(test)]
+    async fn await_connect_registration_gate(&self) {
+        let gate = self
+            .connect_registration_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
         }
     }
 
@@ -1006,6 +1131,11 @@ impl HostLinkManager {
                 let stdin = child.stdin.take().expect("ssh stdin piped");
                 let stream = tokio::io::join(stdout, stdin);
                 let child = Arc::new(Mutex::new(Some(child)));
+                // Aborted mid-handshake: group-kill the ssh
+                // transport instead of orphaning any
+                // ProxyCommand grandchild. Disarmed when
+                // `finish_connect` takes ownership.
+                let mut transport_guard = TransportGuard::new(child.clone());
                 let ws = tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     tokio_tungstenite::client_async_with_config(
@@ -1022,7 +1152,10 @@ impl HostLinkManager {
                     })
                 });
                 match ws {
-                    Ok((ws, _)) => self.finish_connect(registration, ws, Some(child)).await,
+                    Ok((ws, _)) => {
+                        transport_guard.disarm();
+                        self.finish_connect(registration, ws, Some(child)).await
+                    }
                     Err(error) => {
                         // An ssh process that already exited (auth
                         // failure under BatchMode, unknown host key)
@@ -1061,17 +1194,25 @@ impl HostLinkManager {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let child_for_cleanup = transport_child.clone();
+        // Aborted mid-hello/pin: the error-path reap below
+        // never runs, so the guard group-kills synchronously
+        // on drop. Disarmed on success, when the `Link` owns
+        // the transport; on error it drops after the reap as
+        // a no-op (the child is already taken).
+        let mut transport_guard = transport_child.clone().map(TransportGuard::new);
         let result = self
             .finish_connect_inner(registration, ws, transport_child)
             .await;
-        if result.is_err() {
+        if result.is_ok() {
+            if let Some(guard) = transport_guard.as_mut() {
+                guard.disarm();
+            }
+        } else if let Some(child) = child_for_cleanup {
             // Every error path (hello send/timeout/rejection,
             // identity pin, capability) reaps the ssh transport
             // group instead of leaving it running against a
             // link that never came up.
-            if let Some(child) = child_for_cleanup {
-                kill_transport(&child).await;
-            }
+            kill_transport(&child).await;
         }
         result
     }
@@ -1612,6 +1753,20 @@ impl HostLinkManager {
             attempt += 1;
             match self.connect(&registration).await {
                 Ok(link) => {
+                    // The link's writer/keepalive/reader tasks
+                    // are already running, but the map does not
+                    // own it yet: a caller aborted across the
+                    // registry re-read (or the map lock) below
+                    // would leak a link `invalidate` /
+                    // `disconnect_all` cannot reach. The guard
+                    // closes it synchronously on drop and is
+                    // disarmed only after the insert. The
+                    // disconnect-epoch check below is unchanged:
+                    // a disconnect across the connect still
+                    // refuses the insert and closes the link.
+                    let mut connect_guard = ConnectGuard::new(link.clone());
+                    #[cfg(test)]
+                    self.await_connect_registration_gate().await;
                     // Removed/disabled/retargeted mid-connect: do
                     // not cache a link for a registration that no
                     // longer matches it.
@@ -1632,6 +1787,7 @@ impl HostLinkManager {
                                 .lock()
                                 .await
                                 .insert(registration_id.to_string(), link.clone());
+                            connect_guard.disarm();
                             return Ok(link);
                         }
                         _ => {
@@ -1640,6 +1796,7 @@ impl HostLinkManager {
                                 "host registration changed during connect (outcome unknown)",
                             )
                             .await;
+                            connect_guard.disarm();
                             return Err(format!(
                                 "host registration '{registration_id}' changed during connect"
                             ));
@@ -2488,6 +2645,10 @@ mod tests {
                             _ => {}
                         }
                     }
+                    // Socket closed (close frame or drop): lets
+                    // tests assert an aborted/unregistered link
+                    // actually tore the connection down.
+                    let _ = events.send("closed");
                 });
             }
         });
@@ -2656,6 +2817,137 @@ mod tests {
             }
         }
         links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn aborted_connect_after_hello_closes_unregistered_link() {
+        // Regression: the link tasks spawn inside connect, but
+        // the link only enters the map after a registry
+        // re-read. A caller aborted in that window leaked the
+        // link — keepalive pinging forever, unreachable by
+        // invalidate/disconnect_all, SSH transport unkilled.
+        // The test gate parks link_for in exactly that window
+        // (hello done, tasks running, not yet registered).
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, mut events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let links = Arc::new(links);
+        let gate = Arc::new(ConnectRegistrationGate {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *links.connect_registration_gate.lock().unwrap() = Some(gate.clone());
+        let probe = {
+            let links = links.clone();
+            let registration_id = registration_id.clone();
+            tokio::spawn(async move { links.probe(&registration_id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .expect("connect never reached the registration window");
+        // Keepalive is already pinging the destination while
+        // the link is still unregistered.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("keepalive ping timed out")
+                .expect("event channel closed");
+            if event == "ping" {
+                break;
+            }
+        }
+        assert!(links.links.lock().await.is_empty());
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+        *links.connect_registration_gate.lock().unwrap() = None;
+        // The destination socket must close promptly; without
+        // the guard it stayed open and pinging indefinitely.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("destination socket never closed after abort")
+                .expect("event channel closed");
+            if event == "closed" {
+                break;
+            }
+        }
+        assert!(links.links.lock().await.is_empty());
+        // Keepalive stopped: no further frames from the
+        // aborted link (interval is 20ms in fast_manager).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), events.recv())
+                .await
+                .is_err(),
+            "aborted link kept sending after close"
+        );
+        // The next call builds a fresh link instead of riding
+        // (or being wedged by) the aborted one.
+        let probe = links.probe(&registration_id).await.unwrap();
+        assert_eq!(probe["serverId"], "dest-server");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        links.disconnect_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_guard_drop_kills_transport_group_synchronously() {
+        // The guard's Drop cannot await: it must mark the link
+        // dead, signal close, and group-kill the SSH transport
+        // (leader + ProxyCommand-style grandchild) inline. A
+        // disarmed guard (map insert done) leaves the link up.
+        let disarmed = test_link();
+        let mut guard = ConnectGuard::new(disarmed.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(disarmed.is_alive());
+
+        let home = tempfile::tempdir().unwrap();
+        let pid_path = home.path().join("grandchild.pid");
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!("sleep 60 & echo $! > {}; wait", pid_path.display()),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = Arc::new(Mutex::new(Some(command.spawn().unwrap())));
+        let mut grandchild_pid = 0i32;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                if let Ok(pid) = text.trim().parse() {
+                    grandchild_pid = pid;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(grandchild_pid > 0, "grandchild started");
+        let mut link = test_link();
+        Arc::get_mut(&mut link).unwrap().transport_child = child.clone();
+        let close_rx = link.close_tx.subscribe();
+        drop(ConnectGuard::new(link.clone()));
+        assert!(!link.is_alive(), "guard drop must mark the link dead");
+        assert!(*close_rx.borrow(), "guard drop must signal close");
+        assert!(
+            child.lock().await.is_none(),
+            "guard drop must take the transport child"
+        );
+        let mut dead = false;
+        for _ in 0..100 {
+            if !std::path::Path::new(&format!("/proc/{grandchild_pid}")).exists() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "grandchild {grandchild_pid} orphaned by guard drop");
     }
 
     #[tokio::test]
