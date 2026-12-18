@@ -157,6 +157,11 @@ fn mock_capabilities() -> AgentCapabilityFlags {
         // state (like mode/model) and reported in runtime
         // info, so switch tests observe it applied.
         supports_thinking_option: Some(true),
+        // The mock delivers no provider options anywhere:
+        // reject like any driver without an options surface,
+        // so tests and demos cannot pass on a silently
+        // dropped record. (`null`-only still passes.)
+        supports_provider_options: Some(false),
         // The mock holds no provider history, so a rewind
         // is trivially applied (recorded for assertions).
         supports_rewind_conversation: Some(true),
@@ -226,6 +231,7 @@ impl AgentClient for MockClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.recorder
@@ -257,6 +263,7 @@ impl AgentClient for MockClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         let mut config = overrides.clone();

@@ -593,6 +593,10 @@ fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFl
         // advertise it rejects the selection at session
         // creation (apply_config), never drops it.
         supports_thinking_option: Some(true),
+        // ACP session/new + session/load carry no proven
+        // providerOptions field in-tree (opencode-acp included):
+        // reject non-null values, never drop them.
+        supports_provider_options: Some(false),
         supports_reasoning_stream: true,
         supports_tool_invocations: true,
         // No ACP rewind/fork-to-message is wired (session/fork
@@ -796,6 +800,7 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
@@ -857,6 +862,7 @@ impl AgentClient for AcpClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         self.validate_thinking_option(

@@ -727,6 +727,7 @@ impl PiClient {
         config: &AgentSessionConfig,
         resume: Option<PersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
@@ -814,6 +815,9 @@ fn pi_caps() -> &'static AgentCapabilityFlags {
         // (set_thinking_option); it applies at next
         // create/resume when no live session is attached.
         supports_thinking_option: Some(true),
+        // No Pi RPC/argv providerOptions shape is wired
+        // in-tree: reject non-null values, never drop them.
+        supports_provider_options: Some(false),
         supports_rewind_conversation: Some(true),
         supports_fork_current: Some(true),
         ..Default::default()

@@ -711,6 +711,9 @@ fn codex_caps() -> &'static AgentCapabilityFlags {
         // `model_reasoning_effort` on start/resume/fork; a
         // live change respawns + thread/resumes.
         supports_thinking_option: Some(true),
+        // Known option set rides thread config / turn tier;
+        // unknown/ill-typed keys reject key-specific.
+        supports_provider_options: Some(true),
         // Rewind via `thread/fork { beforeTurnId }`, proven
         // against codex-cli 0.164 on 2026-12-13 (alpha kept,
         // beta cut; first-turn cut forks an empty thread).

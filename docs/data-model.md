@@ -147,7 +147,7 @@ orphaned rows, never a record whose history was deleted under it.
 | `modeId`           | `string?`                  | Configured mode              |
 | `model`            | `string?`                  | Configured model             |
 | `thinkingOptionId` | `string?`                  | Thinking/reasoning level; delivered only by drivers with `supportsThinkingOption` (Claude, Codex, Pi, ACP with an advertised `thought_level`), rejected at creation otherwise, and validated against the selected model's catalog `thinkingOptions` when declared — see [providers.md](providers.md) |
-| `featureValues`    | `Record<string, unknown>?` | Feature preference overrides |
+| `featureValues`    | `Record<string, unknown>?` | Persisted agent `providerOptions` (legacy `featureValues` fold under explicit `providerOptions` at creation); delivered only by drivers with `supportsProviderOptions` (Claude, Codex, OpenCode serve), non-`null` values rejected key-specific at creation otherwise — see [providers.md](providers.md) |
 | `extra`            | `Record<string, any>?`     | Provider-specific config     |
 | `systemPrompt`     | `string?`                  | Custom system prompt; delivered only by drivers with `supportsSystemPrompt` (Claude, OpenCode serve), rejected at creation otherwise — see [providers.md](providers.md) |
 | `mcpServers`       | `Record<string, any>?`     | MCP server configurations; only fields the driver's wire format carries are accepted (Claude: all incl. `alwaysLoad`; Codex: stdio/http-url, no `sse`/`headers`/`alwaysLoad`; ACP: no `alwaysLoad`; no-MCP drivers reject any), rejected key-specific at creation otherwise — see [providers.md](providers.md) |

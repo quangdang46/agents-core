@@ -15352,6 +15352,7 @@ mod idle_collection_tests {
                 flags: crate::provider::AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
                     supports_thinking_option: Some(true),
+                    supports_provider_options: Some(true),
                     ..Default::default()
                 },
                 behavior: Arc::new(FakeBehavior::default()),
@@ -15362,6 +15363,7 @@ mod idle_collection_tests {
                 flags: crate::provider::AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
                     supports_thinking_option: Some(true),
+                    supports_provider_options: Some(true),
                     ..Default::default()
                 },
                 behavior,
@@ -21485,6 +21487,13 @@ mod provider_options_tests {
             &self,
             options: Option<&HashMap<String, serde_json::Value>>,
         ) -> Result<()> {
+            // Model a consuming driver honestly: only a client
+            // declaring the capability accepts its known set;
+            // unknown/false rejects non-null values like the
+            // trait default.
+            if self.flags.supports_provider_options != Some(true) {
+                return crate::provider::validate_provider_options(&self.id, &self.flags, options);
+            }
             validate_known_provider_options(&self.id, options, &["known", "nested"])
         }
         async fn create_session(
@@ -21545,6 +21554,7 @@ mod provider_options_tests {
                 flags: AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
                     supports_thinking_option: Some(true),
+                    supports_provider_options: Some(true),
                     ..Default::default()
                 },
                 catalog: Default::default(),
@@ -22403,6 +22413,180 @@ mod provider_options_tests {
             core.list_snapshots(true, true).is_empty(),
             "no record created"
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_options_rejected_at_creation_without_capability() {
+        // Unknown/false capability rejects non-null options at
+        // agent creation (agent options and merged provider
+        // defaults alike) before any record exists; null-only
+        // passes and clears a default; a declaring client
+        // accepts its known set.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            json!({
+                "version": 1,
+                "agents": { "providers": {
+                    "no-options": { "options": { "known": "default" } }
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        for (id, flags) in [
+            ("unknown-options", AgentCapabilityFlags::default()),
+            (
+                "no-options",
+                AgentCapabilityFlags {
+                    supports_provider_options: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "yes-options",
+                AgentCapabilityFlags {
+                    supports_provider_options: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            core.register_provider(Arc::new(StrictClient {
+                id: id.to_string(),
+                seen: seen.clone(),
+                flags,
+                catalog: Default::default(),
+            }))
+            .await;
+        }
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        for provider in ["unknown-options", "no-options"] {
+            let err = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: cwd.clone(),
+                    provider_options: Some(options(json!({ "known": "agent" }))),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("providerOptions.known")
+                    && err.to_string().contains(provider),
+                "{provider}: {err:?}"
+            );
+        }
+        // Provider defaults alone (merged record) also reject.
+        let err = core
+            .create_agent(AgentSessionConfig {
+                provider: "no-options".into(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.known"),
+            "defaults: {err}"
+        );
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "rejected creations persist no record"
+        );
+        // Null-only clears the default and passes.
+        core.create_agent(AgentSessionConfig {
+            provider: "no-options".into(),
+            cwd: cwd.clone(),
+            provider_options: Some(options(json!({ "known": null }))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // A declaring client accepts its known set.
+        core.create_agent(AgentSessionConfig {
+            provider: "yes-options".into(),
+            cwd,
+            provider_options: Some(options(json!({ "known": "agent" }))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_fails_run_for_unsupported_provider_options() {
+        // Schedule admission does not provider-check options
+        // (the provider may register later); the tick's agent
+        // creation must reject featureValues folded into
+        // providerOptions for a driver that consumes none,
+        // recording a failed run and creating no agent/session
+        // instead of silently dropping the record.
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(StrictClient {
+            id: "no-options".to_string(),
+            seen: seen.clone(),
+            flags: AgentCapabilityFlags {
+                supports_provider_options: Some(false),
+                ..Default::default()
+            },
+            catalog: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        let schedule = core
+            .create_schedule(
+                "scheduled".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::NewAgent {
+                    provider: "no-options".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    model: None,
+                    mode_id: None,
+                    thinking_option_id: None,
+                    title: None,
+                    provider_options: None,
+                    feature_values: Some(options(json!({ "known": "feature" }))),
+                    system_prompt: None,
+                    mcp_servers: None,
+                },
+            )
+            .await
+            .unwrap();
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+            .await;
+        // The run spawns async; poll for it to settle failed.
+        let mut settled = None;
+        for _ in 0..100 {
+            let runs = core.get_schedule(&schedule.id).await.unwrap().runs;
+            if let Some(run) = runs.iter().find(|run| run.ended_at.is_some()) {
+                settled = Some(run.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let run = settled.expect("schedule run settled");
+        assert_eq!(run.status, ScheduleRunStatus::Failed, "{run:?}");
+        assert!(
+            run.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("providerOptions.known"),
+            "{run:?}"
+        );
+        assert!(run.agent_id.is_none(), "{run:?}");
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "tick created no agent"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "tick created no session");
         core.stop().await.unwrap();
     }
 }

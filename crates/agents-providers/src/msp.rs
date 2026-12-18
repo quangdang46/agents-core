@@ -373,6 +373,9 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
         // No proven MSP thinking/reasoning shape is wired
         // in-tree: reject, never silently drop.
         supports_thinking_option: Some(false),
+        // No proven MSP providerOptions shape is wired
+        // in-tree: reject non-null values, never drop them.
+        supports_provider_options: Some(false),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -407,6 +410,7 @@ impl AgentClient for MspClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
@@ -494,6 +498,7 @@ impl AgentClient for MspClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         self.validate_thinking_option(
@@ -1163,6 +1168,30 @@ mod tests {
         };
         let err = client.resume_session(&handle, &config).await.err().unwrap();
         assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        // Same for providerOptions: MSP consumes none, so a
+        // non-null value rejects key-specific at create/resume;
+        // null-only passes validation (spawn then fails).
+        let options_config = AgentSessionConfig {
+            system_prompt: None,
+            provider_options: Some(std::collections::HashMap::from([(
+                "fast".to_string(),
+                serde_json::json!(true),
+            )])),
+            ..config.clone()
+        };
+        let err = client.create_session(&options_config).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("providerOptions.fast"),
+            "{err:?}"
+        );
+        let err = client
+            .resume_session(&handle, &options_config)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(client.capabilities().supports_provider_options, Some(false));
     }
 
     #[test]

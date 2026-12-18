@@ -130,12 +130,15 @@ pub(crate) fn models_catalog(
 //
 // Claude, Codex, and OpenCode own a known option set and reject
 // unknown keys (and ill-typed values) with a key-specific error;
-// every other provider ignores the record (the trait default).
+// every other provider rejects any non-`null` value key-specific
+// (the trait default, capability `supportsProviderOptions`).
 // A `null` value means "unset" for every key: deep-merging agent
-// options over provider defaults uses `null` to clear a default.
-// The known sets below are the documented contract; consumption
-// lives in each adapter (codex.rs thread config, claude.rs argv,
-// opencode.rs prompt body, cli.rs one-shot argv).
+// options over provider defaults uses `null` to clear a default,
+// so a `null`-only record passes non-consuming drivers (and
+// consuming drivers for their known keys). The known sets
+// below are the documented contract; consumption lives in each
+// adapter (codex.rs thread config, claude.rs argv, opencode.rs
+// prompt body, cli.rs one-shot argv).
 
 use agents_core::provider::{provider_option_error, validate_known_provider_options};
 use agents_core::{AgentsError, Result};
@@ -349,10 +352,11 @@ fn validate_opencode_options(provider: &str, options: &ProviderOptions) -> Resul
     Ok(())
 }
 
-/// Validate `providerOptions` for the adapter behind `base_id`
-/// (`provider` is the registered id named in errors, so a custom
-/// profile extending codex reports its own id). Providers without
-/// option handling accept everything and ignore the record.
+/// Validate `providerOptions` for the registered adapter behind
+/// `base_id` (`provider` is the registered id named in errors, so
+/// a custom profile extending codex reports its own id). Bases
+/// without option handling reject any non-`null` value
+/// key-specific instead of ignoring the record.
 pub(crate) fn validate_provider_options(
     base_id: &str,
     provider: &str,
@@ -365,8 +369,50 @@ pub(crate) fn validate_provider_options(
         "codex" => validate_codex_options(provider, options),
         "claude" => validate_claude_options(provider, options),
         "opencode" => validate_opencode_options(provider, options),
-        _ => Ok(()),
+        _ => agents_core::provider::validate_provider_options(
+            provider,
+            &agents_core::AgentCapabilityFlags {
+                supports_provider_options: Some(false),
+                ..Default::default()
+            },
+            Some(options),
+        ),
     }
+}
+
+/// Validate `providerOptions` for the one-shot CLI fallback
+/// (`cli.rs`), which is not the registered interactive driver:
+/// Claude/Codex argv carries their full known set, but OpenCode
+/// `run` argv carries only `agent`/`variant`/`title` — `system`
+/// and `tools` exist only on the serve driver's prompt body, so
+/// a non-`null` value for either rejects key-specific here
+/// instead of being dropped by the fallback. Other bases
+/// (pi/muse/copilot/antigravity specs) consume nothing.
+pub(crate) fn validate_cli_provider_options(
+    base_id: &str,
+    provider: &str,
+    options: Option<&ProviderOptions>,
+) -> Result<()> {
+    validate_provider_options(base_id, provider, options)?;
+    if base_id == "opencode" {
+        if let Some(options) = options {
+            for key in ["system", "tools"] {
+                if option_value(Some(options), key).is_some() {
+                    return Err(err(
+                        key,
+                        &format!(
+                            "not supported by provider '{provider}' in the \
+                             one-shot CLI fallback (no `opencode run` argv \
+                             carries it; it applies only on the registered \
+                             OpenCode serve driver): remove the key or set \
+                             it to null (docs/custom-providers.md)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Claim on a session's single turn slot. Claiming happens
