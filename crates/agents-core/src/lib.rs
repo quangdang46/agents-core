@@ -90,8 +90,8 @@ pub use orchestrator::{
     prompt_request_hash, provider_config_fingerprint, validate_prompt, AgentSnapshot, AgentsCore,
     AgentsHandle, MessageAdmission, ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata,
     ProviderRegistry, ProviderSwitchReceipt, QueuePromoteReceipt, QueueSnapshot,
-    SendMessageReceipt, SendMessageStatus, StartMode, TimelineHeadInfo, FORK_JOURNAL_NAMESPACE,
-    PROMPT_RECEIPT_NAMESPACE,
+    QueueSnapshotDescriptor, SendMessageReceipt, SendMessageStatus, StartMode, TimelineHeadInfo,
+    FORK_JOURNAL_NAMESPACE, PROMPT_RECEIPT_NAMESPACE,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,

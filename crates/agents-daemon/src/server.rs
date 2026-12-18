@@ -25,7 +25,10 @@
 //! turns are interrupted by the core's `stop()` closing live sessions.
 
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
-use crate::protocol::{agent_json, plugin_hook_payload, queue_snapshot_json_bounded};
+use crate::protocol::{
+    agent_json, plugin_hook_payload, queue_invalidated_json, queue_snapshot_json_bounded,
+    queue_snapshot_oversize,
+};
 use crate::rpc::{
     close_admitted_sessions, close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out,
     Outbound, RpcContext, SessionRegistry, SessionState, MAX_GLOBAL_LONG_RPCS,
@@ -49,6 +52,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use uuid::Uuid;
 
 /// How long a connection may take to complete admission (hello).
@@ -1138,22 +1142,77 @@ async fn fanout_loop(
             if let Some((name, payload)) = hook {
                 plugins.dispatch_hook(name, payload);
             }
-            // Queue-track fan-out carries the whole snapshot plus
-            // its cursor (docs/agent-lifecycle.md). A queue cleared
-            // by delete reads as empty rather than dropping the event.
-            let queue_payload = match &event {
-                CoreEvent::QueueChanged { agent_id } => {
-                    Some(match core.queue_snapshot(agent_id).await {
-                        // Oversize (grandfathered) snapshot becomes an
-                        // invalidation, never a frame that overflows
-                        // a connection's outbound budget and closes it.
-                        Ok(snapshot) => queue_snapshot_json_bounded(&snapshot),
-                        Err(_) => {
-                            json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false })
-                        }
-                    })
+            // Recipients before payload: building a queue
+            // snapshot (clone rows + serialize the whole
+            // queue) for an event no admitted, subscribed
+            // session may receive is pure waste, so with no
+            // recipients the event drops here, before any
+            // snapshot work. The send loop rechecks under
+            // each session lock, so an eviction landing while
+            // the payload builds still cannot deliver a frame
+            // under the old admission.
+            let agent_id = event.agent_id().map(str::to_string);
+            let handles: Vec<ConnHandle> = {
+                let conns = registry.lock().await;
+                conns.values().cloned().collect()
+            };
+            if handles.is_empty() {
+                continue;
+            }
+            let agent_background = match (agent_id.as_deref(), known_background) {
+                (Some(_), Some(background)) => background,
+                (Some(id), None) => {
+                    background_cache
+                        .resolve(id, || async {
+                            core.snapshot_async(id)
+                                .await
+                                .map(|s| s.record.background == Some(true))
+                        })
+                        .await
                 }
-                _ => None,
+                (None, _) => false,
+            };
+            let mut recipients: Vec<ConnHandle> = Vec::new();
+            for handle in handles {
+                let session = handle.session.lock().await;
+                let allowed = match &agent_id {
+                    Some(agent_id) => session.may_receive_events(agent_id, agent_background),
+                    None => session.may_receive_workspace_events(),
+                };
+                drop(session);
+                if allowed {
+                    recipients.push(handle);
+                }
+            }
+            if recipients.is_empty() {
+                continue;
+            }
+            // Queue-track fan-out carries the whole snapshot plus
+            // its cursor (docs/agent-lifecycle.md). Descriptor
+            // first: an oversize (grandfathered) queue answers
+            // an invalidation from cursor/held/cached bytes
+            // alone, never cloning rows for a frame that would
+            // overflow a connection's outbound budget and close
+            // it. A queue cleared by delete reads as empty
+            // rather than dropping the event.
+            let (queue_payload, queue_descriptor) = match &event {
+                CoreEvent::QueueChanged { agent_id } => {
+                    let empty = json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false });
+                    match core.queue_snapshot_descriptor(agent_id).await {
+                        Ok(descriptor) if queue_snapshot_oversize(&descriptor) => {
+                            (Some(queue_invalidated_json(&descriptor)), Some(descriptor))
+                        }
+                        Ok(descriptor) => match core.queue_snapshot(agent_id).await {
+                            Ok(snapshot) => (
+                                Some(queue_snapshot_json_bounded(&snapshot)),
+                                Some(descriptor),
+                            ),
+                            Err(_) => (Some(empty), Some(descriptor)),
+                        },
+                        Err(_) => (Some(empty), None),
+                    }
+                }
+                _ => (None, None),
             };
             let message: Value = match &event {
                 CoreEvent::AgentStream { agent_id, event } => json!({
@@ -1209,61 +1268,60 @@ async fn fanout_loop(
                     json!({ "type": "workspace.git.status.update", "payload": { "workspaceId": workspace_id, "status": status } })
                 }
             };
+            // Serialize once into shared bytes: every recipient
+            // clones the `Utf8Bytes` handle, not the frame.
             // COMPAT(timelineRewindOperations): added in v0.1 (Rust
             // daemon); clients without the feature learn of a
             // retirement through the range-less `agent.timeline.retired`
             // and refetch, so it is sent beside the ranged
             // `agent.timeline.rewind` until those clients are gone.
-            let mut texts = vec![serde_json::to_string(&message).unwrap_or_default()];
+            let mut texts: Vec<Utf8Bytes> =
+                vec![serde_json::to_string(&message).unwrap_or_default().into()];
             if let CoreEvent::TimelineRetirement { agent_id, .. } = &event {
                 texts.push(
                     serde_json::to_string(&json!({
                         "type": "agent.timeline.retired",
                         "payload": { "agentId": agent_id },
                     }))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 );
             }
             // Per-connection guard: a snapshot that fits the global
             // cap can still overflow one slow connection's remaining
             // outbound budget; that connection gets the small
-            // invalidation instead of an overflow close.
-            let queue_fallback: Option<String> = match &event {
-                CoreEvent::QueueChanged { agent_id } => Some(
-                    serde_json::to_string(&json!({
-                        "type": "agent.queue.changed",
-                        "payload": {
+            // invalidation (real held/cursor from the descriptor)
+            // instead of an overflow close.
+            let queue_fallback: Option<Utf8Bytes> = match &event {
+                CoreEvent::QueueChanged { agent_id } => {
+                    let payload = match &queue_descriptor {
+                        Some(descriptor) => queue_invalidated_json(descriptor),
+                        None => json!({
                             "agentId": agent_id,
                             "held": false,
                             "messages": [],
                             "cursor": null,
                             "unchanged": false,
                             "invalidated": true,
-                        },
-                    }))
-                    .unwrap_or_default(),
-                ),
+                        }),
+                    };
+                    Some(
+                        serde_json::to_string(&json!({
+                            "type": "agent.queue.changed",
+                            "payload": payload,
+                        }))
+                        .unwrap_or_default()
+                        .into(),
+                    )
+                }
                 _ => None,
             };
-            let agent_id = event.agent_id().map(str::to_string);
-            let handles: Vec<ConnHandle> = {
-                let conns = registry.lock().await;
-                conns.values().cloned().collect()
-            };
-            let agent_background = match (agent_id.as_deref(), known_background) {
-                (Some(_), Some(background)) => background,
-                (Some(id), None) => {
-                    background_cache
-                        .resolve(id, || async {
-                            core.snapshot_async(id)
-                                .await
-                                .map(|s| s.record.background == Some(true))
-                        })
-                        .await
-                }
-                (None, _) => false,
-            };
-            for handle in handles {
+            for handle in recipients {
+                // Recheck under the session lock (see the
+                // recipient-first note above): the frame is
+                // enqueued only while this admission still
+                // holds, exactly as when check and send shared
+                // one lock acquisition.
                 let session = handle.session.lock().await;
                 let allowed = match &agent_id {
                     Some(agent_id) => session.may_receive_events(agent_id, agent_background),
@@ -1583,7 +1641,7 @@ async fn serve_connection(
             let byte_len = outbound.byte_len();
             queue.in_flight = byte_len;
             let message = match outbound {
-                Outbound::Text(text) => Message::Text(text.into()),
+                Outbound::Text(text) => Message::Text(text),
                 Outbound::Pong(payload) => Message::Pong(payload.into()),
                 Outbound::Ping(payload) => Message::Ping(payload.into()),
                 Outbound::Close(code, reason) => Message::Close(Some(CloseFrame {
@@ -1898,7 +1956,7 @@ impl DaemonPluginHost {
                 "level": level,
             }
         });
-        let text = serde_json::to_string(&message).unwrap_or_default();
+        let text: Utf8Bytes = serde_json::to_string(&message).unwrap_or_default().into();
         let handles: Vec<ConnHandle> = {
             let conns = self.registry.lock().await;
             conns.values().cloned().collect()

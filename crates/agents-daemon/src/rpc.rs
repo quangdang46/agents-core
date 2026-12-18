@@ -48,9 +48,9 @@ use crate::auth::{
     PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
-    agent_json, queue_snapshot_json_bounded, queue_unchanged_json, queued_message_json, rpc_error,
-    rpc_response, server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage,
-    ServerInfoAuth,
+    agent_json, queue_invalidated_json, queue_snapshot_json_bounded, queue_snapshot_oversize,
+    queue_unchanged_json, queued_message_json, rpc_error, rpc_response,
+    server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage, ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
 use agents_core::timeline::{DEFAULT_FETCH_PAGE, MAX_FETCH_PAGE};
@@ -61,6 +61,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Mutex};
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use uuid::Uuid;
 
 /// WebSocket close codes used by the auth layer.
@@ -78,7 +79,14 @@ pub mod close_code {
 /// One outbound unit for a connection's writer task.
 #[derive(Debug, Clone)]
 pub enum Outbound {
-    Text(String),
+    /// Serialized frame text, shared (`Utf8Bytes` is
+    /// `Bytes`-backed): fan-out serializes a frame once and
+    /// clones the handle per recipient instead of copying a
+    /// whole queue snapshot per connection, and the writer
+    /// hands it to tungstenite without another copy. Budget
+    /// accounting still charges every recipient the full
+    /// frame length (see `Outbound::byte_len`).
+    Text(Utf8Bytes),
     /// WebSocket pong answering a peer ping. Explicit because with a
     /// split sink/stream tungstenite's auto-pong only flushes on the
     /// next outbound write, which an idle connection may not have;
@@ -962,7 +970,9 @@ pub struct RpcContext {
 
 fn send(out: &Out, value: Value) {
     let _ = out.send(Outbound::Text(
-        serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()),
+        serde_json::to_string(&value)
+            .unwrap_or_else(|_| "{}".into())
+            .into(),
     ));
 }
 
@@ -1916,6 +1926,31 @@ async fn dispatch(
     }
 }
 
+/// Wrap one channel frame in its session envelope. Daemon
+/// frames are JSON objects serialized once at the producer
+/// (`send`, fan-out), so the envelope splices the raw inner
+/// text instead of parsing it into a `Value` tree and
+/// re-serializing — a whole queue snapshot used to pay that
+/// parse+copy per virtual channel. Only the channel id is
+/// JSON-escaped here. A frame that is not a JSON object
+/// (no producer emits one) falls back to the old
+/// parse-or-empty-object shape.
+fn wrap_channel_frame(channel_id: &str, text: &str) -> String {
+    let inner = text.trim();
+    if inner.starts_with('{') && inner.ends_with('}') {
+        let channel = serde_json::to_string(channel_id).unwrap_or_else(|_| "\"\"".into());
+        format!("{{\"type\":\"session\",\"channelId\":{channel},\"message\":{inner}}}")
+    } else {
+        let message: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+        json!({
+            "type": "session",
+            "channelId": channel_id,
+            "message": message,
+        })
+        .to_string()
+    }
+}
+
 /// Forward one virtual channel's outbound queue onto the
 /// physical socket, wrapping frames in the channel envelope.
 /// The channel queue reserves against the physical socket's
@@ -1976,15 +2011,7 @@ fn spawn_channel_forwarder(
             let is_close = matches!(frame, Outbound::Close(..));
             let wrapped = match frame {
                 Outbound::Text(text) => {
-                    let message: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
-                    Outbound::Text(
-                        json!({
-                            "type": "session",
-                            "channelId": channel_id,
-                            "message": message,
-                        })
-                        .to_string(),
-                    )
+                    Outbound::Text(wrap_channel_frame(&channel_id, &text).into())
                 }
                 Outbound::Pong(payload) => Outbound::Pong(payload),
                 Outbound::Ping(payload) => Outbound::Ping(payload),
@@ -1996,7 +2023,8 @@ fn spawn_channel_forwarder(
                         "code": code,
                         "reason": reason,
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ),
             };
             if physical_out
@@ -2044,7 +2072,8 @@ fn spawn_channel_forwarder(
                     "closed": true,
                     "reason": "outbound_budget",
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ));
         }
     })
@@ -5501,19 +5530,43 @@ async fn dispatch_admitted_inner(
             let Some(since_cursor) = opt_str_or_err(body, "sinceCursor", out, request_id) else {
                 return;
             };
-            match ctx.core.queue_snapshot(&agent_id).await {
-                Ok(snapshot) => send(
+            // Descriptor first: a current `sinceCursor` and an
+            // oversize (grandfathered) queue both answer from
+            // cursor/held/cached bytes alone, without cloning
+            // the whole queue to compare or to withhold. Only
+            // a snapshot that will actually be sent is built,
+            // and it is bounded again from its own cached
+            // bytes in case the queue grew meanwhile.
+            match ctx.core.queue_snapshot_descriptor(&agent_id).await {
+                Ok(descriptor) if since_cursor.as_deref() == Some(descriptor.cursor.as_str()) => {
+                    send(
+                        out,
+                        rpc_response(
+                            "agent.queue.list",
+                            request_id,
+                            queue_unchanged_json(&descriptor),
+                        ),
+                    )
+                }
+                Ok(descriptor) if queue_snapshot_oversize(&descriptor) => send(
                     out,
                     rpc_response(
                         "agent.queue.list",
                         request_id,
-                        if since_cursor.as_deref() == Some(snapshot.cursor.as_str()) {
-                            queue_unchanged_json(&snapshot)
-                        } else {
-                            queue_snapshot_json_bounded(&snapshot)
-                        },
+                        queue_invalidated_json(&descriptor),
                     ),
                 ),
+                Ok(_) => match ctx.core.queue_snapshot(&agent_id).await {
+                    Ok(snapshot) => send(
+                        out,
+                        rpc_response(
+                            "agent.queue.list",
+                            request_id,
+                            queue_snapshot_json_bounded(&snapshot),
+                        ),
+                    ),
+                    Err(e) => queue_rpc_error(out, request_id, "agent_queue_list_failed", &e),
+                },
                 Err(e) => queue_rpc_error(out, request_id, "agent_queue_list_failed", &e),
             }
         }
@@ -9647,7 +9700,7 @@ mod bounds_tests {
         // on, ahead of the close frame eviction queues next.
         channel
             .out
-            .send(Outbound::Text("x".repeat(100_000)))
+            .send(Outbound::Text("x".repeat(100_000).into()))
             .expect("large frame queues");
 
         // Revoke A externally; the revalidation tick evicts.
@@ -10121,14 +10174,14 @@ mod bounds_tests {
             MIN_OUTBOUND_FRAME_BYTES
         );
         assert_eq!(
-            Outbound::Text(String::new()).byte_len(),
+            Outbound::Text("".into()).byte_len(),
             MIN_OUTBOUND_FRAME_BYTES
         );
         assert_eq!(
             Outbound::Close(1013, "slow".into()).byte_len(),
             MIN_OUTBOUND_FRAME_BYTES
         );
-        assert_eq!(Outbound::Text("x".repeat(200)).byte_len(), 200);
+        assert_eq!(Outbound::Text("x".repeat(200).into()).byte_len(), 200);
         assert_eq!(Outbound::Pong(vec![0; 200]).byte_len(), 200);
         // Close payload is code (2) + reason once past the floor.
         assert_eq!(Outbound::Close(1013, "x".repeat(200)).byte_len(), 202);
@@ -10171,11 +10224,11 @@ mod bounds_tests {
         let global = GlobalOutbound::new(1 << 20);
         let channel = Out::channel_with_global(1 << 20, Some(global.clone()));
         let out = channel.out.clone();
-        assert!(out.send(Outbound::Text("x".repeat(500))).is_ok());
+        assert!(out.send(Outbound::Text("x".repeat(500).into())).is_ok());
         assert_eq!(out.queued_bytes(), 500);
         assert_eq!(global.queued_bytes(), 500);
         drop(channel.rx);
-        assert!(out.send(Outbound::Text("y".repeat(300))).is_err());
+        assert!(out.send(Outbound::Text("y".repeat(300).into())).is_err());
         assert_eq!(out.queued_bytes(), 500, "rollback must not double-subtract");
         assert_eq!(global.queued_bytes(), 500);
     }
@@ -10222,7 +10275,7 @@ mod bounds_tests {
         let mut channel = physical.out.channel_sharing_budget();
         physical
             .out
-            .send(Outbound::Text("x".repeat(1000)))
+            .send(Outbound::Text("x".repeat(1000).into()))
             .expect("physical frame queues");
         physical
             .out
@@ -10230,7 +10283,7 @@ mod bounds_tests {
             .expect("close queues behind it");
         channel
             .out
-            .send(Outbound::Text("y".repeat(500)))
+            .send(Outbound::Text("y".repeat(500).into()))
             .expect("channel frame queues on the shared budget");
         assert_eq!(global.queued_bytes(), 1000 + MIN_OUTBOUND_FRAME_BYTES + 500);
 
@@ -10884,6 +10937,25 @@ mod hostlink_daemon_tests {
     use std::time::Duration;
 
     #[test]
+    fn wrap_channel_frame_splices_inner_json() {
+        // Object frames splice verbatim (no parse/re-serialize
+        // of a whole queue snapshot per channel); the channel
+        // id is JSON-escaped.
+        let inner =
+            json!({ "type": "agent.queue.changed", "payload": { "messages": [] } }).to_string();
+        let wrapped = wrap_channel_frame("chan\"1", &inner);
+        let value: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(value["type"], "session");
+        assert_eq!(value["channelId"], "chan\"1");
+        assert_eq!(value["message"]["type"], "agent.queue.changed");
+        assert!(wrapped.ends_with(&format!("\"message\":{inner}}}")));
+        // Non-object frames keep the parse-or-empty fallback.
+        let wrapped = wrap_channel_frame("chan1", "not json");
+        let value: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(value["message"], json!({}));
+    }
+
+    #[test]
     fn virtual_channels_share_physical_outbound_budget() {
         // One 1000-byte budget for the socket: physical + both
         // channels reserve against the same counter, so channels
@@ -10891,18 +10963,30 @@ mod hostlink_daemon_tests {
         let physical = Out::channel(1000);
         let channel_a = physical.out.channel_sharing_budget();
         let channel_b = physical.out.channel_sharing_budget();
-        assert!(physical.out.send(Outbound::Text("p".repeat(600))).is_ok());
-        assert!(channel_a.out.send(Outbound::Text("a".repeat(272))).is_ok());
+        assert!(physical
+            .out
+            .send(Outbound::Text("p".repeat(600).into()))
+            .is_ok());
+        assert!(channel_a
+            .out
+            .send(Outbound::Text("a".repeat(272).into()))
+            .is_ok());
         // 600 + 272 + 200 > 1000: channel B trips the shared
         // budget and closes alone; A and the physical sender do not.
-        assert!(channel_b.out.send(Outbound::Text("b".repeat(200))).is_err());
+        assert!(channel_b
+            .out
+            .send(Outbound::Text("b".repeat(200).into()))
+            .is_err());
         assert!(channel_b.out.state.overflowed.load(Ordering::SeqCst));
         assert!(!channel_a.out.state.overflowed.load(Ordering::SeqCst));
         assert!(!physical.out.state.overflowed.load(Ordering::SeqCst));
         assert!(channel_b.out.send(Outbound::Text("b".into())).is_err());
         // Remaining headroom is still usable by the survivors.
         // Exactly the 128-byte frame minimum of headroom left.
-        assert!(channel_a.out.send(Outbound::Text("a".repeat(128))).is_ok());
+        assert!(channel_a
+            .out
+            .send(Outbound::Text("a".repeat(128).into()))
+            .is_ok());
         assert_eq!(physical.out.queued_bytes(), 1000);
         assert_eq!(channel_a.out.queued_bytes(), 1000);
     }
@@ -10911,7 +10995,10 @@ mod hostlink_daemon_tests {
     fn send_replacing_releases_reservation_when_physical_overflowed() {
         let physical = Out::channel(1000);
         let channel = physical.out.channel_sharing_budget();
-        assert!(channel.out.send(Outbound::Text("c".repeat(1000))).is_ok());
+        assert!(channel
+            .out
+            .send(Outbound::Text("c".repeat(1000).into()))
+            .is_ok());
         // Physical send trips its own overflow.
         assert!(physical.out.send(Outbound::Text("p".into())).is_err());
         assert!(physical.out.state.overflowed.load(Ordering::SeqCst));
@@ -10980,7 +11067,7 @@ mod hostlink_daemon_tests {
         // First frame forwards wrapped; its reservation transfers
         // to the wrapped frame on the shared budget.
         let inner = json!({ "type": "agent.update", "pad": "x".repeat(80) }).to_string();
-        assert!(chan1.send(Outbound::Text(inner)).is_ok());
+        assert!(chan1.send(Outbound::Text(inner.into())).is_ok());
         let wrapped = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
             .await
             .unwrap()
@@ -10993,7 +11080,7 @@ mod hostlink_daemon_tests {
         // its forwarder exits and unregisters it from both the
         // physical channel map and the session registry, while
         // the sibling channel stays registered.
-        assert!(chan1.send(Outbound::Text("y".repeat(400))).is_err());
+        assert!(chan1.send(Outbound::Text("y".repeat(400).into())).is_err());
         tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
             .await
             .unwrap()
@@ -11029,7 +11116,7 @@ mod hostlink_daemon_tests {
         physical_out.release(wrapped_len + notice_len);
         assert_eq!(physical_out.queued_bytes(), 0);
         assert!(chan2
-            .send(Outbound::Text(json!({ "type": "pong" }).to_string()))
+            .send(Outbound::Text(json!({ "type": "pong" }).to_string().into()))
             .is_ok());
         let sibling = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
             .await
