@@ -103,11 +103,15 @@ async fn main() {
     // A corrupt config must not silently become defaults:
     // listen address, provider overrides, and auth-adjacent
     // settings would all change without the operator knowing.
+    // Exit by the typed taxonomy (`cli_exit_code`, docs/cli.md),
+    // not a blanket 2: corrupt JSON is a serialization error,
+    // exit 1 — the same exit the CLI and agents-mcp give it.
+    // (An `InvalidConfig` load error stays 2.)
     let daemon_config = match core.load_daemon_config() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("agents-daemon: config.json could not be loaded: {e}");
-            std::process::exit(2);
+            std::process::exit(e.cli_exit_code());
         }
     };
     let (host, port) = match agents_core::resolve_listen(

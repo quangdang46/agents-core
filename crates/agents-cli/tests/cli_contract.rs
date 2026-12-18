@@ -968,7 +968,6 @@ fn json_exit_matrix_schedule_doctor_revoke_validation() {
         ],
         vec!["--json", "plugin", "worktree", "create", "p", "{not json"],
         vec!["--json", "daemon", "pair", "--permissions", ""],
-        vec!["--json", "daemon", "pair", "--permissions", "bogus.perm"],
         vec![
             "--json",
             "host",
@@ -989,6 +988,145 @@ fn json_exit_matrix_schedule_doctor_revoke_validation() {
         );
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
         assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+}
+
+/// Local daemon-auth failures keep their machine code in
+/// `--json` at the routed exit, never flattened to
+/// `invalid_config`/`error`: pair `invalid_*` shape refusals
+/// and password shape exit 2 with their code, a corrupt auth
+/// store is `auth_store_error`/1 on every local auth command,
+/// and the env-managed password refusal keeps the documented
+/// local exception (`invalid_config`/2; routed it is
+/// `managed_by_env`/2).
+#[test]
+fn local_daemon_auth_errors_keep_machine_codes() {
+    let home = TempHome::new();
+    let long_label = "x".repeat(257);
+    for (args, code) in [
+        (
+            vec!["--json", "daemon", "pair", "--permissions", "bogus.perm"],
+            "invalid_permission",
+        ),
+        (
+            vec![
+                "--json",
+                "daemon",
+                "pair",
+                "--permissions",
+                "viewer",
+                "--label",
+                long_label.as_str(),
+            ],
+            "invalid_label",
+        ),
+        (
+            vec![
+                "--json",
+                "daemon",
+                "pair",
+                "--permissions",
+                "viewer",
+                "--kind",
+                "service",
+                "--external-subject",
+                long_label.as_str(),
+            ],
+            "invalid_external_subject",
+        ),
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], code, "{args:?}: {doc}");
+    }
+    // Password shape: `invalid_password`/2, like routed.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args([
+            "--json",
+            "daemon",
+            "password",
+            "set",
+            "--password-env",
+            "AGENTS_CLI_CONTRACT_LONG_PW",
+        ])
+        .env("AGENTS_CLI_CONTRACT_LONG_PW", "x".repeat(73))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["code"], "invalid_password", "{doc}");
+    // Env-managed refusal: documented local exception.
+    for args in [
+        vec!["--json", "daemon", "password", "clear"],
+        vec![
+            "--json",
+            "daemon",
+            "password",
+            "set",
+            "--password-env",
+            "AGENTS_CLI_CONTRACT_NEW_PW",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .args(&args)
+            .env("AGENTS_CORE_PASSWORD", "env-managed-secret")
+            .env("AGENTS_CLI_CONTRACT_NEW_PW", "new-secret")
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    // Corrupt auth store: `auth_store_error`/1 on pair,
+    // principals, revoke, and password clear alike.
+    std::fs::write(home.path().join("daemon-auth.json"), "{not json").unwrap();
+    for args in [
+        vec!["--json", "daemon", "pair", "--permissions", "viewer"],
+        vec!["--json", "daemon", "principals"],
+        vec!["--json", "daemon", "revoke", "--principal-id", "nope"],
+        vec!["--json", "daemon", "password", "clear"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .args(&args)
+            .env_remove("AGENTS_CORE_PASSWORD")
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+        assert_eq!(doc["code"], "auth_store_error", "{args:?}: {doc}");
     }
 }
 
