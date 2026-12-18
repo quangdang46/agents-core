@@ -6,7 +6,42 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 49 (2026-12-18, stacked on main `2ae88b8`, 12 units
+- Loop 50 (2026-12-18, stacked on main `d55a84f`, 11 units
+  + docs): loop-49 backlog done — queue entry descriptors
+  cache serialized bytes/text digest/store fingerprint at
+  admit (Arc text, persist fingerprint O(rows), unchanged
+  persist skips before snapshot), descriptor-first queue
+  snapshots (unchanged/oversize without clone, recipient
+  check before fan-out build, serialize once), per-agent
+  persist locks/gates, restore streams per recipient with
+  per-agent freeze and clean-group re-sync skip. New
+  audit: queue mutations abort-safe (phase-aware guards
+  before first await, fingerprint/claim recorded inside
+  the blocking closure, sync gate held by detached sync);
+  systemPrompt delivered on Claude/OpenCode and rejected
+  explicitly elsewhere (supportsSystemPrompt), thinking-
+  OptionId delivered Claude/Codex/ACP/Pi and rejected
+  elsewhere (supportsThinkingOption, catalog-validated);
+  honest isUnattended (known unattended true, unknown
+  absent), switch/schedule mode admission validated;
+  MCP alwaysLoad delivered on Claude, undeliverable MCP
+  fields rejected key-specifically per format; pairing
+  invitations bound to issuing authority (password epoch/
+  local credential/auth-disabled/credential id, revoke
+  expires), CLI/legacy grandfathered; redaction covers
+  named *Key kinds and one-time codes, echo/send bounds,
+  host.call params strict, workspace.create validates
+  before side effects, plugin tunnel target allowlist;
+  docs/examples routing and reload-prerequisite drift
+  fixed. Tests 1678 passed / 0 failed / 2 ignored
+  measured workspace stack head (loop 49 baseline 1625);
+  fmt --check CI package list clean on every loop-50
+  branch. Real 4-provider dogfood NOT claimed in
+  coordinator env (key absent; auth fail-closed and
+  error paths pass) — parent re-runs real gate before
+  shipping. Owner/design/external list unchanged;
+  receipt retention TTL (owner) remains backlog.
+- Loop 49 (2026-12-18, merged to main `d55a84f` through PR #654, 12 units
   + docs): loop-48 backlog done — queue replace diff-syncs
   in one transaction (retained rows keep seq/enqueued_at
   and unowned columns, unchanged rows unwritten, light-
