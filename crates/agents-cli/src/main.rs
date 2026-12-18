@@ -214,8 +214,11 @@ enum Commands {
         #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=1000))]
         limit: u64,
         /// Page forward: rows after this seq (daemon
-        /// `agent.logs` direction=after parity).
-        #[arg(long, conflicts_with = "before_seq")]
+        /// `agent.logs` direction=after parity). Must be at
+        /// least 1: `--after-seq 0` is a usage error (exit 2),
+        /// never the tail page -- omit the flag for the most
+        /// recent rows.
+        #[arg(long, conflicts_with = "before_seq", value_parser = clap::value_parser!(u64).range(1..))]
         after_seq: Option<u64>,
         /// Page backward: the `--limit` rows before this seq
         /// (daemon `agent.logs` direction=before parity).
@@ -2286,6 +2289,108 @@ fn print_json_always<T: serde::Serialize>(value: &T) {
     ));
 }
 
+/// Human `plugin ls` status: the lowercase serde spelling the
+/// daemon-routed list prints (`running`/`stopped`/`crashed`/
+/// `failed`), never the local enum's Debug casing (`Running`),
+/// so the row reads the same with or without a daemon.
+fn plugin_status_label(status: agents_plugins::PluginStatus) -> &'static str {
+    use agents_plugins::PluginStatus;
+    match status {
+        PluginStatus::Running => "running",
+        PluginStatus::Stopped => "stopped",
+        PluginStatus::Crashed => "crashed",
+        PluginStatus::Failed => "failed",
+    }
+}
+
+/// Doctor version from a successful `--version` probe: the
+/// first stdout line, trimmed. An empty/whitespace-only first
+/// line is no version (`null` in `--json`), never `""`.
+fn doctor_version(stdout: &[u8]) -> Option<String> {
+    let version = String::from_utf8_lossy(stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    (!version.is_empty()).then_some(version)
+}
+
+/// Doctor status for a `--version` probe that exited nonzero:
+/// `broken (exit 1)` / `broken (signal 9)`, never the doubled
+/// `broken (exit exit status: 1)` ExitStatus's Display gives.
+fn doctor_broken_exit(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("broken (exit {code})"),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    return format!("broken (signal {signal})");
+                }
+            }
+            "broken (exit status unknown)".to_string()
+        }
+    }
+}
+
+/// Rows from a `logs --before-seq` wire page. A malformed page
+/// or row is a serialization error, never silently dropped
+/// rows (`filter_map` hid a corrupt/short page as a shorter
+/// history with exit 0).
+fn parse_before_seq_page(
+    page: &serde_json::Value,
+) -> Result<Vec<agents_core::TimelineItem>, agents_core::AgentsError> {
+    let items = page["items"].as_array().ok_or_else(|| {
+        agents_core::AgentsError::Other(
+            "timeline page is malformed: items is not an array".to_string(),
+        )
+    })?;
+    items
+        .iter()
+        .map(|item| {
+            serde_json::from_value::<agents_core::TimelineItem>(item.clone())
+                .map_err(agents_core::AgentsError::Serde)
+        })
+        .collect()
+}
+
+/// `status --json` document. `home` is a lossy string: a
+/// non-UTF-8 home is a valid path honored byte-for-byte
+/// everywhere else, but serializing the raw `PathBuf` fails
+/// (and `json!` would panic) -- the JSON surface shows the
+/// replacement-character spelling, like human output.
+fn status_json(
+    home: &std::path::Path,
+    agents: usize,
+    running: usize,
+    providers: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "home": home.to_string_lossy(),
+        "agents": agents,
+        "running": running,
+        "providers": providers,
+    })
+}
+
+/// Bare `forge` / `forge <name>` help, printed before any
+/// daemon-URL validation: help is the successful outcome
+/// (exit 0), like every other bare/group command clap
+/// answers at parse time -- a bad `$AGENTS_DAEMON_URL` must
+/// not turn it into an `invalid_config` error.
+fn is_bare_forge(command: &Option<Commands>) -> bool {
+    matches!(command, Some(Commands::Forge { command: None, .. }))
+}
+
+fn print_forge_help() {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let _ = cmd.find_subcommand_mut("forge").map(|c| c.print_help());
+    outln!();
+}
+
 /// Exit for a synchronously settled turn riding a switch /
 /// queue-promote receipt or daemon payload: canceled is 130, a
 /// settled error is 1, anything else (including still-queued,
@@ -2546,6 +2651,13 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
 
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
+    // Bare forge help before daemon-URL validation (see
+    // `print_forge_help`); a real forge command still gets
+    // the startup validation every command gets.
+    if is_bare_forge(&cli.command) {
+        print_forge_help();
+        return Ok(());
+    }
     let daemon_url = resolve_daemon_url(&home, cli.daemon_url.clone())?;
     match cli.command.expect("checked in main") {
         Commands::Run {
@@ -3057,20 +3169,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             }),
                         )
                         .await;
-                    page["items"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| {
-                                    serde_json::from_value::<agents_core::TimelineItem>(
-                                        item.clone(),
-                                    )
-                                    .ok()
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    parse_before_seq_page(&page)?
                 }
                 _ => core.fetch_timeline(&agent_id, 0, limit).await,
             };
@@ -4474,9 +4573,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 .map(|e| format!("  lastError={}", display_field(e)))
                                 .unwrap_or_default();
                             outln!(
-                                "{}  {:?}  tools=[{}]  hooks=[{}]{}",
+                                "{}  {}  tools=[{}]  hooks=[{}]{}",
                                 display_field(&plugin.id),
-                                plugin.status,
+                                plugin_status_label(plugin.status),
                                 display_list(&tools),
                                 display_list(&plugin.hooks),
                                 last_error
@@ -4649,15 +4748,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .count();
             let providers = core.providers().await;
             if json_mode {
-                print_json(
-                    true,
-                    &serde_json::json!({
-                        "home": home,
-                        "agents": agents.len(),
-                        "running": running,
-                        "providers": providers,
-                    }),
-                );
+                print_json(true, &status_json(&home, agents.len(), running, &providers));
             } else {
                 outln!("home:      {}", display_field(&home.display()));
                 outln!("agents:    {} ({} running)", agents.len(), running);
@@ -5254,20 +5345,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 })
                                 .await;
                                 match probe {
-                                    Ok(Ok(out)) if out.status.success() => (
-                                        "ok".to_string(),
-                                        Some(
-                                            String::from_utf8_lossy(&out.stdout)
-                                                .lines()
-                                                .next()
-                                                .unwrap_or_default()
-                                                .trim()
-                                                .to_string(),
-                                        ),
-                                    ),
+                                    Ok(Ok(out)) if out.status.success() => {
+                                        ("ok".to_string(), doctor_version(&out.stdout))
+                                    }
                                     Ok(Ok(out)) => {
                                         any_bad = true;
-                                        (format!("broken (exit {})", out.status), None)
+                                        (doctor_broken_exit(out.status), None)
                                     }
                                     Ok(Err(agents_core::subprocess::BoundedError::Timeout(_))) => {
                                         any_bad = true;
@@ -5967,10 +6050,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         Commands::Forge { forge, command } => match (forge, command) {
             (Some(forge), Some(command)) => run_forge(forge, command, json_mode).await,
             _ => {
-                use clap::CommandFactory;
-                let mut cmd = Cli::command();
-                let _ = cmd.find_subcommand_mut("forge").map(|c| c.print_help());
-                outln!();
+                print_forge_help();
                 Ok(())
             }
         },
@@ -7167,6 +7247,116 @@ mod cli_taxonomy_tests {
     }
 
     #[test]
+    fn cli_parity_plugin_status_doctor_logs_status_forge() {
+        use agents_plugins::PluginStatus;
+        // Local `plugin ls` human status is the daemon's
+        // lowercase serde spelling, not Debug casing; pin it
+        // against the serialized form so they cannot drift.
+        for status in [
+            PluginStatus::Running,
+            PluginStatus::Stopped,
+            PluginStatus::Crashed,
+            PluginStatus::Failed,
+        ] {
+            assert_eq!(
+                plugin_status_label(status),
+                serde_json::to_value(status).unwrap().as_str().unwrap()
+            );
+        }
+        // Doctor: empty/blank first --version line is null,
+        // a real line is trimmed; broken exit renders once.
+        assert_eq!(doctor_version(b""), None);
+        assert_eq!(doctor_version(b"  \n1.2.3\n"), None);
+        assert_eq!(
+            doctor_version(b"  tool 1.2.3 \n"),
+            Some("tool 1.2.3".into())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                doctor_broken_exit(std::process::ExitStatus::from_raw(1 << 8)),
+                "broken (exit 1)"
+            );
+            assert_eq!(
+                doctor_broken_exit(std::process::ExitStatus::from_raw(9)),
+                "broken (signal 9)"
+            );
+        }
+        // `logs --after-seq 0` is a clap usage error (exit 2),
+        // never the tail page; >= 1 and --before-seq 0 parse.
+        assert!(Cli::try_parse_from(["agents", "logs", "a", "--after-seq", "0"]).is_err());
+        assert!(Cli::try_parse_from(["agents", "logs", "a", "--after-seq", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["agents", "logs", "a", "--before-seq", "0"]).is_ok());
+        // Before-seq page: a malformed row/page errors instead
+        // of being silently dropped to a shorter history.
+        assert!(parse_before_seq_page(&serde_json::json!({"items": []}))
+            .unwrap()
+            .is_empty());
+        let err = parse_before_seq_page(&serde_json::json!({"items": [{"bogus": 1}]})).unwrap_err();
+        assert_eq!(err.cli_exit_code(), 1, "{err}");
+        assert!(parse_before_seq_page(&serde_json::json!({})).is_err());
+        assert!(parse_before_seq_page(&serde_json::json!({"items": {}})).is_err());
+        // Bare forge (with/without a forge name) is the help
+        // shape `run` answers before daemon-URL validation;
+        // a real forge command is not.
+        for args in [vec!["agents", "forge"], vec!["agents", "forge", "github"]] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(
+                matches!(cli.command, Some(Commands::Forge { command: None, .. })),
+                "{args:?}"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "agents", "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
+        ])
+        .unwrap();
+        assert!(!matches!(
+            cli.command,
+            Some(Commands::Forge { command: None, .. })
+        ));
+        // `run` answers bare forge help before daemon-URL
+        // validation (is_bare_forge check precedes
+        // resolve_daemon_url there): the same bad URL that
+        // validation rejects for a real command cannot turn
+        // bare forge help into an error.
+        let cli = Cli::try_parse_from([
+            "agents",
+            "--daemon-url",
+            "ws://example.com:6767",
+            "forge",
+            "github",
+        ])
+        .unwrap();
+        assert!(is_bare_forge(&cli.command));
+        assert!(resolve_daemon_url(
+            std::path::Path::new("/tmp/agents-cli-parity-home"),
+            cli.daemon_url.clone(),
+        )
+        .is_err());
+        let cli =
+            Cli::try_parse_from(["agents", "--daemon-url", "ws://example.com:6767", "status"])
+                .unwrap();
+        assert!(!is_bare_forge(&cli.command));
+        // `status --json` home is always a JSON string: a
+        // non-UTF-8 home renders lossy instead of panicking
+        // in `json!`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let home = PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', b'h', 0xff, b'/', b'x',
+            ]));
+            let doc = status_json(&home, 2, 1, &["mock".to_string()]);
+            assert_eq!(doc["home"], serde_json::json!("/h\u{fffd}/x"));
+            assert_eq!(doc["agents"], 2);
+            assert_eq!(doc["running"], 1);
+        }
+        let doc = status_json(std::path::Path::new("/home/u"), 0, 0, &[]);
+        assert_eq!(doc["home"], serde_json::json!("/home/u"));
+    }
+
+    #[test]
     fn routed_plugin_payload_unwraps_like_local() {
         // call/settings/tunnel unwrap to exactly what the
         // local manager path prints; no wrapper keys survive.
@@ -7492,6 +7682,19 @@ mod cli_doc_tests {
         assert!(cli.contains("Plugin-managed\nworktree creation is RPC-only"));
         assert!(cli.contains("`worktreeManagerPluginId` (plus optional `worktreeRequest`"));
         assert!(cli.contains("sends neither `activeTurnBehavior` nor a\nclient `messageId`"));
+        // Loop 52 CLI parity claims stay in cli.md.
+        for needle in [
+            "`--after-seq 0` is a usage error (exit `2`)",
+            "Human `plugin ls` prints the lowercase status spelling",
+            "with empty output reports `null`, never",
+            "`broken (exit 1)` for a nonzero",
+            "`status --json` prints `{home, agents, running, providers}`",
+            "a corrupt `server-id` / invalid `AGENTS_CORE_SERVER_ID`",
+            "an OS bind",
+            "forge` and `agents forge <name>` print forge help and exit",
+        ] {
+            assert!(cli.contains(needle), "cli.md: {needle}");
+        }
 
         // Every plugin-example README that tells the reader to
         // reload must state the daemon prerequisite (reload is

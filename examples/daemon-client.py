@@ -131,6 +131,110 @@ def read_local_credential(home):
     return token
 
 
+def _home_bytes(value):
+    # os.fsencode recovers the raw bytes behind the
+    # surrogateescape decoding of argv/environ, so a
+    # non-UTF-8 home is honored byte-for-byte like the core.
+    return os.fsencode(value)
+
+
+def _is_blank_home(value):
+    # Core `is_blank_home`: empty or all ASCII whitespace
+    # (space, tab, LF, FF, CR -- not VT, not Unicode spaces).
+    raw = _home_bytes(value)
+    return len(raw) == 0 or all(b in b" \t\n\f\r" for b in raw)
+
+
+def _is_tilde_home(value):
+    raw = _home_bytes(value)
+    return raw == b"~" or raw.startswith(b"~/") or raw.startswith(b"~\\")
+
+
+def _rust_debug_home(value):
+    # The core formats the tilde refusal with `{:?}` on the
+    # lossy string: a double-quoted, escaped spelling.
+    lossy = _home_bytes(value).decode("utf-8", "replace")
+    out = []
+    for char in lossy:
+        if char == '"':
+            out.append('\\"')
+        elif char == "\\":
+            out.append("\\\\")
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append("\\u{%x}" % ord(char))
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def _checked_home(source, value):
+    if _is_blank_home(value):
+        raise ClientError(
+            f"{source} must not be empty; omit it for the default ~/.agents-core"
+        )
+    if _is_tilde_home(value):
+        raise ClientError(
+            f"{source} {_rust_debug_home(value)} is not expanded by agents; "
+            "pass an absolute path or omit it for ~/.agents-core"
+        )
+    return value
+
+
+def resolve_home(explicit, environ):
+    """Mirror core `resolve_home_from_env` exactly.
+
+    Explicit --home wins, then a non-blank AGENTS_CORE_HOME,
+    then a non-blank legacy PASEO_HOME, then
+    $HOME/.agents-core -- with $HOME unset/empty giving the
+    relative `.agents-core` (never the passwd-database home
+    `expanduser` would invent, and a whitespace/tilde $HOME
+    used as-is). A blank primary does not shadow a usable
+    legacy value; a blank primary with no legacy value is an
+    error; a blank legacy value alone is unset. Blank is
+    ASCII-whitespace-only and tilde values error from the
+    flag and either env spelling; values are otherwise used
+    byte-for-byte (surrounding whitespace is part of the
+    path). Raises ClientError with the core's message.
+    """
+    if explicit is not None:
+        if _is_blank_home(explicit):
+            raise ClientError(
+                "--home must not be empty (check AGENTS_CORE_HOME); "
+                "omit it for the default ~/.agents-core"
+            )
+        if _is_tilde_home(explicit):
+            raise ClientError(
+                f"--home {_rust_debug_home(explicit)} is not expanded by agents; "
+                "pass an absolute path or omit --home for ~/.agents-core"
+            )
+        return explicit
+    legacy = environ.get("PASEO_HOME")
+    if legacy is not None and _is_blank_home(legacy):
+        legacy = None
+    primary = environ.get("AGENTS_CORE_HOME")
+    if primary is not None and not _is_blank_home(primary):
+        return _checked_home("AGENTS_CORE_HOME", primary)
+    if primary is not None:
+        if legacy is not None:
+            return _checked_home("PASEO_HOME", legacy)
+        raise ClientError(
+            "AGENTS_CORE_HOME must not be empty; unset it or set PASEO_HOME, "
+            "or omit both for the default ~/.agents-core"
+        )
+    if legacy is not None:
+        return _checked_home("PASEO_HOME", legacy)
+    home = environ.get("HOME")
+    if home:
+        return os.path.join(home, ".agents-core")
+    return ".agents-core"
+
+
 class WebSocket:
     """Just enough RFC 6455 for text messages: masked client
     frames, fragmented server messages, ping/pong, close."""
@@ -320,49 +424,13 @@ def main(argv=None):
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
 
-    # Home resolution mirrors the core (config.rs
-    # resolve_home_from_env): explicit --home wins (blank or
-    # tilde is an error, never expanded/stripped), then a
-    # non-blank AGENTS_CORE_HOME, then a non-blank legacy
-    # PASEO_HOME, then ~/.agents-core. A blank primary must
-    # not shadow a usable legacy value; a blank primary with
-    # no legacy is an error. Values are used byte-for-byte:
-    # surrounding whitespace is part of the path, exactly as
-    # the core treats it (only all-whitespace is blank).
-    def is_blank(value):
-        return value is None or value.strip(" \t\r\n\f\v") == ""
-
-    def is_tilde(value):
-        return value == "~" or value.startswith("~/") or value.startswith("~\\")
-
-    def checked(source, value):
-        if is_tilde(value):
-            parser.error(
-                f"{source} {value!r} is not expanded by agents; "
-                "pass an absolute path or omit it for ~/.agents-core"
-            )
-        return value
-
-    if args.home is not None:
-        if is_blank(args.home):
-            parser.error("--home must not be empty")
-        home = checked("--home", args.home)
-    else:
-        primary = os.environ.get("AGENTS_CORE_HOME")
-        legacy = os.environ.get("PASEO_HOME")
-        if primary is not None and not is_blank(primary):
-            home = checked("AGENTS_CORE_HOME", primary)
-        elif primary is not None and legacy is not None and not is_blank(legacy):
-            home = checked("PASEO_HOME", legacy)
-        elif primary is not None:
-            parser.error(
-                "AGENTS_CORE_HOME must not be empty; unset it or "
-                "set PASEO_HOME, or omit both for ~/.agents-core"
-            )
-        elif legacy is not None and not is_blank(legacy):
-            home = checked("PASEO_HOME", legacy)
-        else:
-            home = os.path.join(os.path.expanduser("~"), ".agents-core")
+    # Home resolution mirrors the core exactly
+    # (`resolve_home` above); a refusal is a usage error
+    # (exit 2), like the CLI/daemon/MCP binaries.
+    try:
+        home = resolve_home(args.home, os.environ)
+    except ClientError as e:
+        parser.error(str(e))
 
     try:
         host, port, path = parse_loopback_ws_url(args.url)

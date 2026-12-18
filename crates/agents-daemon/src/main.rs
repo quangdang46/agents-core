@@ -58,6 +58,8 @@ async fn main() {
     // start (primary recovery) and before bind rotates the local
     // credential, and hold it for the process lifetime. A second
     // daemon on this home exits here, naming the holder.
+    // An unwritable home (or a second daemon) is a generic
+    // startup failure: exit 1 (docs/cli.md).
     let _home_lock = match DaemonHomeLock::acquire(&home) {
         Ok(lock) => lock,
         Err(e) => {
@@ -131,6 +133,9 @@ async fn main() {
              Anything that can reach this socket controls the daemon. Loopback only."
         );
     }
+    // Typed startup taxonomy (`DaemonStartupError::exit_code`,
+    // docs/cli.md): corrupt server identity / invalid config
+    // is 2, an unwritable home is 1 -- never a blanket 2.
     let daemon = match Daemon::try_new(
         core.clone(),
         DaemonConfig {
@@ -145,7 +150,7 @@ async fn main() {
         Ok(daemon) => daemon,
         Err(e) => {
             eprintln!("agents-daemon: {e}");
-            std::process::exit(2);
+            std::process::exit(e.exit_code());
         }
     };
     // Bind first: bind policy (non-loopback/auth), port
@@ -155,18 +160,17 @@ async fn main() {
     // schedule firing, no running-record repair.
     // Startup/serve failures are prefixed `agents-daemon: ...`
     // on stderr with a matrix exit code (docs/cli.md), never
-    // the `Error: <Debug>` a `main() -> io::Result` prints:
-    // bind-policy refusals are invalid config (`2`), other
-    // bind/serve I/O failures are generic (`1`).
+    // the `Error: <Debug>` a `main() -> io::Result` prints.
+    // The exit comes from the typed `DaemonStartupError`:
+    // bind-policy refusals are invalid config (`2`), an OS
+    // bind failure -- `EACCES` included, though its io kind
+    // is also `PermissionDenied` -- and other bind/serve I/O
+    // failures are generic (`1`).
     let listener = match daemon.bind().await {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!("agents-daemon: {e}");
-            std::process::exit(if e.kind() == std::io::ErrorKind::PermissionDenied {
-                2
-            } else {
-                1
-            });
+            std::process::exit(e.exit_code());
         }
     };
     let addr = match listener.local_addr() {
@@ -235,11 +239,7 @@ async fn main() {
 
     if let Err(e) = daemon.serve(listener, shutdown_rx).await {
         eprintln!("agents-daemon: {e}");
-        std::process::exit(if e.kind() == std::io::ErrorKind::PermissionDenied {
-            2
-        } else {
-            1
-        });
+        std::process::exit(e.exit_code());
     }
     eprintln!("agents-daemon: stopped");
 }

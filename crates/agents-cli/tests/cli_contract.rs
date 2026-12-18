@@ -4013,3 +4013,168 @@ fn loop51_cli_parity_bundle_routed() {
         doc("inspect-new")
     );
 }
+
+/// Loop-52 CLI parity bundle: local `plugin ls` status is
+/// lowercase like the routed list; doctor empty `--version`
+/// is `version: null` and a nonzero probe renders
+/// `broken (exit N)` once; `logs --after-seq 0` is a usage
+/// error; bare forge help precedes daemon-URL validation;
+/// `status --json` home is a lossy string for a non-UTF-8
+/// home instead of a panic.
+#[test]
+fn loop52_cli_parity_bundle() {
+    // Local plugin ls human status casing.
+    let home = TempHome::new();
+    let plugin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugin-examples/echo-python")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "plugins": {
+                "echo-python": {
+                    "source": "directory",
+                    "path": plugin_dir,
+                    "enabled": true,
+                    "permissions": ["workspace.read"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = agents(home.path(), &["plugin", "ls"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("echo-python  running  "), "{stdout}");
+    assert!(!stdout.contains("Running"), "{stdout}");
+
+    // Doctor empty version -> null; broken exit rendered once.
+    let home = TempHome::new();
+    let write_script = |name: &str, body: &str| {
+        let script = home.path().join(name);
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    };
+    let empty = write_script("empty.sh", "#!/bin/sh\necho\n");
+    let broken = write_script("broken.sh", "#!/bin/sh\nexit 3\n");
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "agents": { "providers": {
+                "emptyprov": {
+                    "extends": "claude", "label": "Empty",
+                    "command": [empty.to_str().unwrap()], "models": ["xxx"]
+                },
+                "brokenprov": {
+                    "extends": "claude", "label": "Broken",
+                    "command": [broken.to_str().unwrap()], "models": ["xxx"]
+                }
+            } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = agents(home.path(), &["--json", "provider", "doctor", "emptyprov"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc[0]["status"], "ok", "{doc}");
+    assert_eq!(doc[0]["version"], serde_json::Value::Null, "{doc}");
+    let out = agents(home.path(), &["--json", "provider", "doctor", "brokenprov"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc[0]["status"], "broken (exit 3)", "{doc}");
+    assert_eq!(doc[0]["version"], serde_json::Value::Null, "{doc}");
+
+    // logs --after-seq 0: usage error, JSON and plain.
+    let out = agents(
+        home.path(),
+        &["--json", "logs", "some-agent", "--after-seq", "0"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "usage", "{doc}");
+    let out = agents(home.path(), &["logs", "some-agent", "--after-seq", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--after-seq"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Bare forge help before daemon-URL validation; a real
+    // command with the same bad URL still fails validation.
+    for args in [vec!["forge"], vec!["forge", "github"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .env("AGENTS_DAEMON_URL", "ws://example.com:6767")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Usage:"),
+            "{args:?}"
+        );
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .env("AGENTS_DAEMON_URL", "ws://example.com:6767")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    // status --json with a non-UTF-8 home: lossy string.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let base = TempHome::new();
+        let mut raw = base.path().as_os_str().as_encoded_bytes().to_vec();
+        raw.extend_from_slice(b"/h\xff");
+        let home = std::path::PathBuf::from(std::ffi::OsString::from_vec(raw));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(&home)
+            .args(["--json", "status"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let shown = doc["home"].as_str().expect("home is a string");
+        assert!(shown.contains('\u{fffd}'), "{shown}");
+        assert!(shown.ends_with("/h\u{fffd}"), "{shown}");
+    }
+}

@@ -33,6 +33,9 @@ until [ -s "$HOME_DIR/local-credential" ] && \
   sleep 0.2
 done
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
+# Daemon-client home-resolution parity with the core
+# (examples/test_daemon_client.py mirrors resolve_home_from_env).
+"${PYTHON:-python3}" -m unittest discover -s examples -p 'test_*.py'
 # Daemon-client example (Python stdlib): hello with the local
 # credential + agent.list.request against the smoke daemon.
 "${PYTHON:-python3}" examples/daemon-client.py "ws://127.0.0.1:$PORT" --home "$HOME_DIR" | grep -q '"agents"'

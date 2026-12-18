@@ -1677,7 +1677,9 @@ async fn daemon_array_bounds_reject_oversized_inputs() {
 
 #[tokio::test]
 async fn non_loopback_bind_policy() {
-    async fn try_bind(configure: impl FnOnce(&mut DaemonConfig)) -> std::io::Result<()> {
+    async fn try_bind(
+        configure: impl FnOnce(&mut DaemonConfig),
+    ) -> Result<(), agents_daemon::DaemonStartupError> {
         let home = tempfile::tempdir().unwrap();
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         let mut config = DaemonConfig {
