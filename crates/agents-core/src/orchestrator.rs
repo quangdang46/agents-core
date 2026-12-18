@@ -12524,16 +12524,72 @@ impl AgentsCore {
         worktree_root: Option<String>,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
+        self.create_workspace_detailed_with_background(
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Validate a workspace creation without any side effect:
+    /// the core is writable, the registry is not frozen, and
+    /// a caller-supplied `project_id` exists. Callers run
+    /// this before find-or-creating a project or asking a
+    /// plugin/git to cut a worktree, so a creation that was
+    /// never going to record leaves neither an orphan project
+    /// nor an orphan worktree behind. (A race after the
+    /// preflight can still fail the record; native creation
+    /// rolls its checkout back, plugin creation is the
+    /// caller's best-effort remove.)
+    pub async fn preflight_workspace_create(&self, project_id: Option<&str>) -> Result<()> {
+        self.require_writable("create_workspace")?;
+        let project_id = project_id.map(str::to_string);
+        self.workspace_read(move |workspaces| {
+            workspaces.ensure_not_frozen()?;
+            if let Some(project_id) = &project_id {
+                if workspaces.get_project(project_id).is_none() {
+                    return Err(AgentsError::ProjectNotFound(project_id.clone()));
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`Self::create_workspace_detailed`] with the
+    /// creation-time `background` flag applied in the same
+    /// record write, so a failed background set cannot leave
+    /// a created workspace behind a reported error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_workspace_detailed_with_background(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+    ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
         let project_id = project_id.to_string();
+        let workspace_id = crate::ids::new_workspace_id();
         let workspace = self
             .workspace_blocking(move |workspaces| {
-                workspaces.create_workspace_detailed(
+                workspaces.create_workspace_detailed_with_id(
+                    workspace_id,
                     &project_id,
                     cwd,
                     kind,
                     worktree_root,
                     metadata,
+                    background,
+                    parent_workspace_id,
                 )
             })
             .await?;
@@ -12924,15 +12980,20 @@ impl AgentsCore {
     }
 
     fn validate_native_worktree(slug: &str, ref_name: Option<&str>, action: &str) -> Result<()> {
+        // Static messages: slug/action are caller-supplied
+        // and may be attachment-sized; never echo them.
         if !crate::workspace::is_valid_branch_slug(slug) {
-            return Err(AgentsError::InvalidConfig(format!(
-                "invalid worktree slug '{slug}'"
-            )));
+            return Err(AgentsError::InvalidConfig("invalid worktree slug".into()));
         }
         if !matches!(action, "branch-off" | "checkout") {
-            return Err(AgentsError::InvalidConfig(format!(
-                "unknown worktree action '{action}' (branch-off|checkout)"
-            )));
+            return Err(AgentsError::InvalidConfig(
+                "unknown worktree action (branch-off|checkout)".into(),
+            ));
+        }
+        if ref_name.is_some_and(|r| r.len() > 1024 || r.chars().any(|c| c.is_control())) {
+            return Err(AgentsError::InvalidConfig(
+                "worktree refName must be at most 1024 bytes without control characters".into(),
+            ));
         }
         if action == "checkout" && ref_name.is_none_or(|r| r.trim().is_empty()) {
             return Err(AgentsError::InvalidConfig(
@@ -12966,6 +13027,38 @@ impl AgentsCore {
         ref_name: Option<&str>,
         action: &str,
     ) -> Result<Workspace> {
+        self.create_native_worktree_workspace_with_background(
+            project_id, cwd, slug, ref_name, action, None, None,
+        )
+        .await
+    }
+
+    /// Validate native-worktree fields without side effects,
+    /// so a caller can refuse before find-or-creating a
+    /// project (an invalid slug must not leave one behind).
+    pub fn validate_native_worktree_create(
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        Self::validate_native_worktree(slug, ref_name, action)
+    }
+
+    /// [`Self::create_native_worktree_workspace`] with the
+    /// creation-time `background` flag in the same record
+    /// write (no post-create set that can fail behind a
+    /// created worktree).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_native_worktree_workspace_with_background(
+        &self,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+    ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
         Self::validate_native_worktree(slug, ref_name, action)?;
         self.create_native_worktree_inner(
@@ -12975,8 +13068,8 @@ impl AgentsCore {
             slug,
             ref_name,
             action,
-            None,
-            None,
+            background,
+            parent_workspace_id,
             false,
         )
         .await

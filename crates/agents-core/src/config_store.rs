@@ -2200,6 +2200,24 @@ mod tests {
                 &json!({"agents": {"providers": {"custom": {"options": {"apiKey": REDACTED}}}}})
             )
             .is_err());
+        // Named key kinds / one-time codes in an unknown
+        // section redact too: `daemon.config.get` is only
+        // `daemon.read`, so these must never leave in the view.
+        let fake = concat!("PLA", "NTED");
+        let home3 = tempfile::tempdir().unwrap();
+        let store3 = store_with(
+            home3.path(),
+            Some(&format!(
+                r#"{{"future":{{"sshKey":"{fake}-1","deployKey":"{fake}-2","licenseKey":"{fake}-3","sharedKey":"{fake}-4","hmacKey":"{fake}-5","webhookKey":"{fake}-6","totp":"{fake}-7","publicKey":"visible"}}}}"#
+            )),
+        );
+        let view3 = store3.get().unwrap();
+        assert!(!view3.config.to_string().contains(fake), "{}", view3.config);
+        assert_eq!(view3.config["future"]["publicKey"], "visible");
+        // Writing the sentinel back into one of these refuses.
+        assert!(store3
+            .apply_patch(&json!({"future": {"sshKey": REDACTED}}))
+            .is_err());
         // The file still holds the real values.
         assert!(std::fs::read_to_string(home.path().join("config.json"))
             .unwrap()

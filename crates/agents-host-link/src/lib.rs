@@ -359,6 +359,37 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
     }
 }
 
+/// Validate a forwarded call's envelope fields before any
+/// connect/forward work: ids and the rpc name are echoed in
+/// replies/errors, so they are bounded and control-free, and
+/// `params` must be an object (or null/absent, meaning no
+/// params) — a non-object used to be silently dropped and the
+/// bare RPC forwarded, running an operation the caller did
+/// not describe (e.g. `agent.list` with `params: "x"` still
+/// listed, `workspace.create` with array params still
+/// created at defaults). Errors are static text: the
+/// offending value is never echoed.
+fn validate_call_envelope(registration_id: &str, rpc: &str, params: &Value) -> Result<(), String> {
+    fn bounded(value: &str, max: usize) -> bool {
+        !value.is_empty() && value.len() <= max && !value.chars().any(|c| c.is_control())
+    }
+    if !bounded(registration_id, 256) {
+        return Err(
+            "invalid_request: registrationId must be 1..=256 bytes without control characters"
+                .to_string(),
+        );
+    }
+    if !bounded(rpc, 128) {
+        return Err(
+            "invalid_request: rpc must be 1..=128 bytes without control characters".to_string(),
+        );
+    }
+    if !params.is_object() && !params.is_null() {
+        return Err("invalid_request: host.call 'params' must be an object".to_string());
+    }
+    Ok(())
+}
+
 /// Build the forwarded RPC frame. `type`/`requestId` are
 /// authoritative: caller params merge first and envelope fields
 /// are stripped, so params cannot retarget the frame at a
@@ -1814,6 +1845,7 @@ impl HostLinkManager {
 
     /// Connect (or reuse) and report destination identity + link grants.
     pub async fn probe(&self, registration_id: &str) -> Result<Value, String> {
+        validate_call_envelope(registration_id, "host.probe", &Value::Null)?;
         let link = self.link_for(registration_id).await?;
         Ok(json!({
             "registrationId": registration_id,
@@ -1834,6 +1866,7 @@ impl HostLinkManager {
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
     ) -> Result<Value, String> {
+        validate_call_envelope(registration_id, rpc, &params)?;
         let required = forwarded_rpc_permission(rpc)
             .ok_or_else(|| format!("RPC '{rpc}' is not forwardable to a connected host"))?;
         if !caller_permissions.contains(required) {
@@ -2137,6 +2170,11 @@ impl HostLinkManager {
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
     ) -> Result<Value, String> {
+        // Same envelope bounds as `call` (serverId is echoed
+        // in the unknown-host error), checked before the
+        // registry read.
+        validate_call_envelope(server_id, rpc, &params)
+            .map_err(|e| e.replace("registrationId", "serverId"))?;
         let registration_id = self.resolve_registration_id_async(server_id).await?;
         self.call(
             &registration_id,
@@ -3510,6 +3548,32 @@ pump(sock, sys.stdout.buffer)
         assert!(message.get("originServerId").is_none());
         assert!(message.get("originProducer").is_none());
         assert_eq!(message["limit"], 5);
+    }
+
+    #[test]
+    fn call_envelope_rejects_non_object_params_and_oversize_ids() {
+        // Non-object params are malformed, never dropped with
+        // the bare RPC forwarded; absent/null params are fine.
+        for params in [json!("x"), json!(["agentId"]), json!(42), json!(true)] {
+            let err = validate_call_envelope("reg-1", "agent.list", &params).unwrap_err();
+            assert!(err.starts_with("invalid_request"), "{err}");
+        }
+        assert!(validate_call_envelope("reg-1", "agent.list", &Value::Null).is_ok());
+        assert!(validate_call_envelope("reg-1", "agent.list", &json!({})).is_ok());
+        // Oversize/control ids and rpc names refuse without
+        // echoing the value.
+        let huge = "x".repeat(4096);
+        for (registration_id, rpc) in [
+            (huge.as_str(), "agent.list"),
+            ("reg-1", huge.as_str()),
+            ("reg\n1", "agent.list"),
+            ("", "agent.list"),
+            ("reg-1", ""),
+        ] {
+            let err = validate_call_envelope(registration_id, rpc, &json!({})).unwrap_err();
+            assert!(err.starts_with("invalid_request"), "{err}");
+            assert!(!err.contains(&huge), "value echoed: {err}");
+        }
     }
 
     #[test]

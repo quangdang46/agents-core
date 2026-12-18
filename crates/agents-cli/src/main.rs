@@ -5401,7 +5401,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             // directory workspace would trip the daemon's
             // action-requires-worktree validation.
             let explicit_action = action.clone();
-            let action = action.unwrap_or_else(|| "branch-off".to_string());
+            let action = match action.as_deref() {
+                Some("checkout-branch") => "checkout".to_string(),
+                Some(other) => other.to_string(),
+                None => "branch-off".to_string(),
+            };
             if let Some(payload) = routed(
                 &home,
                 &daemon_url,
@@ -5435,9 +5439,37 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::Secondary).await?;
             let kind = match kind.as_str() {
                 "worktree" => WorkspaceKind::Worktree,
-                "local_checkout" => WorkspaceKind::LocalCheckout,
-                _ => WorkspaceKind::Directory,
+                "local_checkout" | "localCheckout" => WorkspaceKind::LocalCheckout,
+                "directory" => WorkspaceKind::Directory,
+                _ => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "unknown workspace kind (worktree|directory|localCheckout)".into(),
+                    ))
+                }
             };
+            // Validate before any side effect, daemon parity:
+            // an invalid slug/action or bogus --project-id
+            // must not leave an orphan project behind.
+            if kind == WorkspaceKind::Worktree {
+                if let Some(slug) = &slug {
+                    let action = if action == "checkout-branch" {
+                        "checkout"
+                    } else {
+                        action.as_str()
+                    };
+                    agents_core::AgentsCore::validate_native_worktree_create(
+                        slug,
+                        ref_name.as_deref(),
+                        action,
+                    )?;
+                } else if ref_name.is_some() {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "--ref-name requires --slug".into(),
+                    ));
+                }
+            }
+            core.preflight_workspace_create(project_id.as_deref())
+                .await?;
             let project_id = match project_id {
                 Some(id) => id,
                 None => core.create_project(&path).await?.project_id,
@@ -5464,19 +5496,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .0
                 }
                 (WorkspaceKind::Worktree, Some(slug), None) => {
-                    let ws = core
-                        .create_native_worktree_workspace(
-                            &project_id,
-                            &path,
-                            &slug,
-                            ref_name.as_deref(),
-                            &action,
-                        )
-                        .await?;
-                    match background_opt {
-                        Some(b) => core.set_workspace_background(&ws.workspace_id, b).await?,
-                        None => ws,
-                    }
+                    core.create_native_worktree_workspace_with_background(
+                        &project_id,
+                        &path,
+                        &slug,
+                        ref_name.as_deref(),
+                        &action,
+                        background_opt,
+                        None,
+                    )
+                    .await?
                 }
                 (_, _, Some(key)) => {
                     core.create_workspace_detailed_idempotent(
@@ -5493,11 +5522,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .0
                 }
                 _ => {
-                    let ws = core.create_workspace(&project_id, path, kind).await?;
-                    match background_opt {
-                        Some(b) => core.set_workspace_background(&ws.workspace_id, b).await?,
-                        None => ws,
-                    }
+                    core.create_workspace_detailed_with_background(
+                        &project_id,
+                        path,
+                        kind,
+                        None,
+                        std::collections::HashMap::new(),
+                        background_opt,
+                        None,
+                    )
+                    .await?
                 }
             };
             if json_mode {

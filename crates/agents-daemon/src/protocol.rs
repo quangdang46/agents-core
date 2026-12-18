@@ -47,6 +47,31 @@ pub struct InboundMessage {
     pub rest: Value,
 }
 
+/// Cap on the echoed correlation id / message type. Both are
+/// reflected into replies (the id twice: top level and
+/// payload), and the admitted frame cap is sized for
+/// attachments, so an uncapped id/type turned one request
+/// into a multi-megabyte echo. Real ids/types are far below
+/// this; dispatch refuses anything past it without echoing
+/// the oversize value.
+pub const MAX_REQUEST_ID_BYTES: usize = 256;
+pub const MAX_MSG_TYPE_BYTES: usize = 256;
+/// Cap on an `rpc_error` message: error text routinely
+/// interpolates caller-supplied ids/names, so the echo is
+/// truncated here as the last line of defense whatever the
+/// call site formatted.
+pub const MAX_RPC_ERROR_MESSAGE_BYTES: usize = 8192;
+
+pub fn valid_request_id(id: &str) -> bool {
+    id.len() <= MAX_REQUEST_ID_BYTES && !id.chars().any(|c| c.is_control())
+}
+
+pub fn valid_msg_type(msg_type: &str) -> bool {
+    !msg_type.is_empty()
+        && msg_type.len() <= MAX_MSG_TYPE_BYTES
+        && !msg_type.chars().any(|c| c.is_control())
+}
+
 impl InboundMessage {
     /// `requestId` arrives as `requestId` in the TS protocol; accept the
     /// snake_case spelling too so hand-written clients keep working.
@@ -442,6 +467,9 @@ pub fn session_wrap(message: Value) -> Value {
 /// Build a `.response` message for a dotted RPC. `payload` gains the
 /// `requestId` copy required by `docs/rpc-namespacing.md`.
 pub fn rpc_response(rpc_name: &str, request_id: Option<&str>, payload: Value) -> Value {
+    // Defense in depth: dispatch already refuses an oversize
+    // id, but a reply builder must never echo one twice.
+    let request_id = request_id.filter(|id| valid_request_id(id));
     let mut payload = payload;
     if let (Some(id), Some(obj)) = (request_id, payload.as_object_mut()) {
         obj.insert("requestId".to_string(), json!(id));
@@ -454,8 +482,21 @@ pub fn rpc_response(rpc_name: &str, request_id: Option<&str>, payload: Value) ->
 }
 
 /// Build an `rpc_error` message. `request_id` may be `None` when the
-/// offending message carried none.
+/// offending message carried none. An oversize id is dropped
+/// rather than echoed, and the message is truncated to
+/// [`MAX_RPC_ERROR_MESSAGE_BYTES`] (it may interpolate
+/// caller-supplied ids).
 pub fn rpc_error(request_id: Option<&str>, code: &str, message: &str) -> Value {
+    let request_id = request_id.filter(|id| valid_request_id(id));
+    let message = if message.len() > MAX_RPC_ERROR_MESSAGE_BYTES {
+        let mut end = MAX_RPC_ERROR_MESSAGE_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &message[..end])
+    } else {
+        message.to_string()
+    };
     json!({
         "type": "rpc_error",
         "requestId": request_id,
@@ -778,6 +819,31 @@ mod tests {
         assert_eq!(msg["type"], "agent.list.response");
         assert_eq!(msg["payload"]["requestId"], "req-1");
         assert_eq!(msg["requestId"], "req-1");
+    }
+
+    #[test]
+    fn rpc_replies_never_echo_oversize_id_or_message() {
+        let huge_id = "x".repeat(MAX_REQUEST_ID_BYTES + 1);
+        let msg = rpc_response("agent.list", Some(&huge_id), json!({"agents": []}));
+        assert_eq!(msg["requestId"], Value::Null);
+        assert!(msg["payload"].get("requestId").is_none(), "{msg}");
+        let err = rpc_error(
+            Some(&huge_id),
+            "invalid_request",
+            &format!("no agent '{}'", "y".repeat(64 * 1024)),
+        );
+        assert_eq!(err["requestId"], Value::Null);
+        let message = err["error"]["message"].as_str().unwrap();
+        assert!(
+            message.len() <= MAX_RPC_ERROR_MESSAGE_BYTES + "…".len(),
+            "{} bytes",
+            message.len()
+        );
+        assert!(!valid_msg_type(&"t".repeat(MAX_MSG_TYPE_BYTES + 1)));
+        assert!(!valid_msg_type(""));
+        assert!(!valid_request_id("a\nb"));
+        assert!(valid_request_id("req-1"));
+        assert!(valid_msg_type("agent.list.request"));
     }
 
     #[test]

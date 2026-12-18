@@ -2721,6 +2721,98 @@ impl PluginManager {
             .retain(|_, exposure| exposure.plugin_id != plugin_id);
     }
 
+    /// Bound a caller-supplied plugin/provider/exposure id:
+    /// these are echoed in results and errors, so an oversize
+    /// or control-bearing id refuses before any lookup (the
+    /// error itself carries no echoed value).
+    fn validate_contribution_id(plugin_id: &str, field: &str, value: &str) -> Result<()> {
+        if value.is_empty() || value.len() > 256 || value.chars().any(|c| c.is_control()) {
+            return Err(PluginError::Rpc {
+                plugin: plugin_id.chars().take(256).collect(),
+                code: -32602,
+                message: format!("'{field}' must be 1..=256 bytes without control characters"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate and sanitize one tunnel target. Only the
+    /// documented fields (`id`, `host`, `port`, optional
+    /// `label`/`slug`) may pass to the plugin: extra fields
+    /// used to ride through uncapped, so a caller could hand
+    /// the plugin an attachment-sized blob (or fields a
+    /// provider keys behavior off that the host never
+    /// vetted). Every string is length-capped and
+    /// control-free; `host` is a hostname/IP literal, never a
+    /// URL or authority with userinfo. Returns the sanitized
+    /// target (allowlisted fields only) to forward.
+    fn validate_tunnel_target(plugin_id: &str, target: &Value) -> Result<Value> {
+        let invalid = |message: &str| PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: message.to_string(),
+        };
+        let Some(obj) = target.as_object() else {
+            return Err(invalid("tunnel target must be an object"));
+        };
+        if obj
+            .keys()
+            .any(|key| !matches!(key.as_str(), "id" | "host" | "port" | "label" | "slug"))
+        {
+            return Err(invalid(
+                "tunnel target may only carry 'id', 'host', 'port', 'label' and 'slug'",
+            ));
+        }
+        let bounded = |key: &str, max: usize| -> Option<&str> {
+            obj.get(key).and_then(|v| v.as_str()).filter(|s| {
+                !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control())
+            })
+        };
+        let Some(id) = bounded("id", 256) else {
+            return Err(invalid(
+                "tunnel target requires non-empty 'id' (1..=256 bytes, no control characters)",
+            ));
+        };
+        let Some(host) = bounded("host", 253).filter(|host| {
+            !host
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\'))
+        }) else {
+            return Err(invalid(
+                "tunnel target requires non-empty 'host' (hostname/IP, 1..=253 bytes)",
+            ));
+        };
+        let Some(port) = obj
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .filter(|p| (1..=65535).contains(p))
+        else {
+            return Err(invalid("tunnel target requires a 'port' in 1..=65535"));
+        };
+        // `label`/`slug` are optional pass-throughs, but when
+        // present they must be bounded non-empty strings: a
+        // plugin that keys exposures or hostnames off them
+        // must never see a blank, non-string, or oversize
+        // value the CLI would have refused.
+        let mut sanitized = json!({ "id": id, "host": host, "port": port });
+        for (key, max) in [("label", 256), ("slug", 128)] {
+            if obj.contains_key(key) {
+                let Some(value) = bounded(key, max).filter(|value| {
+                    key != "slug"
+                        || !value
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\'))
+                }) else {
+                    return Err(invalid(
+                        "tunnel target 'label'/'slug' must be bounded non-empty strings when present",
+                    ));
+                };
+                sanitized[key] = json!(value);
+            }
+        }
+        Ok(sanitized)
+    }
+
     async fn tunnel_provider(
         &self,
         plugin_id: &str,
@@ -2793,6 +2885,8 @@ impl PluginManager {
         provider_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
+        Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
         let (process, _provider) = self
             .tunnel_provider(plugin_id, provider_id, caller_permissions)
             .await?;
@@ -2817,37 +2911,10 @@ impl PluginManager {
         target: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
-        // `label`/`slug` are optional pass-throughs, but when
-        // present they must be non-empty strings: a plugin that
-        // keys exposures or hostnames off them must never see a
-        // blank or non-string value the CLI would have refused.
-        let optional_non_empty = |key: &str| match target.get(key) {
-            None => true,
-            Some(value) => value.as_str().is_some_and(|s| !s.trim().is_empty()),
-        };
-        let valid_target = target
-            .get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty())
-            && target
-                .get("host")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty())
-            && target
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .is_some_and(|p| (1..=65535).contains(&p))
-            && optional_non_empty("label")
-            && optional_non_empty("slug");
-        if !valid_target {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32602,
-                message: "tunnel target requires non-empty 'id' and 'host', a 'port' in \
-                          1..=65535, and non-empty string 'label'/'slug' when present"
-                    .to_string(),
-            });
-        }
+        Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
+        Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
+        // Only the sanitized, allowlisted target is forwarded.
+        let target = Self::validate_tunnel_target(plugin_id, &target)?;
         let cap_error = || PluginError::Rpc {
             plugin: plugin_id.to_string(),
             code: -32000,
@@ -2938,13 +3005,9 @@ impl PluginManager {
         exposure_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
-        if exposure_id.trim().is_empty() {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32602,
-                message: "tunnel close requires a non-empty 'exposureId'".to_string(),
-            });
-        }
+        Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
+        Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
+        Self::validate_contribution_id(plugin_id, "exposureId", exposure_id)?;
         {
             let exposures = self.lock_exposures();
             match exposures.get(exposure_id) {
@@ -3251,33 +3314,56 @@ impl PluginManager {
         request: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
-        let (process, _manager) = self
-            .worktree_manager(plugin_id, method, caller_permissions)
-            .await?;
+        // Request shape/size first, before authorizing may
+        // respawn the plugin: a malformed or attachment-sized
+        // request must not start a process or ride through to
+        // it uncapped. Known string fields are bounded;
+        // plugin-defined extras ride within the total cap.
+        Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
+        let invalid = |message: &str| PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: message.to_string(),
+        };
+        if !request.is_object()
+            || agents_core::serialized_len_capped(&request, 64 * 1024) > 64 * 1024
+        {
+            return Err(invalid(
+                "worktree request must be an object of at most 64 KiB",
+            ));
+        }
+        for (key, max) in [
+            ("cwd", 4096),
+            ("worktreeRoot", 4096),
+            ("action", 128),
+            ("worktreeSlug", 256),
+            ("refName", 1024),
+        ] {
+            if let Some(value) = request.get(key) {
+                if !value.as_str().is_some_and(|s| {
+                    !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control())
+                }) {
+                    return Err(invalid(
+                        "worktree request fields 'cwd'/'worktreeRoot'/'action'/\
+                         'worktreeSlug'/'refName' must be bounded non-empty strings",
+                    ));
+                }
+            }
+        }
         let has_path = ["cwd", "worktreeRoot"].iter().any(|key| {
             request
                 .get(key)
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty())
         });
-        if !request.is_object() || !has_path {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32602,
-                message:
-                    "worktree request requires an object with non-empty 'cwd' or 'worktreeRoot'"
-                        .to_string(),
-            });
+        if !has_path {
+            return Err(invalid(
+                "worktree request requires an object with non-empty 'cwd' or 'worktreeRoot'",
+            ));
         }
-        if let Some(action) = request.get("action") {
-            if !action.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(PluginError::Rpc {
-                    plugin: plugin_id.to_string(),
-                    code: -32602,
-                    message: "worktree request 'action' must be a non-empty string".to_string(),
-                });
-            }
-        }
+        let (process, _manager) = self
+            .worktree_manager(plugin_id, method, caller_permissions)
+            .await?;
         let result = self
             .request(
                 &process,
@@ -3346,6 +3432,25 @@ impl PluginManager {
             caller_permissions,
         )
         .await
+    }
+
+    /// Validate that `plugin_id` exists, declares a worktree
+    /// manager, and that caller+plugin grants satisfy it —
+    /// without asking it to create anything. Workspace
+    /// creation runs this before find-or-creating a project
+    /// so an unknown/unauthorized manager leaves no orphan
+    /// project behind. (May respawn a crashed plugin to read
+    /// authoritative declarations, as `worktree_create`
+    /// itself would; no worktree is cut.)
+    pub async fn validate_worktree_create(
+        &self,
+        plugin_id: &str,
+        caller_permissions: &HashSet<String>,
+    ) -> Result<()> {
+        Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
+        self.worktree_manager(plugin_id, "plugin.worktree.create", caller_permissions)
+            .await?;
+        Ok(())
     }
 
     /// Remove a worktree; only when the manager advertised
@@ -6053,6 +6158,17 @@ for line in sys.stdin:
             json!({"id": "web", "host": "127.0.0.1", "port": 3000, "label": 42}),
             json!({"id": "web", "host": "127.0.0.1", "port": 3000, "slug": ""}),
             json!({"id": "web", "host": "127.0.0.1", "port": 3000, "slug": null}),
+            // Extra fields never pass through to the plugin,
+            // however small; oversize/URL-shaped values refuse.
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000, "extra": "x"}),
+            json!({"id": "x".repeat(257), "host": "127.0.0.1", "port": 3000}),
+            json!({"id": "web", "host": "https://127.0.0.1", "port": 3000}),
+            json!({"id": "web", "host": "user@127.0.0.1", "port": 3000}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000,
+                   "label": "x".repeat(257)}),
+            json!({"id": "web", "host": "127.0.0.1", "port": 3000,
+                   "slug": "a/b"}),
+            json!("not-an-object"),
         ] {
             assert!(
                 manager
@@ -6079,6 +6195,25 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
         manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn tunnel_target_sanitized_to_allowlisted_fields() {
+        let sanitized = PluginManager::validate_tunnel_target(
+            "p",
+            &json!({"id": "web", "host": "::1", "port": 3000,
+                    "label": "Web dev", "slug": "web"}),
+        )
+        .unwrap();
+        assert_eq!(
+            sanitized,
+            json!({"id": "web", "host": "::1", "port": 3000,
+                   "label": "Web dev", "slug": "web"})
+        );
+        // Oversize ids refuse without echoing the value.
+        let huge = "x".repeat(4096);
+        let err = PluginManager::validate_contribution_id("p", "providerId", &huge).unwrap_err();
+        assert!(!err.to_string().contains(&huge), "{err}");
     }
 
     fn tunnel_target() -> Value {

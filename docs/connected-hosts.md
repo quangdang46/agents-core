@@ -127,7 +127,10 @@ Changing or resuming a parent's grants closes its existing channels; reconnect r
 current authority. A routed API cannot select a second hop:
 `host.call.request` and `host.probe.request` on a virtual channel are
 refused with `permission_denied`, even with `tunnel.manage`; only a
-direct session probes or calls a registration. Registration
+direct session probes or calls a registration. `host.call`
+`params` must be an object when present (absent/`null` means no
+params): a non-object is `invalid_request`, never dropped with
+the bare RPC forwarded. Registration
 management inside the channel (`host.add`/`host.update`/`host.remove`/
 `host.list`) stays available under the qualified producer below.
 Saving a host grants no reverse access.

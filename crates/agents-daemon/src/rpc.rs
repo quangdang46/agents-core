@@ -51,7 +51,8 @@ use crate::auth::{
 use crate::protocol::{
     agent_json, queue_invalidated_json, queue_snapshot_json_bounded, queue_snapshot_oversize,
     queue_unchanged_json, queued_message_json, rpc_error, rpc_response,
-    server_info_payload_with_auth, session_wrap, HelloMessage, InboundMessage, ServerInfoAuth,
+    server_info_payload_with_auth, session_wrap, valid_msg_type, valid_request_id, HelloMessage,
+    InboundMessage, ServerInfoAuth,
 };
 use agents_core::provider::AgentSessionConfig;
 use agents_core::timeline::{DEFAULT_FETCH_PAGE, MAX_FETCH_PAGE};
@@ -558,6 +559,39 @@ impl Out {
     pub fn budget_bytes(&self) -> usize {
         self.state.budget_state.budget
     }
+
+    /// Bytes a new frame could still reserve right now: the
+    /// tighter of the per-socket and daemon-wide remaining
+    /// budgets. A snapshot, not a reservation — `send`
+    /// re-checks under the locks — used to bound
+    /// serialization work before it starts (see `send`).
+    fn remaining_capacity(&self) -> usize {
+        let budget = &self.state.budget_state;
+        let per_socket = budget
+            .budget
+            .saturating_sub(budget.queued.load(Ordering::SeqCst));
+        match &budget.global {
+            Some(global) => per_socket.min(
+                global
+                    .budget
+                    .saturating_sub(global.queued.load(Ordering::SeqCst)),
+            ),
+            None => per_socket,
+        }
+    }
+
+    fn is_dead_or_overflowed(&self) -> bool {
+        self.state.overflowed.load(Ordering::SeqCst)
+            || self.state.budget_state.dead.load(Ordering::SeqCst)
+    }
+
+    /// Trip overflow exactly as an over-budget `send` does,
+    /// for a frame refused before queueing (oversize at
+    /// serialization time): the connection/channel closes
+    /// instead of silently dropping the reply.
+    fn mark_overflowed(&self) {
+        self.state.mark_overflowed();
+    }
 }
 
 impl Outbound {
@@ -980,12 +1014,69 @@ pub struct RpcContext {
     pub global_inbound: Arc<GlobalInbound>,
 }
 
+/// Writer that refuses past `cap` bytes, so serializing a
+/// reply never allocates more than the outbound budget could
+/// have queued anyway. `exceeded` distinguishes the cap from
+/// a genuine serialization failure.
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "outbound frame exceeds remaining budget",
+            ));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn send(out: &Out, value: Value) {
-    let _ = out.send(Outbound::Text(
-        serde_json::to_string(&value)
-            .unwrap_or_else(|_| "{}".into())
-            .into(),
-    ));
+    // Budget first, serialize second: a reply that cannot fit
+    // the remaining queued-byte budget must not be fully
+    // serialized (allocating its whole text) only for
+    // `Out::send` to refuse it. The capped writer bounds the
+    // allocation at the remaining capacity; exceeding it
+    // trips overflow exactly like an over-budget queueing
+    // refusal, so the slow consumer still closes. Capacity
+    // is a snapshot — `Out::send` re-checks atomically, and a
+    // race that shrinks it is refused there as before.
+    if out.is_dead_or_overflowed() {
+        return;
+    }
+    let capacity = out.remaining_capacity();
+    if capacity < MIN_OUTBOUND_FRAME_BYTES {
+        // Every frame charges at least the minimum, so
+        // nothing can queue: overflow without serializing.
+        out.mark_overflowed();
+        return;
+    }
+    let mut writer = CappedWriter {
+        buf: Vec::new(),
+        cap: capacity,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, &value) {
+        Ok(()) => {
+            let text = String::from_utf8(writer.buf).unwrap_or_else(|_| "{}".into());
+            let _ = out.send(Outbound::Text(text.into()));
+        }
+        Err(_) if writer.exceeded => out.mark_overflowed(),
+        Err(_) => {
+            let _ = out.send(Outbound::Text("{}".into()));
+        }
+    }
 }
 
 fn close(out: &Out, code: u16, reason: &str) {
@@ -1311,6 +1402,8 @@ fn plugin_rpc_error(
 fn host_string_error_code(message: &str) -> &'static str {
     if message.starts_with("no host registration '") {
         "host_not_found"
+    } else if message.starts_with("invalid_request") {
+        "invalid_request"
     } else if message.starts_with("permission_denied") {
         "permission_denied"
     } else {
@@ -1832,6 +1925,37 @@ async fn dispatch(
         rest: body,
         ..
     } = msg;
+    // Bound the echoed envelope fields before anything
+    // reflects them: `requestId` is repeated into every reply
+    // (twice) and an unknown `type` into the error message,
+    // while the admitted frame cap is attachment-sized. An
+    // oversize/control-bearing id or type is refused without
+    // echoing it (a still-valid id correlates the refusal);
+    // pre-admission it closes like any other malformed hello.
+    if !valid_msg_type(&msg_type)
+        || request_id
+            .as_deref()
+            .is_some_and(|id| !valid_request_id(id))
+    {
+        if is_authenticated(session).await {
+            err(
+                out,
+                request_id.as_deref().filter(|id| valid_request_id(id)),
+                "invalid_request",
+                "message 'type'/'requestId' must be at most 256 bytes without control characters",
+            );
+        } else {
+            close_session(
+                &ctx.registry,
+                session,
+                out,
+                close_code::INVALID_HELLO,
+                "invalid message before hello",
+            )
+            .await;
+        }
+        return;
+    }
     if session.lock().await.virtual_channel
         && matches!(
             msg_type.as_str(),
@@ -2417,7 +2541,12 @@ async fn handle_channel_envelope(
     {
         err(
             &channel.out,
-            inner_msg.request_id().as_deref(),
+            // Never echo an oversize id (dispatch caps it, but
+            // this refusal runs before dispatch).
+            inner_msg
+                .request_id()
+                .as_deref()
+                .filter(|id| valid_request_id(id)),
             "invalid_channel",
             "virtual session is already admitted; nested admission is not allowed",
         );
@@ -6992,6 +7121,15 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            if cwd.trim().is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.create 'cwd' must be 1..=4096 bytes",
+                );
+                return;
+            }
             let background = match body.get("background") {
                 None | Some(Value::Null) => None,
                 Some(Value::Bool(b)) => Some(*b),
@@ -7049,6 +7187,35 @@ async fn dispatch_admitted_inner(
             let Some(action_field) = opt_str_or_err(body, "action", out, request_id) else {
                 return;
             };
+            // Bound every echoed/forwarded field before any
+            // side effect (project find-or-create, plugin or
+            // git worktree): oversize ids/slugs/refs refuse
+            // here, never after a project record persists.
+            for (field, value, max) in [
+                ("kind", &kind_field, 64usize),
+                ("worktreeManagerPluginId", &plugin_id_field, 256),
+                ("worktreeSlug", &slug_field, 256),
+                ("refName", &ref_name_field, 1024),
+                ("projectId", &project_id_field, 256),
+                ("action", &action_field, 64),
+            ] {
+                if let Some(value) = value {
+                    if value.is_empty()
+                        || value.len() > max
+                        || value.chars().any(|c| c.is_control())
+                    {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            &format!(
+                                "workspace.create '{field}' must be 1..={max} bytes without control characters"
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
             if idempotency_key.is_some() && plugin_id_field.as_deref().is_some() {
                 err(
                     out,
@@ -7068,12 +7235,12 @@ async fn dispatch_admitted_inner(
                 None | Some("localCheckout") | Some("local_checkout") => {
                     agents_core::WorkspaceKind::LocalCheckout
                 }
-                Some(other) => {
+                Some(_) => {
                     err(
                         out,
                         request_id,
                         "invalid_request",
-                        &format!("unknown workspace kind '{other}'"),
+                        "unknown workspace kind (worktree|directory|localCheckout)",
                     );
                     return;
                 }
@@ -7092,17 +7259,33 @@ async fn dispatch_admitted_inner(
                     return;
                 }
                 if let Some(request) = body.get("worktreeRequest") {
-                    if !request.is_null() && !request.is_object() {
+                    if !request.is_null()
+                        && (!request.is_object()
+                            || agents_core::serialized_len_capped(request, 64 * 1024) > 64 * 1024)
+                    {
                         err(
                             out,
                             request_id,
                             "invalid_request",
-                            "worktreeRequest must be an object",
+                            "worktreeRequest must be an object of at most 64 KiB",
                         );
                         return;
                     }
                 }
                 let _ = plugin_id;
+            } else if body
+                .get("worktreeRequest")
+                .is_some_and(|request| !request.is_null())
+            {
+                // Nothing would consume it: refuse instead of
+                // silently dropping the caller's request.
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.create 'worktreeRequest' requires 'worktreeManagerPluginId'",
+                );
+                return;
             }
             // Native-worktree fields with nothing to act on are
             // invalid, not silently dropped (CLI parity: an
@@ -7150,6 +7333,73 @@ async fn dispatch_admitted_inner(
                     );
                     return;
                 }
+                if plugin_id_field.is_none() && kind == agents_core::WorkspaceKind::Worktree {
+                    match &slug_field {
+                        Some(slug) => {
+                            // Native path: validate slug/action/
+                            // ref now, before create_project
+                            // persists a project for a creation
+                            // that cannot proceed.
+                            let action = action_field.as_deref().unwrap_or("branch-off");
+                            let action = if action == "checkout-branch" {
+                                "checkout"
+                            } else {
+                                action
+                            };
+                            if let Err(e) = agents_core::AgentsCore::validate_native_worktree_create(
+                                slug,
+                                ref_name_field.as_deref(),
+                                action,
+                            ) {
+                                err(out, request_id, "invalid_request", &e.to_string());
+                                return;
+                            }
+                        }
+                        None if ref_name_field.is_some() => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "workspace.create 'refName' requires 'worktreeSlug' (native worktree)",
+                            );
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            // Preflight before ANY side effect: a supplied
+            // projectId must exist and the registry must be
+            // writable/not frozen — checked before the plugin
+            // cuts a worktree (previously the project check
+            // ran inside the record write, after the plugin
+            // worktree existed, orphaning it) and before
+            // find-or-create persists a project.
+            if let Err(e) = ctx
+                .core
+                .preflight_workspace_create(project_id_field.as_deref())
+                .await
+            {
+                err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "workspace_create_failed"),
+                    &e.to_string(),
+                );
+                return;
+            }
+            // The worktree manager must exist and be
+            // authorized before a project is persisted for it.
+            if let Some(plugin_id) = &plugin_id_field {
+                let caller: HashSet<String> = session.lock().await.permissions.clone();
+                if let Err(e) = ctx
+                    .plugins
+                    .validate_worktree_create(plugin_id, &caller)
+                    .await
+                {
+                    plugin_rpc_error(out, request_id, "workspace_create_failed", &e);
+                    return;
+                }
             }
             // projectId selects an existing project on this daemon;
             // omission opens (find-or-create) the project rooted at
@@ -7176,18 +7426,9 @@ async fn dispatch_admitted_inner(
             // at the path the manager settled on. Without the
             // field, creation is the plain record path as before.
             if let Some(plugin_id) = &plugin_id_field {
-                if kind != agents_core::WorkspaceKind::Worktree {
-                    err(
-                        out,
-                        request_id,
-                        "invalid_request",
-                        "worktreeManagerPluginId requires kind 'worktree'",
-                    );
-                    return;
-                }
-                if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
-                    return;
-                }
+                // kind/daemon.manage/worktreeRequest shape and
+                // manager existence were validated above,
+                // before any side effect.
                 let mut request = match body.get("worktreeRequest") {
                     None | Some(Value::Null) => json!({ "cwd": cwd, "action": "create" }),
                     Some(v) if v.is_object() => v.clone(),
@@ -7244,50 +7485,52 @@ async fn dispatch_admitted_inner(
                 metadata.insert("worktreeManagerPluginId".to_string(), json!(plugin_id));
                 match ctx
                     .core
-                    .create_workspace_detailed(
+                    .create_workspace_detailed_with_background(
                         &project_id,
                         path.clone(),
                         kind,
-                        Some(path),
+                        Some(path.clone()),
                         metadata,
+                        background,
+                        None,
                     )
                     .await
                 {
-                    Ok(workspace) => {
-                        let workspace = match background {
-                            Some(b) => match ctx
-                                .core
-                                .set_workspace_background(&workspace.workspace_id, b)
-                                .await
-                            {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    err(
-                                        out,
-                                        request_id,
-                                        core_error_code(&e, "workspace_create_failed"),
-                                        &e.to_string(),
-                                    );
-                                    return;
-                                }
-                            },
-                            None => workspace,
-                        };
-                        send(
-                            out,
-                            rpc_response(
-                                "workspace.create",
-                                request_id,
-                                json!({ "workspace": agents_core::workspace_wire_json(&workspace), "worktree": result }),
-                            ),
-                        )
-                    }
-                    Err(e) => err(
+                    Ok(workspace) => send(
                         out,
-                        request_id,
-                        core_error_code(&e, "workspace_create_failed"),
-                        &e.to_string(),
+                        rpc_response(
+                            "workspace.create",
+                            request_id,
+                            json!({ "workspace": agents_core::workspace_wire_json(&workspace), "worktree": result }),
+                        ),
                     ),
+                    Err(e) => {
+                        // The manager already cut the worktree;
+                        // a failed record write must not orphan
+                        // it. Best-effort remove (only managers
+                        // advertising hasRemove can), and say so
+                        // when the rollback itself fails.
+                        let rollback = ctx
+                            .plugins
+                            .worktree_remove(
+                                plugin_id,
+                                json!({ "worktreeRoot": path.clone(), "cwd": path }),
+                                &caller,
+                            )
+                            .await;
+                        let message = match rollback {
+                            Ok(_) => e.to_string(),
+                            Err(rollback_error) => {
+                                format!("{e}; worktree rollback failed: {rollback_error}")
+                            }
+                        };
+                        err(
+                            out,
+                            request_id,
+                            core_error_code(&e, "workspace_create_failed"),
+                            &message,
+                        );
+                    }
                 }
                 return;
             }
@@ -7327,46 +7570,27 @@ async fn dispatch_admitted_inner(
                             .map(|(workspace, _duplicate)| workspace),
                         None => {
                             ctx.core
-                                .create_native_worktree_workspace(
+                                .create_native_worktree_workspace_with_background(
                                     &project_id,
                                     &cwd,
                                     slug,
                                     ref_name_field.as_deref(),
                                     &action,
+                                    background,
+                                    None,
                                 )
                                 .await
                         }
                     };
                     match native_created {
-                        Ok(workspace) => {
-                            let workspace = match (background, &idempotency_key) {
-                                (Some(b), None) => match ctx
-                                    .core
-                                    .set_workspace_background(&workspace.workspace_id, b)
-                                    .await
-                                {
-                                    Ok(w) => w,
-                                    Err(e) => {
-                                        err(
-                                            out,
-                                            request_id,
-                                            core_error_code(&e, "workspace_create_failed"),
-                                            &e.to_string(),
-                                        );
-                                        return;
-                                    }
-                                },
-                                _ => workspace,
-                            };
-                            send(
-                                out,
-                                rpc_response(
-                                    "workspace.create",
-                                    request_id,
-                                    json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
-                                ),
-                            )
-                        }
+                        Ok(workspace) => send(
+                            out,
+                            rpc_response(
+                                "workspace.create",
+                                request_id,
+                                json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
+                            ),
+                        ),
                         Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
                             err(out, request_id, e.wire_code(), &e.to_string())
                         }
@@ -7401,15 +7625,19 @@ async fn dispatch_admitted_inner(
                     )
                     .await
                     .map(|(workspace, _duplicate)| workspace),
-                None => ctx.core.create_workspace(&project_id, cwd, kind).await,
-            };
-            let created = match (created, background, &idempotency_key) {
-                (Ok(workspace), Some(b), None) => {
+                None => {
                     ctx.core
-                        .set_workspace_background(&workspace.workspace_id, b)
+                        .create_workspace_detailed_with_background(
+                            &project_id,
+                            cwd,
+                            kind,
+                            None,
+                            std::collections::HashMap::new(),
+                            background,
+                            None,
+                        )
                         .await
                 }
-                (other, _, _) => other,
             };
             match created {
                 Ok(workspace) => send(
@@ -7983,7 +8211,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let params = body.get("params").cloned().unwrap_or(Value::Null);
+            // `params` absent/null means no params; a present
+            // non-object is malformed, never silently dropped
+            // with the bare RPC forwarded (host-link re-checks
+            // for non-daemon callers).
+            let params = match body.get("params") {
+                None | Some(Value::Null) => Value::Null,
+                Some(params @ Value::Object(_)) => params.clone(),
+                Some(_) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "host.call 'params' must be an object",
+                    );
+                    return;
+                }
+            };
             let (caller, producer) = {
                 let s = session.lock().await;
                 (
@@ -9351,6 +9595,45 @@ mod bounds_tests {
             opt_u64_or_err(&json!({ "limit": 10 }), "limit", 50, &out, None),
             Some(10)
         );
+    }
+
+    #[test]
+    fn send_bounds_serialization_by_remaining_budget() {
+        // A reply larger than the remaining budget trips
+        // overflow without queueing (and without the writer
+        // ever holding more than the capacity); a reply that
+        // fits queues normally.
+        let mut channel = Out::channel(1024);
+        send(&channel.out, json!({ "ok": true }));
+        match channel.rx.try_recv() {
+            Ok(Outbound::Text(text)) => assert_eq!(&*text, "{\"ok\":true}"),
+            other => panic!("expected queued text, got {other:?}"),
+        }
+        channel.out.release(MIN_OUTBOUND_FRAME_BYTES);
+        send(&channel.out, json!({ "blob": "x".repeat(64 * 1024) }));
+        assert!(
+            channel.rx.try_recv().is_err(),
+            "oversize reply must not queue"
+        );
+        assert_eq!(channel.out.queued_bytes(), 0);
+        assert!(
+            *channel.overflow_rx.borrow(),
+            "oversize reply trips overflow like an over-budget send"
+        );
+        // Once overflowed, later sends refuse without work.
+        send(&channel.out, json!({ "ok": true }));
+        assert!(channel.rx.try_recv().is_err());
+        // The writer itself never buffers past its cap.
+        let mut writer = CappedWriter {
+            buf: Vec::new(),
+            cap: 1024,
+            exceeded: false,
+        };
+        assert!(
+            serde_json::to_writer(&mut writer, &json!({ "blob": "x".repeat(64 * 1024) })).is_err()
+        );
+        assert!(writer.exceeded);
+        assert!(writer.buf.len() <= 1024, "{}", writer.buf.len());
     }
 
     #[tokio::test]
