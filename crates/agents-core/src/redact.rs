@@ -32,13 +32,34 @@ fn normalized(key: &str) -> String {
 /// Whether a JSON object key names a secret value. Suffix
 /// matching catches `authToken`, `clientSecret`, `x-api-key`,
 /// `databaseDsn`, `dbConnectionString`, `accessJwt`,
-/// `webhookSignature`; `tokenCount`/`maxTokens` (usage) and
-/// `credentialId` (identifier) do not match. `auth` matches
-/// exactly only: `authKind` (a kind tag) and `author` (a name)
-/// are not secrets, while a bare `auth` value is a credential
-/// blob (`"auth": "Bearer …"`, a basic-auth string, …).
+/// `webhookSignature`, and the named key kinds config files
+/// actually carry (`sshKey`, `deployKey`, `licenseKey`,
+/// `sharedKey`, `hmacKey`, `webhookKey` — a bare `key` or
+/// `publicKey`/`sortKey` is not assumed secret); one-time-code
+/// names (`otp`, `totp`, `hotp`, `otpCode`, `totpSecret`)
+/// match by prefix/suffix. `tokenCount`/`maxTokens` (usage)
+/// and `credentialId` (identifier) do not match. `auth`
+/// matches exactly only: `authKind` (a kind tag) and `author`
+/// (a name) are not secrets, while a bare `auth` value is a
+/// credential blob (`"auth": "Bearer …"`, a basic-auth
+/// string, …).
 pub fn is_secret_key(key: &str) -> bool {
     let key = normalized(key);
+    // One-time codes: `otp`/`totp`/`hotp` alone or as the
+    // tail (`backupOtp`), or leading a secret-shaped compound
+    // (`otpCode`, `totpSeed`); `totpEnabled` (a flag) is not.
+    if key.ends_with("otp")
+        || ["otp", "totp", "hotp"].iter().any(|prefix| {
+            key.strip_prefix(prefix).is_some_and(|rest| {
+                matches!(
+                    rest,
+                    "code" | "secret" | "seed" | "key" | "token" | "auth" | "url" | "uri" | "value"
+                )
+            })
+        })
+    {
+        return true;
+    }
     if matches!(
         key.as_str(),
         "auth"
@@ -69,6 +90,12 @@ pub fn is_secret_key(key: &str) -> bool {
         "secretkey",
         "masterkey",
         "authkey",
+        "sshkey",
+        "deploykey",
+        "licensekey",
+        "sharedkey",
+        "hmackey",
+        "webhookkey",
         "token",
         "dsn",
         "connectionstring",
@@ -777,5 +804,45 @@ mod tests {
         assert_eq!(value["command"][7], "someone");
         assert_eq!(value["nested"][1], "--token-count");
         assert_eq!(value["nested"][2], "5");
+    }
+
+    #[test]
+    fn named_key_kinds_and_one_time_codes_redacted() {
+        // Assembled fake marker, as above: no secret-shaped
+        // literal sits in source. These are the key names a
+        // config file carries that used to leak through the
+        // `daemon.config.get` read view (`daemon.read`).
+        let fake = concat!("PLA", "NTED");
+        let mut value = json!({
+            "future": {
+                "sshKey": format!("{fake}-SSH"),
+                "deploy_key": format!("{fake}-DEPLOY"),
+                "licenseKey": format!("{fake}-LICENSE"),
+                "sharedKey": format!("{fake}-SHARED"),
+                "hmacKey": format!("{fake}-HMAC"),
+                "webhookKey": format!("{fake}-WEBHOOK"),
+                "nested": { "backupSshKey": format!("{fake}-NESTED") },
+                "otp": format!("{fake}-OTP"),
+                "totp": format!("{fake}-TOTP"),
+                "otpCode": format!("{fake}-OTPCODE"),
+                "totpSeed": format!("{fake}-SEED"),
+                "publicKey": "visible-public",
+                "sortKey": "visible-sort",
+                "totpEnabled": true,
+                "key": "visible-bare"
+            },
+            "note": format!("cli --ssh-key {fake}-FLAG --deploy-key={fake}-FLAG2")
+        });
+        redact_secret_values(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains(fake), "secret leaked: {text}");
+        assert_eq!(value["future"]["publicKey"], "visible-public");
+        assert_eq!(value["future"]["sortKey"], "visible-sort");
+        assert_eq!(value["future"]["totpEnabled"], true);
+        assert_eq!(value["future"]["key"], "visible-bare");
+        assert!(!is_secret_key("publicKey"));
+        assert!(!is_secret_key("totpEnabled"));
+        assert!(is_secret_key("ssh-key"));
+        assert!(is_secret_key("TOTP"));
     }
 }

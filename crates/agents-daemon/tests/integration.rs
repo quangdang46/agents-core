@@ -612,6 +612,26 @@ async fn ping_and_rpc_before_hello_close_4002() {
     let list = client.next_of_type("agent.list.response").await;
     assert_eq!(list["payload"]["agents"], json!([]));
 
+    // Oversize requestId/type refuse without echoing the
+    // value, and the connection stays usable.
+    let huge = "x".repeat(4096);
+    client
+        .send(json!({ "type": "agent.list.request", "requestId": huge }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    assert!(err["requestId"].is_null(), "{err}");
+    assert!(!err.to_string().contains(&huge), "oversize id echoed");
+    client
+        .send(json!({ "type": huge, "requestId": "r-huge-type" }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    assert_eq!(err["requestId"], "r-huge-type");
+    assert!(!err.to_string().contains(&huge), "oversize type echoed");
+    client.send(json!({ "type": "ping" })).await;
+    assert_eq!(client.next_of_type("pong").await["type"], "pong");
+
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
@@ -2316,6 +2336,19 @@ async fn host_link_probe_and_forwarded_agent_list() {
         .await;
     let denied = owner.next_of_type("rpc_error").await;
     assert_eq!(denied["error"]["code"], "host_error");
+    // Non-object params are malformed, never dropped with
+    // the bare RPC forwarded.
+    owner
+        .send(json!({
+            "type": "host.call.request",
+            "requestId": "hl5",
+            "registrationId": registration_id,
+            "rpc": "agent.list",
+            "params": "not-an-object"
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "invalid_request", "{denied}");
     owner.close().await;
     let _ = caller.shutdown.send(());
     let _ = dest.shutdown.send(());
@@ -2986,6 +3019,52 @@ for line in sys.stdin:
     let denied = owner.next_of_type("rpc_error").await;
     // Unknown manager plugin keeps the not-found taxonomy.
     assert_eq!(denied["error"]["code"], "plugin_not_found");
+    // Neither refusal persisted a project (validation and
+    // manager checks run before find-or-create).
+    let projects_file = home.path().join("projects").join("projects.json");
+    let projects_text = std::fs::read_to_string(&projects_file).unwrap_or_default();
+    assert!(
+        !projects_text.contains(&cwd),
+        "orphan project persisted: {projects_text}"
+    );
+    // A bogus projectId refuses before the manager cuts a
+    // worktree (previously the check ran in the record write,
+    // after the plugin worktree existed).
+    owner
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wt1b",
+            "cwd": cwd,
+            "kind": "worktree",
+            "worktreeManagerPluginId": "wt-plugin",
+            "projectId": "proj-does-not-exist",
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "project_not_found", "{denied}");
+    assert!(
+        !std::path::Path::new(&format!("{cwd}-wt")).exists(),
+        "plugin worktree orphaned by bogus projectId"
+    );
+    // An invalid native slug refuses before a project is
+    // persisted for its cwd.
+    let cwd2 = home.path().join("repo2").to_string_lossy().into_owned();
+    owner
+        .send(json!({
+            "type": "workspace.create.request",
+            "requestId": "wt1c",
+            "cwd": cwd2,
+            "kind": "worktree",
+            "worktreeSlug": "Not A Slug!",
+        }))
+        .await;
+    let denied = owner.next_of_type("rpc_error").await;
+    assert_eq!(denied["error"]["code"], "invalid_request", "{denied}");
+    let projects_text = std::fs::read_to_string(&projects_file).unwrap_or_default();
+    assert!(
+        !projects_text.contains(&cwd2),
+        "orphan project persisted for invalid slug: {projects_text}"
+    );
 
     owner
         .send(json!({

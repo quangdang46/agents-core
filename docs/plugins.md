@@ -329,9 +329,12 @@ Status sends `plugin.tunnel.status` with `{providerId}`.
 Opening sends `plugin.tunnel.open` with
 `{providerId, exposureId, target}`,
 where the host mints `exposureId` and validates `target` as
-`{id, host, port}` (non-empty strings, port 1..=65535, optional
-`label`/`slug` pass through and must be non-empty strings when
-present; `agents plugin tunnel open --label/--slug` sets them);
+`{id, host, port}` (non-empty bounded strings — `id` 256 bytes,
+`host` a hostname/IP literal of at most 253 bytes, port
+1..=65535, optional `label`/`slug` bounded non-empty strings
+when present; `agents plugin tunnel open --label/--slug` sets
+them). No other target fields pass through: an extra field is
+`invalid_request`, never forwarded to the plugin;
 the plugin returns one settled object, for example
 `{status: "ready", url: "https://…"}` (see
 `plugin-examples/tunnel-ssh` for a working provider).
@@ -374,8 +377,14 @@ manager first, and creates the workspace record at the
 settled `worktreeRoot`/`cwd`/`path` with that path as
 `worktreeRoot` and the plugin id in workspace metadata. A
 manager failure, or a result with no path, creates no
-workspace. Without the field, workspace creation is the
-plain record path.
+workspace. Validation runs before side effects: the fields,
+a supplied `projectId` (which must exist), and the manager
+itself are checked before any project is find-or-created or
+worktree cut, so a refused creation leaves neither behind;
+if the record write still fails after the manager settled,
+the host best-effort removes the worktree (`hasRemove`
+managers) and reports a failed rollback. Without the field,
+workspace creation is the plain record path.
 
 A plugin may also contribute agent providers in the
 `initialize` result: `"providers": [{"id": "acme", "label":

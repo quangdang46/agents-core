@@ -2505,6 +2505,43 @@ impl ToolExecutor for CoreToolExecutor {
             }
             "create_workspace" => {
                 let cwd = required_arg(&args, "cwd")?;
+                // Validate everything before any side effect:
+                // an unknown kind / invalid slug / bogus
+                // projectId must not leave an orphan project
+                // (or, for native creation, rely on rollback).
+                if cwd.trim().is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                    return Err(ToolCallError(
+                        "tool 'create_workspace' argument 'cwd' must be 1..=4096 bytes".to_string(),
+                    ));
+                }
+                let kind = match arg(&args, "kind").unwrap_or("localCheckout") {
+                    "worktree" => WorkspaceKind::Worktree,
+                    "directory" => WorkspaceKind::Directory,
+                    "localCheckout" | "local_checkout" => WorkspaceKind::LocalCheckout,
+                    _ => {
+                        return Err(ToolCallError(
+                            "unknown workspace kind (worktree|directory|localCheckout)".to_string(),
+                        ))
+                    }
+                };
+                if let Some(slug) = arg(&args, "worktreeSlug") {
+                    let action = arg(&args, "action").unwrap_or("branch-off");
+                    let action = if action == "checkout-branch" {
+                        "checkout"
+                    } else {
+                        action
+                    };
+                    AgentsCore::validate_native_worktree_create(
+                        slug,
+                        arg(&args, "refName"),
+                        action,
+                    )
+                    .map_err(ToolCallError::from)?;
+                }
+                self.core
+                    .preflight_workspace_create(arg(&args, "projectId"))
+                    .await
+                    .map_err(ToolCallError::from)?;
                 // projectId omission opens the project rooted at cwd,
                 // matching workspace.create on the daemon.
                 let project_id_owned;
@@ -2518,14 +2555,6 @@ impl ToolExecutor for CoreToolExecutor {
                             .map_err(ToolCallError::from)?
                             .project_id;
                         &project_id_owned
-                    }
-                };
-                let kind = match arg(&args, "kind").unwrap_or("localCheckout") {
-                    "worktree" => WorkspaceKind::Worktree,
-                    "directory" => WorkspaceKind::Directory,
-                    "localCheckout" | "local_checkout" => WorkspaceKind::LocalCheckout,
-                    other => {
-                        return Err(ToolCallError(format!("unknown workspace kind '{other}'")))
                     }
                 };
                 // Agent-scoped creation records the caller's
@@ -2546,7 +2575,10 @@ impl ToolExecutor for CoreToolExecutor {
                 let background = args.get("background").and_then(|v| v.as_bool());
                 let key = arg(&args, "idempotencyKey");
                 let ws = if let Some(slug) = arg(&args, "worktreeSlug") {
-                    let action = arg(&args, "action").unwrap_or("branch-off");
+                    let action = match arg(&args, "action").unwrap_or("branch-off") {
+                        "checkout-branch" => "checkout",
+                        other => other,
+                    };
                     match key {
                         Some(key) => self
                             .core
@@ -2564,12 +2596,14 @@ impl ToolExecutor for CoreToolExecutor {
                             .map(|(ws, _duplicate)| ws),
                         None => {
                             self.core
-                                .create_native_worktree_workspace(
+                                .create_native_worktree_workspace_with_background(
                                     project_id,
                                     cwd,
                                     slug,
                                     arg(&args, "refName"),
                                     action,
+                                    background,
+                                    parent.clone(),
                                 )
                                 .await
                         }
@@ -2592,28 +2626,26 @@ impl ToolExecutor for CoreToolExecutor {
                             .map(|(ws, _duplicate)| ws),
                         None => {
                             self.core
-                                .create_workspace(project_id, cwd.to_string(), kind)
+                                .create_workspace_detailed_with_background(
+                                    project_id,
+                                    cwd.to_string(),
+                                    kind,
+                                    None,
+                                    std::collections::HashMap::new(),
+                                    background,
+                                    parent.clone(),
+                                )
                                 .await
                         }
                     }
                 }
                 .map_err(ToolCallError::from)?;
-                let ws = match parent.filter(|parent| parent != &ws.workspace_id) {
-                    Some(parent) if key.is_none() => self
-                        .core
-                        .set_workspace_parent(&ws.workspace_id, &parent)
-                        .await
-                        .map_err(ToolCallError::from)?,
-                    _ => ws,
-                };
-                let ws = match background {
-                    Some(background) if key.is_none() => self
-                        .core
-                        .set_workspace_background(&ws.workspace_id, background)
-                        .await
-                        .map_err(ToolCallError::from)?,
-                    _ => ws,
-                };
+                // Parent/background were applied at creation
+                // (keyed and unkeyed alike), never as a
+                // post-create set that can fail behind a
+                // created workspace. A parent equal to the new
+                // workspace cannot occur (ids are freshly
+                // minted), so no self-parent guard is needed.
                 Ok(
                     json!({ "workspaceId": ws.workspace_id, "background": ws.background, "parentWorkspaceId": ws.parent_workspace_id }),
                 )

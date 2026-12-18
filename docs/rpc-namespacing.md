@@ -68,6 +68,9 @@ Responses put correlated result data under `payload`:
 ```
 
 Keep `requestId` in both request and response payloads. It is the correlation key.
+`type` and `requestId` are each at most 256 bytes without control characters;
+anything past that is refused (`invalid_request` after admission) without
+echoing the oversize value.
 
 ## Forge Namespacing
 
