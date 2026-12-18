@@ -32,6 +32,7 @@ use rusqlite::{
 };
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 
 /// `MAX_AGENT_QUEUE_DEPTH` from TS `store.ts`.
 pub const MAX_AGENT_QUEUE_DEPTH: i64 = 100;
@@ -144,12 +145,16 @@ pub struct PersistedQueuedMessage {
 
 /// TS `EnqueueStoreInput` = `Omit<PersistedQueuedMessage, "seq" | "state" |
 /// "dispatchAttemptedAt">` plus optional `insertBeforeId`.
+/// `text` is shared (`Arc<str>`): a whole-queue diff-sync builds
+/// one input per row, and unchanged rows must not copy their
+/// prompt bytes just to be compared and skipped — the store
+/// encodes the text only for new/changed rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnqueueStoreInput {
     pub id: String,
     pub recipient_id: String,
     pub enqueued_at: String,
-    pub text: String,
+    pub text: Arc<str>,
     pub attachments: Value,
     pub source: Option<Value>,
     pub session_mode: Option<String>,
@@ -526,7 +531,7 @@ impl SqliteAgentMessageQueueStore {
             recipient_id: input.recipient_id.clone(),
             seq,
             enqueued_at: input.enqueued_at.clone(),
-            text: input.text.clone(),
+            text: input.text.to_string(),
             attachments: input.attachments.clone(),
             source: input.source.clone(),
             session_mode: input.session_mode.clone(),
@@ -1181,7 +1186,7 @@ impl SqliteAgentMessageQueueStore {
                     recipient_id: recipient_id.to_string(),
                     seq,
                     enqueued_at: input.enqueued_at.clone(),
-                    text: input.text.clone(),
+                    text: input.text.to_string(),
                     attachments: input.attachments.clone(),
                     source: input.source.clone(),
                     session_mode: input.session_mode.clone(),
@@ -1741,7 +1746,7 @@ mod diff_sync_tests {
                     recipient_id: "agent1".into(),
                     seq: i + 1,
                     enqueued_at: "2026-12-17T00:00:00Z".into(),
-                    text: seeded.text.clone(),
+                    text: seeded.text.to_string(),
                     attachments: seeded.attachments.clone(),
                     source: seeded.source.clone(),
                     session_mode: None,
