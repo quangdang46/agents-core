@@ -80,6 +80,49 @@ pub(crate) fn mode(id: &str, label: &str, is_unattended: Option<bool>) -> AgentM
     }
 }
 
+/// Validate a requested mode against the driver's own mode
+/// spec (the static `ProviderSpec` modes, MSP/mock catalog
+/// modes, or — for ACP — the values the agent advertised).
+/// Absent means the driver default; a present-but-blank id
+/// and an id outside the spec reject as
+/// [`AgentsError::InvalidConfig`] with the core's
+/// known-mode message, instead of the driver silently
+/// landing on its default (Claude no `--permission-mode`,
+/// Codex `workspace-write`, OpenCode `build`, Pi ignoring
+/// the selection) while runtime info stamps the requested
+/// typo. Every driver runs this at session create/resume
+/// (a legacy record carrying a bad mode fails explicitly
+/// there) and in `set_mode` before any state moves.
+pub(crate) fn validate_mode(
+    provider: &str,
+    modes: &[AgentMode],
+    mode_id: Option<&str>,
+) -> Result<()> {
+    let Some(mode_id) = mode_id else {
+        return Ok(());
+    };
+    if mode_id.trim().is_empty() {
+        return Err(AgentsError::InvalidConfig(
+            "modeId must not be empty".into(),
+        ));
+    }
+    if modes.iter().any(|mode| mode.id == mode_id) {
+        return Ok(());
+    }
+    let known = if modes.is_empty() {
+        "none".to_string()
+    } else {
+        modes
+            .iter()
+            .map(|mode| mode.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(AgentsError::InvalidConfig(format!(
+        "unknown mode '{mode_id}' for provider '{provider}' (known: {known})"
+    )))
+}
+
 pub(crate) fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
     AgentModelDefinition {
         provider: provider.to_string(),

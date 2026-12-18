@@ -418,6 +418,7 @@ impl AgentClient for MspClient {
             config.model.as_deref(),
             None,
         )?;
+        crate::common::validate_mode("muse", &msp_modes(), config.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -506,6 +507,7 @@ impl AgentClient for MspClient {
             overrides.model.as_deref(),
             None,
         )?;
+        crate::common::validate_mode("muse", &msp_modes(), overrides.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -1073,6 +1075,7 @@ impl AgentSession for MspSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode("muse", &msp_modes(), Some(mode_id))?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         Ok(())
     }
@@ -1140,6 +1143,30 @@ mod tests {
             ]
         );
         assert_eq!(msp_modes().len(), catalog.modes.len());
+        // Unknown mode rejects at create/resume before spawn
+        // and on the setter, against the MSP catalog modes.
+        let bad = AgentSessionConfig {
+            provider: "muse".into(),
+            cwd: "/tmp".into(),
+            mode_id: Some("paln".into()),
+            ..Default::default()
+        };
+        let err = client.create_session(&bad).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'muse'"),
+            "{err:?}"
+        );
+        let handle = PersistenceHandle {
+            provider: "muse".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let err = client.resume_session(&handle, &bad).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -1283,6 +1310,13 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
+        // Unknown mode refuses on the setter, current unchanged.
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("default")
+        );
         let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.session_id, "muse-sess-1");

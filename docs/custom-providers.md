@@ -780,13 +780,23 @@ Models and modes come from the `configOptions` the agent advertises on
 requested model/mode and later `set_model`/`set_mode` apply through
 `session/set_config_option`, and a rejection surfaces as an error.
 Before any session has advertised options, the catalog is a synthetic
-single default model/mode (`<provider>-default`, `incomplete: true`).
-That entry is selectable and means "the agent's own default model":
-choosing it at create or via `set_model` is normalized to no model
-override and is never sent to the agent (which would reject the
-unknown value). Pi's synthetic `pi-default` entry (no configured
-models) behaves the same way. With configured `models` the catalog
-is exactly those models and no synthetic entry exists. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
+single default model (`<provider>-default`, `incomplete: true`) and
+no modes (`modes: []`, no `defaultModeId`): the mode set is unknown
+until the agent advertises it, and a synthetic `default` mode would
+block the agent's real modes at catalog validation. A requested
+`modeId` therefore passes catalog validation pre-spawn and is checked
+against the advertised values when the session is created (and on
+`set_mode`); an id the agent does not advertise — including a legacy
+record carrying the old synthetic `default` — fails explicitly
+instead of running on the agent's default under a stamped fiction.
+The synthetic model entry is selectable and means "the agent's own
+default model": choosing it at create or via `set_model` is
+normalized to no model override and is never sent to the agent
+(which would reject the unknown value). Pi's synthetic `pi-default`
+entry (no configured models) behaves the same way. With configured
+`models` the catalog is exactly those models and no synthetic entry
+exists, but it stays `incomplete: true` with no modes until a
+session advertises them; only then is it complete. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
 
 ```json
 {

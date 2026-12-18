@@ -821,12 +821,13 @@ mod tests {
             ),
             ("pi", &[("default", Some(false))]),
             ("mock", &[("default", Some(false)), ("plan", Some(false))]),
-            // ACP clients: synthetic default before a session
-            // advertises real modes.
-            ("copilot", &[("default", None)]),
-            ("antigravity", &[("default", None)]),
-            ("cursor", &[("default", None)]),
-            ("opencode-acp", &[("default", None)]),
+            // ACP clients: no modes before a session
+            // advertises real ones (empty = unknown, never a
+            // synthetic `default` blocking real modes).
+            ("copilot", &[]),
+            ("antigravity", &[]),
+            ("cursor", &[]),
+            ("opencode-acp", &[]),
             // Catalog-only muse spec.
             ("muse", &[("default", None)]),
         ];
@@ -1661,6 +1662,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_mode_rejected_at_create_and_resume_static_drivers() {
+        // Every static-spec driver validates the mode at
+        // session create/resume against its own spec, so a
+        // legacy record carrying a typo fails explicitly
+        // instead of landing on the driver default
+        // (workspace-write / build / Pi ignoring it) while
+        // runtime info stamps the typo. ACP ids are excluded:
+        // pre-spawn their modes are unknown (empty catalog,
+        // incomplete) and validation runs against the
+        // advertised values after spawn (acp.rs tests).
+        let registry = registry_with_overrides_and_claude_settings(&HashMap::new(), None);
+        for id in ["mock", "claude", "codex", "opencode", "pi", "muse"] {
+            let client = registry.get(id).unwrap();
+            let bad = agents_core::AgentSessionConfig {
+                provider: id.into(),
+                cwd: "/tmp".into(),
+                mode_id: Some("paln".into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&bad).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                    && err
+                        .to_string()
+                        .contains(&format!("unknown mode 'paln' for provider '{id}'")),
+                "{id} create: {err:?}"
+            );
+            let handle = agents_core::PersistenceHandle {
+                provider: id.into(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &bad).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_)),
+                "{id} resume: {err:?}"
+            );
+        }
+        // ACP pre-spawn catalogs publish no synthetic mode:
+        // modes empty, no default, incomplete — so a real
+        // advertised mode (plan/build/...) is not blocked by
+        // core catalog validation before the first spawn.
+        for id in ["copilot", "antigravity", "cursor", "opencode-acp"] {
+            let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
+            assert!(catalog.modes.is_empty(), "{id} pre-spawn modes");
+            assert_eq!(catalog.default_mode_id, None, "{id} default mode");
+            assert_eq!(catalog.incomplete, Some(true), "{id} incomplete");
+        }
+    }
+
+    #[tokio::test]
     async fn static_catalogs_incomplete_until_models_configured() {
         // Claude/Codex static lists are partial
         // (incomplete: true); explicit `models` replaces them
@@ -1990,6 +2043,13 @@ mod tests {
             Some("low")
         );
         assert_eq!(catalog.models[1].is_default, Some(false));
+        // Configured models alone do not complete the
+        // catalog: modes unknown pre-spawn (empty, no
+        // default, incomplete), never synthetic `default`
+        // with `incomplete: false`.
+        assert!(catalog.modes.is_empty(), "{catalog:?}");
+        assert_eq!(catalog.default_mode_id, None);
+        assert_eq!(catalog.incomplete, Some(true));
         // Built-in ACP override stays ACP (synthetic/configured
         // catalog, ACP capabilities), never the CLI one-shot client
         // whose copilot catalog has no models and plan mode.

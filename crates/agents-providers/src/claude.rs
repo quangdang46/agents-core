@@ -1253,7 +1253,11 @@ impl ClaudeClient {
             env: spec.env.clone(),
             models: spec.models.clone(),
             models_configured: spec.models_configured,
-            modes: spec.modes.clone(),
+            modes: if spec.modes.is_empty() {
+                crate::cli::builtin_modes("claude")
+            } else {
+                spec.modes.clone()
+            },
         }
     }
 
@@ -1270,7 +1274,7 @@ impl ClaudeClient {
             env: HashMap::new(),
             models: Vec::new(),
             models_configured: false,
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("claude"),
         }
     }
 
@@ -1291,6 +1295,7 @@ impl ClaudeClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -2230,6 +2235,7 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         // Mode is launch argv; respawn with --resume on next turn.
         if self.stdin.lock().await.is_some() {
@@ -2531,6 +2537,20 @@ mod tests {
         };
         let err = client.create_session(&bad).await.err().unwrap();
         assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        // Unknown mode refuses on the setter too, current
+        // mode unchanged (no silent default + stamped typo).
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'claude'"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("default")
+        );
     }
 
     #[test]
