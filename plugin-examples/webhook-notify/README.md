@@ -55,7 +55,9 @@ standard library only.
 }
 ```
 
-Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
+With the daemon running, run `agents plugin reload <id>` after
+editing config (or restart the daemon); reload needs the daemon,
+so without one the edited config applies on the next daemon start. The settings seed
 applies on first start only; afterwards change settings with
 `agents plugin settings set webhook-notify '{…}'` (takes effect
 on the next hook, no restart).

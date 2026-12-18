@@ -7306,6 +7306,8 @@ mod cli_doc_tests {
         assert!(custom.contains("unregisters the built-in"));
         assert!(!custom.contains("keeps the built-in registered"));
         assert!(!custom.contains("the the"), "duplicated-word typo");
+        assert!(custom.contains("so a core provider such as `ollama`"));
+        assert!(!custom.contains("so a the core"));
         // Model/thinking labels are optional, falling back to id.
         assert!(custom.contains("Display name in the UI (falls back to `id`)"));
         assert!(custom.contains("legacy alias `paseoTools`"));
@@ -7319,7 +7321,86 @@ mod cli_doc_tests {
         let architecture = include_str!("../../../docs/architecture.md");
         assert!(architecture.contains("provider ls|catalog|doctor"));
         assert!(architecture.contains("workspace labels ls"));
-        assert!(architecture.contains("workspace ls|inspect|status"));
+        // Routing summary must name every routed group cli.md
+        // marks daemon-if-it-holds-home / daemon-required, plus
+        // the discovery file; `workspace status` routes, it is
+        // not a plain read-only command.
+        assert!(!architecture.contains("workspace ls|inspect|status"));
+        for needle in [
+            "`workspace status`",
+            "`daemon password set|clear`",
+            "`host probe|update`",
+            "`plugin call|ls`",
+            "list|promote|withdraw",
+            "`permission respond`",
+            "`plugin logs|reload|restart|stop`",
+            "`plugin tunnel",
+            "<home>/daemon-listen.json",
+        ] {
+            assert!(architecture.contains(needle), "architecture: {needle}");
+        }
+
+        // Deliberate CLI gaps stay documented in cli.md:
+        // plugin-managed worktree creation is RPC-only, and
+        // `run` sends neither prompt field.
+        let cli = include_str!("../../../docs/cli.md");
+        assert!(cli.contains("Plugin-managed\nworktree creation is RPC-only"));
+        assert!(cli.contains("`worktreeManagerPluginId` (plus optional `worktreeRequest`"));
+        assert!(cli.contains("sends neither `activeTurnBehavior` nor a\nclient `messageId`"));
+
+        // Every plugin-example README that tells the reader to
+        // reload must state the daemon prerequisite (reload is
+        // daemon-required; without one it errors).
+        for (name, readme) in [
+            (
+                "auto-check",
+                include_str!("../../../plugin-examples/auto-check/README.md"),
+            ),
+            (
+                "git-tools",
+                include_str!("../../../plugin-examples/git-tools/README.md"),
+            ),
+            (
+                "provider-template",
+                include_str!("../../../plugin-examples/provider-template/README.md"),
+            ),
+            (
+                "reference-python",
+                include_str!("../../../plugin-examples/reference-python/README.md"),
+            ),
+            (
+                "tunnel-ssh",
+                include_str!("../../../plugin-examples/tunnel-ssh/README.md"),
+            ),
+            (
+                "usage-quota",
+                include_str!("../../../plugin-examples/usage-quota/README.md"),
+            ),
+            (
+                "webhook-notify",
+                include_str!("../../../plugin-examples/webhook-notify/README.md"),
+            ),
+            (
+                "worktree-git",
+                include_str!("../../../plugin-examples/worktree-git/README.md"),
+            ),
+            (
+                "plugin-examples",
+                include_str!("../../../plugin-examples/README.md"),
+            ),
+        ] {
+            assert!(
+                readme.contains("With the daemon running")
+                    && readme.contains("reload needs the daemon"),
+                "{name} README reload prerequisite"
+            );
+            assert!(
+                !readme.contains("Run `agents plugin reload <id>` after editing config"),
+                "{name} README bare reload instruction"
+            );
+        }
+        let plugins = include_str!("../../../docs/plugins.md");
+        assert!(plugins.contains("reload needs the daemon"));
 
         let providers_lib = include_str!("../../agents-providers/src/lib.rs");
         assert!(providers_lib.contains("opencode-acp"));

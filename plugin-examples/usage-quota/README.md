@@ -38,7 +38,9 @@ standard library only.
 }
 ```
 
-Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
+With the daemon running, run `agents plugin reload <id>` after
+editing config (or restart the daemon); reload needs the daemon,
+so without one the edited config applies on the next daemon start. The settings seed
 applies on first start only; afterwards the counters live in
 `$AGENTS_CORE_HOME/plugin-settings/usage-quota.json` and change
 through the tools below or `agents plugin settings set`.

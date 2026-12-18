@@ -45,7 +45,9 @@ standard library only.
 }
 ```
 
-Run `agents plugin reload <id>` after editing config (or restart the daemon). The `settings` seed is
+With the daemon running, run `agents plugin reload <id>` after
+editing config (or restart the daemon); reload needs the daemon,
+so without one the edited config applies on the next daemon start. The `settings` seed is
 written once on first start; later config edits do not overwrite
 stored settings.
 
