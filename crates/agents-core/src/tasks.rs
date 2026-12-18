@@ -712,10 +712,23 @@ impl MessageQueue {
     /// staged provider switch, or the whole queue when no switch is staged.
     /// Returns `None` while held or empty.
     pub fn take_dispatch_batch(&mut self) -> Option<Vec<QueuedMessage>> {
+        self.take_dispatch_batch_sized().map(|(batch, _)| batch)
+    }
+
+    /// [`Self::take_dispatch_batch`] plus the batch's cached
+    /// serialized row bytes as a queue snapshot carries them
+    /// (rows flipped to `dispatching: true`, one byte shorter
+    /// per row than the queued form). The batch leaves the
+    /// queue's `cached_bytes` total, so the caller keeps this
+    /// sum beside the dispatching batch: a snapshot descriptor
+    /// can then size queue + dispatching rows without
+    /// re-serializing any text.
+    pub fn take_dispatch_batch_sized(&mut self) -> Option<(Vec<QueuedMessage>, usize)> {
         if self.held || self.queue.is_empty() {
             return None;
         }
         let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
         while let Some(entry) = self.queue.front() {
             if entry.message.dispatching {
                 // A steer attempt owns this row right now; it must
@@ -730,6 +743,10 @@ impl MessageQueue {
             self.cached_bytes = self
                 .cached_bytes
                 .saturating_sub(entry.descriptor.serialized_bytes);
+            // `dispatching: false` -> `true` shortens the
+            // serialized row by one byte (see `set_dispatching`).
+            batch_bytes =
+                batch_bytes.saturating_add(entry.descriptor.serialized_bytes.saturating_sub(1));
             let mut msg = entry.message;
             msg.dispatching = true;
             let is_switch = msg.provider_switch.is_some();
@@ -738,7 +755,7 @@ impl MessageQueue {
                 break;
             }
         }
-        Some(batch)
+        Some((batch, batch_bytes))
     }
 
     /// Return a failed batch to the front of the queue (transient failure:
@@ -924,7 +941,14 @@ mod tests {
                 .sum::<usize>()
         };
         assert_eq!(q.serialized_bytes(), sum(&q));
-        let batch = q.take_dispatch_batch().unwrap();
+        let (batch, batch_bytes) = q.take_dispatch_batch_sized().unwrap();
+        // The sized batch carries its rows' serialized bytes in
+        // dispatching form, so queue + batch still sizes the
+        // whole snapshot without re-serializing text.
+        assert_eq!(
+            batch_bytes,
+            batch.iter().map(serialized_message_bytes).sum::<usize>()
+        );
         assert_eq!(q.serialized_bytes(), sum(&q));
         q.return_batch(batch);
         assert_eq!(q.serialized_bytes(), sum(&q));

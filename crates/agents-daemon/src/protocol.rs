@@ -541,47 +541,99 @@ pub fn queue_snapshot_json(snapshot: &agents_core::QueueSnapshot) -> Value {
 /// would overflow the outbound budget and close the connection.
 pub const MAX_QUEUE_SNAPSHOT_BYTES: usize = 48 * 1024 * 1024;
 
+/// Upper bound on a queue snapshot payload's serialized
+/// length, from the core's cached row bytes plus the payload
+/// envelope (keys, agent id, cursor, brackets) — the bound
+/// check never serializes the snapshot to measure it. The
+/// cached row bytes include the core-internal `hasReceipt`
+/// field the wire row omits, so this overestimates by at
+/// most that field per receipted row: a snapshot within a
+/// few KiB of the cap may invalidate instead of sending,
+/// which is the safe side for a grandfathered queue.
+fn queue_payload_estimate(cached_bytes: usize, agent_id: &str, cursor: &str) -> usize {
+    // `{"agentId":..,"held":false,"messages":[],"cursor":..,"unchanged":false}`
+    // with the id/cursor JSON-escaped; `held: true` is one
+    // byte shorter, so `false` bounds it.
+    let envelope = "{\"agentId\":,\"held\":false,\"messages\":[],\"cursor\":,\"unchanged\":false}"
+        .len()
+        .saturating_add(
+            serde_json::to_string(agent_id)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX / 2),
+        )
+        .saturating_add(
+            serde_json::to_string(cursor)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX / 2),
+        );
+    cached_bytes.saturating_add(envelope)
+}
+
+/// Whether the queue a descriptor describes is past
+/// [`MAX_QUEUE_SNAPSHOT_BYTES`]: answer
+/// [`queue_invalidated_json`] from the descriptor alone,
+/// without cloning or serializing the rows.
+pub fn queue_snapshot_oversize(descriptor: &agents_core::QueueSnapshotDescriptor) -> bool {
+    queue_payload_estimate(
+        descriptor.cached_bytes,
+        &descriptor.agent_id,
+        &descriptor.cursor,
+    ) > MAX_QUEUE_SNAPSHOT_BYTES
+}
+
 /// Additive invalidation payload for an oversize snapshot: no
 /// rows, current cursor/held, `invalidated: true` (old clients
 /// ignore the unknown field and see an empty queue; new clients
 /// know the rows were withheld for size and refetch once the
 /// queue drains). Never replace held rows with this as if it
 /// were a real empty snapshot when `invalidated` is set.
-pub fn queue_invalidated_json(snapshot: &agents_core::QueueSnapshot) -> Value {
+/// Built from the light descriptor: the rows are never
+/// cloned for a snapshot that will not be sent.
+pub fn queue_invalidated_json(descriptor: &agents_core::QueueSnapshotDescriptor) -> Value {
     json!({
-        "agentId": snapshot.agent_id,
-        "held": snapshot.held,
+        "agentId": descriptor.agent_id,
+        "held": descriptor.held,
         "messages": [],
-        "cursor": snapshot.cursor,
+        "cursor": descriptor.cursor,
         "unchanged": false,
         "invalidated": true,
     })
 }
 
-/// [`queue_snapshot_json`] with the oversize guard: a payload
-/// past [`MAX_QUEUE_SNAPSHOT_BYTES`] becomes
-/// [`queue_invalidated_json`].
+/// [`queue_snapshot_json`] with the oversize guard, bounded
+/// from the snapshot's cached row bytes (see
+/// [`queue_payload_estimate`]): a payload past
+/// [`MAX_QUEUE_SNAPSHOT_BYTES`] becomes an invalidation
+/// instead of a frame that would overflow the outbound
+/// budget. The snapshot is serialized once, by the caller
+/// sending the returned value — never here to measure it.
 pub fn queue_snapshot_json_bounded(snapshot: &agents_core::QueueSnapshot) -> Value {
-    let payload = queue_snapshot_json(snapshot);
-    if serde_json::to_string(&payload)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
+    if queue_payload_estimate(snapshot.cached_bytes, &snapshot.agent_id, &snapshot.cursor)
         > MAX_QUEUE_SNAPSHOT_BYTES
     {
-        queue_invalidated_json(snapshot)
+        json!({
+            "agentId": snapshot.agent_id,
+            "held": snapshot.held,
+            "messages": [],
+            "cursor": snapshot.cursor,
+            "unchanged": false,
+            "invalidated": true,
+        })
     } else {
-        payload
+        queue_snapshot_json(snapshot)
     }
 }
 
 /// `sinceCursor` answer when the client's cursor is current:
 /// keep the rows it already has (`messages` empty by design).
-pub fn queue_unchanged_json(snapshot: &agents_core::QueueSnapshot) -> Value {
+/// Built from the light descriptor, so a current cursor
+/// never clones the queue just to compare against it.
+pub fn queue_unchanged_json(descriptor: &agents_core::QueueSnapshotDescriptor) -> Value {
     json!({
-        "agentId": snapshot.agent_id,
-        "held": snapshot.held,
+        "agentId": descriptor.agent_id,
+        "held": descriptor.held,
         "messages": [],
-        "cursor": snapshot.cursor,
+        "cursor": descriptor.cursor,
         "unchanged": true,
     })
 }
@@ -740,26 +792,59 @@ mod tests {
             dispatching: false,
             has_receipt: false,
         };
+        let small_row = row("hi".into());
         let small = agents_core::QueueSnapshot {
             agent_id: "a1".into(),
             held: false,
-            messages: vec![row("hi".into())],
+            cached_bytes: serde_json::to_string(&small_row).unwrap().len(),
+            messages: vec![small_row],
             cursor: "e:1".into(),
         };
         let payload = queue_snapshot_json_bounded(&small);
         assert_eq!(payload["messages"][0]["text"], "hi");
         assert!(payload.get("invalidated").is_none());
-        // Grandfathered oversize queue: rows withheld, additive
-        // invalidation flag, cursor/held preserved.
+        // The estimate bounds the real payload from above.
+        assert!(
+            queue_payload_estimate(small.cached_bytes, &small.agent_id, &small.cursor)
+                >= serde_json::to_string(&payload).unwrap().len()
+        );
+        // Grandfathered oversize queue: bounded from the
+        // cached bytes alone (the row text here is tiny; the
+        // core-maintained cached total is what counts), rows
+        // withheld, additive invalidation flag, cursor/held
+        // preserved.
         let big = agents_core::QueueSnapshot {
-            messages: vec![row("x".repeat(MAX_QUEUE_SNAPSHOT_BYTES + 1))],
-            ..small
+            cached_bytes: MAX_QUEUE_SNAPSHOT_BYTES + 1,
+            ..small.clone()
         };
         let payload = queue_snapshot_json_bounded(&big);
         assert_eq!(payload["invalidated"], true);
         assert_eq!(payload["messages"], json!([]));
         assert_eq!(payload["cursor"], "e:1");
         assert_eq!(payload["unchanged"], false);
+        // The descriptor answers oversize/unchanged without
+        // any rows at all.
+        let descriptor = agents_core::QueueSnapshotDescriptor {
+            agent_id: "a1".into(),
+            held: true,
+            cursor: "e:1".into(),
+            cached_bytes: MAX_QUEUE_SNAPSHOT_BYTES + 1,
+        };
+        assert!(queue_snapshot_oversize(&descriptor));
+        let payload = queue_invalidated_json(&descriptor);
+        assert_eq!(payload["invalidated"], true);
+        assert_eq!(payload["held"], true);
+        assert_eq!(payload["messages"], json!([]));
+        let payload = queue_unchanged_json(&descriptor);
+        assert_eq!(payload["unchanged"], true);
+        assert_eq!(payload["held"], true);
+        assert_eq!(payload["cursor"], "e:1");
+        assert!(!queue_snapshot_oversize(
+            &agents_core::QueueSnapshotDescriptor {
+                cached_bytes: 128,
+                ..descriptor
+            }
+        ));
     }
     #[test]
     fn plugin_hook_payload_enriches_additively() {

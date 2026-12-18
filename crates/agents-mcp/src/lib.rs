@@ -2388,21 +2388,29 @@ impl ToolExecutor for CoreToolExecutor {
                 if agent_id.trim().is_empty() {
                     return Err(ToolCallError("'agentId' must be non-empty".to_string()));
                 }
+                // Descriptor first: a current `sinceCursor`
+                // answers unchanged without cloning the queue
+                // just to compare cursors.
+                let descriptor = self
+                    .core
+                    .queue_snapshot_descriptor(agent_id)
+                    .await
+                    .map_err(ToolCallError::from)?;
+                if arg(&args, "sinceCursor") == Some(descriptor.cursor.as_str()) {
+                    return Ok(json!({
+                        "agentId": descriptor.agent_id,
+                        "held": descriptor.held,
+                        "messages": [],
+                        "cursor": descriptor.cursor,
+                        "unchanged": true,
+                        "invalidated": false,
+                    }));
+                }
                 let snapshot = self
                     .core
                     .queue_snapshot(agent_id)
                     .await
                     .map_err(ToolCallError::from)?;
-                if arg(&args, "sinceCursor") == Some(snapshot.cursor.as_str()) {
-                    return Ok(json!({
-                        "agentId": snapshot.agent_id,
-                        "held": snapshot.held,
-                        "messages": [],
-                        "cursor": snapshot.cursor,
-                        "unchanged": true,
-                        "invalidated": false,
-                    }));
-                }
                 Ok(json!({
                     "agentId": snapshot.agent_id,
                     "held": snapshot.held,

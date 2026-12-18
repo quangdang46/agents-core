@@ -486,6 +486,31 @@ pub struct QueueSnapshot {
     pub held: bool,
     pub messages: Vec<QueuedMessage>,
     pub cursor: String,
+    /// Cached serialized row bytes for `messages` (row JSON
+    /// plus the commas between rows), maintained by the queue
+    /// entry descriptors — never measured by serializing the
+    /// snapshot. Transports bound a snapshot frame from this
+    /// instead of serialize-to-measure. Core-maintained only:
+    /// not on the wire (`serde(skip)`, so a deserialized or
+    /// hand-built snapshot reads 0 and must not be bounded by
+    /// it). The wire row omits `hasReceipt`, so this is an
+    /// upper bound on the rows' wire bytes.
+    #[serde(skip)]
+    pub cached_bytes: usize,
+}
+
+/// Light queue-track descriptor: everything a transport needs
+/// to answer `unchanged` (cursor current) or oversize
+/// (invalidate instead of sending rows) without cloning or
+/// serializing the queue. See
+/// [`AgentsCore::queue_snapshot_descriptor`]; `cached_bytes`
+/// has the same meaning as [`QueueSnapshot::cached_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueSnapshotDescriptor {
+    pub agent_id: String,
+    pub held: bool,
+    pub cursor: String,
+    pub cached_bytes: usize,
 }
 
 /// Receipt for [`AgentsCore::promote_queued`]: the promoted row,
@@ -1340,7 +1365,7 @@ impl Drop for DispatchCleanupGuard {
             } else {
                 let mut dispatching = core.inner.dispatching.lock().await;
                 let ours = dispatching.get(&agent_id).is_some_and(|rows| {
-                    rows.iter().map(|m| &m.message_id).collect::<Vec<_>>()
+                    rows.rows.iter().map(|m| &m.message_id).collect::<Vec<_>>()
                         == message_ids.iter().collect::<Vec<_>>()
                 });
                 if ours {
@@ -1499,13 +1524,13 @@ impl Drop for QueueMutationGuard {
             // waited out a detached claim: acquiring the
             // persist lock here is not enough on its own, so
             // the receipt check runs under the sync gate via
-            // `queue_sync_gate` permit held across check +
+            // per-agent sync-gate permit held across check +
             // mutate + persist.
-            let _persist_guard = core.inner.queue_persist_lock.lock().await;
+            let persist_lock = core.queue_persist_lock(&agent_id).await;
+            let _persist_guard = persist_lock.lock().await;
             let _sync_permit = core
-                .inner
-                .queue_sync_gate
-                .clone()
+                .queue_sync_gate(&agent_id)
+                .await
                 .acquire_owned()
                 .await
                 .expect("queue sync gate closed");
@@ -2135,6 +2160,23 @@ struct ArchiveCascade {
     workspaces: HashMap<String, Option<String>>,
 }
 
+/// A batch currently dispatching to the provider (see
+/// `Inner::dispatching`): the rows plus their cached
+/// serialized row bytes from
+/// `MessageQueue::take_dispatch_batch_sized`, so a queue
+/// snapshot descriptor sizes queue + dispatching rows from
+/// cached bytes alone.
+struct DispatchingBatch {
+    rows: Vec<QueuedMessage>,
+    cached_bytes: usize,
+}
+
+impl DispatchingBatch {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -2198,21 +2240,39 @@ struct Inner {
     /// `session_clients`.
     session_fingerprints: Mutex<HashMap<String, Option<String>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
-    /// Serializes queue snapshot+persist so a stale snapshot taken
-    /// before a concurrent admission cannot overwrite the newer
-    /// durable queue (the write itself was already serialized by
-    /// the sqlite lock; the snapshot was not).
-    queue_persist_lock: Mutex<()>,
-    /// One-permit gate for the durable queue sync itself. The
-    /// permit is acquired before the snapshot and moved into
-    /// the `spawn_blocking` closure, so it is released only
-    /// when the sync actually lands — aborting the persist
-    /// future cannot release it early and let a later sync
-    /// (an abort cleanup's rollback persist, a drain's batch
-    /// removal) be overwritten by the detached sync landing
-    /// after it. Lock order: `queue_persist_lock` -> this ->
-    /// the sqlite store lock; nothing takes them in reverse.
-    queue_sync_gate: Arc<Semaphore>,
+    /// Per-agent queue persist locks: serializes one agent's
+    /// queue snapshot+persist so a stale snapshot taken before
+    /// a concurrent admission cannot overwrite the newer
+    /// durable queue (the write itself was already serialized
+    /// by the sqlite lock; the snapshot was not), without
+    /// blocking every other agent's admission/persist behind
+    /// it. Admission holds its agent's lock across the
+    /// in-memory admit and the claim+persist, and the abort
+    /// rollback cleanup takes the same lock, so the
+    /// phase-aware guard semantics are per-agent exactly as
+    /// they were global. Weak entries pruned on access, like
+    /// `op_locks`: a fresh lock is minted only when no
+    /// holder/waiter remains, which is exactly when minting
+    /// one cannot split the critical section.
+    queue_persist_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// Per-agent one-permit gates for the durable queue sync
+    /// itself. The permit is acquired before the snapshot and
+    /// moved into the `spawn_blocking` closure, so it is
+    /// released only when the sync actually lands — aborting
+    /// the persist future cannot release it early and let a
+    /// later sync for the same agent (an abort cleanup's
+    /// rollback persist, a drain's batch removal) be
+    /// overwritten by the detached sync landing after it.
+    /// The owned permit holds the semaphore `Arc`, so the
+    /// Weak entry stays upgradeable while a detached sync is
+    /// in flight and a later acquirer waits on the same gate;
+    /// a fresh gate is minted only once no holder, waiter, or
+    /// detached permit remains. Other agents' syncs proceed
+    /// meanwhile (the sqlite store lock still serializes the
+    /// writes themselves). Lock order: the agent's
+    /// `queue_persist_locks` entry -> its gate -> the sqlite
+    /// store lock; nothing takes them in reverse.
+    queue_sync_gates: Mutex<HashMap<String, Weak<Semaphore>>>,
     /// Test seam (see `QueuePersistTestGate`): when installed,
     /// the next queue persist/claim sync blocks in its
     /// blocking closure until the test releases it.
@@ -2242,7 +2302,7 @@ struct Inner {
     /// dispatch, so this is what keeps dispatching rows visible in
     /// [`AgentsCore::queue_snapshot`] and refused by
     /// withdraw/promote until the batch settles or returns.
-    dispatching: Mutex<HashMap<String, Vec<QueuedMessage>>>,
+    dispatching: Mutex<HashMap<String, DispatchingBatch>>,
     /// Per-agent queue mutation version for cursor sync; bumped
     /// by every `publish_queue_changed`. Versions come from the
     /// process-global `queue_version_counter`, never a per-agent
@@ -2574,8 +2634,8 @@ impl AgentsCore {
                 session_clients: Mutex::new(HashMap::new()),
                 session_fingerprints: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
-                queue_persist_lock: Mutex::new(()),
-                queue_sync_gate: Arc::new(Semaphore::new(1)),
+                queue_persist_locks: Mutex::new(HashMap::new()),
+                queue_sync_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 queue_persist_test_gate: std::sync::Mutex::new(None),
                 queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3384,44 +3444,67 @@ impl AgentsCore {
         }
     }
 
-    /// The per-agent operation lock (see `Inner::op_locks`).
-    /// Dead Weak entries are pruned on every access, so the map
-    /// holds only locks some caller currently holds or waits on.
-    async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.op_locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
-            return lock;
+    /// One entry of a per-id Weak map (`op_locks`,
+    /// `timeline_locks`, `queue_persist_locks`,
+    /// `queue_sync_gates`, `workspace_lanes`): the live entry
+    /// for `id`, minting one only when no holder/waiter (or,
+    /// for a sync gate, detached permit) keeps the old one
+    /// alive — exactly when minting cannot split the critical
+    /// section. Dead Weak entries are pruned on every access,
+    /// so the map holds only entries some caller currently
+    /// holds or waits on and cannot grow one entry per id
+    /// ever seen.
+    async fn weak_entry<T>(
+        map: &Mutex<HashMap<String, Weak<T>>>,
+        id: &str,
+        make: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        let mut entries = map.lock().await;
+        entries.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(entry) = entries.get(id).and_then(Weak::upgrade) {
+            return entry;
         }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(id.to_string(), Arc::downgrade(&lock));
-        lock
+        let entry = make();
+        entries.insert(id.to_string(), Arc::downgrade(&entry));
+        entry
+    }
+
+    /// The per-agent operation lock (see `Inner::op_locks`).
+    async fn agent_op_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        Self::weak_entry(&self.inner.op_locks, id, || Arc::new(Mutex::new(()))).await
     }
 
     /// The per-agent timeline lock (see `Inner::timeline_locks`).
     async fn timeline_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.timeline_locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(id.to_string(), Arc::downgrade(&lock));
-        lock
+        Self::weak_entry(&self.inner.timeline_locks, id, || Arc::new(Mutex::new(()))).await
+    }
+
+    /// The per-agent queue persist lock (see
+    /// `Inner::queue_persist_locks`).
+    async fn queue_persist_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        Self::weak_entry(&self.inner.queue_persist_locks, id, || {
+            Arc::new(Mutex::new(()))
+        })
+        .await
+    }
+
+    /// The per-agent queue sync gate (see
+    /// `Inner::queue_sync_gates`).
+    async fn queue_sync_gate(&self, id: &str) -> Arc<Semaphore> {
+        Self::weak_entry(&self.inner.queue_sync_gates, id, || {
+            Arc::new(Semaphore::new(1))
+        })
+        .await
     }
 
     async fn workspace_lane(&self, id: &str) -> Arc<WorkspaceLane> {
-        let mut lanes = self.inner.workspace_lanes.lock().await;
-        lanes.retain(|_, lane| lane.strong_count() > 0);
-        if let Some(lane) = lanes.get(id).and_then(Weak::upgrade) {
-            return lane;
-        }
-        let lane = Arc::new(WorkspaceLane {
-            lock: Mutex::new(()),
-            state: std::sync::Mutex::new(WorkspaceLaneState::default()),
-        });
-        lanes.insert(id.to_string(), Arc::downgrade(&lane));
-        lane
+        Self::weak_entry(&self.inner.workspace_lanes, id, || {
+            Arc::new(WorkspaceLane {
+                lock: Mutex::new(()),
+                state: std::sync::Mutex::new(WorkspaceLaneState::default()),
+            })
+        })
+        .await
     }
 
     /// Start the core as the home's primary owner (the daemon):
@@ -5403,11 +5486,13 @@ impl AgentsCore {
             let batch = {
                 let mut queues = self.inner.queues.lock().await;
                 match queues.get_mut(id) {
-                    Some(q) => q.take_dispatch_batch(),
+                    Some(q) => q.take_dispatch_batch_sized(),
                     None => None,
                 }
             };
-            let Some(batch) = batch else { break };
+            let Some((batch, batch_bytes)) = batch else {
+                break;
+            };
             if batch.is_empty() {
                 break;
             }
@@ -5419,11 +5504,13 @@ impl AgentsCore {
             // a crash mid-turn is outcome-unknown via the receipt
             // journal, never a blind resubmission from the queue.
             // It stays visible as dispatching rows meanwhile.
-            self.inner
-                .dispatching
-                .lock()
-                .await
-                .insert(id.to_string(), batch.clone());
+            self.inner.dispatching.lock().await.insert(
+                id.to_string(),
+                DispatchingBatch {
+                    rows: batch.clone(),
+                    cached_bytes: batch_bytes,
+                },
+            );
             // Fail closed: the durable removal of the batch must
             // land before the provider sees it. A logged-only
             // failure here left the rows durable, so a restart
@@ -5767,11 +5854,12 @@ impl AgentsCore {
     /// error so a message is never acknowledged as queued when
     /// it was not saved.
     async fn persist_queue(&self, id: &str) -> Result<()> {
-        let _persist_guard = self.inner.queue_persist_lock.lock().await;
+        let persist_lock = self.queue_persist_lock(id).await;
+        let _persist_guard = persist_lock.lock().await;
         self.persist_queue_locked(id, None).await
     }
 
-    /// [`Self::persist_queue`] with `queue_persist_lock` already
+    /// [`Self::persist_queue`] with the agent's persist lock already
     /// held. Admission holds that lock across the in-memory admit
     /// and the claim+persist, so a drain that takes the new row
     /// cannot dispatch it before its receipt is durable (the
@@ -5781,14 +5869,13 @@ impl AgentsCore {
     async fn persist_queue_locked(&self, id: &str, held_override: Option<bool>) -> Result<()> {
         // The sync-gate permit is taken before the snapshot and
         // moved into the blocking closure (see
-        // `Inner::queue_sync_gate`): a detached sync from an
+        // `Inner::queue_sync_gates`): a detached sync from an
         // aborted persist lands — and records its fingerprint —
         // before this snapshot/fingerprint check runs, so the
         // skip decision and the sync order both see it.
         let permit = self
-            .inner
-            .queue_sync_gate
-            .clone()
+            .queue_sync_gate(id)
+            .await
             .acquire_owned()
             .await
             .expect("queue sync gate closed");
@@ -5989,11 +6076,7 @@ impl AgentsCore {
         format!("{}:{version}", self.inner.queue_epoch)
     }
 
-    /// The agent's queue track: held state plus every row in
-    /// dispatch order, dispatching rows included. Unknown agent
-    /// is [`AgentsError::AgentNotFound`]; an agent with no queue
-    /// reads as empty and not held.
-    pub async fn queue_snapshot(&self, id: &str) -> Result<QueueSnapshot> {
+    async fn require_queue_agent(&self, id: &str) -> Result<()> {
         let owned_id = id.to_string();
         if self
             .registry_read(move |registry| registry.get(&owned_id).is_none())
@@ -6001,43 +6084,108 @@ impl AgentsCore {
         {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
+        Ok(())
+    }
+
+    /// The agent's queue track: held state plus every row in
+    /// dispatch order, dispatching rows included. Unknown agent
+    /// is [`AgentsError::AgentNotFound`]; an agent with no queue
+    /// reads as empty and not held.
+    pub async fn queue_snapshot(&self, id: &str) -> Result<QueueSnapshot> {
+        self.require_queue_agent(id).await?;
         // Cursor first: a mutation landing while rows are read
         // bumps the version, so this cursor is older than the
         // rows and a since-cursor refetch answers full instead
         // of wrongly claiming unchanged.
         let cursor = self.queue_cursor(id);
-        let (held, mut messages) = {
+        let (held, mut messages, queue_bytes) = {
             let queues = self.inner.queues.lock().await;
             match queues.get(id) {
                 Some(q) => (
                     q.is_held(),
                     q.peek_all().into_iter().cloned().collect::<Vec<_>>(),
+                    q.serialized_bytes(),
                 ),
-                None => (false, Vec::new()),
+                None => (false, Vec::new(), 0),
             }
         };
         // Dispatching batches left the queue before dispatch;
         // merge them back in seq order. A steer attempt marks its
         // row dispatching in place, so ids already present win.
-        let dispatching = self
-            .inner
-            .dispatching
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .unwrap_or_default();
-        for row in dispatching {
+        let (dispatching_rows, dispatching_bytes) = {
+            let dispatching = self.inner.dispatching.lock().await;
+            match dispatching.get(id) {
+                Some(batch) => (batch.rows.clone(), batch.cached_bytes),
+                None => (Vec::new(), 0),
+            }
+        };
+        for row in dispatching_rows {
             if !messages.iter().any(|m| m.message_id == row.message_id) {
                 messages.push(row);
             }
         }
         messages.sort_by_key(|m| m.seq);
+        // Cached row bytes + inter-row commas, from the queue
+        // and dispatching-batch descriptors: bounding the
+        // snapshot frame never serializes it to measure. A
+        // dispatching row already present in the queue (the
+        // defensive dedupe above) overcounts its bytes, which
+        // only makes the bound conservative.
+        let cached_bytes = queue_bytes
+            .saturating_add(dispatching_bytes)
+            .saturating_add(messages.len().saturating_sub(1));
         Ok(QueueSnapshot {
             agent_id: id.to_string(),
             held,
             messages,
             cursor,
+            cached_bytes,
+        })
+    }
+
+    /// Light descriptor for the agent's queue track (see
+    /// [`QueueSnapshotDescriptor`]): cursor, held state, and
+    /// cached row bytes, read without cloning or serializing
+    /// any row. A transport answers a current `sinceCursor`
+    /// (`unchanged`) or an oversize snapshot (invalidate)
+    /// from this alone, and only builds the full
+    /// [`Self::queue_snapshot`] when rows will actually be
+    /// sent. Unknown agent is
+    /// [`AgentsError::AgentNotFound`], like the snapshot.
+    pub async fn queue_snapshot_descriptor(&self, id: &str) -> Result<QueueSnapshotDescriptor> {
+        self.require_queue_agent(id).await?;
+        // Cursor first, as in `queue_snapshot`: a mutation
+        // landing while the descriptor is read bumps the
+        // version, so this cursor is older than the state and
+        // a since-cursor refetch answers full instead of
+        // wrongly claiming unchanged.
+        let cursor = self.queue_cursor(id);
+        let (held, queue_bytes, queue_rows) = {
+            let queues = self.inner.queues.lock().await;
+            match queues.get(id) {
+                Some(q) => (q.is_held(), q.serialized_bytes(), q.len()),
+                None => (false, 0, 0),
+            }
+        };
+        let (dispatching_bytes, dispatching_rows) = {
+            let dispatching = self.inner.dispatching.lock().await;
+            match dispatching.get(id) {
+                Some(batch) => (batch.cached_bytes, batch.rows.len()),
+                None => (0, 0),
+            }
+        };
+        let cached_bytes = queue_bytes
+            .saturating_add(dispatching_bytes)
+            .saturating_add(
+                queue_rows
+                    .saturating_add(dispatching_rows)
+                    .saturating_sub(1),
+            );
+        Ok(QueueSnapshotDescriptor {
+            agent_id: id.to_string(),
+            held,
+            cursor,
+            cached_bytes,
         })
     }
 
@@ -6066,7 +6214,7 @@ impl AgentsCore {
             .lock()
             .await
             .get(id)
-            .is_some_and(|rows| rows.iter().any(|m| m.message_id == message_id))
+            .is_some_and(|batch| batch.rows.iter().any(|m| m.message_id == message_id))
         {
             return Err(AgentsError::QueuedMessageDispatching {
                 agent_id: id.to_string(),
@@ -8858,7 +9006,7 @@ impl AgentsCore {
         })
     }
 
-    /// Persist the queue (caller holds `queue_persist_lock`, and
+    /// Persist the queue (caller holds the agent's persist lock, and
     /// the new row is already admitted in memory) claiming the
     /// prompt receipt in the SAME transaction, so receipt and
     /// queue row land or roll back together. `Ok(None)` = this
@@ -8897,14 +9045,13 @@ impl AgentsCore {
                 )));
             }
             // Sync-gate permit before the snapshot, moved into
-            // the closure (see `Inner::queue_sync_gate`): the
+            // the closure (see `Inner::queue_sync_gates`): the
             // claim+sync lands in gate order even if this
             // future is aborted at the await, and an abort
             // rollback waiting on the gate observes the claim.
             let permit = self
-                .inner
-                .queue_sync_gate
-                .clone()
+                .queue_sync_gate(agent_id)
+                .await
                 .acquire_owned()
                 .await
                 .expect("queue sync gate closed");
@@ -9358,7 +9505,8 @@ impl AgentsCore {
             // for the turn; `send_message` waits on it.
             // Hold the persist lock across admit + claim+persist
             // (see `persist_queue_locked`).
-            let _persist_guard = self.inner.queue_persist_lock.lock().await;
+            let persist_lock = self.queue_persist_lock(id).await;
+            let _persist_guard = persist_lock.lock().await;
             let (held, reopen, inserted) = {
                 let mut queues = self.inner.queues.lock().await;
                 let queue = queues
@@ -9511,7 +9659,8 @@ impl AgentsCore {
                 // Marked dispatching for the attempt: withdraw,
                 // promote, and batch drain all refuse the row until
                 // the steer settles.
-                let _persist_guard = self.inner.queue_persist_lock.lock().await;
+                let persist_lock = self.queue_persist_lock(id).await;
+                let _persist_guard = persist_lock.lock().await;
                 let inserted = {
                     let mut queues = self.inner.queues.lock().await;
                     let queue = queues
@@ -9766,7 +9915,8 @@ impl AgentsCore {
                 }
             }
             ActiveTurnBehavior::Queue => {
-                let _persist_guard = self.inner.queue_persist_lock.lock().await;
+                let persist_lock = self.queue_persist_lock(id).await;
+                let _persist_guard = persist_lock.lock().await;
                 let inserted = {
                     let mut queues = self.inner.queues.lock().await;
                     let queue = queues
@@ -15185,16 +15335,19 @@ mod idle_collection_tests {
         let (core, id, _home) = idle_fixture(behavior.clone()).await;
         core.inner.dispatching.lock().await.insert(
             id.clone(),
-            vec![QueuedMessage {
-                message_id: "m1".into(),
-                text: "in flight".into(),
-                sender: MessageSenderKind::Human,
-                behavior: ActiveTurnBehavior::Queue,
-                seq: 1,
-                provider_switch: None,
-                dispatching: true,
-                has_receipt: false,
-            }],
+            DispatchingBatch {
+                rows: vec![QueuedMessage {
+                    message_id: "m1".into(),
+                    text: "in flight".into(),
+                    sender: MessageSenderKind::Human,
+                    behavior: ActiveTurnBehavior::Queue,
+                    seq: 1,
+                    provider_switch: None,
+                    dispatching: true,
+                    has_receipt: false,
+                }],
+                cached_bytes: 0,
+            },
         );
         let now = Utc::now();
         assert!(core.collect_idle_runtimes(now).await.is_empty());
@@ -15294,16 +15447,19 @@ mod idle_collection_tests {
                     tokio::runtime::Handle::current().block_on(async {
                         core.inner.dispatching.lock().await.insert(
                             id,
-                            vec![QueuedMessage {
-                                message_id: "race".into(),
-                                text: "admitted mid-probe".into(),
-                                sender: MessageSenderKind::Human,
-                                behavior: ActiveTurnBehavior::Queue,
-                                seq: 1,
-                                provider_switch: None,
-                                dispatching: true,
-                                has_receipt: false,
-                            }],
+                            DispatchingBatch {
+                                rows: vec![QueuedMessage {
+                                    message_id: "race".into(),
+                                    text: "admitted mid-probe".into(),
+                                    sender: MessageSenderKind::Human,
+                                    behavior: ActiveTurnBehavior::Queue,
+                                    seq: 1,
+                                    provider_switch: None,
+                                    dispatching: true,
+                                    has_receipt: false,
+                                }],
+                                cached_bytes: 0,
+                            },
                         );
                     })
                 });
@@ -18167,6 +18323,120 @@ mod start_mode_tests {
             1,
             "dead workspace lane entry pruned on access"
         );
+        // Same for the per-agent queue persist locks and sync
+        // gates: shared while held, distinct per agent, pruned
+        // once dead. A sync gate also stays shared while an
+        // owned permit (a detached sync) holds it.
+        let persist = core.queue_persist_lock("agent-a").await;
+        let same_persist = core.queue_persist_lock("agent-a").await;
+        assert!(Arc::ptr_eq(&persist, &same_persist));
+        let other_persist = core.queue_persist_lock("agent-b").await;
+        assert!(!Arc::ptr_eq(&persist, &other_persist));
+        drop(persist);
+        drop(same_persist);
+        drop(other_persist);
+        let _again = core.queue_persist_lock("agent-c").await;
+        assert_eq!(core.inner.queue_persist_locks.lock().await.len(), 1);
+        let gate = core.queue_sync_gate("agent-a").await;
+        let permit = gate.clone().acquire_owned().await.unwrap();
+        drop(gate);
+        let same_gate = core.queue_sync_gate("agent-a").await;
+        assert_eq!(
+            same_gate.available_permits(),
+            0,
+            "detached permit keeps the same gate"
+        );
+        drop(permit);
+        assert_eq!(same_gate.available_permits(), 1);
+        drop(same_gate);
+        let _other_gate = core.queue_sync_gate("agent-b").await;
+        assert_eq!(core.inner.queue_sync_gates.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_persist_lock_is_per_agent() {
+        // Holding agent-a's persist lock (an admission in
+        // flight) must not block agent-b's persist; agent-a's
+        // own persist still serializes behind it.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        let lock_a = core.queue_persist_lock("agent-a").await;
+        let _guard_a = lock_a.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            core.persist_queue("agent-b"),
+        )
+        .await
+        .expect("agent-b persist blocked behind agent-a")
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                core.persist_queue("agent-a"),
+            )
+            .await
+            .is_err(),
+            "agent-a persist must wait for its own lock"
+        );
+        drop(_guard_a);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            core.persist_queue("agent-a"),
+        )
+        .await
+        .expect("agent-a persist after release")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_descriptor_matches_snapshot_without_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        // One queued row (held) plus one dispatching batch row:
+        // the descriptor sizes both from cached bytes.
+        let mut queued = seed_queued("q1", true);
+        queued.seq = 2;
+        let mut dispatching_row = seed_queued("d1", false);
+        dispatching_row.seq = 1;
+        dispatching_row.dispatching = true;
+        let expected_bytes = serde_json::to_string(&queued).unwrap().len()
+            + serde_json::to_string(&dispatching_row).unwrap().len()
+            + 1; // inter-row comma
+        core.inner
+            .queues
+            .lock()
+            .await
+            .insert(record.id.clone(), MessageQueue::restore(vec![queued], true));
+        core.inner.dispatching.lock().await.insert(
+            record.id.clone(),
+            DispatchingBatch {
+                cached_bytes: serde_json::to_string(&dispatching_row).unwrap().len(),
+                rows: vec![dispatching_row],
+            },
+        );
+        let descriptor = core.queue_snapshot_descriptor(&record.id).await.unwrap();
+        assert_eq!(descriptor.agent_id, record.id);
+        assert!(descriptor.held);
+        assert_eq!(descriptor.cached_bytes, expected_bytes);
+        let snapshot = core.queue_snapshot(&record.id).await.unwrap();
+        assert_eq!(snapshot.cursor, descriptor.cursor);
+        assert_eq!(snapshot.held, descriptor.held);
+        assert_eq!(snapshot.cached_bytes, descriptor.cached_bytes);
+        assert_eq!(
+            snapshot
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d1", "q1"]
+        );
+        assert!(matches!(
+            core.queue_snapshot_descriptor("missing-agent").await,
+            Err(AgentsError::AgentNotFound(_))
+        ));
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -18585,7 +18855,8 @@ mod start_mode_tests {
                 .unwrap();
         }
         {
-            let _guard = core.inner.queue_persist_lock.lock().await;
+            let persist_lock = core.queue_persist_lock(&agent_id).await;
+            let _guard = persist_lock.lock().await;
             let claimed = core
                 .persist_queue_claiming_receipt(
                     &agent_id,
