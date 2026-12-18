@@ -51,7 +51,10 @@ log() {
 
 # extract_path <line> <path>: print the string value at the
 # exact dotted path (e.g. params.payload.agentId), or nothing
-# when the path is absent or not a string. Duplicate keys:
+# when the path is absent or not a string. A path ending in
+# ".*" instead prints the space-joined keys of the object at
+# the parent path (params.arguments.*), so the tool handler
+# can reject unknown argument keys. Duplicate keys:
 # last wins, matching the host's JSON parser. String escapes
 # are decoded for the ASCII range; anything else becomes a
 # space and the sanitizer drops it later anyway.
@@ -127,6 +130,7 @@ extract_path() {
         skip_ws()
         if (substr(s, pos, 1) != "\"") { pos = n + 1; return }
         key = parse_string()
+        if (collect && path == parent) collected = collected key " "
         skip_ws()
         if (substr(s, pos, 1) != ":") { pos = n + 1; return }
         pos++
@@ -160,8 +164,12 @@ extract_path() {
       pos = 1
       found = 0
       result = ""
+      collect = substr(target, length(target) - 1) == ".*"
+      parent = substr(target, 1, length(target) - 2)
+      collected = ""
       parse_value("", 0)
-      if (found) printf "%s", result
+      if (collect) printf "%s", collected
+      else if (found) printf "%s", result
     }
   '
 }
@@ -279,7 +287,7 @@ while IFS= read -r line; do
 
   case "$method" in
     initialize)
-      respond "$id" '{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"notify","description":"Send a plugin.notification frame.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title"]},"requiredPermissions":["daemon.manage"]}],"hooks":["agent.attention"]}'
+      respond "$id" '{"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"notify","description":"Send a plugin.notification frame.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title"],"additionalProperties":false},"requiredPermissions":["daemon.manage"]}],"hooks":["agent.attention"]}'
       ;;
     plugin.hook.invoke)
       hook=$(extract_path "$line" params.name)
@@ -321,9 +329,22 @@ while IFS= read -r line; do
     plugin.tool.call)
       tool=$(extract_path "$line" params.name)
       if [ "$tool" = "notify" ]; then
+        # Unknown argument keys fail closed, like the Python
+        # examples: a typo must not be silently ignored. Keys
+        # are word-split, so a key containing a space reads as
+        # unknown tokens and is rejected either way.
+        unknown=""
+        for key in $(extract_path "$line" 'params.arguments.*'); do
+          case "$key" in
+            title|body) ;;
+            *) unknown="$unknown $key" ;;
+          esac
+        done
         title=$(sanitize "$(extract_path "$line" params.arguments.title)")
         body=$(sanitize "$(extract_path "$line" params.arguments.body)")
-        if [ -z "$title" ]; then
+        if [ -n "$unknown" ]; then
+          respond_error "$id" -32602 "unknown argument(s) for notify:$unknown (known: body, title)"
+        elif [ -z "$title" ]; then
           respond_error "$id" -32602 "notify requires title"
         else
           notify "$title" "$body" "notify-shell:tool"

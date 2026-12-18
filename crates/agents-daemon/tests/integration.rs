@@ -1990,7 +1990,7 @@ for line in sys.stdin:
     if msg.get("method") == "shutdown":
         break
     if msg.get("method") == "initialize":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]}],"hooks":[]}})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["tools"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]}],"hooks":[]}})
     elif msg.get("method") == "plugin.tool.call":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
 "#,
@@ -2108,7 +2108,7 @@ for line in sys.stdin:
     if msg.get("method") == "shutdown":
         break
     if msg.get("method") == "initialize":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[],"hooks":["agent.state"]}})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["hooks"],"tools":[],"hooks":["agent.state"]}})
     elif msg.get("method") == "plugin.hook.invoke":
         open("hook-started", "w").write("1")
         time.sleep(5)
@@ -3075,7 +3075,7 @@ for line in sys.stdin:
     if msg.get("method") == "shutdown":
         break
     if msg.get("method") == "initialize":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[],"hooks":[],"worktreeManager":{"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}}})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["worktree"],"tools":[],"hooks":[],"worktreeManager":{"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}}})
     elif msg.get("method") == "plugin.worktree.create":
         req = msg["params"]["request"]
         os.makedirs(req["cwd"] + "-wt", exist_ok=True)
@@ -3300,7 +3300,7 @@ for line in sys.stdin:
     if msg.get("method") == "shutdown":
         break
     if msg.get("method") == "initialize":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"tools":[{"name":"notify","description":"notify","requiredPermissions":["daemon.manage"]}],"hooks":[]}})
+        send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["tools"],"tools":[{"name":"notify","description":"notify","requiredPermissions":["daemon.manage"]}],"hooks":[]}})
     elif msg.get("method") == "plugin.tool.call":
         first = host_call("host.notification.send", {"title":"Build done","body":"ok","dedupeKey":"build-1"})
         second = host_call("host.notification.send", {"title":"Build done","body":"ok","dedupeKey":"build-1"})

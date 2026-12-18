@@ -966,10 +966,13 @@ async fn notify_shell_tool_and_attention_hook() {
     assert_eq!(hooks[0].1.as_ref().unwrap()["skipped"], true);
     // Spoofing: caller-controlled arguments carry method/id/
     // name/title lookalikes, nested and at the top level of
-    // arguments. None may dispatch, steal the response id, or
+    // arguments. The unknown keys are now rejected host-side
+    // (additionalProperties: false) before the plugin sees
+    // them; none may dispatch, steal the response id, or
     // replace the real title/body -- and the plugin must still
-    // be alive afterwards (the nested shutdown did not fire).
-    let result = h
+    // be alive afterwards (the nested shutdown did not fire,
+    // proven by the calls below).
+    let err = h
         .manager
         .call_tool(
             "notify-shell",
@@ -993,10 +996,10 @@ async fn notify_shell_tool_and_attention_hook() {
             &all_caller(),
         )
         .await
-        .unwrap();
-    assert_eq!(result["sent"], true);
-    // A non-string title is absent, however title-shaped its
-    // nested contents are.
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown argument"), "{err}");
+    // A non-string title is rejected by the host type check,
+    // however title-shaped its nested contents are.
     let err = h
         .manager
         .call_tool(
@@ -1007,7 +1010,10 @@ async fn notify_shell_tool_and_attention_hook() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("notify requires title"), "{err}");
+    assert!(
+        err.to_string().contains("argument 'title'") && err.to_string().contains("must be string"),
+        "{err}"
+    );
     // Enriched attention payload: status/title ride along and
     // are used, while nested agentId/reason/title lookalikes
     // are ignored.
@@ -1054,13 +1060,11 @@ async fn notify_shell_tool_and_attention_hook() {
     assert_eq!(hooks[0].1.as_ref().unwrap()["skipped"], true);
     {
         let notifications = h.host.notifications.lock().unwrap();
-        assert_eq!(notifications.len(), 4);
+        assert_eq!(notifications.len(), 3);
         assert_eq!(notifications[0]["title"], "hello");
         assert_eq!(notifications[1]["dedupeKey"], "notify-shell:agent-1");
-        assert_eq!(notifications[2]["title"], "real title");
-        assert_eq!(notifications[2]["body"], "real body");
-        assert_eq!(notifications[3]["dedupeKey"], "notify-shell:agent-1");
-        let body = notifications[3]["body"].as_str().unwrap();
+        assert_eq!(notifications[2]["dedupeKey"], "notify-shell:agent-1");
+        let body = notifications[2]["body"].as_str().unwrap();
         assert!(body.contains("reason Error"), "{body}");
         assert!(body.contains("status error"), "{body}");
         assert!(body.contains("title Fix the thing"), "{body}");
@@ -1143,7 +1147,7 @@ fn notify_shell_anchored_dispatch_and_reply_spoofing() {
     // host call goes out with the sanitized real title.
     send(
         &mut stdin,
-        r#"{"jsonrpc":"2.0","id":6,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"real {\"method\":\"shutdown\",\"id\":5}","body":"real body","nested":{"title":"spoofed"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"plugin.tool.call","params":{"name":"notify","arguments":{"title":"real {\"method\":\"shutdown\",\"id\":5}","body":"real body"}}}"#,
     );
     let host_call = recv(&rx);
     assert_eq!(host_call["id"], 900001, "{host_call}");
@@ -1302,6 +1306,203 @@ fn plugin_ping_is_unknown_method_in_every_example() {
             reply["error"]["code"], -32601,
             "{example} must not implement plugin.ping: {reply}"
         );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Every example's `initialize` result is consistent with the
+/// strict declaration rules (capabilities exactly match the
+/// non-empty collections, hooks are known names, non-echo
+/// tools declare `additionalProperties: false`), and every
+/// non-echo tool rejects an unknown argument key plugin-side
+/// (-32602) when spoken to directly, without the host's
+/// schema check in front of it. Echo tools are the deliberate
+/// exemption: their arguments are the payload.
+#[test]
+fn examples_declare_consistently_and_reject_unknown_arguments() {
+    // (example, [(tool, arguments with one unknown key)])
+    let cases: &[(&str, &[(&str, Value)])] = &[
+        ("echo-python", &[]),
+        (
+            "reference-python",
+            &[
+                ("daemon-info", json!({"bogus": 1})),
+                ("list-agents", json!({"bogus": 1})),
+                ("notify", json!({"title": "x", "bogus": 1})),
+                ("settings-get", json!({"bogus": 1})),
+                ("settings-set", json!({"values": {}, "bogus": 1})),
+            ],
+        ),
+        (
+            "webhook-notify",
+            &[("send-test", json!({"message": "x", "bogus": 1}))],
+        ),
+        (
+            "auto-check",
+            &[
+                ("run-check", json!({"cwd": "/tmp", "bogus": 1})),
+                ("last-result", json!({"bogus": 1})),
+            ],
+        ),
+        (
+            "git-tools",
+            &[
+                ("status", json!({"cwd": "/tmp", "bogus": 1})),
+                ("log", json!({"cwd": "/tmp", "bogus": 1})),
+                ("diff-stat", json!({"cwd": "/tmp", "bogus": 1})),
+                ("branch", json!({"cwd": "/tmp", "bogus": 1})),
+            ],
+        ),
+        (
+            "usage-quota",
+            &[
+                ("quota-status", json!({"bogus": 1})),
+                ("record-usage", json!({"amount": 1, "bogus": 1})),
+                ("reset-usage", json!({"bogus": 1})),
+            ],
+        ),
+        ("provider-template", &[]),
+        ("worktree-git", &[]),
+        (
+            "notify-shell",
+            &[("notify", json!({"title": "x", "bogus": 1}))],
+        ),
+        ("tunnel-ssh", &[]),
+    ];
+    assert_eq!(
+        cases
+            .iter()
+            .map(|(example, _)| *example)
+            .collect::<Vec<_>>(),
+        EXAMPLES.to_vec(),
+        "every example must be covered"
+    );
+    for (example, tool_cases) in cases {
+        let dir = examples_dir().join(example);
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("agents-plugin.json")).unwrap())
+                .unwrap();
+        let command: Vec<String> = manifest["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part.as_str().unwrap().to_string())
+            .collect();
+        let mut child = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{example} spawn: {e}"));
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut send = |value: Value| {
+            stdin.write_all(format!("{value}\n").as_bytes()).unwrap();
+            stdin.flush().unwrap();
+        };
+        let recv = |rx: &std::sync::mpsc::Receiver<String>| -> Value {
+            let line = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{example} produced no reply"));
+            serde_json::from_str(&line).unwrap()
+        };
+        send(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "pluginId": example,
+                "pluginDirectory": dir.display().to_string(),
+                "capabilities": [],
+                "permissions": [],
+                "settings": {}
+            }
+        }));
+        let reply = recv(&rx);
+        let result = &reply["result"];
+        assert!(result.is_object(), "{example} initialize: {reply}");
+        // Capabilities exactly match the non-empty collections.
+        let mut expected: Vec<&str> = Vec::new();
+        for (capability, field) in [
+            ("tools", "tools"),
+            ("hooks", "hooks"),
+            ("usage", "usageSources"),
+            ("tunnel", "tunnelProviders"),
+            ("provider", "providers"),
+        ] {
+            if result[field]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                expected.push(capability);
+            }
+        }
+        if result.get("worktreeManager").is_some_and(|v| !v.is_null()) {
+            expected.push("worktree");
+        }
+        let mut declared: Vec<&str> = result["capabilities"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{example} capabilities: {result}"))
+            .iter()
+            .map(|capability| capability.as_str().unwrap())
+            .collect();
+        declared.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(declared, expected, "{example} capabilities vs collections");
+        for hook in result["hooks"].as_array().into_iter().flatten() {
+            assert!(
+                matches!(
+                    hook.as_str(),
+                    Some("agent.state" | "agent.removed" | "agent.attention")
+                ),
+                "{example} unknown hook {hook}"
+            );
+        }
+        for tool in result["tools"].as_array().into_iter().flatten() {
+            if tool["name"] != "echo" {
+                assert_eq!(
+                    tool["inputSchema"]["additionalProperties"],
+                    json!(false),
+                    "{example} tool {} must declare additionalProperties: false",
+                    tool["name"]
+                );
+            }
+        }
+        for (index, (tool, arguments)) in tool_cases.iter().enumerate() {
+            send(json!({
+                "jsonrpc": "2.0", "id": 10 + index,
+                "method": "plugin.tool.call",
+                "params": {"name": tool, "arguments": arguments}
+            }));
+            let reply = recv(&rx);
+            assert_eq!(reply["id"], json!(10 + index), "{example} {tool}: {reply}");
+            assert_eq!(
+                reply["error"]["code"], -32602,
+                "{example} {tool} must reject unknown arguments: {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unknown argument")),
+                "{example} {tool}: {reply}"
+            );
+        }
         let _ = child.kill();
         let _ = child.wait();
     }

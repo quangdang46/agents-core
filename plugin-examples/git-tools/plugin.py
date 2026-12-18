@@ -45,6 +45,23 @@ def check_settings(settings):
     return settings
 
 
+# Tool argument keys are checked per tool, the same fail-closed
+# rule as settings keys: an unknown key is a typo the tool would
+# otherwise silently ignore. The host also enforces the declared
+# inputSchema (additionalProperties: false); this keeps the
+# plugin honest when called without that check.
+def check_arguments(tool, arguments, allowed):
+    if not isinstance(arguments, dict):
+        raise PluginError(-32602, f"{tool} arguments must be an object")
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        raise PluginError(
+            -32602,
+            f"unknown argument(s) for {tool}: " + ", ".join(unknown)
+            + " (known: " + (", ".join(sorted(allowed)) or "none") + ")")
+    return arguments
+
+
 class Plugin:
     """Reader thread + pending host-call correlation.
 
@@ -235,6 +252,7 @@ class GitTools(Plugin):
                 "type": "object",
                 "properties": {"cwd": {"type": "string"}},
                 "required": ["cwd"],
+                "additionalProperties": False,
             }
             return {
                 "protocolVersion": 1,
@@ -257,6 +275,7 @@ class GitTools(Plugin):
                                 "ref": {"type": "string"},
                             },
                             "required": ["cwd"],
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["workspace.read"],
                     },
@@ -271,6 +290,7 @@ class GitTools(Plugin):
                                 "ref": {"type": "string"},
                             },
                             "required": ["cwd"],
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["workspace.read"],
                     },
@@ -289,6 +309,15 @@ class GitTools(Plugin):
         raise PluginError(-32601, f"unknown method {method}")
 
     def call_tool(self, name, arguments):
+        allowed = {
+            "status": {"cwd"},
+            "branch": {"cwd"},
+            "log": {"cwd", "limit", "ref"},
+            "diff-stat": {"cwd", "ref"},
+        }.get(name)
+        if allowed is None:
+            raise PluginError(-32601, f"unknown tool {name}")
+        check_arguments(name, arguments, allowed)
         cwd = self.checked_cwd(arguments.get("cwd"))
         if name == "status":
             branch = self.git(cwd, ["branch", "--show-current"])
