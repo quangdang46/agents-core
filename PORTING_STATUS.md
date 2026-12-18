@@ -6,7 +6,47 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 52 (2026-12-18, stacked on main `d506088`, 12 units
+- Loop 53 (2026-12-18, stacked on main `c0f9fb8`, 12 units
+  + docs): detached/gated commit audit — schedule claim +
+  fire-spawn as one detached unit (generation rechecked
+  inside the flock), password/pairing commits gated inside
+  the store flock (abort queued on the flock commits
+  nothing, abort after claim still evicts), host registry
+  commit + link invalidate and agent.create + initial-turn
+  registration as detached gated units, abort-safe
+  invalidate; provider abort guards — one-shot child
+  spawn-guard + MCP temp-file guard, permission
+  respond/set_mode requeue guards (generation-token
+  restore, no successor overwrite), receiver-take guard
+  marks aborted sessions dead; daemon virtual-channel and
+  host-link publish rechecks, plugin spawn publish guard +
+  tunnel abort safety; typed native-worktree branch errors
+  (unknown_branch / branch_already_checked_out wire + CLI
+  exit taxonomy); admission guidance wired into the core
+  receipt and relayed daemon `agent.prompt`, MCP
+  `send_agent_message` local/routed, CLI daemon-detach,
+  host-link verbatim; MCP parity — `create_workspace`
+  `checkout-branch` enum + refName conditional, schedule
+  attachment refusal `attachments_unsupported:` prefix
+  local/routed, permission `updatedInput`/`interrupt`
+  documented daemon-RPC-only, switch payload doc gains
+  finalText/error/code/canceled; strict RPC aliases —
+  prompt/message exactly-one on `agent.prompt` and switch,
+  switch `activeTurnBehavior: null` = absent, forge
+  `state` refused (no consumer), plugin workspace-create
+  conflicting top-level/nested fields and blank slug/ref
+  refused. Tests 1793 passed / 0 failed / 2 ignored measured
+  workspace stack head (loop 52 baseline 1763); fmt
+  --check CI package list clean on every loop-53 branch. Real 4-provider dogfood NOT claimed
+  in coordinator env — parent re-runs real gate before
+  shipping. Backlog remaining: receipt retention TTL
+  (owner); generic commit-after-evict treatment for the
+  remaining flock-bound mutations (extend the
+  detached/gated pattern or document accepted
+  commit-after-evict per mutation — decision/audit
+  leftover); remaining new-angle audit leftovers;
+  owner/design/external list otherwise unchanged.
+- Loop 52 (2026-12-18, merged to main `c0f9fb8` through PR #692, 12 units
   + docs): size estimators charge deep subtrees past the
   former depth cut and empty containers in stored extras;
   legacy config password cleanup is best-effort after the
@@ -39,10 +79,9 @@ this file keeps only facts that are still load-bearing.
   head (loop 51 baseline 1727); fmt --check CI package list
   clean on every loop-52 branch. Real 4-provider dogfood
   NOT claimed in coordinator env (key absent) — parent
-  re-runs real gate before shipping. Backlog remaining:
-  schedule claim / pairing redeem detached-commit audit,
-  receipt retention TTL (owner); owner/design/external list
-  otherwise unchanged.
+  re-runs real gate before shipping. Receipt retention
+  TTL (owner) remains backlog; schedule claim / pairing
+  redeem detached-commit audit done in loop 53.
 - Loop 51 (2026-12-18, merged to main `d506088` through PR #679, 12 units
   + docs): provider honesty audit — providerOptions rejected
   key-specifically on drivers that consume none
