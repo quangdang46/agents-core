@@ -112,6 +112,43 @@ pub(crate) fn take_and_kill_child_slot(child: &std::sync::Mutex<Option<tokio::pr
     }
 }
 
+/// RAII owner for a just-spawned provider child whose
+/// readiness handshake has not finished (OpenCode health
+/// poll, Claude publish, missing-pipe errors): dropping the
+/// spawn future mid-handshake (caller timeout, task abort)
+/// must group-kill, because `kill_on_drop` alone kills only
+/// the leader and orphans tool grandchildren in the
+/// workspace. [`SpawnGuard::into_child`] is the ownership
+/// transfer: once a session/server slot owns the child, its
+/// own close/drop paths group-kill instead.
+pub(crate) struct SpawnGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl SpawnGuard {
+    pub(crate) fn new(child: tokio::process::Child) -> Self {
+        SpawnGuard { child: Some(child) }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("spawn guard child present")
+    }
+
+    /// Hand the child to its long-term owner; drop is then
+    /// a no-op for the guard.
+    pub(crate) fn into_child(mut self) -> tokio::process::Child {
+        self.child.take().expect("spawn guard child present")
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            kill_child_group(&mut child);
+        }
+    }
+}
+
 /// Drain piped stderr so a chatty provider cannot deadlock on a
 /// full pipe buffer (~64 KiB) while we wait on stdout. Keeps a
 /// bounded tail: one-shot CLIs (codex exec outside a git repo,
@@ -588,7 +625,7 @@ pub async fn spawn_piped(
     tokio::process::ChildStdin,
     tokio::process::ChildStdout,
 )> {
-    let mut child = spawn_retrying_etxtbsy(|| {
+    let child = spawn_retrying_etxtbsy(|| {
         let mut cmd = Command::new(binary);
         cmd.args(args)
             .current_dir(cwd)
@@ -604,14 +641,18 @@ pub async fn spawn_piped(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    let _ = drain_child_stderr(&mut child);
-    let stdin = child.stdin.take().ok_or_else(|| {
+    // Guard until the caller owns the child: a missing-pipe
+    // error return group-kills instead of orphaning
+    // grandchildren behind the leader-only kill_on_drop.
+    let mut guard = SpawnGuard::new(child);
+    let _ = drain_child_stderr(guard.child_mut());
+    let stdin = guard.child_mut().stdin.take().ok_or_else(|| {
         AgentsError::provider(binary.to_string_lossy(), format!("no stdin on {noun}"))
     })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
+    let stdout = guard.child_mut().stdout.take().ok_or_else(|| {
         AgentsError::provider(binary.to_string_lossy(), format!("no stdout on {noun}"))
     })?;
-    Ok((child, stdin, stdout))
+    Ok((guard.into_child(), stdin, stdout))
 }
 
 /// Write config JSON (may carry MCP secrets) to a private 0600
@@ -771,6 +812,28 @@ mod tests {
         guard.disarm();
         drop(guard);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_guard_drop_group_kills_grandchildren() {
+        // Readiness abort path: dropping the guard (not
+        // into_child) must kill the whole group, not just
+        // the leader kill_on_drop would reach.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
+        let mut cmd = Command::new(&sh);
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_provider_child(&mut cmd);
+        let guard = SpawnGuard::new(cmd.spawn().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived spawn guard drop");
     }
 
     #[tokio::test]

@@ -1001,6 +1001,22 @@ impl CodexSession {
                 return Err(e);
             }
         }
+        // Close raced the respawn (spawn/initialize/resume
+        // awaits): its kill reached only the old transport,
+        // so publishing now would resurrect a successor in a
+        // closed session and the turn would proceed to
+        // turn/start. Group-kill the successor and refuse;
+        // dropping it afterwards is a second group kill on
+        // the still-unreaped pid (transport Drop), which is
+        // safe. `run` rechecks again before turn/start for
+        // a close landing after this check.
+        if self.closed.load(Ordering::SeqCst) {
+            transport.kill_child();
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "session is closed",
+            ));
+        }
         *self.transport.lock().unwrap() = transport;
         self.respawn_needed.store(false, Ordering::SeqCst);
         Ok(incoming)
@@ -1064,6 +1080,26 @@ impl AgentSession for CodexSession {
                     return Err(e);
                 }
             }
+        }
+        // Close raced the respawn (or landed after its
+        // publish recheck): never send turn/start into a
+        // closed session. Group-kill the successor close's
+        // own kill may have missed, restore the receiver /
+        // active marker like the respawn-failure path, and
+        // settle as a failed (closed) turn. The `cancelled`
+        // close set is left standing.
+        if self.closed.load(Ordering::SeqCst) {
+            self.transport().kill_child();
+            *self.incoming.lock().unwrap() = Some(incoming);
+            *self.active_turn_id.lock().unwrap() = None;
+            let error = AgentsError::provider(&self.provider_id, "session is closed");
+            let _ = events.send(AgentStreamEvent::TurnFailed {
+                provider: self.provider_id.clone(),
+                error: error.to_string(),
+                code: None,
+                turn_id: Some(turn_id),
+            });
+            return Err(error);
         }
         let thread_id = self.thread_id.lock().unwrap().clone();
         let model = self.model.lock().unwrap().clone();
@@ -1550,6 +1586,11 @@ impl AgentSession for CodexSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        // A turn in flight (or still respawning) must settle
+        // canceled, not proceed to turn/start; `run`
+        // rechecks `closed` before turn/start and the loop's
+        // cancelled checks cover acceptance afterwards.
+        self.cancelled.store(true, Ordering::SeqCst);
         self.transport().kill_child();
         Ok(())
     }
@@ -1959,6 +2000,90 @@ mod tests {
             provider_options: None,
             thinking_option_id: Mutex::new(None),
         }
+    }
+
+    #[tokio::test]
+    async fn close_during_delayed_respawn_kills_successor_and_never_starts_turn() {
+        // Mode-change respawn is delayed in `initialize`
+        // when close lands: close's kill reaches only the
+        // old transport, so the respawn must recheck closed
+        // before publishing (and run before turn/start),
+        // group-kill the successor + its grandchild, leave
+        // `cancelled` standing, and never send turn/start.
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("spawns");
+        let marker = dir.path().join("grandchild-survived");
+        let turns = dir.path().join("turns.log");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "mock.sh",
+            &format!(
+                r#"#!/bin/sh
+n=0
+[ -f {count} ] && n=$(cat {count})
+n=$((n+1))
+echo $n > {count}
+if [ $n -ge 2 ]; then (sleep 2; touch {marker}) & fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ $n -ge 2 ]; then sleep 1; fi
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/resume"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      echo turn >> {turns}
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"t1\"}}}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thread-1","turn":{{"id":"t1","status":"completed","items":[]}}}}}}'
+      ;;
+  esac
+done
+"#,
+                count = count.display(),
+                marker = marker.display(),
+                turns = turns.display()
+            ),
+        );
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "codex-test")
+            .await
+            .unwrap();
+        // The successor must observe spawn count 1 (its own
+        // spawn is the delayed one); wait for the initial
+        // child to record itself before starting the turn.
+        for _ in 0..100 {
+            if std::fs::read_to_string(&count).is_ok_and(|n| n.trim() == "1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "1");
+        let mut session = test_session(transport, incoming);
+        session.binary = script;
+        session.respawn_needed.store(true, Ordering::SeqCst);
+        let session = Arc::new(session);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        // Respawn successor is inside its delayed initialize.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.close().await.unwrap();
+        assert!(
+            session.cancelled.load(Ordering::SeqCst),
+            "close sets cancelled"
+        );
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("closed respawn turn must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("session is closed"), "{err}");
+        assert!(session.cancelled.load(Ordering::SeqCst));
+        assert!(!turns.exists(), "turn/start sent into closed session");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "successor grandchild survived close");
     }
 
     #[tokio::test]

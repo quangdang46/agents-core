@@ -319,6 +319,13 @@ Rules that hold for every adapter:
 - **Interrupt means stop.** `interrupt` cancels the provider-side
   request, not just local waiting. A provider that keeps running after
   the core reports the turn stopped will corrupt the next turn.
+  `close` also sets the turn's cancelled flag, and a close that lands
+  while a respawn/ensure is still spawning wins over that successor:
+  the successor is group-killed before publish (or before the prompt /
+  `turn/start` is sent), never published into a closed session.
+  Aborting a spawn-readiness future (`initialize`, `get_state`,
+  serve health) likewise group-kills the child and its grandchildren;
+  leader-only `kill_on_drop` is not a teardown path.
 - **Capabilities are honest.** Declare only what the adapter implements
   (steering, permissions, resume, modes). The core gates features on
   capability flags; a flag that overclaims produces broken UI in

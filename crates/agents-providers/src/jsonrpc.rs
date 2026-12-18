@@ -262,6 +262,20 @@ impl JsonRpcTransport {
     }
 }
 
+impl Drop for JsonRpcTransport {
+    fn drop(&mut self) {
+        // Last owner gone without an explicit close — e.g.
+        // the spawn-readiness future (Codex/ACP `initialize`,
+        // `thread/resume`, `session/new`) was aborted before
+        // a session took ownership. `kill_on_drop` on the
+        // child slot alone kills only the leader and orphans
+        // grandchildren; group-kill like close does. The
+        // reader holds only a Weak, so this runs while the
+        // slot (and its unreaped pid) is still ours.
+        crate::process::kill_child_slot(&self._child);
+    }
+}
+
 fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     if let Some(child) = child.upgrade() {
         crate::process::kill_child_slot(&child);
@@ -725,6 +739,35 @@ done
             other => panic!("unexpected incoming: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_during_initialize_group_kills_grandchildren() {
+        // Readiness (initialize) never answers; aborting the
+        // owning future drops the transport, whose Drop
+        // group-kills instead of orphaning grandchildren
+        // behind leader-only kill_on_drop.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "mock.sh",
+            &format!(
+                "#!/bin/sh\n(sleep 1; touch {}) & while IFS= read -r line; do :; done\n",
+                marker.display()
+            ),
+        );
+        let task = tokio::spawn(async move {
+            let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+                .await
+                .unwrap();
+            transport.request("initialize", json!({})).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived initialize abort");
     }
 
     #[tokio::test]

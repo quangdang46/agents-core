@@ -1539,6 +1539,24 @@ fn spawn_command(
     cmd
 }
 
+impl Drop for ClaudeSession {
+    fn drop(&mut self) {
+        // Session dropped without close (e.g. the run future
+        // was aborted after a respawn published its
+        // successor): dropping the child slot alone is
+        // leader-only kill_on_drop and orphans grandchildren.
+        crate::process::kill_child_slot(&self.child);
+        if let Some(path) = self
+            .mcp_config_file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl ClaudeSession {
     fn stderr_suffix(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap().lock().unwrap().clone();
@@ -1559,6 +1577,18 @@ impl ClaudeSession {
             .await
             .as_ref()
             .map(|(generation, _)| *generation);
+        // Close may have landed while this waited on the
+        // stdin lock (or before `run` claimed the turn):
+        // never (re)spawn into a closed session. Rechecked
+        // again before publish below, because close can also
+        // land during the spawn itself and its kill only
+        // reaches the child slot as it was then.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "session is closed",
+            ));
+        }
         // Reader-dead / write-poisoned tags are checked here
         // as well as the respawn flag: the reader/writer sets
         // its tag before the flag/kill, and reusing the stream
@@ -1616,19 +1646,36 @@ impl ClaudeSession {
             }
         }
         let env = crate::process::launch_env(&self.env);
-        let mut child = crate::process::spawn_retrying_etxtbsy(|| {
+        let child = crate::process::spawn_retrying_etxtbsy(|| {
             spawn_command(&self.binary, &argv, &self.cwd, &env)
         })
         .await
         .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
-        let (_stderr_task, stderr_shared) = crate::process::drain_child_stderr(&mut child);
+        // Guarded until published into the child slot:
+        // aborting at the publish stdin lock, a missing
+        // pipe, or the closed recheck below group-kills the
+        // successor instead of orphaning its grandchildren
+        // behind leader-only kill_on_drop.
+        let mut guard = crate::process::SpawnGuard::new(child);
+        let (_stderr_task, stderr_shared) = crate::process::drain_child_stderr(guard.child_mut());
         *self.stderr_tail.lock().unwrap() = stderr_shared;
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let stdin = guard.child_mut().stdin.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdin on Claude process")
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let stdout = guard.child_mut().stdout.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdout on Claude process")
         })?;
+        // Close raced the spawn: its kill took the old slot,
+        // so publishing now would resurrect a successor in a
+        // closed session and the turn would proceed. Refuse
+        // before the reader/generation publish; the guard
+        // group-kills the successor on drop.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "session is closed",
+            ));
+        }
         // Publish a fresh generation before the reader starts:
         // a superseded generation's reader/writer can then
         // tell it must not kill or poison this successor.
@@ -1686,10 +1733,31 @@ impl ClaudeSession {
                 crate::process::take_and_kill_child_slot(&reader_child);
             }
         });
+        // Child slot first (synchronous ownership transfer):
+        // a close landing while the stdin publish waits on
+        // its lock then kills this successor, and an abort
+        // there leaves it owned by the session slot (close /
+        // next ensure group-kills) instead of a local handle.
+        *self.child.lock().unwrap() = Some(guard.into_child());
+        // Until stdin/lines publish completes the session is
+        // not reusable: an abort at the stdin lock must leave
+        // respawn flagged, or the next ensure would reuse a
+        // stale stdin generation against this successor.
+        self.respawn_needed.store(true, Ordering::SeqCst);
         *self.stdin.lock().await = Some((generation, stdin));
-        *self.child.lock().unwrap() = Some(child);
         *self.lines.lock().unwrap() = Some(rx);
         self.respawn_needed.store(false, Ordering::SeqCst);
+        // Close landed during the publish window above (its
+        // kill may have preceded the slot publish): kill the
+        // successor ourselves and refuse, so `run` never
+        // sends the prompt into a closed session.
+        if self.closed.load(Ordering::SeqCst) {
+            self.kill_child().await;
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "session is closed",
+            ));
+        }
         Ok(())
     }
 
@@ -1818,6 +1886,17 @@ impl AgentSession for ClaudeSession {
         // clear after the outcome stays for steer visibility.
         let _turn_claim = crate::common::claim_turn(&self.running, &self.provider_id, "Claude")?;
         self.ensure_process().await?;
+        // Close raced ensure/respawn: do not clear the
+        // `cancelled` close set, do not emit TurnStarted or
+        // send the prompt; group-kill any successor the
+        // respawn published after close's own kill.
+        if self.closed.load(Ordering::SeqCst) {
+            self.kill_child().await;
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "session is closed",
+            ));
+        }
         self.cancelled.store(false, Ordering::SeqCst);
         // A steer count left over from a previous turn (e.g.
         // interrupt settle) must not make this turn wait for
@@ -2210,6 +2289,11 @@ impl AgentSession for ClaudeSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        // A turn in flight (or still respawning) must settle
+        // canceled, not proceed: the run loop's cancelled
+        // checks are the prompt-send gate, and clearing is
+        // rechecked against `closed` in `run`.
+        self.cancelled.store(true, Ordering::SeqCst);
         // Closing stdin lets Claude exit cleanly (proven); kill the
         // group as backstop so no child leaks.
         self.kill_child().await;
@@ -3471,6 +3555,63 @@ else:
         .unwrap();
         assert_eq!(result.final_text, "hello2");
         session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn close_during_delayed_ensure_never_spawns_or_sends_prompt() {
+        // Close lands while run/ensure is delayed (stdin
+        // lock held, as by a wedged writer): the turn must
+        // refuse as closed with `cancelled` left standing,
+        // never spawn a successor into the closed session
+        // or send the prompt.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = std::env::temp_dir().join(format!("claude-close-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spawns = dir.join("spawns.log");
+        let prompts = dir.join("prompts.log");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &format!(
+                "#!/bin/sh\necho spawn >> {spawns}\nwhile IFS= read -r line; do echo \"$line\" >> {prompts}; done\n",
+                spawns = spawns.display(),
+                prompts = prompts.display()
+            ),
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        // Hold the stdin lock so ensure_process is delayed
+        // before any spawn/publish, then close under it.
+        let stdin_guard = session.stdin.lock().await;
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(session.running.load(Ordering::SeqCst));
+        session.close().await.unwrap();
+        assert!(
+            session.cancelled.load(Ordering::SeqCst),
+            "close sets cancelled"
+        );
+        drop(stdin_guard);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("closed turn must not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("session is closed"), "{err}");
+        assert!(session.cancelled.load(Ordering::SeqCst));
+        assert!(!session.running.load(Ordering::SeqCst));
+        assert!(session.child.lock().unwrap().is_none());
+        assert!(!spawns.exists(), "successor spawned into closed session");
+        assert!(!prompts.exists(), "prompt sent into closed session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
