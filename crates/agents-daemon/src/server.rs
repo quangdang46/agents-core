@@ -896,6 +896,83 @@ fn hostname() -> String {
 /// `fanout_loop`); the rest of a burst is handled next iteration.
 const MAX_FANOUT_BATCH: usize = 128;
 
+/// Cap on the fan-out background cache (see
+/// [`FanoutBackgroundCache`]); at the cap the whole cache
+/// clears rather than evicting entry by entry.
+const MAX_FANOUT_BACKGROUND_CACHE: usize = 1024;
+
+/// `agent_id -> background` cache for fan-out gating. An
+/// agent's background flag is fixed at creation, so a cached
+/// value stays true for the agent's whole life; the only
+/// invalidation is `AgentRemoved` (evict, so a recreated id
+/// re-snapshots instead of inheriting the old flag), a lagged
+/// receiver (removals may have been dropped), and the cap
+/// (clear-all, no per-entry bookkeeping). Without it every
+/// stream/queue/subagent event paid a full `snapshot_async`
+/// — registry lock plus a cloned record — just to answer
+/// "is this agent background?" for `may_receive_events`.
+struct FanoutBackgroundCache {
+    entries: HashMap<String, bool>,
+    cap: usize,
+}
+
+impl FanoutBackgroundCache {
+    fn new() -> Self {
+        Self::with_cap(MAX_FANOUT_BACKGROUND_CACHE)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        FanoutBackgroundCache {
+            entries: HashMap::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Record a background flag learned from a snapshot the
+    /// fan-out already took (plugin hook / `agent.update`).
+    fn observe(&mut self, agent_id: &str, background: bool) {
+        if !self.entries.contains_key(agent_id) && self.entries.len() >= self.cap {
+            self.entries.clear();
+        }
+        self.entries.insert(agent_id.to_string(), background);
+    }
+
+    /// Evict on `AgentRemoved`, returning the cached flag so
+    /// the removal frame itself is gated by the removed
+    /// agent's own visibility (a background agent's removal
+    /// stays hidden from clients without the capability).
+    fn evict(&mut self, agent_id: &str) -> Option<bool> {
+        self.entries.remove(agent_id)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Cached flag, or snapshot on a miss — and only on a
+    /// miss. A snapshot that finds no agent answers `false`
+    /// (the pre-cache behavior for a gone agent) but is not
+    /// cached: the id may be recreated as a background agent,
+    /// and a cached `false` would leak it to clients without
+    /// the `background_agents` capability.
+    async fn resolve<F, Fut>(&mut self, agent_id: &str, snapshot: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<bool>>,
+    {
+        if let Some(background) = self.entries.get(agent_id) {
+            return *background;
+        }
+        match snapshot().await {
+            Some(background) => {
+                self.observe(agent_id, background);
+                background
+            }
+            None => false,
+        }
+    }
+}
+
 /// Forward core events to admitted, subscribed connections. Every event
 /// type is gated the same way (authenticated + `workspace.read` or
 /// `hub.execute` + subscription match); unauthenticated sockets receive
@@ -910,10 +987,14 @@ async fn fanout_loop(
     plugins: Arc<agents_plugins::PluginManager>,
 ) {
     let mut rx = core.subscribe();
+    let mut background_cache = FanoutBackgroundCache::new();
     loop {
         let first = match rx.recv().await {
             Ok(ev) => ev,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                // Dropped events may include an `AgentRemoved`
+                // whose eviction the cache never saw.
+                background_cache.clear();
                 close_lagged_sockets(&registry, skipped).await;
                 continue;
             }
@@ -955,10 +1036,34 @@ async fn fanout_loop(
             // fan-out to clients never awaits a plugin hook.
             // Async snapshot: a wedged registry save must not
             // pin the fan-out worker (see `snapshot_async`).
-            let hook_snapshot = match &event {
+            let mut hook_snapshot = match &event {
                 CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
                     core.snapshot_async(agent_id).await
                 }
+                _ => None,
+            };
+            // Background flag already known without another
+            // snapshot: from the hook snapshot just taken, or
+            // the cache entry an `AgentRemoved` evicts. `None`
+            // means resolve through the cache (snapshot only
+            // on a miss) at gating time below.
+            let known_background: Option<bool> = match &event {
+                CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
+                    match &hook_snapshot {
+                        Some(snapshot) => {
+                            let background = snapshot.record.background == Some(true);
+                            background_cache.observe(agent_id, background);
+                            Some(background)
+                        }
+                        // Snapshot just came back empty: the
+                        // agent is gone, gate as not background
+                        // instead of snapshotting a second time
+                        // for the same answer. Not cached, so a
+                        // recreated id re-snapshots.
+                        None => Some(false),
+                    }
+                }
+                CoreEvent::AgentRemoved { agent_id } => background_cache.evict(agent_id),
                 _ => None,
             };
             let hook = match &event {
@@ -1001,7 +1106,10 @@ async fn fanout_loop(
                     "payload": { "agentId": agent_id, "event": event },
                 }),
                 CoreEvent::AgentState { agent_id } => {
-                    let Some(snapshot) = core.snapshot_async(agent_id).await else {
+                    // Reuse the hook snapshot: `agent.update`
+                    // previously paid a second `snapshot_async`
+                    // for the same record in the same iteration.
+                    let Some(snapshot) = hook_snapshot.take() else {
                         continue;
                     };
                     json!({
@@ -1087,12 +1195,18 @@ async fn fanout_loop(
                 let conns = registry.lock().await;
                 conns.values().cloned().collect()
             };
-            let agent_background = match agent_id.as_deref() {
-                Some(id) => core
-                    .snapshot_async(id)
-                    .await
-                    .is_some_and(|s| s.record.background == Some(true)),
-                None => false,
+            let agent_background = match (agent_id.as_deref(), known_background) {
+                (Some(_), Some(background)) => background,
+                (Some(id), None) => {
+                    background_cache
+                        .resolve(id, || async {
+                            core.snapshot_async(id)
+                                .await
+                                .map(|s| s.record.background == Some(true))
+                        })
+                        .await
+                }
+                (None, _) => false,
             };
             for handle in handles {
                 let session = handle.session.lock().await;
@@ -1120,6 +1234,7 @@ async fn fanout_loop(
             }
         }
         if let Some(skipped) = lagged {
+            background_cache.clear();
             close_lagged_sockets(&registry, skipped).await;
         }
     }
@@ -2088,5 +2203,141 @@ mod coalesce_tests {
         );
         assert!(coalesce_queue_changed(vec![]).is_empty());
         assert_eq!(coalesce_queue_changed(vec![queue("a")]).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fanout_background_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Resolve through the cache with a counting snapshot, so
+    /// tests can prove a hit never snapshots.
+    async fn resolve_counted(
+        cache: &mut FanoutBackgroundCache,
+        agent_id: &str,
+        snapshot: Option<bool>,
+        snapshots: &Arc<AtomicUsize>,
+    ) -> bool {
+        let snapshots = snapshots.clone();
+        cache
+            .resolve(agent_id, move || async move {
+                snapshots.fetch_add(1, Ordering::SeqCst);
+                snapshot
+            })
+            .await
+    }
+
+    fn all_agents_session(capabilities: &[&str]) -> SessionState {
+        SessionState {
+            authenticated: true,
+            permissions: ["workspace.read".to_string()].into_iter().collect(),
+            subscriptions: [None].into_iter().collect(),
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn miss_snapshots_once_then_hits_never_snapshot() {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let mut cache = FanoutBackgroundCache::new();
+        // First event for the agent: one snapshot.
+        assert!(resolve_counted(&mut cache, "bg", Some(true), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 1);
+        // Every later event hits, whatever a fresh snapshot
+        // would say.
+        for _ in 0..5 {
+            assert!(resolve_counted(&mut cache, "bg", Some(false), &snapshots).await);
+        }
+        assert_eq!(snapshots.load(Ordering::SeqCst), 1, "hits snapshot");
+        // A different agent is its own miss.
+        assert!(!resolve_counted(&mut cache, "fg", Some(false), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 2);
+        // The hook/`agent.update` snapshot seeds the cache via
+        // `observe`: gating that same event (and later ones)
+        // snapshots zero more times.
+        cache.observe("state", true);
+        assert!(resolve_counted(&mut cache, "state", Some(false), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 2, "observe not reused");
+    }
+
+    #[tokio::test]
+    async fn missing_agent_answers_false_without_caching() {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let mut cache = FanoutBackgroundCache::new();
+        assert!(!resolve_counted(&mut cache, "gone", None, &snapshots).await);
+        // Not cached: a recreated background agent under the
+        // same id re-snapshots and reads background.
+        assert!(resolve_counted(&mut cache, "gone", Some(true), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn background_agent_stays_hidden_through_cache_and_removal() {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let mut cache = FanoutBackgroundCache::new();
+        let plain = all_agents_session(&[]);
+        let capable = all_agents_session(&["background_agents"]);
+        let background = resolve_counted(&mut cache, "bg", Some(true), &snapshots).await;
+        assert!(
+            !plain.may_receive_events("bg", background),
+            "background agent leaked to a client without the capability"
+        );
+        assert!(capable.may_receive_events("bg", background));
+        // The removal frame gates on the evicted flag: still
+        // hidden from the plain client, no snapshot needed.
+        let evicted = cache.evict("bg").expect("cached flag");
+        assert!(!plain.may_receive_events("bg", evicted));
+        assert!(capable.may_receive_events("bg", evicted));
+        assert_eq!(snapshots.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn removed_then_recreated_id_re_snapshots() {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let mut cache = FanoutBackgroundCache::new();
+        assert!(resolve_counted(&mut cache, "a", Some(true), &snapshots).await);
+        assert_eq!(cache.evict("a"), Some(true));
+        // Recreated as a foreground agent: the old background
+        // flag must not stick.
+        assert!(!resolve_counted(&mut cache, "a", Some(false), &snapshots).await);
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            2,
+            "recreate did not snapshot"
+        );
+        assert!(!resolve_counted(&mut cache, "a", Some(true), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 2);
+        // Evicting an unknown id is a no-op miss.
+        assert_eq!(cache.evict("never-seen"), None);
+    }
+
+    #[tokio::test]
+    async fn cap_clears_whole_cache() {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let mut cache = FanoutBackgroundCache::with_cap(2);
+        cache.observe("a", true);
+        cache.observe("b", false);
+        // Updating an existing entry at the cap clears nothing.
+        cache.observe("a", false);
+        assert!(!resolve_counted(&mut cache, "a", Some(true), &snapshots).await);
+        assert!(!resolve_counted(&mut cache, "b", Some(true), &snapshots).await);
+        assert_eq!(snapshots.load(Ordering::SeqCst), 0);
+        // A new id at the cap clears every entry, then lands.
+        cache.observe("c", true);
+        assert!(resolve_counted(&mut cache, "c", Some(false), &snapshots).await);
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            0,
+            "new entry lost in clear"
+        );
+        assert!(resolve_counted(&mut cache, "a", Some(true), &snapshots).await);
+        assert!(!resolve_counted(&mut cache, "b", Some(false), &snapshots).await);
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            2,
+            "cap did not clear the old entries"
+        );
     }
 }
