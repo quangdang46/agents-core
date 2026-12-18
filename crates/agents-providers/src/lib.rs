@@ -6,15 +6,25 @@
 //!
 //! Included adapters:
 //! * [`mock`] — in-process fake (tests, demos, `agents run --provider mock`)
-//! * [`cli`] — CLI-based providers: Claude Code, Codex, OpenCode, Pi,
-//!   GitHub Copilot, Antigravity, Muse Code
-//! * [`claude`] — Claude Code stream-json parser + resume (used by [`cli`])
-//! * [`acp`] — generic ACP agents over stdio JSON-RPC (Cursor, Kimi, Kiro, Trae,
-//!   Copilot, Antigravity)
+//! * [`cli`] — launch specs (binary/modes/models) for Claude Code,
+//!   Codex, OpenCode, Pi, GitHub Copilot, Antigravity, and Muse
+//!   Code, plus the one-shot fallback client; the registered
+//!   drivers for the first four are the dedicated modules below,
+//!   Copilot/Antigravity run over [`acp`], and only Muse Code
+//!   runs on the `cli` client (catalog-only)
+//! * [`claude`] — Claude Code interactive stream-json driver
+//! * [`acp`] — generic ACP agents over stdio JSON-RPC (Cursor, Kimi,
+//!   Kiro, Trae, Copilot, Antigravity, and OpenCode as
+//!   `opencode-acp`; only `opencode-acp` is proven live, the rest
+//!   are registered unproven from vendor docs)
 //! * [`codex`] — Codex AppServer over stdio JSON-RPC (interactive Codex)
 //! * [`pi`] — Pi over its own JSONL RPC (`pi --mode rpc`)
-//! * [`msp`] — Muse Code over the Muse Session Protocol (`muse serve`)
+//! * [`msp`] — Muse Code over the Muse Session Protocol
+//!   (`muse serve`); library-only, not in the built-in registry
+//!   pending authenticated live proof
 //! * [`opencode`] — OpenCode over `opencode serve` HTTP + SSE
+//! * [`registry`] — built-in registry plus custom-provider
+//!   overrides (`registry_with_overrides`)
 //! * [`jsonrpc`] — shared newline-delimited JSON-RPC 2.0 transport
 //! * [`process`] — shared spawn / binary-resolution helpers
 

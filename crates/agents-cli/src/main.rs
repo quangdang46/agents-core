@@ -65,12 +65,20 @@ enum Commands {
     Run {
         /// Prompt to send.
         prompt: String,
+        /// Provider id for the new agent (default mock;
+        /// `provider ls` lists the registered ids).
         #[arg(long, default_value = "mock")]
         provider: String,
+        /// Working directory for the new agent (default `.`,
+        /// the current directory).
         #[arg(long, default_value = ".")]
         cwd: String,
+        /// Model id for the new agent; omit for the provider
+        /// default (a blank value is a usage error).
         #[arg(long)]
         model: Option<String>,
+        /// Mode id for the new agent; omit for the provider
+        /// default.
         #[arg(long)]
         mode: Option<String>,
         /// Thinking option id for the new agent.
@@ -115,17 +123,26 @@ enum Commands {
     },
     /// Create an agent without running it.
     Create {
+        /// Provider id for the new agent (default mock;
+        /// `provider ls` lists the registered ids).
         #[arg(long, default_value = "mock")]
         provider: String,
+        /// Working directory for the new agent (default `.`,
+        /// the current directory).
         #[arg(long, default_value = ".")]
         cwd: String,
+        /// Model id for the new agent; omit for the provider
+        /// default (a blank value is a usage error).
         #[arg(long)]
         model: Option<String>,
+        /// Mode id for the new agent; omit for the provider
+        /// default.
         #[arg(long)]
         mode: Option<String>,
         /// Thinking option id for the new agent.
         #[arg(long)]
         thinking: Option<String>,
+        /// Title for the new agent.
         #[arg(long)]
         title: Option<String>,
         /// Provider options as a JSON object (docs/custom-providers.md).
@@ -169,6 +186,7 @@ enum Commands {
     },
     /// Show an agent's most recent timeline rows, oldest first.
     Logs {
+        /// Agent id (from `agents ls`).
         agent_id: String,
         /// Most-recent rows to show, oldest first (default 200,
         /// the daemon's fetch page; 1..=1000, the same bound
@@ -188,23 +206,34 @@ enum Commands {
     /// Stop an agent's running turn: routed to the daemon first
     /// when it holds the home, otherwise the detached worker's
     /// pid file, then an in-process interrupt.
-    Stop { agent_id: String },
+    Stop {
+        /// Agent id to stop.
+        agent_id: String,
+    },
     /// Archive an agent (soft delete; cascades to managed children).
-    Archive { agent_id: String },
+    Archive {
+        /// Agent id to archive.
+        agent_id: String,
+    },
     /// Switch an agent to another provider with a prompt (the
     /// switch prompt runs on the target; see
     /// docs/agent-lifecycle.md). The prompt is required.
     Switch {
+        /// Agent id to switch.
         agent_id: String,
         /// Target provider id.
         provider: String,
         /// Non-empty prompt to run on the target provider.
         #[arg(long)]
         prompt: String,
+        /// Model id for the target provider; omit to leave unset.
         #[arg(long)]
         model: Option<String>,
+        /// Mode id for the target provider; omit to leave unset.
         #[arg(long)]
         mode: Option<String>,
+        /// Thinking option id for the target provider; omit to
+        /// leave unset.
         #[arg(long)]
         thinking: Option<String>,
         /// queue appends behind queued items; direct (default)
@@ -227,22 +256,34 @@ enum Commands {
     /// (its timeline message id; see `agents logs`). Providers
     /// without a wired rewind refuse.
     Rewind {
+        /// Agent id to rewind.
         agent_id: String,
+        /// Timeline message id to rewind to before (from
+        /// `agents logs`).
         message_id: String,
     },
     /// Fork an agent at its current context (native provider
     /// fork only; unsupported providers refuse).
     Fork {
+        /// Agent id to fork.
         agent_id: String,
+        /// Title for the forked agent.
         #[arg(long)]
         title: Option<String>,
     },
     /// Delete an agent entirely.
-    Delete { agent_id: String },
+    Delete {
+        /// Agent id to delete.
+        agent_id: String,
+    },
     /// Inspect one agent in detail.
-    Inspect { agent_id: String },
+    Inspect {
+        /// Agent id to inspect.
+        agent_id: String,
+    },
     /// Wait until an agent settles (idle/error/closed) or the timeout elapses.
     Wait {
+        /// Agent id to wait for.
         agent_id: String,
         /// Seconds to wait (default 60, max 31622400 = 366 days;
         /// 0 checks once). Larger values are a usage error
@@ -293,6 +334,7 @@ enum QueueCommands {
     /// List an agent's queued messages (held state, dispatching
     /// rows included).
     List {
+        /// Agent id whose queue to list.
         agent_id: String,
         /// Cursor from a previous list; when current the daemon
         /// answers unchanged with no rows.
@@ -301,12 +343,16 @@ enum QueueCommands {
     },
     /// Withdraw one queued message (its messageId stays spent).
     Withdraw {
+        /// Agent id owning the queued message.
         agent_id: String,
+        /// Queued message id (from `queue list`).
         message_id: String,
     },
     /// Promote one queued message ("Send now").
     Promote {
+        /// Agent id owning the queued message.
         agent_id: String,
+        /// Queued message id (from `queue list`).
         message_id: String,
         /// steer enters the running turn; interrupt cuts it and
         /// dispatches in queue order. A provider-switch row always
@@ -417,8 +463,10 @@ enum ForgeIssueCommands {
         /// Repository: owner/name (GitLab: group[/subgroup]/project).
         #[arg(long)]
         repo: String,
+        /// Issue title.
         #[arg(long)]
         title: String,
+        /// Issue body (default empty).
         #[arg(long, default_value = "")]
         body: String,
         /// Explicit host: only `github.com` is pinned (GitHub);
@@ -435,6 +483,7 @@ enum ForgeIssueCommands {
         /// Pull/merge request or issue number (positive).
         #[arg(long)]
         number: u64,
+        /// Closing comment.
         #[arg(long)]
         comment: Option<String>,
         /// Explicit host: only `github.com` is pinned (GitHub);
@@ -459,11 +508,15 @@ enum SkillsCommands {
         /// Comma-separated skill names.
         #[arg(long)]
         custom: Option<String>,
+        /// Apply removals in the plan; without it a plan that
+        /// removes skills prints and changes nothing (exit 1).
         #[arg(long)]
         confirm: bool,
     },
     /// Converge to the stored selection.
     Reconcile {
+        /// Apply removals in the plan; without it a plan that
+        /// removes skills prints and changes nothing (exit 1).
         #[arg(long)]
         confirm: bool,
     },
@@ -478,11 +531,15 @@ enum PermissionCommands {
     /// Allow or deny one pending permission request (ids from
     /// `agents logs --json` permission_request rows / inspect).
     Respond {
+        /// Agent id owning the pending permission request.
         agent_id: String,
         /// Permission request id (RPC `permissionRequestId`).
         permission_request_id: String,
+        /// allow or deny the request.
         #[arg(long, value_parser = ["allow", "deny"])]
         behavior: String,
+        /// Selected permission action id, when the request
+        /// offered actions to choose from.
         #[arg(long)]
         selected_action_id: Option<String>,
         /// Deny message shown to the agent.
@@ -567,14 +624,19 @@ enum HostCommands {
 enum PluginCommands {
     /// Validate a plugin directory's manifest without starting it
     /// or needing pluginsEnabled. Prints a config snippet.
-    Validate { directory: PathBuf },
+    Validate {
+        /// Plugin directory containing the manifest.
+        directory: PathBuf,
+    },
     /// Scaffold a new Python plugin (manifest + plugin.py + README).
     /// Refuses to overwrite existing scaffold files unless --force.
     Init {
+        /// Directory to scaffold the plugin into.
         directory: PathBuf,
         /// Plugin id (default: directory name).
         #[arg(long)]
         id: Option<String>,
+        /// Overwrite existing scaffold files.
         #[arg(long)]
         force: bool,
     },
@@ -582,7 +644,9 @@ enum PluginCommands {
     Ls,
     /// Call one plugin tool with JSON arguments.
     Call {
+        /// Plugin id (from `plugin ls`).
         plugin_id: String,
+        /// Tool name the plugin contributes.
         tool: String,
         /// JSON arguments object.
         #[arg(default_value = "{}")]
@@ -602,15 +666,27 @@ enum PluginCommands {
     #[command(subcommand, arg_required_else_help = true)]
     Worktree(PluginWorktreeCommands),
     /// Logs from the running daemon's plugin (daemon-backed).
-    Logs { plugin_id: String },
+    Logs {
+        /// Plugin id to show logs for.
+        plugin_id: String,
+    },
     /// Restart a plugin in the running daemon (daemon-backed).
-    Restart { plugin_id: String },
+    Restart {
+        /// Plugin id to restart.
+        plugin_id: String,
+    },
     /// Reload one plugin in the running daemon: re-read its
     /// config entry + manifest and replace the registration
     /// (daemon-backed; logs preserved).
-    Reload { plugin_id: String },
+    Reload {
+        /// Plugin id to reload.
+        plugin_id: String,
+    },
     /// Stop a plugin in the running daemon until restart (daemon-backed).
-    Stop { plugin_id: String },
+    Stop {
+        /// Plugin id to stop.
+        plugin_id: String,
+    },
     /// Tunnel providers in the running daemon (daemon-backed).
     #[command(subcommand, arg_required_else_help = true)]
     Tunnel(PluginTunnelCommands),
@@ -620,15 +696,21 @@ enum PluginCommands {
 enum PluginTunnelCommands {
     /// Tunnel provider status in the running daemon.
     Status {
+        /// Plugin id contributing the tunnel provider.
         plugin_id: String,
+        /// Tunnel provider id within the plugin.
         provider_id: String,
     },
     /// Open a tunnel exposure in the running daemon.
     Open {
+        /// Plugin id contributing the tunnel provider.
         plugin_id: String,
+        /// Tunnel provider id within the plugin.
         provider_id: String,
+        /// Exposure id to open.
         #[arg(long)]
         id: String,
+        /// Target host to expose (default 127.0.0.1).
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         /// Target port (1..=65535; 0 is refused at parse time,
@@ -644,8 +726,11 @@ enum PluginTunnelCommands {
     },
     /// Close a tunnel exposure in the running daemon.
     Close {
+        /// Plugin id contributing the tunnel provider.
         plugin_id: String,
+        /// Tunnel provider id within the plugin.
         provider_id: String,
+        /// Exposure id to close.
         exposure_id: String,
     },
 }
@@ -653,9 +738,13 @@ enum PluginTunnelCommands {
 #[derive(Subcommand)]
 enum PluginSettingsCommands {
     /// Print persisted settings JSON.
-    Get { plugin_id: String },
+    Get {
+        /// Plugin id whose settings to print.
+        plugin_id: String,
+    },
     /// Replace persisted settings with a JSON object.
     Set {
+        /// Plugin id whose settings to replace.
         plugin_id: String,
         /// JSON settings object.
         settings: String,
@@ -666,7 +755,9 @@ enum PluginSettingsCommands {
 enum PluginUsageCommands {
     /// Check one contributed usage source.
     Check {
+        /// Plugin id contributing the usage source.
         plugin_id: String,
+        /// Usage source id within the plugin.
         source_id: String,
     },
     /// Settled usage reports across plugins (crashed/failed ones
@@ -678,17 +769,23 @@ enum PluginUsageCommands {
 enum PluginProviderCommands {
     /// Contributed provider status.
     Status {
+        /// Plugin id contributing the provider.
         plugin_id: String,
+        /// Contributed provider id within the plugin.
         provider_id: String,
     },
     /// Contributed provider model/mode catalog.
     Catalog {
+        /// Plugin id contributing the provider.
         plugin_id: String,
+        /// Contributed provider id within the plugin.
         provider_id: String,
     },
     /// Run one settled contributed-provider session.
     SessionRun {
+        /// Plugin id contributing the provider.
         plugin_id: String,
+        /// Contributed provider id within the plugin.
         provider_id: String,
         /// JSON request object with a non-empty prompt.
         request: String,
@@ -699,14 +796,25 @@ enum PluginProviderCommands {
 enum PluginWorktreeCommands {
     /// Create a worktree via the plugin manager.
     Create {
+        /// Plugin id contributing the worktree manager.
         plugin_id: String,
         /// JSON request {cwd, action, worktreeSlug?, refName?}.
         request: String,
     },
     /// Remove a plugin-managed worktree.
-    Remove { plugin_id: String, request: String },
+    Remove {
+        /// Plugin id contributing the worktree manager.
+        plugin_id: String,
+        /// JSON request object for the removal.
+        request: String,
+    },
     /// Restore a plugin-managed worktree.
-    Restore { plugin_id: String, request: String },
+    Restore {
+        /// Plugin id contributing the worktree manager.
+        plugin_id: String,
+        /// JSON request object for the restore.
+        request: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -771,8 +879,13 @@ enum DaemonCommands {
     /// Live sessions on it are evicted by the running daemon.
     #[command(group(clap::ArgGroup::new("revoke_target").args(["principal_id", "credential_id"]).required(true)))]
     Revoke {
+        /// Principal id to revoke, with all its credentials
+        /// (from `daemon principals`; conflicts with
+        /// --credential-id).
         #[arg(long, conflicts_with = "credential_id")]
         principal_id: Option<String>,
+        /// Single credential id to revoke (from
+        /// `daemon principals`).
         #[arg(long)]
         credential_id: Option<String>,
     },
@@ -833,19 +946,37 @@ enum WorkspaceCommands {
     },
     /// Archive a workspace (cascades to its agents; removes a
     /// clean core-owned worktree, refuses a dirty one).
-    Archive { workspace_id: String },
+    Archive {
+        /// Workspace id to archive (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Restore/unarchive a workspace (recreates a missing
     /// core-owned worktree, recovers its archived agents).
-    Restore { workspace_id: String },
+    Restore {
+        /// Workspace id to restore (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Recovery state for a workspace.
-    Inspect { workspace_id: String },
+    Inspect {
+        /// Workspace id to inspect (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Git status for a workspace (branch, head, dirty
     /// counts, derived forgeWeb).
-    Status { workspace_id: String },
+    Status {
+        /// Workspace id to show git status for (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Pin a workspace to the top of the sidebar (`pinnedAt`).
-    Pin { workspace_id: String },
+    Pin {
+        /// Workspace id to pin (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Clear a workspace's pin (`pinnedAt: null`).
-    Unpin { workspace_id: String },
+    Unpin {
+        /// Workspace id to unpin (from `workspace ls`).
+        workspace_id: String,
+    },
     /// Shared host-local label catalog and assignments.
     Labels {
         #[command(subcommand)]
@@ -853,6 +984,7 @@ enum WorkspaceCommands {
     },
     /// Create a workspace (and its project, if needed).
     Create {
+        /// Workspace path (existing directory / checkout).
         path: String,
         /// Workspace kind (default local_checkout, matching
         /// MCP/RPC omission; directory stays explicit).
@@ -894,6 +1026,7 @@ enum LabelCommands {
     Ls,
     /// Create a label (name is normalized; unique case-insensitively).
     Create {
+        /// Label name (normalized; unique case-insensitively).
         name: String,
         /// One of: violet sky emerald orange pink indigo teal red amber blue.
         #[arg(long, value_parser = ["violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"])]
@@ -902,17 +1035,26 @@ enum LabelCommands {
     /// Rename and/or recolour a label in one commit; a rename
     /// rewrites every assignment.
     Update {
+        /// Current label name.
         name: String,
+        /// New label name (rewrites every assignment).
         #[arg(long)]
         new_name: Option<String>,
+        /// New label colour: violet sky emerald orange pink
+        /// indigo teal red amber blue.
         #[arg(long, value_parser = ["violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"])]
         color: Option<String>,
     },
     /// Delete a label and strip it from every assignment.
-    Delete { name: String },
+    Delete {
+        /// Label name to delete (stripped from assignments).
+        name: String,
+    },
     /// Replace a workspace's assignment (no names clears it).
     Set {
+        /// Workspace id whose label assignment to replace.
         workspace_id: String,
+        /// Label names to assign (none clears the assignment).
         names: Vec<String>,
     },
 }
@@ -929,6 +1071,7 @@ enum ScheduleCommands {
     /// agent per run.
     #[command(group(clap::ArgGroup::new("cadence").args(["cron", "every_ms"]).required(true)))]
     Create {
+        /// Prompt sent on each run.
         #[arg(long)]
         prompt: String,
         /// Five-field cron expression, evaluated in UTC only:
@@ -956,10 +1099,16 @@ enum ScheduleCommands {
         /// Provider for a new agent per run.
         #[arg(long)]
         provider: Option<String>,
+        /// Working directory for each run's new agent
+        /// (required with --provider for a new-agent target).
         #[arg(long)]
         cwd: Option<String>,
+        /// Model id for each run's new agent; omit for the
+        /// provider default.
         #[arg(long)]
         model: Option<String>,
+        /// Mode id for each run's new agent; omit for the
+        /// provider default.
         #[arg(long)]
         mode: Option<String>,
         /// Thinking option for each run's new agent.
@@ -986,7 +1135,9 @@ enum ScheduleCommands {
     },
     /// Update a schedule's prompt, cadence, name, or max runs.
     Update {
+        /// Schedule id (from `schedule ls`).
         id: String,
+        /// New prompt for each run.
         #[arg(long)]
         prompt: Option<String>,
         /// Five-field cron expression, evaluated in UTC only:
@@ -1003,21 +1154,34 @@ enum ScheduleCommands {
         /// expression under the new timezone.
         #[arg(long, conflicts_with = "every_ms")]
         timezone: Option<String>,
+        /// New display name for the schedule.
         #[arg(long, conflicts_with = "clear_name")]
         name: Option<String>,
+        /// Clear the schedule's display name.
         #[arg(long)]
         clear_name: bool,
+        /// New max executions before completing.
         #[arg(long, conflicts_with = "clear_max_runs")]
         max_runs: Option<u32>,
+        /// Clear the max-runs cap (run without a cap).
         #[arg(long)]
         clear_max_runs: bool,
     },
     /// Pause a schedule.
-    Pause { id: String },
+    Pause {
+        /// Schedule id to pause (from `schedule ls`).
+        id: String,
+    },
     /// Resume a paused schedule.
-    Resume { id: String },
+    Resume {
+        /// Schedule id to resume (from `schedule ls`).
+        id: String,
+    },
     /// Delete a schedule.
-    Delete { id: String },
+    Delete {
+        /// Schedule id to delete (from `schedule ls`).
+        id: String,
+    },
 }
 
 /// `--provider-options '<json object>'` (docs/custom-providers.md).
@@ -6945,5 +7109,84 @@ mod cli_doc_tests {
             })
             .collect();
         assert_eq!(rows, expected, "docs/cli.md table drifted from clap tree");
+    }
+
+    /// Every visible subcommand and argument carries help text:
+    /// a flag added without a doc comment shows up in `--help`
+    /// as a bare name with no explanation. The hidden
+    /// `--worker` flag (internal detached-worker mode) is the
+    /// one exemption, via its hide flag.
+    #[test]
+    fn every_visible_command_and_arg_has_help() {
+        fn walk(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            let about = command
+                .get_long_about()
+                .or_else(|| command.get_about())
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            if about.trim().is_empty() {
+                missing.push(format!("{path}: subcommand has no help"));
+            }
+            for arg in command.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let help = arg
+                    .get_long_help()
+                    .or_else(|| arg.get_help())
+                    .map(|text| text.to_string())
+                    .unwrap_or_default();
+                if help.trim().is_empty() {
+                    missing.push(format!("{path}: arg `{}` has no help", arg.get_id()));
+                }
+            }
+            for sub in command
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+            {
+                walk(sub, &format!("{path} {}", sub.get_name()), missing);
+            }
+        }
+        let mut missing = Vec::new();
+        walk(&Cli::command(), "agents", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "visible commands/args without help:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// Grep-level honesty pins for doc statements that were
+    /// wrong against the code (loop 49 audit): each corrected
+    /// claim stays, each false claim stays out. Behavioural
+    /// coverage lives with the owning crates; this only stops
+    /// the prose regressing.
+    #[test]
+    fn docs_honesty_pins() {
+        let custom = include_str!("../../../docs/custom-providers.md");
+        // Empty `command` on a built-in unregisters it (the
+        // diagnostic path), it does not keep it registered.
+        assert!(custom.contains("unregisters the built-in"));
+        assert!(!custom.contains("keeps the built-in registered"));
+        assert!(!custom.contains("the the"), "duplicated-word typo");
+        // Model/thinking labels are optional, falling back to id.
+        assert!(custom.contains("Display name in the UI (falls back to `id`)"));
+        assert!(custom.contains("legacy alias `paseoTools`"));
+        assert!(custom.contains("Claude-only: tool names to disable"));
+
+        let providers = include_str!("../../../docs/providers.md");
+        assert!(providers.contains("unproven ACP specs"));
+        assert!(providers.contains("are registered anyway"));
+        assert!(!providers.contains("Copilot, Antigravity, Muse Code (catalog/library)"));
+
+        let architecture = include_str!("../../../docs/architecture.md");
+        assert!(architecture.contains("provider ls|catalog|doctor"));
+        assert!(architecture.contains("workspace labels ls"));
+        assert!(architecture.contains("workspace ls|inspect|status"));
+
+        let providers_lib = include_str!("../../agents-providers/src/lib.rs");
+        assert!(providers_lib.contains("opencode-acp"));
+        assert!(providers_lib.contains("registered unproven"));
+        assert!(!providers_lib.contains("CLI-based providers: Claude Code"));
     }
 }
