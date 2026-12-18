@@ -87,16 +87,34 @@ recovery above. Read-only additionally creates and migrates nothing — a
 missing home reads as empty, `agents-core.db` opens read-only — and refuses
 every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
 `wait`, `status`, `provider ls|catalog|doctor`,
-`workspace ls|inspect|status`, `workspace labels ls`,
-`schedule ls`) to read-only and mutating commands to secondary; `wait`
-reloads state per poll. The injected MCP server starts secondary.
-Exception: when a daemon holds the home flock, CLI live-agent and
+`workspace ls|inspect`, `workspace labels ls`,
+`schedule ls`) to read-only and other in-process mutations to
+secondary; `wait` reloads state per poll. The injected MCP server
+starts secondary.
+
+CLI routing has three classes ([cli.md](cli.md#routing) owns the
+per-command table). In-process commands run as above with or
+without a daemon. Daemon-if-it-holds-home commands route through
+the daemon RPCs when a daemon holds the home flock instead of
+running a second session in a secondary core: live-agent and
 workspace mutations (`run|create|stop|archive|switch|rewind|fork|
-delete`, `workspace create|archive|restore`) route through the daemon
-RPCs (`features.cliAgentRouting`, loopback local credential, URL from
-`--daemon-url`/`AGENTS_DAEMON_URL`/`daemon.listen`) instead of running
-a second session in a secondary core; unreachable daemon fails closed,
-never a secondary fallback.
+delete`, `workspace create|archive|restore`), `workspace status`,
+`daemon password set|clear`, `host probe|update`, and the plugin
+commands other than `plugin init|validate` and the daemon-required
+lifecycle below (`plugin call|ls`, `plugin provider
+catalog|session-run|status`, `plugin settings get|set`,
+`plugin usage check|reports`, `plugin worktree
+create|remove|restore`). Daemon-required commands act on state
+only the running daemon owns and error without one: `queue
+list|promote|withdraw`, `permission respond`, and the plugin
+lifecycle `plugin logs|reload|restart|stop` plus `plugin tunnel
+status|open|close`. Routed calls use `features.cliAgentRouting`
+with the loopback local credential; the URL resolves from
+`--daemon-url`/`AGENTS_DAEMON_URL`, then the trusted
+`<home>/daemon-listen.json` discovery file (only while the home
+flock is held and its pid matches the pid-file record), then
+`daemon.listen`, then `127.0.0.1:6767`. An unreachable daemon
+fails closed, never a secondary fallback.
 
 ## WebSocket protocol
 

@@ -45,7 +45,10 @@ standard library only (plus the system `ssh` in ssh mode).
 
 For ssh mode, seed `"settings": { "mode": "ssh", "sshHost":
 "user@host" }` instead (`sshHost` may be an `~/.ssh/config`
-alias). Run `agents plugin reload <id>` after editing config (or restart the daemon); the settings
+alias). With the daemon running, run `agents plugin reload <id>`
+after editing config (or restart the daemon); reload needs the daemon,
+so without one the edited config applies on the next daemon
+start; the settings
 seed applies on first start only, afterwards change settings
 with `agents plugin settings set tunnel-ssh '{...}'` — the
 plugin re-reads them on every status/open.

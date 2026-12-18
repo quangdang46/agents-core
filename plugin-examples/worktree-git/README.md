@@ -42,7 +42,9 @@ standard library only; requires `git` on `PATH`.
 }
 ```
 
-Run `agents plugin reload <id>` after editing config (or restart the daemon). The settings seed
+With the daemon running, run `agents plugin reload <id>` after
+editing config (or restart the daemon); reload needs the daemon,
+so without one the edited config applies on the next daemon start. The settings seed
 applies on first start only; afterwards use
 `agents plugin settings set worktree-git '{…}'`.
 

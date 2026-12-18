@@ -205,6 +205,25 @@ local and routed alike.
 `logs --before-seq <seq>` pages backward (daemon `agent.logs`
 direction parity; the two conflict).
 
+Two RPC fields have no CLI flag, deliberately. Plugin-managed
+worktree creation is RPC-only: `workspace create` takes no
+worktree-manager plugin id or request object, so a workspace
+whose worktree a plugin cuts is created through the daemon
+`workspace.create.request` RPC with `kind: "worktree"` and
+`worktreeManagerPluginId` (plus optional `worktreeRequest`;
+`daemon.manage` on top of `workspace.write`, see
+[plugins.md](plugins.md)). The CLI's native worktree
+(`--kind worktree --slug`) and the direct `plugin worktree
+create|remove|restore` calls (which create no workspace record)
+are the CLI surfaces. Likewise `run` — new agent, `--agent-id`,
+and `--detach` alike — sends neither `activeTurnBehavior` nor a
+client `messageId`: there is no CLI flag for the queue/steer/
+interrupt choice or a stable prompt id, so the daemon default
+applies and the message id is core-generated. Send
+`agent.prompt.request` over the daemon RPC for either field
+(`switch --behavior` and `queue promote --behavior` are the
+CLI's behavior flags, for those operations only).
+
 ## Provider `ls` / `catalog` / `doctor` shapes
 
 All three are in-process (see Routing) and read the configured
