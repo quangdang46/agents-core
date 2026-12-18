@@ -1024,6 +1024,12 @@ struct LimiterState {
 
 pub const MAX_CONCURRENT_VERIFIES: usize = 2;
 pub const MAX_CONCURRENT_CREDENTIAL_AUTHS: usize = 8;
+/// Concurrent bcrypt password hashes (password-set) daemon-wide.
+/// Verify/pairing bcrypt already runs under the attempt
+/// limiters (2 concurrent each); hashing was unbounded, so a
+/// flood of password-set RPCs could saturate the blocking
+/// pool/CPU. Try-acquire only: past the cap the caller retries.
+pub const MAX_CONCURRENT_PASSWORD_HASHES: usize = 2;
 pub const MAX_QUEUED_VERIFIES: usize = 16;
 pub const FREE_FAILURES: u32 = 3;
 
@@ -1352,6 +1358,10 @@ pub struct AuthManager {
     /// reset the other's failure backoff.
     pub password_limiter: AttemptLimiter,
     pub pairing_limiter: AttemptLimiter,
+    /// Bounds concurrent bcrypt password hashes (see
+    /// `MAX_CONCURRENT_PASSWORD_HASHES`); the permit rides
+    /// into the blocking hash closure.
+    pub password_hash_slots: Arc<Semaphore>,
     /// Bounds concurrent credential authentications (hello):
     /// each reloads the auth store from disk, so unbounded
     /// parallel hellos would pin async workers on file IO.
@@ -1373,6 +1383,7 @@ impl AuthManager {
             password_facts_parses: AtomicU64::new(0),
             password_limiter: AttemptLimiter::new(),
             pairing_limiter: AttemptLimiter::new(),
+            password_hash_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES)),
             credential_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CREDENTIAL_AUTHS)),
         };
         manager.migrate_legacy_config_password();

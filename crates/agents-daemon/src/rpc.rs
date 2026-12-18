@@ -4163,8 +4163,36 @@ async fn handle_password_set(
     }
     let hash = match &new_password {
         Some(p) => {
+            // bcrypt hashing is deliberately expensive and was
+            // the one unbounded bcrypt surface (verify/pairing
+            // run under attempt limiters): cap concurrent
+            // hashes daemon-wide, try-acquire only — past the
+            // cap the caller retries instead of queueing more
+            // CPU-bound blocking work. The permit rides into
+            // the blocking closure so an aborted handler does
+            // not free the slot while its hash still runs.
+            let Some(hash_permit) = ctx
+                .auth
+                .password_hash_slots
+                .clone()
+                .try_acquire_owned()
+                .ok()
+            else {
+                err(
+                    out,
+                    request_id,
+                    "resource_limit",
+                    "too many password hashes in flight; retry",
+                );
+                return;
+            };
             let p = p.clone();
-            match tokio::task::spawn_blocking(move || AuthManager::hash_password(&p)).await {
+            match tokio::task::spawn_blocking(move || {
+                let _hash_permit = hash_permit;
+                AuthManager::hash_password(&p)
+            })
+            .await
+            {
                 Ok(Ok(hash)) => Some(hash),
                 Ok(Err(e)) => {
                     err(out, request_id, e.code(), &e.to_string());
@@ -4518,12 +4546,21 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
 
 /// RPCs dispatched on a spawned task instead of inline on the
 /// connection reader: forge/plugin calls, provider catalog and
-/// usage reports, host forwarding, git status, and the
-/// mutations that can block on provider/process/filesystem work
+/// usage reports, host forwarding, git status, the mutations
+/// that can block on provider/process/filesystem work
 /// (agent/workspace creation, archive/delete teardown, skills
-/// convergence, daemon config patch + provider reload). Inline
-/// dispatch of any of these head-of-line blocks ping, reads, and
-/// sibling virtual channels sharing the connection.
+/// convergence, daemon config patch + provider reload), and
+/// every flock-bound mutation (schedule/host/labels/auth-store/
+/// agent+workspace metadata/mode/model/title/pin/detach/
+/// attention): each waits up to 10s on a cross-process flock
+/// (password-set additionally bcrypt-hashes), so awaiting one
+/// on the reader head-of-line blocked ping, reads, and sibling
+/// virtual channels sharing the connection, with no cap on how
+/// many connections could pile onto the blocking pool. As long
+/// RPCs they take the per-session + daemon-wide caps and the
+/// admission-generation abort registration; ordering is the
+/// documented spawned-RPC caveat (await the response before a
+/// dependent call), not wire order.
 fn is_long_rpc(msg_type: &str) -> bool {
     msg_type.starts_with("forge.")
         || msg_type.starts_with("plugin.")
@@ -4560,6 +4597,34 @@ fn is_long_rpc(msg_type: &str) -> bool {
                 | "agent.timeline.rewind.request"
                 | "agent.fork.request"
                 | "daemon.config.update.request"
+                // Flock-bound mutations (see fn docs): schedule
+                // file, hosts registry, workspace registry /
+                // label catalog, auth store, and agent-record
+                // saves each wait on a cross-process flock.
+                | "agent.attention.acknowledge.request"
+                | "agent.detach.request"
+                | "agent.metadata.update.request"
+                | "agent.mode.set.request"
+                | "agent.model.set.request"
+                | "daemon.auth.credential.revoke.request"
+                | "daemon.auth.pairing.create.request"
+                | "daemon.auth.password.set.request"
+                | "daemon.auth.principal.revoke.request"
+                | "host.add.request"
+                | "host.remove.request"
+                | "host.update.request"
+                | "schedule.create.request"
+                | "schedule.delete.request"
+                | "schedule.pause.request"
+                | "schedule.resume.request"
+                | "schedule.update.request"
+                | "workspace.labels.create.request"
+                | "workspace.labels.delete.request"
+                | "workspace.labels.set.request"
+                | "workspace.labels.update.request"
+                | "workspace.metadata.update.request"
+                | "workspace.pin.set.request"
+                | "workspace.title.set.request"
         )
 }
 
@@ -4632,45 +4697,25 @@ async fn try_admit_long_rpc(
     Ok((session_permit, global_permit))
 }
 
-/// Inline RPCs that mutate durable/core state. They stay
-/// awaited on the reader (wire ordering preserved) but run
-/// through the abort-registered spawn: eviction or
-/// attenuation landing after the permission gate, while the
-/// handler awaits a lock/provider/flock, aborts the handler
-/// instead of letting the mutation commit under revoked
-/// authority. Read-only and session-local RPCs stay plain
-/// inline. Long RPCs already spawn detached (is_long_rpc).
+/// Inline RPCs that mutate durable/core state without a
+/// cross-process flock wait: prompt admission, stop,
+/// permission response, and queue withdraw stay awaited on
+/// the reader so their wire ordering against each other is
+/// preserved, but run through the abort-registered spawn:
+/// eviction or attenuation landing after the permission gate,
+/// while the handler awaits, aborts the handler instead of
+/// letting the mutation commit under revoked authority.
+/// Read-only and session-local RPCs stay plain inline.
+/// Flock-bound mutations are long RPCs (is_long_rpc), which
+/// spawn detached under the caps with the same admission
+/// generation check + abort registration.
 fn is_mutating_inline_rpc(msg_type: &str) -> bool {
     matches!(
         msg_type,
-        "agent.attention.acknowledge.request"
-            | "agent.detach.request"
-            | "agent.metadata.update.request"
-            | "agent.mode.set.request"
-            | "agent.model.set.request"
-            | "agent.permission.respond.request"
+        "agent.permission.respond.request"
             | "agent.prompt.request"
             | "agent.queue.withdraw.request"
             | "agent.stop.request"
-            | "daemon.auth.credential.revoke.request"
-            | "daemon.auth.pairing.create.request"
-            | "daemon.auth.password.set.request"
-            | "daemon.auth.principal.revoke.request"
-            | "host.add.request"
-            | "host.remove.request"
-            | "host.update.request"
-            | "schedule.create.request"
-            | "schedule.delete.request"
-            | "schedule.pause.request"
-            | "schedule.resume.request"
-            | "schedule.update.request"
-            | "workspace.labels.create.request"
-            | "workspace.labels.delete.request"
-            | "workspace.labels.set.request"
-            | "workspace.labels.update.request"
-            | "workspace.metadata.update.request"
-            | "workspace.pin.set.request"
-            | "workspace.title.set.request"
     )
 }
 
@@ -4708,10 +4753,13 @@ async fn dispatch_admitted(
     // call is not ordered behind a spawned one — agent.create ->
     // agent.run, workspace.create -> agent.create, archive/delete
     // -> list, daemon.config.update -> config.get/provider.list,
-    // and agent.skills.* mutations -> get_status must await the
-    // first response. Two pipelined calls of the same kind are
-    // serialized where the handler locks (config update, skills
-    // controller) but in spawn order, not wire order.
+    // agent.skills.* mutations -> get_status, and the flock-bound
+    // mutations (schedule/host/labels/auth/metadata/mode/model
+    // -> a following list/prompt/read that must reflect them)
+    // must await the first response. Two pipelined calls of the
+    // same kind are serialized where the handler locks (config
+    // update, skills controller, the flock itself) but in spawn
+    // order, not wire order.
     let long = is_long_rpc(msg_type);
     if long {
         let permits = match try_admit_long_rpc(session, &ctx.global_long_rpc_slots).await {
@@ -10747,14 +10795,24 @@ mod bounds_tests {
         for msg in [
             "agent.prompt.request",
             "agent.permission.respond.request",
+            "agent.queue.withdraw.request",
+            "agent.stop.request",
+        ] {
+            assert!(is_mutating_inline_rpc(msg), "{msg}");
+            assert!(!is_long_rpc(msg), "{msg} stays awaited inline");
+        }
+        // Flock-bound mutations spawn as long RPCs instead:
+        // capped and admission-generation abort-registered,
+        // never awaited on the connection reader.
+        for msg in [
             "daemon.auth.password.set.request",
             "daemon.auth.pairing.create.request",
             "schedule.create.request",
             "host.update.request",
             "workspace.title.set.request",
         ] {
-            assert!(is_mutating_inline_rpc(msg), "{msg}");
-            assert!(!is_long_rpc(msg), "{msg} stays awaited inline");
+            assert!(!is_mutating_inline_rpc(msg), "{msg}");
+            assert!(is_long_rpc(msg), "{msg} must spawn");
         }
         for msg in [
             "agent.list.request",
@@ -12019,6 +12077,33 @@ mod hostlink_daemon_tests {
             "agent.queue.promote.request",
             "agent.timeline.rewind.request",
             "agent.fork.request",
+            // Flock-bound mutations: a 10s flock wait (plus
+            // bcrypt for password.set) must not head-of-line
+            // block the reader / sibling virtual channels.
+            "agent.attention.acknowledge.request",
+            "agent.detach.request",
+            "agent.metadata.update.request",
+            "agent.mode.set.request",
+            "agent.model.set.request",
+            "daemon.auth.credential.revoke.request",
+            "daemon.auth.pairing.create.request",
+            "daemon.auth.password.set.request",
+            "daemon.auth.principal.revoke.request",
+            "host.add.request",
+            "host.remove.request",
+            "host.update.request",
+            "schedule.create.request",
+            "schedule.delete.request",
+            "schedule.pause.request",
+            "schedule.resume.request",
+            "schedule.update.request",
+            "workspace.labels.create.request",
+            "workspace.labels.delete.request",
+            "workspace.labels.set.request",
+            "workspace.labels.update.request",
+            "workspace.metadata.update.request",
+            "workspace.pin.set.request",
+            "workspace.title.set.request",
         ] {
             assert!(is_long_rpc(msg_type), "{msg_type} must spawn");
         }
@@ -12032,9 +12117,100 @@ mod hostlink_daemon_tests {
             // Admission-acknowledged: dispatch is the core's
             // spawned drain, admission itself is bounded work.
             "agent.prompt.request",
+            "agent.stop.request",
+            "agent.permission.respond.request",
+            "agent.queue.withdraw.request",
+            "schedule.list.request",
+            "host.list.request",
+            "workspace.labels.list.request",
         ] {
             assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
         }
+    }
+
+    #[tokio::test]
+    async fn password_hash_cap_refuses_past_limit_and_recovers() {
+        // bcrypt hashing was unbounded: exhaust the hash slots
+        // and password-set must refuse resource_limit without
+        // hashing; freeing a slot lets the same call through.
+        let home = tempfile::tempdir().unwrap();
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: auth.clone(),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            auth_kind: Some("localCredential".to_string()),
+            permissions: [
+                PERM_DAEMON_MANAGE.to_string(),
+                PERM_ACCESS_MANAGE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        async fn set_password(ctx: &RpcContext, session: &Arc<Mutex<SessionState>>) -> Value {
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(
+                ctx,
+                session,
+                &channel.out,
+                "daemon.auth.password.set.request",
+                Some("req-1"),
+                &json!({ "password": "planted-fake-password" }),
+            )
+            .await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected password.set reply, got {other:?}"),
+            }
+        }
+        let held: Vec<_> = (0..crate::auth::MAX_CONCURRENT_PASSWORD_HASHES)
+            .map(|_| {
+                auth.password_hash_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("hash slot")
+            })
+            .collect();
+        let refused = set_password(&ctx, &session).await;
+        assert_eq!(refused["error"]["code"], "resource_limit", "{refused}");
+        assert!(!auth.password_configured(), "refused set hashed/stored");
+        drop(held);
+        let accepted = set_password(&ctx, &session).await;
+        assert_eq!(
+            accepted["payload"]["passwordConfigured"], true,
+            "{accepted}"
+        );
+        assert!(auth.password_configured());
     }
 
     #[tokio::test]
@@ -12094,11 +12270,15 @@ mod hostlink_daemon_tests {
             let mut channel = Out::channel(1 << 20);
             dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), &body).await;
             // host.call/probe are long RPCs on a direct session;
-            // on a virtual channel the refusal is synchronous,
-            // and the management RPCs answer inline (add/update/
-            // remove are mutating-inline, awaited by dispatch).
-            match channel.rx.try_recv() {
-                Ok(Outbound::Text(text)) => serde_json::from_str(&text).unwrap(),
+            // on a virtual channel the refusal is synchronous.
+            // Management RPCs (add/update/remove) are spawned
+            // flock-bound long RPCs; the helper awaits replies,
+            // so dependent calls stay ordered in this test.
+            // Flock-bound mutations are spawned long RPCs now:
+            // await the reply instead of expecting it inline.
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected text frame for {msg_type}, got {other:?}"),
             }
         }
@@ -12277,8 +12457,11 @@ mod hostlink_daemon_tests {
         ) -> Value {
             let mut channel = Out::channel(1 << 20);
             dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), &body).await;
-            match channel.rx.try_recv() {
-                Ok(Outbound::Text(text)) => serde_json::from_str(&text).unwrap(),
+            // Flock-bound mutations are spawned long RPCs now:
+            // await the reply instead of expecting it inline.
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected text frame for {msg_type}, got {other:?}"),
             }
         }
