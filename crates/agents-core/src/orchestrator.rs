@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 /// Locate the `agents-mcp` binary for per-session injection:
 /// `$AGENTS_MCP_BIN`, then a sibling of the current executable
@@ -1178,23 +1178,57 @@ enum AutoArchive {
     Archived(Option<String>),
 }
 
+/// Which side of the provider handoff a dispatch guard is on.
+/// The cleanup differs by phase, so the guard is installed
+/// BEFORE the first await after the queue mutation (taking a
+/// batch, marking a steer row dispatching) and flipped with
+/// [`DispatchCleanupGuard::mark_dispatching`] immediately
+/// before the receipt transition / provider handoff:
+/// - `PreDispatch`: the provider cannot have seen the prompt
+///   (receipts are still `admitted`), so a batch returns to
+///   the front of the held queue and a steer row unmarks and
+///   restores its previous behaviour — nothing is consumed.
+/// - `Dispatching`: the prompt may have reached the provider,
+///   so the marker clears, the queue holds with the batch
+///   consumed, and the in-process receipt claim is forgotten
+///   so a retry answers outcome-unknown from the journal
+///   instead of duplicate. Receipts stay `dispatching`,
+///   matching crash semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchPhase {
+    PreDispatch,
+    Dispatching,
+}
+
 /// Cleanup for a dispatch that never settles in-process: the
 /// dispatching marker (batch map entry, or a steer row's flag)
 /// is normally cleared when dispatch returns, so a panic or an
 /// aborted task mid-dispatch used to wedge the agent's queue
 /// track forever — rows stuck `dispatching`, withdraw/promote
 /// refusing, until restart. On drop while armed, spawn the
-/// cleanup: clear the marker, hold the queue (no automatic
-/// redispatch — the prompt may have reached the provider), and
-/// forget the in-process receipt claim so a retry answers
-/// outcome-unknown from the journal instead of duplicate.
-/// Receipts stay `dispatching`, matching crash semantics.
+/// phase-aware cleanup (see [`DispatchPhase`]) on the runtime
+/// handle captured at construction (drop may happen outside
+/// the runtime). Batch cleanup runs under the per-agent op
+/// lock — the aborted drain held it, so cleanup either wins
+/// it before the next drain/run or finds the batch already
+/// settled by whoever took it next. Steer cleanup does not:
+/// the running turn owns the op lock, and the queues lock
+/// alone makes clear+hold atomic against a drain (which
+/// breaks on a dispatching row, and on a held queue).
 struct DispatchCleanupGuard {
     core: AgentsCore,
     agent_id: String,
     message_ids: Vec<String>,
     receipt_ids: Vec<String>,
+    /// Full batch rows, for the pre-dispatch return. Empty for
+    /// a steer row (it never left the queue).
+    batch_rows: Vec<QueuedMessage>,
+    /// Behaviour to restore on a pre-dispatch steer abort
+    /// (promote restamps the row to `steer` before persisting).
+    previous_behavior: Option<ActiveTurnBehavior>,
     steer_row: bool,
+    phase: DispatchPhase,
+    runtime: Option<tokio::runtime::Handle>,
     armed: bool,
 }
 
@@ -1209,12 +1243,22 @@ impl DispatchCleanupGuard {
                 .filter(|m| m.has_receipt)
                 .map(|m| m.message_id.clone())
                 .collect(),
+            batch_rows: batch.to_vec(),
+            previous_behavior: None,
             steer_row: false,
+            phase: DispatchPhase::PreDispatch,
+            runtime: tokio::runtime::Handle::try_current().ok(),
             armed: true,
         }
     }
 
-    fn steer(core: &AgentsCore, agent_id: &str, message_id: &str, has_receipt: bool) -> Self {
+    fn steer(
+        core: &AgentsCore,
+        agent_id: &str,
+        message_id: &str,
+        has_receipt: bool,
+        previous_behavior: Option<ActiveTurnBehavior>,
+    ) -> Self {
         DispatchCleanupGuard {
             core: core.clone(),
             agent_id: agent_id.to_string(),
@@ -1224,9 +1268,29 @@ impl DispatchCleanupGuard {
             } else {
                 Vec::new()
             },
+            batch_rows: Vec::new(),
+            previous_behavior,
             steer_row: true,
+            phase: DispatchPhase::PreDispatch,
+            runtime: tokio::runtime::Handle::try_current().ok(),
             armed: true,
         }
+    }
+
+    /// Flip to the dispatching phase: call immediately before
+    /// the first await that can hand the prompt (or its
+    /// receipt transition) to the provider side.
+    fn mark_dispatching(&mut self) {
+        self.phase = DispatchPhase::Dispatching;
+    }
+
+    /// Flip back to pre-dispatch once dispatch has returned a
+    /// failure that returns the batch / keeps the steer row
+    /// queued: the settle awaits that follow (marker removal,
+    /// return, persist) are then covered by the pre-dispatch
+    /// cleanup instead of consuming the rows.
+    fn mark_pre_dispatch(&mut self) {
+        self.phase = DispatchPhase::PreDispatch;
     }
 
     fn disarm(&mut self) {
@@ -1239,20 +1303,36 @@ impl Drop for DispatchCleanupGuard {
         if !self.armed {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             return;
         };
         let core = self.core.clone();
         let agent_id = self.agent_id.clone();
         let message_ids = self.message_ids.clone();
         let receipt_ids = self.receipt_ids.clone();
+        let batch_rows = std::mem::take(&mut self.batch_rows);
+        let previous_behavior = self.previous_behavior;
         let steer_row = self.steer_row;
+        let phase = self.phase;
         eprintln!(
-            "warning: dispatch for agent {agent_id} dropped before settling; \
-             clearing dispatching marker and holding queue"
+            "warning: dispatch for agent {agent_id} dropped before settling ({phase:?}); \
+             cleaning up dispatching marker"
         );
         handle.spawn(async move {
-            let mut cleared = false;
+            // Batch cleanup serializes under the op lock (see
+            // the guard doc); steer cleanup must not wait out
+            // the running turn that owns it.
+            let _op_guard = if steer_row {
+                None
+            } else {
+                let lock = core.agent_op_lock(&agent_id).await;
+                Some(lock.lock_owned().await)
+            };
+            let mut changed = false;
             if steer_row {
                 let mut queues = core.inner.queues.lock().await;
                 if let Some(q) = queues.get_mut(&agent_id) {
@@ -1263,38 +1343,326 @@ impl Drop for DispatchCleanupGuard {
                             .any(|m| &m.message_id == message_id && m.dispatching);
                         if marked {
                             q.set_dispatching(message_id, false);
-                            cleared = true;
+                            changed = true;
+                            if phase == DispatchPhase::PreDispatch {
+                                if let Some(previous) = previous_behavior {
+                                    q.set_behavior(message_id, previous);
+                                }
+                            }
                         }
                     }
-                    if cleared {
+                    if changed && phase == DispatchPhase::Dispatching {
                         q.hold();
                     }
                 }
             } else {
                 let mut dispatching = core.inner.dispatching.lock().await;
-                if dispatching.get(&agent_id).is_some_and(|rows| {
+                let ours = dispatching.get(&agent_id).is_some_and(|rows| {
                     rows.iter().map(|m| &m.message_id).collect::<Vec<_>>()
                         == message_ids.iter().collect::<Vec<_>>()
-                }) {
+                });
+                if ours {
                     dispatching.remove(&agent_id);
-                    cleared = true;
                 }
                 drop(dispatching);
-                if cleared {
-                    if let Some(q) = core.inner.queues.lock().await.get_mut(&agent_id) {
-                        q.hold();
+                // Pre-dispatch, the batch returns even when the
+                // abort landed before the dispatching-map
+                // insert (no marker to clear): the rows left
+                // the queue and nothing else owns them. Only
+                // return rows that are not already queued, so
+                // a settled/re-queued batch never duplicates.
+                let mut queues = core.inner.queues.lock().await;
+                if let Some(q) = queues.get_mut(&agent_id) {
+                    if phase == DispatchPhase::PreDispatch {
+                        let missing: Vec<QueuedMessage> = batch_rows
+                            .into_iter()
+                            .filter(|row| {
+                                !q.peek_all().iter().any(|m| m.message_id == row.message_id)
+                            })
+                            .collect();
+                        if !missing.is_empty() {
+                            q.return_batch(missing);
+                            changed = true;
+                        }
                     }
+                    if changed || ours {
+                        q.hold();
+                        changed = true;
+                    }
+                } else if phase == DispatchPhase::PreDispatch && !batch_rows.is_empty() {
+                    // Queue entry itself is gone (delete/archive
+                    // raced the abort): do not resurrect it.
+                    changed = ours;
                 }
             }
-            if cleared {
+            // Pre-dispatch always re-persists: the detached
+            // sync from the aborted persist may have landed a
+            // snapshot with the batch removed / row marked,
+            // and this persist (waiting on the sync gate)
+            // overwrites it with the rolled-back queue even
+            // when the in-memory rollback was already done.
+            if changed || phase == DispatchPhase::PreDispatch {
                 core.persist_queue_logged(&agent_id).await;
                 core.publish_queue_changed(&agent_id);
             }
-            let mut claims = core.inner.receipt_claims.lock().await;
-            for key in receipt_ids {
-                claims.remove(&(PROMPT_RECEIPT_NAMESPACE.to_string(), agent_id.clone(), key));
+            if phase == DispatchPhase::Dispatching {
+                let mut claims = core
+                    .inner
+                    .receipt_claims
+                    .lock()
+                    .expect("receipt claims lock poisoned");
+                for key in receipt_ids {
+                    claims.remove(&(PROMPT_RECEIPT_NAMESPACE.to_string(), agent_id.clone(), key));
+                }
             }
         });
+    }
+}
+
+/// Rollback for a queue mutation whose persist never settled
+/// in-process (withdraw, provider-switch admit, message
+/// admit): the in-memory mutation lands first and the durable
+/// mirror second, so an abort at the persist await used to
+/// leave the two diverged with no rollback — the `Err` arm
+/// was the only one that put things back. Installed before
+/// the persist await and disarmed once the mutation settles
+/// (persisted, or rolled back on the `Err`/duplicate arm).
+/// On drop while armed, spawn the rollback: it re-checks the
+/// live queue under the queues lock, so a row another path
+/// already settled is never duplicated or resurrected, then
+/// re-persists. The persist waits on the queue sync gate, so
+/// a detached `spawn_blocking` sync from the aborted persist
+/// lands first and the rollback sync overwrites it — never
+/// the reverse.
+struct QueueMutationGuard {
+    core: AgentsCore,
+    agent_id: String,
+    rollback: QueueRollback,
+    runtime: Option<tokio::runtime::Handle>,
+    armed: bool,
+}
+
+enum QueueRollback {
+    /// A withdrawn row goes back at its old position.
+    Withdrawn { pos: usize, row: QueuedMessage },
+    /// A newly admitted row is withdrawn again — unless its
+    /// receipt claim landed (the detached claim+sync can
+    /// commit after the abort): then the row is claimed work
+    /// and stays, held, instead of leaving an `admitted`
+    /// receipt whose prompt no longer exists anywhere.
+    Admitted {
+        message_id: String,
+        /// Whether this call inserted the row (an idempotent
+        /// re-admit of an existing row owns no rollback).
+        inserted: bool,
+        has_receipt: bool,
+    },
+    /// A promote/interrupt reopened (or restamped a row in)
+    /// the queue but its drain never settled: restore the
+    /// row's previous behaviour when known and hold the
+    /// queue, so a reopened queue is never left with no
+    /// drain owning it.
+    Promote {
+        message_id: Option<String>,
+        previous_behavior: Option<ActiveTurnBehavior>,
+    },
+}
+
+impl QueueMutationGuard {
+    fn new(core: &AgentsCore, agent_id: &str, rollback: QueueRollback) -> Self {
+        QueueMutationGuard {
+            core: core.clone(),
+            agent_id: agent_id.to_string(),
+            rollback,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueMutationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let core = self.core.clone();
+        let agent_id = self.agent_id.clone();
+        let rollback = std::mem::replace(
+            &mut self.rollback,
+            QueueRollback::Admitted {
+                message_id: String::new(),
+                inserted: false,
+                has_receipt: false,
+            },
+        );
+        eprintln!(
+            "warning: queue mutation for agent {agent_id} dropped before settling; \
+             rolling back"
+        );
+        handle.spawn(async move {
+            // Serialize with admission/persist callers, then
+            // check the receipt (admitted arm) only after the
+            // sync gate inside the persist below would have
+            // waited out a detached claim: acquiring the
+            // persist lock here is not enough on its own, so
+            // the receipt check runs under the sync gate via
+            // `queue_sync_gate` permit held across check +
+            // mutate + persist.
+            let _persist_guard = core.inner.queue_persist_lock.lock().await;
+            let _sync_permit = core
+                .inner
+                .queue_sync_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("queue sync gate closed");
+            let mut changed = false;
+            match rollback {
+                QueueRollback::Withdrawn { pos, row } => {
+                    let mut queues = core.inner.queues.lock().await;
+                    if let Some(q) = queues.get_mut(&agent_id) {
+                        if !q.peek_all().iter().any(|m| m.message_id == row.message_id) {
+                            q.insert_at(pos, row);
+                            changed = true;
+                        }
+                    }
+                }
+                QueueRollback::Admitted {
+                    message_id,
+                    inserted,
+                    has_receipt,
+                } => {
+                    if !inserted {
+                        return;
+                    }
+                    // Did the claim land? The sync permit above
+                    // waited out the detached claim+sync, and
+                    // the claim record is written inside that
+                    // blocking closure, so the in-process claim
+                    // set is authoritative here. A receipt
+                    // claimed by an earlier call for the same
+                    // id also reads claimed — keeping the row
+                    // held is the safe side either way.
+                    let claimed = has_receipt
+                        && core
+                            .inner
+                            .receipt_claims
+                            .lock()
+                            .expect("receipt claims lock poisoned")
+                            .contains(&(
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_id.clone(),
+                                message_id.clone(),
+                            ));
+                    let mut queues = core.inner.queues.lock().await;
+                    if let Some(q) = queues.get_mut(&agent_id) {
+                        if claimed {
+                            // Claimed work stays queued and held:
+                            // no drain was spawned for it, and a
+                            // retry answers duplicate against the
+                            // receipt, so an operator/direct
+                            // prompt reopens it deliberately.
+                            if q.peek_all().iter().any(|m| m.message_id == message_id) {
+                                q.set_dispatching(&message_id, false);
+                                q.hold();
+                                changed = true;
+                            }
+                        } else if q.withdraw(&message_id).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+                QueueRollback::Promote {
+                    message_id,
+                    previous_behavior,
+                } => {
+                    let mut queues = core.inner.queues.lock().await;
+                    if let Some(q) = queues.get_mut(&agent_id) {
+                        if let (Some(message_id), Some(previous)) = (&message_id, previous_behavior)
+                        {
+                            q.set_behavior(message_id, previous);
+                        }
+                        q.hold();
+                        changed = true;
+                    }
+                }
+            }
+            // Always re-persist, even when the in-memory
+            // rollback found nothing to change: the detached
+            // sync from the aborted persist may have landed
+            // the mutated snapshot durably, and this sync
+            // (ordered after it by the gate permit) is what
+            // overwrites it with the rolled-back queue.
+            let _ = changed;
+            {
+                // The sync permit is already held: persist
+                // through the locked arm that takes it, so the
+                // rollback sync cannot be overtaken by (or
+                // deadlock against) the gate.
+                let _ = core
+                    .persist_queue_locked_with_permit(&agent_id, None, _sync_permit)
+                    .await;
+                core.publish_queue_changed(&agent_id);
+            }
+        });
+    }
+}
+
+/// Test seam: blocks the first queue persist/claim sync that
+/// reaches its blocking closure until released, so a test can
+/// abort the owning future at the persist await and then let
+/// the detached `spawn_blocking` commit land. One-shot: later
+/// syncs (the abort cleanup's own persist) pass through.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+struct QueuePersistTestGate {
+    claimed: AtomicBool,
+    state: std::sync::Mutex<(bool, bool)>, // (entered, released)
+    condvar: std::sync::Condvar,
+}
+
+impl QueuePersistTestGate {
+    #[cfg(test)]
+    fn new() -> Self {
+        QueuePersistTestGate {
+            claimed: AtomicBool::new(false),
+            state: std::sync::Mutex::new((false, false)),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn entered(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    #[cfg(test)]
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.condvar.notify_all();
+    }
+
+    /// Blocking-closure side: the first sync to arrive waits
+    /// for release; every later sync returns immediately.
+    fn block_once(&self) {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        while !state.1 {
+            state = self.condvar.wait(state).unwrap();
+        }
     }
 }
 
@@ -1853,6 +2221,21 @@ struct Inner {
     /// durable queue (the write itself was already serialized by
     /// the sqlite lock; the snapshot was not).
     queue_persist_lock: Mutex<()>,
+    /// One-permit gate for the durable queue sync itself. The
+    /// permit is acquired before the snapshot and moved into
+    /// the `spawn_blocking` closure, so it is released only
+    /// when the sync actually lands — aborting the persist
+    /// future cannot release it early and let a later sync
+    /// (an abort cleanup's rollback persist, a drain's batch
+    /// removal) be overwritten by the detached sync landing
+    /// after it. Lock order: `queue_persist_lock` -> this ->
+    /// the sqlite store lock; nothing takes them in reverse.
+    queue_sync_gate: Arc<Semaphore>,
+    /// Test seam (see `QueuePersistTestGate`): when installed,
+    /// the next queue persist/claim sync blocks in its
+    /// blocking closure until the test releases it.
+    #[cfg(test)]
+    queue_persist_test_gate: std::sync::Mutex<Option<Arc<QueuePersistTestGate>>>,
     /// Fingerprint of each agent's queue+held as of the last
     /// *successful* durable sync in this process, so a persist
     /// with nothing changed (interrupt/rewind reopen paths
@@ -1863,7 +2246,7 @@ struct Inner {
     /// restore re-sync (unknown/archived rows cleared,
     /// dispatching rows rewritten as queued). A failed persist
     /// records nothing, so the next call retries the sync.
-    queue_persisted_fingerprints: std::sync::Mutex<HashMap<String, u64>>,
+    queue_persisted_fingerprints: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Set when the durable queue store was expected (writable
     /// start) but could not be opened, or persisted queues could
     /// not be loaded (corrupt row/db). While set, queue
@@ -1895,7 +2278,7 @@ struct Inner {
     /// acknowledged, not resubmitted); a `dispatching` receipt
     /// absent from it was left by a previous process and its
     /// outcome is unknown. Entries leave on completion/rollback.
-    receipt_claims: Mutex<HashSet<(String, String, String)>>,
+    receipt_claims: Arc<std::sync::Mutex<HashSet<(String, String, String)>>>,
     /// Test seam: when set, the next running-agent steer
     /// admission's receipt transition reports `Ok(false)`
     /// (receipt not in `admitted`), exercising the fail-closed
@@ -2210,13 +2593,16 @@ impl AgentsCore {
                 session_fingerprints: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 queue_persist_lock: Mutex::new(()),
-                queue_persisted_fingerprints: std::sync::Mutex::new(HashMap::new()),
+                queue_sync_gate: Arc::new(Semaphore::new(1)),
+                #[cfg(test)]
+                queue_persist_test_gate: std::sync::Mutex::new(None),
+                queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 queue_store_error: Mutex::new(None),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
                 queue_version_counter: AtomicU64::new(0),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
-                receipt_claims: Mutex::new(HashSet::new()),
+                receipt_claims: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 #[cfg(test)]
                 fail_next_steer_receipt_transition: AtomicBool::new(false),
                 creation_lock: Mutex::new(()),
@@ -5017,6 +5403,21 @@ impl AgentsCore {
             // Per batch: a stop between batches leaves the
             // rest queued instead of dispatching after stop.
             self.require_generation(generation)?;
+            // A dispatching entry under the op lock means an
+            // aborted drain's cleanup has not run yet (a live
+            // drain removes its entry before the next batch):
+            // do not dispatch rows behind it ahead of the
+            // batch cleanup is about to return/hold.
+            if self
+                .inner
+                .dispatching
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|rows| !rows.is_empty())
+            {
+                break;
+            }
             let batch = {
                 let mut queues = self.inner.queues.lock().await;
                 match queues.get_mut(id) {
@@ -5028,6 +5429,10 @@ impl AgentsCore {
             if batch.is_empty() {
                 break;
             }
+            // Abort guard before the first await after taking
+            // the batch: pre-dispatch cleanup returns it to
+            // the held queue (see `DispatchPhase`).
+            let mut cleanup = DispatchCleanupGuard::batch(self, id, &batch);
             // The batch leaves the durable queue before dispatch:
             // a crash mid-turn is outcome-unknown via the receipt
             // journal, never a blind resubmission from the queue.
@@ -5050,17 +5455,27 @@ impl AgentsCore {
                 }
                 drop(queues);
                 self.publish_queue_changed(id);
+                cleanup.disarm();
                 return Err(e);
             }
             self.publish_queue_changed(id);
-            let mut cleanup = DispatchCleanupGuard::batch(self, id, &batch);
+            // Provider handoff (receipt transition first)
+            // starts here: an abort from now on consumes the
+            // batch and holds the queue.
+            cleanup.mark_dispatching();
             let dispatched = self.dispatch_batch_locked(id, &batch, generation).await;
-            cleanup.disarm();
+            if matches!(&dispatched, Err(failure) if failure.return_batch) {
+                // The batch returns to the queue; cover the
+                // settle awaits below with pre-dispatch
+                // cleanup so an abort there cannot consume it.
+                cleanup.mark_pre_dispatch();
+            }
             self.inner.dispatching.lock().await.remove(id);
             match dispatched {
                 Ok(result) => {
                     last = Some(result);
                     self.publish_queue_changed(id);
+                    cleanup.disarm();
                 }
                 Err(failure) => {
                     let mut queues = self.inner.queues.lock().await;
@@ -5073,6 +5488,7 @@ impl AgentsCore {
                     drop(queues);
                     self.persist_queue_logged(id).await;
                     self.publish_queue_changed(id);
+                    cleanup.disarm();
                     return Err(failure.error);
                 }
             }
@@ -5381,6 +5797,33 @@ impl AgentsCore {
     /// provider handoff). `held_override` is the held state to
     /// mirror when admission is about to reopen the queue.
     async fn persist_queue_locked(&self, id: &str, held_override: Option<bool>) -> Result<()> {
+        // The sync-gate permit is taken before the snapshot and
+        // moved into the blocking closure (see
+        // `Inner::queue_sync_gate`): a detached sync from an
+        // aborted persist lands — and records its fingerprint —
+        // before this snapshot/fingerprint check runs, so the
+        // skip decision and the sync order both see it.
+        let permit = self
+            .inner
+            .queue_sync_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("queue sync gate closed");
+        self.persist_queue_locked_with_permit(id, held_override, permit)
+            .await
+    }
+
+    /// [`Self::persist_queue_locked`] with the sync-gate permit
+    /// already held (the abort-rollback cleanup holds it across
+    /// its receipt check + queue mutation + this persist, so a
+    /// detached claim+sync cannot land in between).
+    async fn persist_queue_locked_with_permit(
+        &self,
+        id: &str,
+        held_override: Option<bool>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
         // The durable queue belongs to the primary daemon: a
         // secondary core starts with an empty in-memory queue
         // map, so mirroring its view would replace (erase) the
@@ -5427,21 +5870,37 @@ impl AgentsCore {
                 return Ok(());
             }
             let id_owned = id.to_string();
+            let fingerprints = self.inner.queue_persisted_fingerprints.clone();
+            let test_gate = self.queue_persist_test_gate();
             match self
-                .sqlite_blocking(move |sqlite| sqlite.sync_queue(&id_owned, &items, held))
+                .sqlite_blocking(move |sqlite| {
+                    // The permit rides into the closure: it
+                    // releases only when this sync lands, even
+                    // if the awaiting future was aborted.
+                    let _permit = permit;
+                    if let Some(gate) = &test_gate {
+                        gate.block_once();
+                    }
+                    let result = sqlite.sync_queue(&id_owned, &items, held);
+                    if result.is_ok() {
+                        // Record inside the closure, on success
+                        // only: aborting the await after the
+                        // commit used to leave the fingerprint
+                        // stale, so a later revert to the
+                        // previously persisted queue wrongly
+                        // skipped its sync. A failed sync leaves
+                        // the old fingerprint, so the next
+                        // persist retries instead of skipping.
+                        fingerprints
+                            .lock()
+                            .unwrap()
+                            .insert(id_owned.clone(), fingerprint);
+                    }
+                    result
+                })
                 .await
             {
-                Some(result) => {
-                    result?;
-                    // Record only on success: a failed sync
-                    // leaves the old fingerprint, so the next
-                    // persist retries instead of skipping.
-                    self.inner
-                        .queue_persisted_fingerprints
-                        .lock()
-                        .unwrap()
-                        .insert(id.to_string(), fingerprint);
-                }
+                Some(result) => result?,
                 // Writable primary with no store open and no
                 // recorded open error should not happen (start
                 // records it); refuse rather than ack volatile.
@@ -5456,8 +5915,22 @@ impl AgentsCore {
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            let _ = (id, held_override);
+            let _ = (id, held_override, permit);
             Ok(())
+        }
+    }
+
+    /// The installed queue-persist test gate, if any (see
+    /// `QueuePersistTestGate`). Always `None` outside tests.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    fn queue_persist_test_gate(&self) -> Option<Arc<QueuePersistTestGate>> {
+        #[cfg(test)]
+        {
+            self.inner.queue_persist_test_gate.lock().unwrap().clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
         }
     }
 
@@ -5632,15 +6105,27 @@ impl AgentsCore {
             let withdrawn = queue.withdraw(message_id).expect("position checked");
             (pos, withdrawn)
         };
+        // Abort guard before the persist await: an abort
+        // there rolls the row back in, like the Err arm.
+        let mut rollback = QueueMutationGuard::new(
+            self,
+            id,
+            QueueRollback::Withdrawn {
+                pos,
+                row: withdrawn.clone(),
+            },
+        );
         if let Err(e) = self.persist_queue(id).await {
             // The durable mirror still holds the row; put it back
             // rather than acknowledging a withdraw a restart undoes.
             if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                 q.insert_at(pos, withdrawn);
             }
+            rollback.disarm();
             return Err(e);
         }
         self.publish_queue_changed(id);
+        rollback.disarm();
         Ok(withdrawn)
     }
 
@@ -5732,11 +6217,29 @@ impl AgentsCore {
         // running turn, reopen, and dispatch in queue order (the
         // provider-switch promote shape). Restamp the row first so
         // its receipt records the promote behaviour.
-        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
-            q.set_behavior(message_id, behavior);
-        }
+        let previous_behavior = match self.inner.queues.lock().await.get_mut(id) {
+            Some(q) => q.set_behavior(message_id, behavior),
+            None => None,
+        };
+        // Abort guard before the interrupt/reopen/drain
+        // awaits: an abort restores the behaviour and holds
+        // the queue instead of leaving it reopened with no
+        // drain owning it.
+        let mut rollback = QueueMutationGuard::new(
+            self,
+            id,
+            QueueRollback::Promote {
+                message_id: Some(message_id.to_string()),
+                previous_behavior,
+            },
+        );
         if running {
-            self.interrupt_agent(id).await?;
+            if let Err(e) = self.interrupt_agent(id).await {
+                // Settled Err, not an abort: no async rollback
+                // racing a caller's retry.
+                rollback.disarm();
+                return Err(e);
+            }
         }
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
@@ -5745,12 +6248,19 @@ impl AgentsCore {
         }
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
-        let result = self.drain_queue_locked(id, generation).await?;
+        let result = match self.drain_queue_locked(id, generation).await {
+            Ok(result) => result,
+            Err(e) => {
+                rollback.disarm();
+                return Err(e);
+            }
+        };
         let queued = self
             .queue_snapshot(id)
             .await
             .map(|s| s.messages.iter().any(|m| m.message_id == message_id))
             .unwrap_or(false);
+        rollback.disarm();
         Ok(QueuePromoteReceipt {
             message_id: message_id.to_string(),
             behavior,
@@ -5792,15 +6302,26 @@ impl AgentsCore {
             }
             previous.expect("checked above")
         };
+        // Abort guard before the persist await: pre-dispatch
+        // cleanup unmarks the row and restores its behaviour.
+        let mut cleanup = DispatchCleanupGuard::steer(
+            self,
+            id,
+            message_id,
+            row.has_receipt,
+            Some(previous_behavior),
+        );
         if let Err(e) = self.persist_queue(id).await {
             if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                 q.set_dispatching(message_id, false);
                 q.set_behavior(message_id, previous_behavior);
             }
+            cleanup.disarm();
             return Err(e);
         }
         self.publish_queue_changed(id);
-        let mut cleanup = DispatchCleanupGuard::steer(self, id, message_id, row.has_receipt);
+        // Receipt transition + provider steer start here.
+        cleanup.mark_dispatching();
         if row.has_receipt {
             let transitioned = self
                 .transition_prompt_receipt(
@@ -5812,12 +6333,15 @@ impl AgentsCore {
                 )
                 .await;
             if !matches!(transitioned, Ok(true)) {
-                cleanup.disarm();
+                // Provider never saw it: pre-dispatch cleanup
+                // covers the rollback awaits below.
+                cleanup.mark_pre_dispatch();
                 if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                     q.set_dispatching(message_id, false);
                     q.set_behavior(message_id, previous_behavior);
                 }
                 self.publish_queue_changed(id);
+                cleanup.disarm();
                 return Err(match transitioned {
                     Ok(_) => AgentsError::storage(format!(
                         "prompt receipt {message_id} for agent {id} was not in admitted state; steer held"
@@ -5840,7 +6364,11 @@ impl AgentsCore {
             }
             None => Ok(false),
         };
-        cleanup.disarm();
+        if !matches!(steered, Ok(true)) {
+            // Row stays queued: pre-dispatch cleanup covers
+            // the unmark/persist/transition-back awaits.
+            cleanup.mark_pre_dispatch();
+        }
         match steered {
             Ok(true) => {
                 if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
@@ -5859,6 +6387,7 @@ impl AgentsCore {
                         .await;
                 }
                 self.publish_queue_changed(id);
+                cleanup.disarm();
                 Ok(QueuePromoteReceipt {
                     message_id: message_id.to_string(),
                     behavior: ActiveTurnBehavior::Steer,
@@ -5884,6 +6413,7 @@ impl AgentsCore {
                         .await;
                 }
                 self.publish_queue_changed(id);
+                cleanup.disarm();
                 Ok(QueuePromoteReceipt {
                     message_id: message_id.to_string(),
                     behavior: ActiveTurnBehavior::Steer,
@@ -5909,6 +6439,7 @@ impl AgentsCore {
                         .await;
                 }
                 self.publish_queue_changed(id);
+                cleanup.disarm();
                 Err(e)
             }
         }
@@ -5985,13 +6516,27 @@ impl AgentsCore {
                 ProviderSwitchBehavior::Direct => queue.admit_direct_switch(message)?,
             }
         }
+        // Abort guard before the persist await: an abort
+        // withdraws the switch row again, like the Err arm,
+        // instead of leaving it queued to execute later.
+        let mut rollback = QueueMutationGuard::new(
+            self,
+            id,
+            QueueRollback::Admitted {
+                message_id: message_id.clone(),
+                inserted: true,
+                has_receipt: false,
+            },
+        );
         if let Err(e) = self.persist_queue(id).await {
             if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                 q.withdraw(&message_id);
             }
+            rollback.disarm();
             return Err(e);
         }
         self.publish_queue_changed(id);
+        rollback.disarm();
         // Dispatch now if no turn/dispatch holds the agent; the
         // holder's drain normally picks a mid-turn switch up when
         // the turn settles, and the spawned waiter covers the race
@@ -6087,14 +6632,32 @@ impl AgentsCore {
         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
             q.reopen();
         }
+        // Abort guard before the persist/drain awaits: an
+        // abort re-holds the queue instead of leaving it
+        // reopened with no drain owning it.
+        let mut rollback = QueueMutationGuard::new(
+            self,
+            id,
+            QueueRollback::Promote {
+                message_id: None,
+                previous_behavior: None,
+            },
+        );
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
-        let result = self.drain_queue_locked(id, generation).await?;
+        let result = match self.drain_queue_locked(id, generation).await {
+            Ok(result) => result,
+            Err(e) => {
+                rollback.disarm();
+                return Err(e);
+            }
+        };
         let queued = self
             .queued_messages(id)
             .await
             .iter()
             .any(|m| m.message_id == message_id);
+        rollback.disarm();
         Ok(ProviderSwitchReceipt {
             message_id: message_id.to_string(),
             queued,
@@ -8090,9 +8653,26 @@ impl AgentsCore {
             }
             None => false,
         };
+        // Abort guard before the persist await: an abort
+        // re-persists the hold instead of leaving it
+        // in-memory only (a restart would reopen the queue
+        // the Stop held).
+        let mut rollback = held_queue.then(|| {
+            QueueMutationGuard::new(
+                self,
+                id,
+                QueueRollback::Promote {
+                    message_id: None,
+                    previous_behavior: None,
+                },
+            )
+        });
         self.persist_queue_logged(id).await;
         if held_queue {
             self.publish_queue_changed(id);
+        }
+        if let Some(rollback) = &mut rollback {
+            rollback.disarm();
         }
         let mut machines = self.inner.machines.lock().await;
         let machine_interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
@@ -8166,9 +8746,14 @@ impl AgentsCore {
             };
             let (agent_owned, message_owned, hash_owned) =
                 (agent_id.to_string(), message_id.to_string(), hash.clone());
+            let claims = self.inner.receipt_claims.clone();
+            let test_gate = self.queue_persist_test_gate();
             let Some(claim) = self
                 .sqlite_blocking(move |sqlite| {
-                    sqlite.claim_receipt_in_state(
+                    if let Some(gate) = &test_gate {
+                        gate.block_once();
+                    }
+                    let claim = sqlite.claim_receipt_in_state(
                         PROMPT_RECEIPT_NAMESPACE,
                         &agent_owned,
                         &message_owned,
@@ -8176,7 +8761,23 @@ impl AgentsCore {
                         Some(&result_json),
                         &now,
                         state,
-                    )
+                    );
+                    // Record the in-process claim inside the
+                    // closure: aborting the await after the
+                    // commit used to leave a `dispatching`
+                    // receipt with no claim, so a retry read
+                    // outcome-unknown for a live dispatch.
+                    if matches!(claim, Ok(ReceiptClaim::Claimed(_))) {
+                        claims
+                            .lock()
+                            .expect("receipt claims lock poisoned")
+                            .insert((
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_owned.clone(),
+                                message_owned.clone(),
+                            ));
+                    }
+                    claim
                 })
                 .await
             else {
@@ -8186,14 +8787,7 @@ impl AgentsCore {
             };
             let claim = claim?;
             match claim {
-                ReceiptClaim::Claimed(_) => {
-                    self.inner.receipt_claims.lock().await.insert((
-                        PROMPT_RECEIPT_NAMESPACE.to_string(),
-                        agent_id.to_string(),
-                        message_id.to_string(),
-                    ));
-                    Ok(None)
-                }
+                ReceiptClaim::Claimed(_) => Ok(None),
                 ReceiptClaim::Existing(record) => self
                     .existing_receipt_outcome(&record, &hash, agent_id, message_id, behavior)
                     .await
@@ -8229,11 +8823,16 @@ impl AgentsCore {
             });
         }
         if record.state == ReceiptState::Dispatching
-            && !self.inner.receipt_claims.lock().await.contains(&(
-                PROMPT_RECEIPT_NAMESPACE.to_string(),
-                agent_id.to_string(),
-                message_id.to_string(),
-            ))
+            && !self
+                .inner
+                .receipt_claims
+                .lock()
+                .expect("receipt claims lock poisoned")
+                .contains(&(
+                    PROMPT_RECEIPT_NAMESPACE.to_string(),
+                    agent_id.to_string(),
+                    message_id.to_string(),
+                ))
         {
             return Err(AgentsError::RequestOutcomeUnknown {
                 message_id: message_id.to_string(),
@@ -8301,6 +8900,18 @@ impl AgentsCore {
                     "{error}; queued message not acknowledged as durable"
                 )));
             }
+            // Sync-gate permit before the snapshot, moved into
+            // the closure (see `Inner::queue_sync_gate`): the
+            // claim+sync lands in gate order even if this
+            // future is aborted at the await, and an abort
+            // rollback waiting on the gate observes the claim.
+            let permit = self
+                .inner
+                .queue_sync_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("queue sync gate closed");
             let (items, held) = {
                 let queues = self.inner.queues.lock().await;
                 match queues.get(agent_id) {
@@ -8327,9 +8938,16 @@ impl AgentsCore {
             let now = Utc::now().to_rfc3339();
             let (agent_owned, message_owned, hash_owned) =
                 (agent_id.to_string(), message_id.to_string(), hash.clone());
+            let fingerprints = self.inner.queue_persisted_fingerprints.clone();
+            let claims = self.inner.receipt_claims.clone();
+            let test_gate = self.queue_persist_test_gate();
             let Some(claim) = self
                 .sqlite_blocking(move |sqlite| {
-                    sqlite.claim_receipt_and_sync_queue(
+                    let _permit = permit;
+                    if let Some(gate) = &test_gate {
+                        gate.block_once();
+                    }
+                    let claim = sqlite.claim_receipt_and_sync_queue(
                         PROMPT_RECEIPT_NAMESPACE,
                         &agent_owned,
                         &message_owned,
@@ -8339,7 +8957,27 @@ impl AgentsCore {
                         &agent_owned,
                         &items,
                         held,
-                    )
+                    );
+                    // Fingerprint + in-process claim recorded
+                    // inside the closure (see
+                    // `persist_queue_locked_with_permit` /
+                    // `claim_prompt_receipt`): an abort after
+                    // the commit must not leave either stale.
+                    if matches!(claim, Ok(ReceiptClaim::Claimed(_))) {
+                        fingerprints
+                            .lock()
+                            .unwrap()
+                            .insert(agent_owned.clone(), fingerprint);
+                        claims
+                            .lock()
+                            .expect("receipt claims lock poisoned")
+                            .insert((
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_owned.clone(),
+                                message_owned.clone(),
+                            ));
+                    }
+                    claim
                 })
                 .await
             else {
@@ -8349,19 +8987,7 @@ impl AgentsCore {
             };
             let claim = claim?;
             match claim {
-                ReceiptClaim::Claimed(_) => {
-                    self.inner
-                        .queue_persisted_fingerprints
-                        .lock()
-                        .unwrap()
-                        .insert(agent_id.to_string(), fingerprint);
-                    self.inner.receipt_claims.lock().await.insert((
-                        PROMPT_RECEIPT_NAMESPACE.to_string(),
-                        agent_id.to_string(),
-                        message_id.to_string(),
-                    ));
-                    Ok(None)
-                }
+                ReceiptClaim::Claimed(_) => Ok(None),
                 ReceiptClaim::Existing(record) => self
                     .existing_receipt_outcome(&record, &hash, agent_id, message_id, behavior)
                     .await
@@ -8409,9 +9035,10 @@ impl AgentsCore {
             let now = Utc::now().to_rfc3339();
             let from_states: Vec<ReceiptState> = from_states.to_vec();
             let (agent_owned, message_owned) = (agent_id.to_string(), message_id.to_string());
+            let claims = self.inner.receipt_claims.clone();
             let outcome = match self
                 .sqlite_blocking(move |sqlite| {
-                    sqlite.transition_receipt(
+                    let outcome = sqlite.transition_receipt(
                         PROMPT_RECEIPT_NAMESPACE,
                         &agent_owned,
                         &message_owned,
@@ -8419,7 +9046,21 @@ impl AgentsCore {
                         to_state,
                         result_json.as_deref(),
                         &now,
-                    )
+                    );
+                    // Forget the claim inside the closure, so
+                    // an abort after the commit cannot strand
+                    // it (see `claim_prompt_receipt`).
+                    if matches!(outcome, Ok(true)) && to_state == ReceiptState::Completed {
+                        claims
+                            .lock()
+                            .expect("receipt claims lock poisoned")
+                            .remove(&(
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_owned.clone(),
+                                message_owned.clone(),
+                            ));
+                    }
+                    outcome
                 })
                 .await
             {
@@ -8427,16 +9068,7 @@ impl AgentsCore {
                 None => Err(AgentsError::storage("paseo.db is not open")),
             };
             match outcome {
-                Ok(moved) => {
-                    if to_state == ReceiptState::Completed {
-                        self.inner.receipt_claims.lock().await.remove(&(
-                            PROMPT_RECEIPT_NAMESPACE.to_string(),
-                            agent_id.to_string(),
-                            message_id.to_string(),
-                        ));
-                    }
-                    Ok(moved)
-                }
+                Ok(moved) => Ok(moved),
                 Err(e) => {
                     eprintln!(
                         "warning: prompt receipt {message_id} for agent {agent_id} transition failed: {e}"
@@ -8490,9 +9122,26 @@ impl AgentsCore {
                 })
                 .collect();
             let now = Utc::now().to_rfc3339();
+            let claims = self.inner.receipt_claims.clone();
+            let claim_keys: Vec<String> = receipted.iter().map(|(key, _)| key.clone()).collect();
+            let agent_owned = agent_id.to_string();
             let outcome = match self
                 .sqlite_blocking(move |sqlite| {
-                    sqlite.transition_receipts(PROMPT_RECEIPT_NAMESPACE, &transitions, &now)
+                    let outcome =
+                        sqlite.transition_receipts(PROMPT_RECEIPT_NAMESPACE, &transitions, &now);
+                    // Forget claims inside the closure (see
+                    // `transition_prompt_receipt`).
+                    if matches!(outcome, Ok(true)) && to_state == ReceiptState::Completed {
+                        let mut claims = claims.lock().expect("receipt claims lock poisoned");
+                        for key in claim_keys {
+                            claims.remove(&(
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_owned.clone(),
+                                key,
+                            ));
+                        }
+                    }
+                    outcome
                 })
                 .await
             {
@@ -8500,19 +9149,7 @@ impl AgentsCore {
                 None => Err(AgentsError::storage("paseo.db is not open")),
             };
             match outcome {
-                Ok(moved) => {
-                    if moved && to_state == ReceiptState::Completed {
-                        let mut claims = self.inner.receipt_claims.lock().await;
-                        for (key, _) in receipted {
-                            claims.remove(&(
-                                PROMPT_RECEIPT_NAMESPACE.to_string(),
-                                agent_id.to_string(),
-                                key.clone(),
-                            ));
-                        }
-                    }
-                    Ok(moved)
-                }
+                Ok(moved) => Ok(moved),
                 Err(e) => {
                     eprintln!(
                         "warning: prompt receipts for agent {agent_id} batch transition failed: {e}"
@@ -8740,6 +9377,18 @@ impl AgentsCore {
                 queue.admit(message)?;
                 (held, reopen, inserted)
             };
+            // Abort guard before the claim+persist await: an
+            // abort withdraws the row, or holds it when the
+            // detached claim landed (see `QueueRollback`).
+            let mut rollback = QueueMutationGuard::new(
+                self,
+                id,
+                QueueRollback::Admitted {
+                    message_id: effective_id.clone(),
+                    inserted,
+                    has_receipt: message_id.is_some(),
+                },
+            );
             let duplicate = match self
                 .persist_queue_claiming_receipt(
                     id,
@@ -8755,6 +9404,7 @@ impl AgentsCore {
                             q.withdraw(&effective_id);
                         }
                     }
+                    rollback.disarm();
                     return Err(e);
                 }
             };
@@ -8764,6 +9414,7 @@ impl AgentsCore {
                         q.withdraw(&effective_id);
                     }
                 }
+                rollback.disarm();
                 return Ok(MessageAdmission {
                     receipt,
                     dispatch: None,
@@ -8777,6 +9428,7 @@ impl AgentsCore {
             drop(_persist_guard);
             self.publish_queue_changed(id);
             if held {
+                rollback.disarm();
                 return Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
                     dispatch: None,
@@ -8794,6 +9446,7 @@ impl AgentsCore {
                     .await;
             }
             let dispatch = self.spawn_queue_drain(id, generation);
+            rollback.disarm();
             return Ok(MessageAdmission {
                 receipt: receipt(SendMessageStatus::Dispatched),
                 dispatch: Some(dispatch),
@@ -8870,6 +9523,19 @@ impl AgentsCore {
                     }
                     inserted
                 };
+                // Abort guard before the claim+persist await
+                // (the row is already marked dispatching):
+                // cleanup withdraws it, or unmarks+holds it
+                // when the detached claim landed.
+                let mut rollback = QueueMutationGuard::new(
+                    self,
+                    id,
+                    QueueRollback::Admitted {
+                        message_id: effective_id.clone(),
+                        inserted,
+                        has_receipt: message_id.is_some(),
+                    },
+                );
                 let duplicate = match self
                     .persist_queue_claiming_receipt(
                         id,
@@ -8885,6 +9551,7 @@ impl AgentsCore {
                                 q.withdraw(&effective_id);
                             }
                         }
+                        rollback.disarm();
                         return Err(e);
                     }
                 };
@@ -8894,6 +9561,7 @@ impl AgentsCore {
                             q.withdraw(&effective_id);
                         }
                     }
+                    rollback.disarm();
                     return Ok(MessageAdmission {
                         receipt,
                         dispatch: None,
@@ -8901,8 +9569,19 @@ impl AgentsCore {
                 }
                 drop(_persist_guard);
                 self.publish_queue_changed(id);
-                let mut cleanup =
-                    DispatchCleanupGuard::steer(self, id, &effective_id, message_id.is_some());
+                // Hand off from the admission rollback to the
+                // dispatch guard with no await in between, and
+                // flip to dispatching before the receipt
+                // transition await.
+                let mut cleanup = DispatchCleanupGuard::steer(
+                    self,
+                    id,
+                    &effective_id,
+                    message_id.is_some(),
+                    None,
+                );
+                cleanup.mark_dispatching();
+                rollback.disarm();
                 if message_id.is_some() {
                     // Fail closed, mirroring `promote_queued_steer`:
                     // steer only once the receipt is durably
@@ -8932,7 +9611,7 @@ impl AgentsCore {
                         .await
                     };
                     if !matches!(transitioned, Ok(true)) {
-                        cleanup.disarm();
+                        cleanup.mark_pre_dispatch();
                         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                             q.set_dispatching(&effective_id, false);
                         }
@@ -8952,6 +9631,7 @@ impl AgentsCore {
                             );
                         }
                         self.publish_queue_changed(id);
+                        cleanup.disarm();
                         return Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Queued),
                             dispatch: None,
@@ -8979,7 +9659,9 @@ impl AgentsCore {
                         None => Ok(false),
                     }
                 };
-                cleanup.disarm();
+                if !matches!(steered, Ok(true)) {
+                    cleanup.mark_pre_dispatch();
+                }
                 match steered {
                     Ok(true) => {
                         // Delivered into the running turn: withdraw
@@ -9003,6 +9685,7 @@ impl AgentsCore {
                                 )
                                 .await;
                         }
+                        cleanup.disarm();
                         Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Dispatched),
                             dispatch: None,
@@ -9033,11 +9716,14 @@ impl AgentsCore {
                         // Recheck and drain ourselves; the
                         // receipt then honestly says dispatched.
                         if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
+                            let dispatch = self.spawn_queue_drain(id, generation);
+                            cleanup.disarm();
                             return Ok(MessageAdmission {
                                 receipt: receipt(SendMessageStatus::Dispatched),
-                                dispatch: Some(self.spawn_queue_drain(id, generation)),
+                                dispatch: Some(dispatch),
                             });
                         }
+                        cleanup.disarm();
                         Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Queued),
                             dispatch: None,
@@ -9067,6 +9753,7 @@ impl AgentsCore {
                                 .await;
                         }
                         let dispatch = tokio::spawn(async move { Err(e) });
+                        cleanup.disarm();
                         Ok(MessageAdmission {
                             receipt: receipt(SendMessageStatus::Queued),
                             dispatch: Some(dispatch),
@@ -9088,6 +9775,16 @@ impl AgentsCore {
                     queue.admit(message)?;
                     inserted
                 };
+                // Abort guard before the claim+persist await.
+                let mut rollback = QueueMutationGuard::new(
+                    self,
+                    id,
+                    QueueRollback::Admitted {
+                        message_id: effective_id.clone(),
+                        inserted,
+                        has_receipt: message_id.is_some(),
+                    },
+                );
                 let duplicate = match self
                     .persist_queue_claiming_receipt(
                         id,
@@ -9103,6 +9800,7 @@ impl AgentsCore {
                                 q.withdraw(&effective_id);
                             }
                         }
+                        rollback.disarm();
                         return Err(e);
                     }
                 };
@@ -9112,6 +9810,7 @@ impl AgentsCore {
                             q.withdraw(&effective_id);
                         }
                     }
+                    rollback.disarm();
                     return Ok(MessageAdmission {
                         receipt,
                         dispatch: None,
@@ -9124,11 +9823,14 @@ impl AgentsCore {
                 // its settle-drain already passed — the row
                 // would sit queued forever. Recheck and drain.
                 if !self.agent_is_running(id).await && !self.queue_is_held(id).await {
+                    let dispatch = self.spawn_queue_drain(id, generation);
+                    rollback.disarm();
                     return Ok(MessageAdmission {
                         receipt: receipt(SendMessageStatus::Dispatched),
-                        dispatch: Some(self.spawn_queue_drain(id, generation)),
+                        dispatch: Some(dispatch),
                     });
                 }
+                rollback.disarm();
                 Ok(MessageAdmission {
                     receipt: receipt(SendMessageStatus::Queued),
                     dispatch: None,
@@ -9871,7 +10573,7 @@ impl AgentsCore {
         self.inner
             .receipt_claims
             .lock()
-            .await
+            .expect("receipt claims lock poisoned")
             .retain(|(_, scope_id, _)| scope_id != id);
         #[cfg(feature = "sqlite")]
         {
@@ -20539,7 +21241,7 @@ mod pending_permission_settle_tests {
         })
         .unwrap();
         assert!(core.read_rewind_intent(&agent_id).is_some());
-        core.inner.receipt_claims.lock().await.insert((
+        core.inner.receipt_claims.lock().unwrap().insert((
             PROMPT_RECEIPT_NAMESPACE.to_string(),
             agent_id.clone(),
             "msg-1".to_string(),
@@ -20604,7 +21306,7 @@ mod pending_permission_settle_tests {
             core.inner
                 .receipt_claims
                 .lock()
-                .await
+                .unwrap()
                 .iter()
                 .all(|(_, scope, _)| scope != &agent_id),
             "delete leaked an in-process receipt claim"
@@ -21307,6 +22009,379 @@ mod queue_track_tests {
             "retry must answer outcome-unknown"
         );
         f.block.store(false, Ordering::SeqCst);
+    }
+
+    /// Install the one-shot persist gate: the next queue
+    /// persist/claim sync blocks in its blocking closure.
+    fn install_persist_gate(f: &Fixture) -> Arc<QueuePersistTestGate> {
+        let gate = Arc::new(QueuePersistTestGate::new());
+        *f.core.inner.queue_persist_test_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    async fn wait_gate_entered(gate: &QueuePersistTestGate) {
+        for _ in 0..400 {
+            if gate.entered() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("queue persist never reached the test gate");
+    }
+
+    async fn wait_snapshot(f: &Fixture, pred: impl Fn(&QueueSnapshot) -> bool) -> QueueSnapshot {
+        let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        for _ in 0..400 {
+            if pred(&snapshot) {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        }
+        panic!("queue snapshot never matched: {snapshot:?}");
+    }
+
+    /// Durable queue rows (ids, held) as a restart would load.
+    async fn durable_queue(f: &Fixture) -> (Vec<String>, bool) {
+        let agent_id = f.agent_id.clone();
+        f.core
+            .sqlite_blocking(move |sqlite| sqlite.load_queues())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|(id, _, _)| id == &agent_id)
+            .map(|(_, items, held)| (items.iter().map(|m| m.message_id.clone()).collect(), held))
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_drain_persist_returns_batch_to_held_queue() {
+        // Abort while the drain's pre-dispatch persist is in
+        // its blocking closure: the batch was already taken
+        // from the queue, and the guard used to be installed
+        // only after that persist, so the batch wedged in
+        // the dispatching map forever.
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "queued one").await;
+        let gate = install_persist_gate(&f);
+        // Turn settles and drains: the drain persist blocks.
+        f.block.store(false, Ordering::SeqCst);
+        wait_gate_entered(&gate).await;
+        running.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.held
+                && s.messages.len() == 1
+                && s.messages[0].message_id == "q1"
+                && !s.messages[0].dispatching
+        })
+        .await;
+        assert!(snapshot.held, "{snapshot:?}");
+        // Provider never saw the queued prompt; receipt stays
+        // admitted and a retry answers duplicate.
+        assert_eq!(f.runs.lock().unwrap().clone(), vec!["first".to_string()]);
+        let (durable, durable_held) = durable_queue(&f).await;
+        assert_eq!(durable, vec!["q1".to_string()]);
+        assert!(durable_held);
+        let retry = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "queued one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("q1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.receipt.status, SendMessageStatus::Duplicate);
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_promote_steer_persist_unmarks_and_restores_behavior() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "steer me").await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let promote = tokio::spawn(async move {
+            core.promote_queued(&agent_id, "q1", ActiveTurnBehavior::Steer)
+                .await
+        });
+        wait_gate_entered(&gate).await;
+        promote.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.messages.len() == 1
+                && !s.messages[0].dispatching
+                && s.messages[0].behavior == ActiveTurnBehavior::Queue
+        })
+        .await;
+        assert!(!snapshot.held, "{snapshot:?}");
+        assert!(f.steered.lock().unwrap().is_empty());
+        let (durable, _) = durable_queue(&f).await;
+        assert_eq!(durable, vec!["q1".to_string()]);
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_withdraw_persist_restores_row_in_order() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "one").await;
+        admit_queued(&f, "q2", "two").await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let withdraw = tokio::spawn(async move { core.withdraw_queued(&agent_id, "q1").await });
+        wait_gate_entered(&gate).await;
+        withdraw.abort();
+        gate.release();
+        // The detached sync (without q1) lands first; the
+        // rollback persist must overwrite it, in memory and
+        // durably, with q1 back at its old position. Poll
+        // the durable side too: the in-memory row returns
+        // before the rollback sync lands.
+        let mut durable = Vec::new();
+        for _ in 0..400 {
+            durable = durable_queue(&f).await.0;
+            if durable == vec!["q1".to_string(), "q2".to_string()] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(durable, vec!["q1".to_string(), "q2".to_string()]);
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert_eq!(
+            snapshot
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q1", "q2"]
+        );
+        // Fingerprint tracks the rolled-back durable queue.
+        let fingerprint = f
+            .core
+            .inner
+            .queue_persisted_fingerprints
+            .lock()
+            .unwrap()
+            .get(&f.agent_id)
+            .copied();
+        assert_eq!(
+            fingerprint,
+            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
+        );
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_switch_admit_persist_withdraws_switch_row() {
+        let f = fixture().await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let switch = tokio::spawn(async move {
+            core.queue_provider_switch(
+                &agent_id,
+                "mock",
+                ProviderSwitchSettings::default(),
+                "switch prompt",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+        });
+        wait_gate_entered(&gate).await;
+        switch.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| s.messages.is_empty()).await;
+        assert!(snapshot.messages.is_empty(), "{snapshot:?}");
+        // Durable side settles empty too (rollback sync after
+        // the detached admit sync).
+        let mut durable = vec!["pending".to_string()];
+        for _ in 0..400 {
+            durable = durable_queue(&f).await.0;
+            if durable.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(durable.is_empty(), "{durable:?}");
+        assert!(f.runs.lock().unwrap().is_empty());
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_admit_claim_holds_row_and_records_claim_and_fingerprint() {
+        // Abort at the claim+sync await: the detached
+        // transaction still commits, so the row is claimed
+        // work — it stays queued and held (no drain was
+        // spawned), and the in-process claim + persist
+        // fingerprint are recorded by the blocking closure.
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let admit = tokio::spawn(async move {
+            core.admit_message(
+                &agent_id,
+                "claimed one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("c1"),
+            )
+            .await
+        });
+        wait_gate_entered(&gate).await;
+        admit.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.held && s.messages.len() == 1 && !s.messages[0].dispatching
+        })
+        .await;
+        assert_eq!(snapshot.messages[0].message_id, "c1");
+        assert!(
+            f.core.inner.receipt_claims.lock().unwrap().contains(&(
+                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                f.agent_id.clone(),
+                "c1".to_string(),
+            )),
+            "claim recorded inside the blocking closure"
+        );
+        let fingerprint = f
+            .core
+            .inner
+            .queue_persisted_fingerprints
+            .lock()
+            .unwrap()
+            .get(&f.agent_id)
+            .copied();
+        assert_eq!(
+            fingerprint,
+            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
+        );
+        let (durable, durable_held) = durable_queue(&f).await;
+        assert_eq!(durable, vec!["c1".to_string()]);
+        assert!(durable_held);
+        let retry = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "claimed one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("c1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.receipt.status, SendMessageStatus::Duplicate);
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_steer_admit_claim_unmarks_and_holds_row() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let admit = tokio::spawn(async move {
+            core.admit_message(
+                &agent_id,
+                "steer claimed",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Steer),
+                Some("s1"),
+            )
+            .await
+        });
+        wait_gate_entered(&gate).await;
+        admit.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.held
+                && s.messages.len() == 1
+                && s.messages[0].message_id == "s1"
+                && !s.messages[0].dispatching
+        })
+        .await;
+        assert!(snapshot.held, "{snapshot:?}");
+        assert!(f.steered.lock().unwrap().is_empty());
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_promote_interrupt_restores_behavior_and_holds() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "promote me").await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let promote = tokio::spawn(async move {
+            core.promote_queued(&agent_id, "q1", ActiveTurnBehavior::Interrupt)
+                .await
+        });
+        // The gate blocks the interrupt's queue-hold persist,
+        // after the row was restamped to interrupt.
+        wait_gate_entered(&gate).await;
+        promote.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.held
+                && s.messages.len() == 1
+                && s.messages[0].behavior == ActiveTurnBehavior::Queue
+                && !s.messages[0].dispatching
+        })
+        .await;
+        assert!(snapshot.held, "{snapshot:?}");
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
     }
 
     #[test]
