@@ -555,13 +555,20 @@ fn extra_over_cap(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
             serde_json::Value::Number(_) => 24,
             serde_json::Value::String(s) => s.len() + 2,
             serde_json::Value::Array(items) => {
-                return items.iter().any(|v| estimate(v, budget, depth + 1));
+                // Brackets charge 2 even when empty (like
+                // `value_serialized_len`): empty containers
+                // charged 0, so thousands of `[]`/`{}` passed
+                // the extra cap while serializing far past it.
+                *budget = budget.saturating_sub(2);
+                return *budget == 0 || items.iter().any(|v| estimate(v, budget, depth + 1));
             }
             serde_json::Value::Object(map) => {
-                return map.iter().any(|(k, v)| {
-                    *budget = budget.saturating_sub(k.len() + 3);
-                    *budget == 0 || estimate(v, budget, depth + 1)
-                });
+                *budget = budget.saturating_sub(2);
+                return *budget == 0
+                    || map.iter().any(|(k, v)| {
+                        *budget = budget.saturating_sub(k.len() + 3);
+                        *budget == 0 || estimate(v, budget, depth + 1)
+                    });
             }
         };
         *budget = budget.saturating_sub(cost);
@@ -4093,5 +4100,24 @@ mod tests {
         )
         .unwrap();
         assert!(auth.load_store().is_err(), "oversized extra refused");
+    }
+
+    #[test]
+    fn extra_over_cap_charges_empty_containers() {
+        // Regression: empty Array/Object charged 0, so
+        // thousands of `[]`/`{}` passed the 4 KiB extra cap
+        // while serializing far past it.
+        for filler in [
+            serde_json::Value::Array(vec![]),
+            serde_json::Value::Object(Default::default()),
+        ] {
+            let mut extra = serde_json::Map::new();
+            extra.insert("a".into(), serde_json::Value::Array(vec![filler; 3000]));
+            assert!(extra_over_cap(&extra), "empty-container flood refused");
+        }
+        // A few empty containers still pass.
+        let mut extra = serde_json::Map::new();
+        extra.insert("a".into(), serde_json::json!([[], {}]));
+        assert!(!extra_over_cap(&extra));
     }
 }
