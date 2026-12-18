@@ -269,8 +269,13 @@ before dispatch. On queued paths the claim and the queue-row mirror commit in on
 transaction, so a crash cannot leave an `admitted` receipt whose prompt never queued (a retry
 acked `duplicate` for a prompt that never ran) or a queue row with no receipt. The direct
 interrupt path has no queue row and claims `dispatching` up front, so a crash before the
-handoff reads outcome-unknown. A dispatch task that panics or is aborted mid-dispatch clears
-its dispatching marker and holds the queue (no automatic redispatch; the receipt stays
+handoff reads outcome-unknown. Queue mutations are abort-safe by phase: a task that panics or
+is aborted after mutating the queue but before the provider handoff (taking a drain batch,
+marking a steer row, withdrawing, admitting a message or switch, promoting) rolls the mutation
+back — batch returned to the held queue, steer row unmarked with its behaviour restored,
+withdrawn row reinserted, unclaimed admitted row withdrawn, claimed row kept held — and
+re-persists after any detached sync from the aborted persist lands. An abort after the handoff
+clears the dispatching marker and holds the queue (no automatic redispatch; the receipt stays
 `dispatching` and a retry answers outcome-unknown) instead of wedging the queue track until
 restart; the same drop-guard shape frees a schedule whose run task dies. The row holds a SHA-256 hash of agent + text + sender + effective
 behaviour and the stored result, never the prompt. It moves `admitted -> dispatching -> completed`
