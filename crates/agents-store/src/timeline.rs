@@ -79,6 +79,16 @@ pub trait TimelineStore {
         offset: usize,
     ) -> Result<Vec<Value>, StoreError>;
 
+    /// One forward page of active rows past `after_seq_start`
+    /// (`None` from the first row), oldest-first: the fork
+    /// copy's cursor over a whole history.
+    fn read_rows_page_after(
+        &self,
+        agent_id: &str,
+        after_seq_start: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Value>, StoreError>;
+
     /// Paged authoritative fetch. `options` is the kernel fetch object
     /// (`direction` `"tail"`/`"after"`, `cursor`, `limit`, `wholeTurns`);
     /// the result carries `rows`, `hasOlder`/`hasNewer`, `reset`,
@@ -190,6 +200,19 @@ impl TimelineStore for SqliteStore {
         )?)
     }
 
+    fn read_rows_page_after(
+        &self,
+        agent_id: &str,
+        after_seq_start: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        Ok(self.timeline_backend().read_rows_page_after(
+            &TimelineScope::root(agent_id),
+            after_seq_start,
+            limit,
+        )?)
+    }
+
     fn fetch(&self, agent_id: &str, options: Value) -> Result<Value, StoreError> {
         Ok(self
             .timeline_backend()
@@ -293,6 +316,53 @@ mod tests {
         assert_eq!(page["rows"].as_array().unwrap().len(), 1);
         assert_eq!(page["hasOlder"], true);
         assert_eq!(page["hasNewer"], false);
+    }
+
+    #[test]
+    fn read_rows_page_after_walks_active_rows_by_cursor() {
+        // Forward cursor pages (the fork copy): every active
+        // row exactly once in seq order, unknown foreign rows
+        // included in the raw page so the cursor advances past
+        // them, retired rows excluded, and a cursor at the
+        // last row reads empty.
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_timeline("a1", TimelineSeed::default())
+            .unwrap();
+        let entry = |item: serde_json::Value| {
+            TimelineEntry::with_turn(item, "t1", "2026-12-11T10:00:00.000Z")
+        };
+        store
+            .append(
+                "a1",
+                &[
+                    user("one", "m1"),
+                    entry(json!({"type":"future_kind","payload":1})),
+                    user("three", "m3"),
+                    user("four", "m4"),
+                    user("five", "m5"),
+                ],
+            )
+            .unwrap();
+        let seqs = |rows: &[Value]| {
+            rows.iter()
+                .map(|r| r["seqStart"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let page = store.read_rows_page_after("a1", None, 2).unwrap();
+        assert_eq!(seqs(&page), vec![1, 2]);
+        let page = store.read_rows_page_after("a1", Some(2), 2).unwrap();
+        assert_eq!(seqs(&page), vec![3, 4]);
+        let page = store.read_rows_page_after("a1", Some(4), 2).unwrap();
+        assert_eq!(seqs(&page), vec![5]);
+        assert!(store
+            .read_rows_page_after("a1", Some(5), 2)
+            .unwrap()
+            .is_empty());
+        // Retired rows leave the walk.
+        store.retire("a1", 4, &[]).unwrap();
+        let page = store.read_rows_page_after("a1", None, 10).unwrap();
+        assert_eq!(seqs(&page), vec![1, 2, 3]);
     }
 
     #[test]

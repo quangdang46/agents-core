@@ -449,6 +449,26 @@ pub const WORKSPACE_CREATE_RECEIPT_NAMESPACE: &str = "workspace.create";
 /// and nothing can find.
 pub const FORK_JOURNAL_NAMESPACE: &str = "agent.fork";
 
+/// Rows per fork-copy chunk: the source history pages by
+/// cursor and each chunk appends in one transaction (SQLite)
+/// or one batch write (JSONL), so a fork neither loads the
+/// whole history nor pays a lock/transaction/sync per row.
+const FORK_COPY_CHUNK_ROWS: usize = 256;
+
+/// Fork-copy source cursor. The backend is chosen by the
+/// first chunk (SQLite when a store is open in this process,
+/// else the JSONL fallback) and pinned for the whole copy:
+/// switching source backends mid-copy could duplicate or
+/// skip rows, so a store that vanishes mid-copy fails the
+/// chunk (and the fork discards) instead.
+enum ForkSourceCursor {
+    Start,
+    #[cfg(feature = "sqlite")]
+    Sqlite(i64),
+    Jsonl(u64),
+    Done,
+}
+
 /// Scope id for daemon-wide creation keys.
 const CREATION_RECEIPT_SCOPE: &str = "daemon";
 
@@ -6975,13 +6995,16 @@ impl AgentsCore {
     /// failure (corrupt middle line) is logged and the mirror
     /// rows still serve, instead of the whole fetch reading
     /// empty.
+    /// Full merged load, kept as the tests' oracle: production
+    /// paths page by window/cursor instead.
+    #[cfg(test)]
     async fn merged_jsonl_rows(&self, agent_id: &str) -> Vec<TimelineItem> {
         self.merged_jsonl_window(agent_id, crate::timeline::TimelineWindow::All)
             .await
             .0
     }
 
-    /// Windowed [`Self::merged_jsonl_rows`]: the on-disk scan
+    /// Windowed merged JSONL load: the on-disk scan
     /// streams on the blocking pool retaining only the window
     /// slice, the mirror (itself capped) merges over it, and
     /// the union is trimmed back to the window. Returns the
@@ -7017,9 +7040,68 @@ impl AgentsCore {
                 );
             }
         }
-        for item in self.timeline_snapshot(agent_id).await {
-            min_seq = Some(min_seq.map_or(item.seq, |m: u64| m.min(item.seq)));
-            max_seq = Some(max_seq.map_or(item.seq, |m: u64| m.max(item.seq)));
+        // Merge the mirror over the disk slice, cloning only
+        // the mirror rows that can survive the window trim
+        // below (the fork copy pages this per chunk; cloning
+        // the whole capped mirror per chunk would dominate).
+        // Bounds still cover every mirror row.
+        let (mirror_rows, mirror_min, mirror_max) = {
+            let projections = self.inner.projections.lock().await;
+            match projections.get(agent_id) {
+                None => (Vec::new(), None, None),
+                Some(projection) => {
+                    let rows = projection.rows();
+                    let mirror_min = rows.iter().map(|r| r.seq).min();
+                    let mirror_max = rows.iter().map(|r| r.seq).max();
+                    use crate::timeline::TimelineWindow as Window;
+                    let mut eligible: Vec<&TimelineItem> = rows
+                        .iter()
+                        .filter(|r| match window {
+                            Window::All | Window::Tail(_) => true,
+                            Window::After { seq, .. } => r.seq > seq,
+                            Window::AtOrAfter { seq, .. } => r.seq >= seq,
+                            Window::Before { seq, .. } => r.seq < seq,
+                        })
+                        .collect();
+                    eligible.sort_by_key(|r| r.seq);
+                    // Duplicate seqs: the last row wins, as
+                    // the by-seq union merge below resolved
+                    // them; dedup before truncating so a
+                    // duplicate cannot displace a distinct
+                    // seq from the window.
+                    let mut candidates: Vec<&TimelineItem> = Vec::new();
+                    for row in eligible {
+                        match candidates.last_mut() {
+                            Some(last) if last.seq == row.seq => *last = row,
+                            _ => candidates.push(row),
+                        }
+                    }
+                    let candidates = match window {
+                        Window::All => candidates,
+                        Window::Tail(n) => candidates.split_off(candidates.len().saturating_sub(n)),
+                        Window::After { limit, .. } | Window::AtOrAfter { limit, .. } => {
+                            candidates.truncate(limit);
+                            candidates
+                        }
+                        Window::Before { limit, .. } => {
+                            candidates.split_off(candidates.len().saturating_sub(limit))
+                        }
+                    };
+                    (
+                        candidates.into_iter().cloned().collect(),
+                        mirror_min,
+                        mirror_max,
+                    )
+                }
+            }
+        };
+        if let Some(mirror_min) = mirror_min {
+            min_seq = Some(min_seq.map_or(mirror_min, |m: u64| m.min(mirror_min)));
+        }
+        if let Some(mirror_max) = mirror_max {
+            max_seq = Some(max_seq.map_or(mirror_max, |m: u64| m.max(mirror_max)));
+        }
+        for item in mirror_rows {
             by_seq.insert(item.seq, item);
         }
         // Trim the union back to the window (the mirror may
@@ -7033,6 +7115,11 @@ impl AgentsCore {
             crate::timeline::TimelineWindow::After { seq, limit } => by_seq
                 .into_values()
                 .filter(|item| item.seq > seq)
+                .take(limit)
+                .collect(),
+            crate::timeline::TimelineWindow::AtOrAfter { seq, limit } => by_seq
+                .into_values()
+                .filter(|item| item.seq >= seq)
                 .take(limit)
                 .collect(),
             crate::timeline::TimelineWindow::Before { seq, limit } => {
@@ -7115,9 +7202,9 @@ impl AgentsCore {
         agent_id: &str,
         item: TimelineItem,
         commit_switch: bool,
-        // Strict appends (switch marker, fork timeline copy)
-        // surface durable-write failures instead of advancing
-        // only the mirror.
+        // Strict appends (switch marker) surface
+        // durable-write failures instead of advancing only
+        // the mirror.
         strict: bool,
     ) -> Result<()> {
         let _ = commit_switch;
@@ -7219,6 +7306,148 @@ impl AgentsCore {
                 .await
                 .insert(agent_id.to_string(), projection);
             Ok(())
+        }
+    }
+
+    /// Append one chunk of raw timeline entries strictly
+    /// (the fork copy): durable-write failures surface and
+    /// the mirror never advances past the durable timeline.
+    /// The per-agent timeline lock is taken once for the
+    /// chunk, not per row.
+    ///
+    /// SQLite: one `sqlite_blocking` hop appends the chunk
+    /// in one backend transaction (folding sequentially
+    /// inside it, exactly as per-row appends would), then
+    /// the mirror folds the chunk under one projections-lock
+    /// hold with the assigned source seqs. A failed
+    /// transaction commits nothing and folds nothing.
+    ///
+    /// JSONL fallback: the mirror projection is taken out of
+    /// the map (readers keep serving the durable pre-chunk
+    /// rows, never ghost rows), folded in place with a
+    /// rollback checkpoint — no per-row mirror clone — and
+    /// the folded rows land in one batch write+sync. A
+    /// failed write truncates the file back
+    /// (`TimelineStore::append_batch`) and the checkpoint
+    /// rolls the mirror back before it is reinstalled.
+    async fn append_timeline_items_inner(
+        &self,
+        agent_id: &str,
+        items: Vec<TimelineItem>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<TimelineItem> = items
+            .into_iter()
+            .map(crate::timeline::limit_timeline_item)
+            .collect();
+        let timeline_lock = self.timeline_lock(agent_id).await;
+        let _timeline_guard = timeline_lock.lock().await;
+        #[cfg(feature = "sqlite")]
+        {
+            // Share the chunk with the blocking closure
+            // through an `Arc` instead of cloning it: the
+            // closure is dropped when the blocking task (or
+            // the no-store early return) completes, so the
+            // chunk is uniquely owned again for the mirror
+            // fold below.
+            let shared = Arc::new(items);
+            let agent_owned = agent_id.to_string();
+            let shared_owned = shared.clone();
+            let sqlite_result = self
+                .sqlite_blocking(move |sqlite| sqlite.append_items(&agent_owned, &shared_owned))
+                .await;
+            let items = Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+            if let Some(result) = sqlite_result {
+                let seqs = result?;
+                if seqs.len() != items.len() {
+                    return Err(AgentsError::storage(format!(
+                        "sqlite chunk append returned {} seqs for {} entries",
+                        seqs.len(),
+                        items.len()
+                    )));
+                }
+                let mut projections = self.inner.projections.lock().await;
+                let projection = projections
+                    .entry(agent_id.to_string())
+                    .or_insert_with(TimelineProjection::new);
+                for (item, seq) in items.into_iter().zip(seqs) {
+                    projection.append_stored(item, seq);
+                }
+                return Ok(());
+            }
+            // No SQLite handle for this process: JSONL
+            // fallback below, with the chunk recovered above.
+            return self.append_timeline_chunk_jsonl(agent_id, items).await;
+        }
+        #[cfg(not(feature = "sqlite"))]
+        self.append_timeline_chunk_jsonl(agent_id, items).await
+    }
+
+    /// JSONL-fallback leg of
+    /// [`Self::append_timeline_items_inner`]; the caller
+    /// holds the per-agent timeline lock.
+    async fn append_timeline_chunk_jsonl(
+        &self,
+        agent_id: &str,
+        items: Vec<TimelineItem>,
+    ) -> Result<()> {
+        let existing = self.inner.projections.lock().await.remove(agent_id);
+        let was_existing = existing.is_some();
+        let mut projection = match existing {
+            Some(projection) => projection,
+            None => {
+                // Seed the sequence from the durable JSONL
+                // rows, as the single append does: a corrupt
+                // seq with no successor fails loudly instead
+                // of re-assigning seqs over durable rows.
+                let store = self.inner.timelines.clone();
+                let agent_owned = agent_id.to_string();
+                let seed = tokio::task::spawn_blocking(move || store.max_seq(&agent_owned))
+                    .await
+                    .expect("jsonl seed task panicked")?;
+                if seed >= crate::timeline::MAX_TIMELINE_SEQ {
+                    return Err(AgentsError::storage(format!(
+                        "JSONL timeline for agent {agent_id} has seq {seed} with no successor; refusing to append"
+                    )));
+                }
+                TimelineProjection::with_next_seq(seed)
+            }
+        };
+        let (folded, checkpoint) = projection.append_batch(items);
+        let store = self.inner.timelines.clone();
+        let agent_owned = agent_id.to_string();
+        let written =
+            tokio::task::spawn_blocking(move || store.append_batch(&agent_owned, &folded))
+                .await
+                .expect("jsonl append task panicked");
+        match written {
+            Ok(()) => {
+                self.inner
+                    .projections
+                    .lock()
+                    .await
+                    .insert(agent_id.to_string(), projection);
+                Ok(())
+            }
+            Err(e) => {
+                // Roll the mirror back to the pre-chunk state
+                // (the file was truncated back by the batch
+                // write). A projection seeded for this chunk
+                // is dropped instead of installed, so the
+                // next append re-seeds from disk exactly as
+                // the single-append path leaves it.
+                if was_existing {
+                    projection.rollback(checkpoint);
+                    self.inner
+                        .projections
+                        .lock()
+                        .await
+                        .insert(agent_id.to_string(), projection);
+                }
+                Err(AgentsError::from(e))
+            }
         }
     }
 
@@ -9551,10 +9780,13 @@ impl AgentsCore {
                 provider: record.provider.clone(),
             });
         }
-        // Load rows before forking the provider session: a
-        // timeline load failure must not orphan a forked
-        // provider conversation with no agent record.
-        let rows = self.fork_timeline_rows(id).await?;
+        // Page the first chunk before forking the provider
+        // session: an unreadable timeline fails here instead
+        // of orphaning a forked provider conversation. The
+        // rest of the history streams by cursor during the
+        // copy below (the source op lock held here keeps it
+        // stable), so the whole history is never in memory.
+        let (mut chunk, mut cursor) = self.fork_source_chunk(id, ForkSourceCursor::Start).await?;
         // Journal the forked id before the provider fork and
         // the timeline copy: a crash after this point leaves a
         // journal naming the unpublished timeline scope, which
@@ -9580,15 +9812,22 @@ impl AgentsCore {
         forked.config = record.config.clone();
         forked.persistence = Some(handle);
         // Publish last: copy the timeline under the new id BEFORE
-        // the record exists, with strict appends. A crash or a
-        // failed row copy then leaves only journaled orphan
-        // timeline rows for an unknown id (reconciled at the
-        // next primary start), never a visible forked agent
-        // whose history is silently partial.
+        // the record exists, chunk by chunk with strict
+        // appends. A crash or a failed chunk (source page or
+        // destination append) then leaves only journaled
+        // orphan timeline rows for an unknown id (reconciled
+        // at the next primary start, or discarded below),
+        // never a visible forked agent whose history is
+        // silently partial.
         let copy = async {
-            for row in rows {
-                self.append_timeline_item_inner(&forked.id, row, false, true)
-                    .await?;
+            loop {
+                if !chunk.is_empty() {
+                    self.append_timeline_items_inner(&forked.id, chunk).await?;
+                }
+                if matches!(cursor, ForkSourceCursor::Done) {
+                    break;
+                }
+                (chunk, cursor) = self.fork_source_chunk(id, cursor).await?;
             }
             Ok::<(), AgentsError>(())
         }
@@ -9903,12 +10142,109 @@ impl AgentsCore {
         })
     }
 
-    /// Authoritative active rows for a fork copy: SQLite when
-    /// present (it holds pre-restart history the mirror
-    /// lacks), else the JSONL rows merged with the live
-    /// mirror by seq. Fork copies the whole history, so this
-    /// stays a full load; rewind resolves its cut targeted
-    /// (see [`Self::resolve_rewind_cut`]) and never calls it.
+    /// One chunk of authoritative active source rows for a
+    /// fork copy, plus the cursor for the next chunk.
+    /// SQLite when a store is open (it holds pre-restart
+    /// history the mirror lacks), else the JSONL rows merged
+    /// with the live mirror by seq, windowed by cursor. A
+    /// SQLite load failure surfaces (swallowing it would
+    /// fabricate a partial fork copy); the JSONL merged load
+    /// keeps its logged mirror-only fallback, as the full
+    /// load did.
+    async fn fork_source_chunk(
+        &self,
+        id: &str,
+        cursor: ForkSourceCursor,
+    ) -> Result<(Vec<TimelineItem>, ForkSourceCursor)> {
+        match cursor {
+            ForkSourceCursor::Done => Ok((Vec::new(), ForkSourceCursor::Done)),
+            ForkSourceCursor::Start => {
+                #[cfg(feature = "sqlite")]
+                {
+                    let id_owned = id.to_string();
+                    if let Some(page) = self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.load_items_page_after(&id_owned, None, FORK_COPY_CHUNK_ROWS)
+                        })
+                        .await
+                    {
+                        let (rows, next) = page?;
+                        let cursor = match next {
+                            Some(seq_start) => ForkSourceCursor::Sqlite(seq_start),
+                            None => ForkSourceCursor::Done,
+                        };
+                        return Ok((rows, cursor));
+                    }
+                }
+                // No store open: JSONL fallback, first page
+                // inclusive so no row the full load included
+                // is skipped.
+                let (rows, _, _) = self
+                    .merged_jsonl_window(
+                        id,
+                        crate::timeline::TimelineWindow::AtOrAfter {
+                            seq: 0,
+                            limit: FORK_COPY_CHUNK_ROWS,
+                        },
+                    )
+                    .await;
+                Ok(Self::fork_jsonl_chunk(rows))
+            }
+            #[cfg(feature = "sqlite")]
+            ForkSourceCursor::Sqlite(after_seq_start) => {
+                let id_owned = id.to_string();
+                let page = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.load_items_page_after(
+                            &id_owned,
+                            Some(after_seq_start),
+                            FORK_COPY_CHUNK_ROWS,
+                        )
+                    })
+                    .await
+                    .ok_or_else(|| {
+                        AgentsError::storage("sqlite timeline store unavailable during fork copy")
+                    })?;
+                let (rows, next) = page?;
+                let cursor = match next {
+                    Some(seq_start) => ForkSourceCursor::Sqlite(seq_start),
+                    None => ForkSourceCursor::Done,
+                };
+                Ok((rows, cursor))
+            }
+            ForkSourceCursor::Jsonl(after_seq) => {
+                let (rows, _, _) = self
+                    .merged_jsonl_window(
+                        id,
+                        crate::timeline::TimelineWindow::After {
+                            seq: after_seq,
+                            limit: FORK_COPY_CHUNK_ROWS,
+                        },
+                    )
+                    .await;
+                Ok(Self::fork_jsonl_chunk(rows))
+            }
+        }
+    }
+
+    /// Next cursor after a JSONL fork chunk: a short page
+    /// exhausts the merged history, a full page continues
+    /// after its last seq.
+    fn fork_jsonl_chunk(rows: Vec<TimelineItem>) -> (Vec<TimelineItem>, ForkSourceCursor) {
+        let cursor = if rows.len() < FORK_COPY_CHUNK_ROWS {
+            ForkSourceCursor::Done
+        } else {
+            ForkSourceCursor::Jsonl(rows.last().expect("full chunk is non-empty").seq)
+        };
+        (rows, cursor)
+    }
+
+    /// Authoritative active rows, full load: SQLite when
+    /// present, else JSONL merged with the mirror. Kept as
+    /// the tests' oracle; the fork copy pages by cursor
+    /// ([`Self::fork_source_chunk`]) and rewind resolves its
+    /// cut targeted (see [`Self::resolve_rewind_cut`]).
+    #[cfg(test)]
     async fn fork_timeline_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
         #[cfg(feature = "sqlite")]
         {
@@ -20235,6 +20571,278 @@ mod queue_track_tests {
         assert!(primary.snapshot(&f.agent_id).is_some());
         assert!(primary.snapshot(&orphan_id).is_none());
         primary.stop().await.unwrap();
+    }
+
+    /// Plant a source timeline directly in the store (one
+    /// batch append), replacing any existing scope.
+    #[cfg(feature = "sqlite")]
+    async fn plant_source_entries(
+        core: &AgentsCore,
+        agent_id: &str,
+        entries: Vec<agents_store::TimelineEntry>,
+    ) {
+        use agents_store::TimelineStore as _;
+        let owned_id = agent_id.to_string();
+        core.sqlite_blocking(move |sqlite| {
+            sqlite
+                .store()
+                .create_timeline(&owned_id, agents_store::TimelineSeed::default())
+                .unwrap();
+            sqlite.store().append(&owned_id, &entries).unwrap();
+        })
+        .await
+        .expect("store open");
+    }
+
+    /// Fork equivalence over a history spanning multiple
+    /// copy chunks: the forked timeline and its mirror match
+    /// the source row for row (seqs reassigned in order),
+    /// including a provider switch as the last row of a
+    /// chunk with the same tool call_id reopening in the
+    /// next chunk (segment reset must survive the chunk
+    /// boundary, not fold into the pre-switch row), plus
+    /// assistant/tool folds already projected in the source.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fork_chunked_copy_equivalence_over_multiple_chunks() {
+        let f = fork_fixture().await;
+        let entry = |item: serde_json::Value| {
+            agents_store::TimelineEntry::with_turn(item, "t1", "2026-12-11T10:00:00.000Z")
+        };
+        let tool = |call_id: &str, version: u64, status: &str| {
+            entry(serde_json::json!({
+                "type": "tool_call",
+                "callId": call_id,
+                "name": "bash",
+                "input": { "version": version },
+                "status": status,
+            }))
+        };
+        let total = FORK_COPY_CHUNK_ROWS * 2 + 108;
+        let mut entries = Vec::new();
+        for pos in 1..=total {
+            match pos {
+                10 => entries.push(tool("call-boundary", 1, "completed")),
+                // Last row of chunk 1: the switch; first row
+                // of chunk 2 reuses the pre-switch call_id.
+                p if p == FORK_COPY_CHUNK_ROWS => entries.push(entry(serde_json::json!({
+                    "type": "provider_switch",
+                    "fromProvider": "mock-a",
+                    "toProvider": "mock-b",
+                }))),
+                p if p == FORK_COPY_CHUNK_ROWS + 1 => {
+                    entries.push(tool("call-boundary", 2, "completed"))
+                }
+                300 => {
+                    entries.push(entry(serde_json::json!({
+                        "type": "assistant_message",
+                        "messageId": "a-fold",
+                        "text": "Hel",
+                    })));
+                    entries.push(entry(serde_json::json!({
+                        "type": "assistant_message",
+                        "messageId": "a-fold",
+                        "text": "lo",
+                    })));
+                }
+                301 => {
+                    entries.push(tool("call-fold", 1, "running"));
+                    entries.push(tool("call-fold", 1, "completed"));
+                }
+                _ => entries.push(entry(serde_json::json!({
+                    "type": "user_message",
+                    "messageId": format!("u{pos}"),
+                    "clientMessageId": format!("u{pos}"),
+                    "text": format!("row {pos}"),
+                }))),
+            }
+        }
+        plant_source_entries(&f.core, &f.agent_id, entries).await;
+        let source = f.core.fork_timeline_rows(&f.agent_id).await.unwrap();
+        assert_eq!(
+            source.len(),
+            total,
+            "planted history did not project as expected"
+        );
+
+        let forked = f.core.fork_agent(&f.agent_id, None).await.unwrap();
+
+        assert!(f.core.snapshot(&forked.id).is_some());
+        assert!(fork_journal_scopes(&f.core).await.is_empty());
+        let copied = f.core.fork_timeline_rows(&forked.id).await.unwrap();
+        // Row-for-row equivalence with seqs reassigned in
+        // copy order (no destination fold merges a row).
+        let mut expected = source.clone();
+        for (index, row) in expected.iter_mut().enumerate() {
+            row.seq = index as u64 + 1;
+        }
+        assert_eq!(
+            serde_json::to_string(&copied).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        // The mirror folded the same history.
+        let mirror = f.core.timeline_snapshot(&forked.id).await;
+        assert_eq!(
+            serde_json::to_string(&mirror).unwrap(),
+            serde_json::to_string(&copied).unwrap()
+        );
+        // Boundary rows explicitly: switch ends chunk 1, the
+        // reused call_id opens a new row in chunk 2.
+        assert!(matches!(
+            copied[FORK_COPY_CHUNK_ROWS - 1].kind,
+            TimelineKind::ProviderSwitch { .. }
+        ));
+        assert_eq!(
+            copied[FORK_COPY_CHUNK_ROWS].tool_call_id(),
+            Some("call-boundary")
+        );
+        assert_eq!(copied[299].assistant_text(), Some("Hello"));
+        assert_eq!(copied[300].tool_call_id(), Some("call-fold"));
+    }
+
+    /// A malformed source row in the second chunk fails the
+    /// copy mid-flight: chunk 1 already landed under the
+    /// journaled fork id, so the fork must discard that
+    /// timeline, clear the journal, and publish no record.
+    /// Reconciliation afterwards finds nothing to repair.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fork_chunk_failure_mid_copy_discards_and_clears_journal() {
+        let f = fork_fixture().await;
+        let entry = |item: serde_json::Value| {
+            agents_store::TimelineEntry::with_turn(item, "t1", "2026-12-11T10:00:00.000Z")
+        };
+        let total = FORK_COPY_CHUNK_ROWS + 64;
+        let mut entries = Vec::new();
+        for pos in 1..=total {
+            if pos == FORK_COPY_CHUNK_ROWS + 14 {
+                // Known type, malformed field: typed page
+                // conversion fails when chunk 2 loads.
+                entries.push(entry(serde_json::json!({
+                    "type": "user_message",
+                    "messageId": "bad-row",
+                    "text": 123,
+                })));
+            } else {
+                entries.push(entry(serde_json::json!({
+                    "type": "user_message",
+                    "messageId": format!("u{pos}"),
+                    "clientMessageId": format!("u{pos}"),
+                    "text": format!("row {pos}"),
+                })));
+            }
+        }
+        plant_source_entries(&f.core, &f.agent_id, entries).await;
+        f.fork_probe.lock().unwrap().home = Some(f.home.clone());
+
+        let err = f.core.fork_agent(&f.agent_id, None).await.unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // The provider fork ran under a claimed journal, so
+        // the failure really was mid-copy, after chunk 1.
+        let forked_id = f.fork_probe.lock().unwrap().journal_scopes_at_call[0][0].clone();
+        assert!(
+            f.core.snapshot(&forked_id).is_none(),
+            "forked record published"
+        );
+        assert_eq!(
+            stored_timeline_len(&f.core, &forked_id).await,
+            0,
+            "copied chunk was not discarded"
+        );
+        assert!(f.core.timeline_snapshot(&forked_id).await.is_empty());
+        assert!(
+            fork_journal_scopes(&f.core).await.is_empty(),
+            "journal not cleared after discard"
+        );
+        // Startup reconciliation has nothing left to repair.
+        f.core.reconcile_fork_journals().await;
+        assert!(fork_journal_scopes(&f.core).await.is_empty());
+        assert!(f.core.snapshot(&forked_id).is_none());
+        assert_eq!(stored_timeline_len(&f.core, &forked_id).await, 0);
+        // Source history untouched.
+        use agents_store::TimelineStore as _;
+        let owned_id = f.agent_id.clone();
+        let raw_len = f
+            .core
+            .sqlite_blocking(move |sqlite| {
+                sqlite.store().read_rows(&owned_id).map(|rows| rows.len())
+            })
+            .await
+            .expect("store open")
+            .unwrap();
+        assert_eq!(raw_len, total);
+    }
+
+    /// JSONL fallback fork over multiple chunks: source
+    /// pages by cursor, destination folds in place and
+    /// batch-writes, and the provider-segment tool identity
+    /// reset survives the chunk boundary in both the file
+    /// and the mirror.
+    #[tokio::test]
+    async fn fork_jsonl_fallback_copies_chunked_history() {
+        let f = fork_fixture().await;
+        #[cfg(feature = "sqlite")]
+        {
+            *f.core.inner.sqlite_timeline.lock().await = None;
+        }
+        f.core.inner.projections.lock().await.remove(&f.agent_id);
+        let total = FORK_COPY_CHUNK_ROWS + 44;
+        let rows: Vec<TimelineItem> = (1..=total)
+            .map(|pos| {
+                let kind = match pos {
+                    10 => TimelineKind::ToolCall {
+                        call_id: "call-boundary".into(),
+                        name: "bash".into(),
+                        input: Some(serde_json::json!({ "version": 1 })),
+                        status: Some("completed".into()),
+                        error: None,
+                    },
+                    p if p == FORK_COPY_CHUNK_ROWS => TimelineKind::ProviderSwitch {
+                        from_provider: "mock-a".into(),
+                        to_provider: "mock-b".into(),
+                        from_model: None,
+                        to_model: None,
+                        from_session_id: None,
+                        to_session_id: None,
+                        context: None,
+                    },
+                    p if p == FORK_COPY_CHUNK_ROWS + 1 => TimelineKind::ToolCall {
+                        call_id: "call-boundary".into(),
+                        name: "bash".into(),
+                        input: Some(serde_json::json!({ "version": 2 })),
+                        status: Some("completed".into()),
+                        error: None,
+                    },
+                    _ => TimelineKind::UserMessage {
+                        message_id: format!("u{pos}"),
+                        text: format!("row {pos}"),
+                    },
+                };
+                let mut item = TimelineItem::new(None, kind);
+                item.seq = pos as u64;
+                item
+            })
+            .collect();
+        f.core
+            .inner
+            .timelines
+            .append_batch(&f.agent_id, &rows)
+            .unwrap();
+
+        let forked = f.core.fork_agent(&f.agent_id, None).await.unwrap();
+
+        assert!(f.core.snapshot(&forked.id).is_some());
+        let loaded = f.core.inner.timelines.load(&forked.id).unwrap();
+        assert_eq!(
+            serde_json::to_string(&loaded).unwrap(),
+            serde_json::to_string(&rows).unwrap()
+        );
+        let mirror = f.core.timeline_snapshot(&forked.id).await;
+        assert_eq!(
+            serde_json::to_string(&mirror).unwrap(),
+            serde_json::to_string(&rows).unwrap()
+        );
     }
 
     #[tokio::test]

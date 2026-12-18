@@ -432,24 +432,68 @@ impl SqliteTimeline {
     /// [`SqliteTimeline::load_items`] or [`SqliteTimeline::fetch_page`].
     pub fn append_item(&self, agent_id: &str, item: &TimelineItem) -> Result<TimelineItem> {
         let entry = timeline_item_to_entry(item)?;
-        let appended = match self.store.append(agent_id, std::slice::from_ref(&entry)) {
-            Ok(appended) => appended,
-            Err(e) if is_unknown_timeline(&e) => {
-                self.store
-                    .create_timeline(agent_id, TimelineSeed::default())
-                    .map_err(store_error)?;
-                self.store
-                    .append(agent_id, std::slice::from_ref(&entry))
-                    .map_err(store_error)?
-            }
-            Err(e) => return Err(store_error(e)),
-        };
+        let appended = self.append_entries(agent_id, std::slice::from_ref(&entry))?;
         let row = appended
             .rows
             .into_iter()
             .next()
             .ok_or_else(|| AgentsError::storage("sqlite append returned no row"))?;
         timeline_row_to_item(&row)
+    }
+
+    /// Append a chunk of raw entries in one backend
+    /// transaction (the fork copy), returning each entry's
+    /// assigned source sequence in order for the mirror fold.
+    /// The backend folds entries sequentially inside the
+    /// transaction, so assistant/tool-call/provider-segment
+    /// folding matches repeated [`SqliteTimeline::append_item`]
+    /// calls, including across the chunk boundary. An empty
+    /// chunk writes nothing and creates no scope.
+    pub fn append_items(&self, agent_id: &str, items: &[TimelineItem]) -> Result<Vec<u64>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entries: Vec<TimelineEntry> = items
+            .iter()
+            .map(timeline_item_to_entry)
+            .collect::<Result<_>>()?;
+        let appended = self.append_entries(agent_id, &entries)?;
+        if appended.rows.len() != items.len() {
+            return Err(AgentsError::storage(format!(
+                "sqlite batch append returned {} rows for {} entries",
+                appended.rows.len(),
+                items.len()
+            )));
+        }
+        appended
+            .rows
+            .iter()
+            .map(|row| {
+                row.get("seq")
+                    .and_then(Value::as_i64)
+                    .and_then(|seq| u64::try_from(seq).ok())
+                    .ok_or_else(|| AgentsError::storage("sqlite batch append row has no valid seq"))
+            })
+            .collect()
+    }
+
+    /// Backend append with first-use scope creation, shared
+    /// by the single and chunk appends.
+    fn append_entries(
+        &self,
+        agent_id: &str,
+        entries: &[TimelineEntry],
+    ) -> Result<agents_store::AppendResult> {
+        match self.store.append(agent_id, entries) {
+            Ok(appended) => Ok(appended),
+            Err(e) if is_unknown_timeline(&e) => {
+                self.store
+                    .create_timeline(agent_id, TimelineSeed::default())
+                    .map_err(store_error)?;
+                self.store.append(agent_id, entries).map_err(store_error)
+            }
+            Err(e) => Err(store_error(e)),
+        }
     }
 
     /// Commit a provider-switch marker: appends the marker row and
@@ -487,6 +531,52 @@ impl SqliteTimeline {
             Err(e) => return Err(store_error(e)),
         };
         timeline_rows_to_items(&rows)
+    }
+
+    /// One forward page of active typed rows past
+    /// `after_seq_start` (`None` from the first row), plus
+    /// the cursor for the next page: `Some(last raw
+    /// seqStart)` when the raw page filled `limit` (more may
+    /// follow), `None` when the history is exhausted. The
+    /// cursor advances over raw rows, so unknown foreign
+    /// rows the typed conversion skips are paged past exactly
+    /// once and a page can return fewer than `limit` typed
+    /// rows (or none) without ending the walk. A timeline
+    /// that was never created reads as an empty final page.
+    /// The fork copy pages a whole history through this
+    /// instead of [`SqliteTimeline::load_items`].
+    pub fn load_items_page_after(
+        &self,
+        agent_id: &str,
+        after_seq_start: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<TimelineItem>, Option<i64>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let rows = match self
+            .store
+            .read_rows_page_after(agent_id, after_seq_start, limit)
+        {
+            Ok(rows) => rows,
+            Err(e) if is_unknown_timeline(&e) => return Ok((Vec::new(), None)),
+            Err(e) => return Err(store_error(e)),
+        };
+        let next_cursor = if rows.len() == limit {
+            let last = rows.last().expect("full page is non-empty");
+            let cursor = last
+                .get("seqStart")
+                .or_else(|| last.get("seq"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| AgentsError::storage("timeline page row has no seqStart cursor"))?;
+            if after_seq_start.is_some_and(|after| cursor <= after) {
+                return Err(AgentsError::storage("timeline page cursor did not advance"));
+            }
+            Some(cursor)
+        } else {
+            None
+        };
+        Ok((timeline_rows_to_items(&rows)?, next_cursor))
     }
 
     /// Targeted rewind cut for `message_id`: one indexed
@@ -1041,6 +1131,78 @@ mod tests {
         let head = timeline.head("a1").unwrap().unwrap();
         assert_eq!(head.seq, 2);
         assert_eq!(head.size, 1);
+    }
+
+    #[test]
+    fn append_items_batch_fold_and_page_after_match_single_appends() {
+        // One chunk transaction folds exactly like per-item
+        // appends: assistant chunks merge, a tool-call update
+        // merges within its provider segment, and the same
+        // call_id after a provider switch opens a new row.
+        // Stored seqs come back per entry for the mirror.
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let tool = |status: &str, command: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    input: Some(json!({ "command": command })),
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let switch = TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: "mock-a".into(),
+                to_provider: "mock-b".into(),
+                from_model: None,
+                to_model: None,
+                from_session_id: None,
+                to_session_id: None,
+                context: None,
+            },
+        );
+        let items = vec![
+            assistant("m1", "Hel", "t1"),
+            assistant("m1", "lo", "t1"),
+            tool("running", "ls"),
+            tool("completed", "ls"),
+            switch,
+            tool("completed", "pwd"),
+        ];
+        // Empty chunk creates no scope.
+        assert!(timeline.append_items("empty", &[]).unwrap().is_empty());
+        assert!(timeline.head("empty").unwrap().is_none());
+
+        let seqs = timeline.append_items("a1", &items).unwrap();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+        let rows = timeline.load_items("a1").unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0].seq, 1);
+        assert_eq!(rows[0].assistant_text(), Some("Hello"));
+        assert_eq!(rows[1].seq, 3);
+        assert!(matches!(rows[2].kind, TimelineKind::ProviderSwitch { .. }));
+        assert_eq!(rows[3].seq, 6);
+        assert_eq!(rows[3].tool_call_id(), Some("c1"));
+
+        // Forward pages walk the projected rows by cursor.
+        let (page, cursor) = timeline.load_items_page_after("a1", None, 3).unwrap();
+        assert_eq!(
+            page.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 3, 5]
+        );
+        assert_eq!(cursor, Some(5));
+        let (page, cursor) = timeline.load_items_page_after("a1", cursor, 3).unwrap();
+        assert_eq!(page.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![6]);
+        assert_eq!(cursor, None);
+        // Never-created timeline: empty final page.
+        let (page, cursor) = timeline.load_items_page_after("missing", None, 3).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(cursor, None);
     }
 
     #[test]
