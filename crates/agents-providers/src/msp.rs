@@ -375,6 +375,23 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
     })
 }
 
+/// MSP catalog modes. The MSP client is library-only and
+/// unproven against a live Muse host, so no mode's
+/// unattended semantics are known — `is_unattended: None`
+/// (absent on the wire) for every mode, including
+/// `full-access`, never a guessed attended `false`.
+fn msp_modes() -> Vec<AgentMode> {
+    [
+        ("default", "Default"),
+        ("ask", "Ask"),
+        ("strict", "Strict"),
+        ("full-access", "Full access"),
+    ]
+    .into_iter()
+    .map(|(id, label)| crate::common::mode(id, label, None))
+    .collect()
+}
+
 #[async_trait]
 impl AgentClient for MspClient {
     fn provider(&self) -> &str {
@@ -540,40 +557,7 @@ impl AgentClient for MspClient {
         // plugin); v1 reports an incomplete catalog.
         Ok(ProviderCatalog {
             models: vec![],
-            modes: vec![
-                AgentMode {
-                    id: "default".into(),
-                    label: "Default".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "ask".into(),
-                    label: "Ask".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "strict".into(),
-                    label: "Strict".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "full-access".into(),
-                    label: "Full access".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-            ],
+            modes: msp_modes(),
             default_mode_id: Some("default".into()),
             incomplete: Some(true),
         })
@@ -1070,40 +1054,7 @@ impl AgentSession for MspSession {
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        Ok(vec![
-            AgentMode {
-                id: "default".into(),
-                label: "Default".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "ask".into(),
-                label: "Ask".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "strict".into(),
-                label: "Strict".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-            AgentMode {
-                id: "full-access".into(),
-                label: "Full access".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            },
-        ])
+        Ok(msp_modes())
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
@@ -1155,6 +1106,30 @@ impl AgentSession for MspSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_modes_publish_unknown_is_unattended() {
+        // Library-only/unproven: every mode, `full-access`
+        // included, publishes absent rather than a guessed
+        // attended `false`.
+        let client = MspClient::with_command(PathBuf::from("/nonexistent/muse"), Vec::new());
+        let catalog = client.fetch_catalog().await.unwrap();
+        let modes: Vec<(&str, Option<bool>)> = catalog
+            .modes
+            .iter()
+            .map(|m| (m.id.as_str(), m.is_unattended))
+            .collect();
+        assert_eq!(
+            modes,
+            vec![
+                ("default", None),
+                ("ask", None),
+                ("strict", None),
+                ("full-access", None),
+            ]
+        );
+        assert_eq!(msp_modes().len(), catalog.modes.len());
+    }
 
     #[tokio::test]
     async fn system_prompt_rejected_before_spawn() {

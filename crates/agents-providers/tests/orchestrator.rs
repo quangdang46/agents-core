@@ -825,6 +825,64 @@ async fn provider_switch_unknown_target_held_still_on_current() {
 }
 
 #[tokio::test]
+async fn provider_switch_typo_mode_refused_at_admission() {
+    // Cross-provider typo mode for a registered target:
+    // refused at admission with the creation taxonomy,
+    // nothing queued, record/session untouched — instead of
+    // landing on the target default while the record claims
+    // the typo. A known mode still switches afterwards.
+    let (core, _dir, a, b) = switch_core(
+        MockClient::with_provider("mock-a"),
+        MockClient::with_provider("mock-b"),
+    )
+    .await;
+    let agent = create_mock_a(&core).await;
+    core.run_agent(&agent.id, "first").await.unwrap();
+
+    let err = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings {
+                mode_id: Some("paln".into()),
+                ..Default::default()
+            },
+            "switch typo",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, agents_core::AgentsError::InvalidConfig(message)
+            if message == "unknown mode 'paln' for provider 'mock-b' (known: default, plan)"),
+        "{err:?}"
+    );
+    assert!(core.queued_messages(&agent.id).await.is_empty());
+    assert_eq!(core.snapshot(&agent.id).unwrap().record.provider, "mock-a");
+    assert_eq!(a.prompts(), vec!["first"]);
+    assert!(a.closed_sessions().is_empty());
+    assert!(b.created_configs().is_empty());
+
+    let receipt = core
+        .queue_provider_switch(
+            &agent.id,
+            "mock-b",
+            ProviderSwitchSettings {
+                mode_id: Some("plan".into()),
+                ..Default::default()
+            },
+            "switch for real",
+            ProviderSwitchBehavior::Queue,
+        )
+        .await
+        .unwrap();
+    assert!(!receipt.queued);
+    let snapshot = core.snapshot(&agent.id).unwrap();
+    assert_eq!(snapshot.record.provider, "mock-b");
+    assert_eq!(snapshot.record.last_mode_id.as_deref(), Some("plan"));
+}
+
+#[tokio::test]
 async fn provider_switch_create_failure_held_old_untouched() {
     let (core, _dir, a, b) = switch_core(
         MockClient::with_provider("mock-a"),

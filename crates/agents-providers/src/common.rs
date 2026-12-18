@@ -62,14 +62,21 @@ pub(crate) fn persistence_handle(provider: String, session_id: String) -> Persis
     }
 }
 
-pub(crate) fn mode(id: &str, label: &str) -> AgentMode {
+/// One catalog mode. `is_unattended` is explicit at every
+/// call site: `Some(true)` only for a mode proven to run
+/// without human approval (Claude `bypassPermissions`,
+/// Codex/OpenCode `full-access`), `Some(false)` for a known
+/// attended mode, and `None` when the semantics are unknown
+/// (ACP-advertised and MSP modes) — absent on the wire, never
+/// a guessed `false` a consumer could read as attended.
+pub(crate) fn mode(id: &str, label: &str, is_unattended: Option<bool>) -> AgentMode {
     AgentMode {
         id: id.to_string(),
         label: label.to_string(),
         description: None,
         icon: None,
         color_tier: None,
-        is_unattended: Some(false),
+        is_unattended,
     }
 }
 

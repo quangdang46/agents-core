@@ -680,6 +680,47 @@ fn validate_optional_setting(value: Option<&str>, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// The one known-mode rule shared by agent creation,
+/// `set_mode`, provider-switch admission/dispatch, and
+/// schedule admission: a present mode must be one the
+/// provider catalog offers. An empty known list means the
+/// provider does not declare modes (or its catalog could
+/// not be fetched), so the mode passes through to the
+/// provider itself; a non-empty list rejects a typo as
+/// [`AgentsError::InvalidConfig`] instead of letting the
+/// driver land on its default while the record claims the
+/// typo. Same message and taxonomy on every surface.
+fn validate_known_mode(
+    provider: &str,
+    known_modes: &[String],
+    mode_id: Option<&str>,
+) -> Result<()> {
+    validate_optional_setting(mode_id, "modeId")?;
+    if let Some(mode_id) = mode_id {
+        if !known_modes.is_empty() && !known_modes.iter().any(|m| m == mode_id) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "unknown mode '{mode_id}' for provider '{provider}' (known: {})",
+                known_modes.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`validate_known_mode`] against a fetched catalog (`None`
+/// = fetch failed / not fetched: nothing declared to check
+/// against, same pass-through as an empty mode list).
+fn validate_catalog_mode(
+    provider: &str,
+    catalog: Option<&crate::provider::ProviderCatalog>,
+    mode_id: Option<&str>,
+) -> Result<()> {
+    let known: Vec<String> = catalog
+        .map(|catalog| catalog.modes.iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
+    validate_known_mode(provider, &known, mode_id)
+}
+
 /// SHA-256 (hex) of one prompt request: agent id, text, sender
 /// kind, and effective behaviour, each length-prefixed so field
 /// boundaries cannot be forged by crafted text. This is the
@@ -4573,27 +4614,14 @@ impl AgentsCore {
                 "cwd '{cwd}' does not exist or is not a directory"
             )));
         }
-        // Mode must be one the provider catalog offers, same
-        // rule set_mode applies; an empty catalog mode list
-        // means the provider does not declare modes, so any
-        // mode passes through to the provider itself.
-        if let Some(mode_id) = config.mode_id.as_deref() {
-            if mode_id.trim().is_empty() {
-                return Err(AgentsError::InvalidConfig(
-                    "modeId must not be empty".into(),
-                ));
-            }
-            if let Some(catalog) = &catalog {
-                let known: Vec<String> = catalog.modes.iter().map(|m| m.id.clone()).collect();
-                if !known.is_empty() && !known.iter().any(|m| m == mode_id) {
-                    return Err(AgentsError::InvalidConfig(format!(
-                        "unknown mode '{mode_id}' for provider '{}' (known: {})",
-                        config.provider,
-                        known.join(", ")
-                    )));
-                }
-            }
-        }
+        // Mode must be one the provider catalog offers
+        // (validate_known_mode, shared with set_mode /
+        // switch / schedule admission).
+        validate_catalog_mode(
+            &config.provider,
+            catalog.as_ref(),
+            config.mode_id.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -6825,6 +6853,24 @@ impl AgentsCore {
         }
     }
 
+    /// Known-mode check for switch admission: a registered
+    /// target's catalog bounds the mode; an unregistered
+    /// target has no catalog and passes (dispatch holds it
+    /// pre-swap). See `queue_provider_switch`.
+    async fn validate_switch_mode_admission(
+        &self,
+        target_provider: &str,
+        mode_id: Option<&str>,
+    ) -> Result<()> {
+        if mode_id.is_some() {
+            if let Some(client) = self.inner.providers.read().await.get(target_provider) {
+                let catalog = client.fetch_catalog().await.ok();
+                validate_catalog_mode(target_provider, catalog.as_ref(), mode_id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Admit a provider switch for an agent. `Queue` appends behind
     /// everything already queued; `Direct` inserts right behind
     /// the items queued for the current provider. The switch
@@ -6875,6 +6921,21 @@ impl AgentsCore {
         validate_optional_setting(settings.model.as_deref(), "model")?;
         validate_optional_setting(settings.mode_id.as_deref(), "modeId")?;
         validate_optional_setting(settings.thinking_option_id.as_deref(), "thinkingOptionId")?;
+        // Known-mode admission, same catalog rule as agent
+        // creation: a typo mode for a registered target is
+        // refused here (`invalid_request`, nothing queued)
+        // instead of dispatching onto the driver's default
+        // mode while the record claims the typo — same- and
+        // cross-provider alike. An unregistered target has no
+        // catalog to check against: it still queues and fails
+        // pre-swap at dispatch with the batch held (the
+        // provider may register before the queue drains), as
+        // does a registered-but-unavailable target. Dispatch
+        // re-validates, so a restored queue row or a catalog
+        // that changed after admission cannot stamp a typo
+        // either.
+        self.validate_switch_mode_admission(target_provider, settings.mode_id.as_deref())
+            .await?;
         let message_id = format!("switch-{id}-{}", uuid::Uuid::new_v4().simple());
         let message = QueuedMessage {
             message_id: message_id.clone(),
@@ -7144,30 +7205,78 @@ impl AgentsCore {
         record: &AgentRecord,
         generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
-        // Validate a supplied thinking selection before any
-        // live setter runs: capability/driver value set plus
-        // the effective model's catalog `thinkingOptions`
-        // (switch model, else the record's model). An
-        // undeliverable or undeclared id refuses the switch
-        // pre-prompt with the batch held, instead of stamping
-        // record/runtime state the session never applied.
-        // When no client is registered the run below fails
-        // provider-unavailable as before; there is no driver
-        // to validate against.
-        if switch.thinking_option_id.is_some() {
-            if let Some(client) = self.inner.providers.read().await.get(&record.provider) {
-                let catalog = client.fetch_catalog().await.ok();
-                let model = switch
-                    .model
-                    .as_deref()
-                    .or_else(|| record.config.as_ref().and_then(|c| c.model.as_deref()));
-                client
-                    .validate_thinking_option(
-                        switch.thinking_option_id.as_deref(),
-                        model,
-                        catalog.as_ref(),
-                    )
-                    .map_err(DispatchFailure::return_batch)?;
+        // Validate supplied mode/thinking selections before
+        // any live setter runs or the record is stamped: the
+        // thinking id against capability/driver value set
+        // plus the effective model's catalog
+        // `thinkingOptions` (switch model, else the record's
+        // model), and the mode against the known-mode rule
+        // (live-session modes when a session advertises any,
+        // else the provider catalog — the `set_mode` rule).
+        // Admission already checked a registered target;
+        // dispatch re-checks so a restored queue row or a
+        // catalog/session that changed since admission cannot
+        // land on the driver default while the record claims
+        // a typo. A refusal is pre-prompt, batch held. With
+        // no client registered there is no catalog to check a
+        // supplied mode against, so the switch holds as
+        // provider-unavailable instead of stamping it
+        // unverified; without a mode the run below fails
+        // provider-unavailable as before.
+        let session = self.inner.sessions.lock().await.get(id).cloned();
+        if switch.mode_id.is_some() || switch.thinking_option_id.is_some() {
+            let client = self.inner.providers.read().await.get(&record.provider);
+            match client {
+                Some(client) => {
+                    let catalog = client.fetch_catalog().await.ok();
+                    if switch.thinking_option_id.is_some() {
+                        let model = switch
+                            .model
+                            .as_deref()
+                            .or_else(|| record.config.as_ref().and_then(|c| c.model.as_deref()));
+                        client
+                            .validate_thinking_option(
+                                switch.thinking_option_id.as_deref(),
+                                model,
+                                catalog.as_ref(),
+                            )
+                            .map_err(DispatchFailure::return_batch)?;
+                    }
+                    if switch.mode_id.is_some() {
+                        let session_modes: Vec<String> = match &session {
+                            Some(session) => session
+                                .get_available_modes()
+                                .await
+                                .map(|modes| modes.into_iter().map(|m| m.id).collect())
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        if session_modes.is_empty() {
+                            validate_catalog_mode(
+                                &record.provider,
+                                catalog.as_ref(),
+                                switch.mode_id.as_deref(),
+                            )
+                            .map_err(DispatchFailure::return_batch)?;
+                        } else {
+                            validate_known_mode(
+                                &record.provider,
+                                &session_modes,
+                                switch.mode_id.as_deref(),
+                            )
+                            .map_err(DispatchFailure::return_batch)?;
+                        }
+                    }
+                }
+                None if switch.mode_id.is_some() => {
+                    return Err(DispatchFailure::return_batch(
+                        AgentsError::ProviderUnavailable(format!(
+                            "no provider client registered for '{}'",
+                            record.provider
+                        )),
+                    ));
+                }
+                None => {}
             }
         }
         // Apply supplied settings to the live session first; a
@@ -7178,7 +7287,6 @@ impl AgentsCore {
         // different value explicitly, and with no live
         // session the record value applies at next session
         // creation (validated above and again by the adapter).
-        let session = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = &session {
             if switch.thinking_option_id.is_some() {
                 session
@@ -7258,19 +7366,27 @@ impl AgentsCore {
             .preflight_provider_switch(target)
             .await
             .map_err(DispatchFailure::return_batch)?;
-        // Thinking preflight with the target catalog, before
-        // handoff/session creation: an undeliverable or
-        // undeclared selection refuses pre-swap with the old
-        // provider untouched (create_session re-validates).
-        if switch.thinking_option_id.is_some() {
+        // Mode/thinking preflight with the target catalog,
+        // before handoff/session creation: an unknown mode
+        // or an undeliverable/undeclared thinking selection
+        // refuses pre-swap with the old provider untouched
+        // (admission checked a registered target already;
+        // this re-check covers restored rows and catalogs
+        // that changed since admission, and create_session
+        // re-validates thinking).
+        if switch.mode_id.is_some() || switch.thinking_option_id.is_some() {
             let catalog = client.fetch_catalog().await.ok();
-            client
-                .validate_thinking_option(
-                    switch.thinking_option_id.as_deref(),
-                    switch.model.as_deref(),
-                    catalog.as_ref(),
-                )
+            validate_catalog_mode(target, catalog.as_ref(), switch.mode_id.as_deref())
                 .map_err(DispatchFailure::return_batch)?;
+            if switch.thinking_option_id.is_some() {
+                client
+                    .validate_thinking_option(
+                        switch.thinking_option_id.as_deref(),
+                        switch.model.as_deref(),
+                        catalog.as_ref(),
+                    )
+                    .map_err(DispatchFailure::return_batch)?;
+            }
         }
         let from_model = record
             .config
@@ -11138,12 +11254,7 @@ impl AgentsCore {
                 }
             }
         };
-        if !known_modes.is_empty() && !known_modes.iter().any(|m| m == mode_id) {
-            return Err(AgentsError::InvalidConfig(format!(
-                "unknown mode '{mode_id}' for provider '{provider}' (known: {})",
-                known_modes.join(", ")
-            )));
-        }
+        validate_known_mode(&provider, &known_modes, Some(mode_id))?;
         if let Some(session) = session {
             session.set_mode(mode_id).await?;
         }
@@ -13765,6 +13876,42 @@ impl AgentsCore {
         validate_schedule_prompt(&prompt)?;
         validate_schedule_name(name.as_deref())?;
         target.validate_admission()?;
+        // A `new-agent` target's provider/mode/cwd are
+        // validated at admission, reusing agent creation's
+        // catalog rule and taxonomy: the cwd must exist now
+        // (a missing directory is a typo, not a future
+        // registration — create it first, then schedule), and
+        // a mode for a provider registered in this process
+        // must be one its catalog offers, so a typo fails
+        // creation instead of failing every run. An
+        // unregistered provider is admitted with its mode
+        // unchecked: it may register later (plugin providers,
+        // a daemon whose registry this secondary process does
+        // not share), and agent creation at tick time
+        // re-validates provider/mode/cwd (plus options,
+        // system prompt, and thinking, which stay tick-time
+        // checks), recording a failed run if the provider
+        // never appears or the mode is still unknown.
+        if let ScheduleTarget::NewAgent {
+            provider,
+            cwd,
+            mode_id,
+            ..
+        } = &target
+        {
+            let normalized_cwd = normalize_cwd(cwd);
+            if !std::path::Path::new(&normalized_cwd).is_dir() {
+                return Err(AgentsError::InvalidConfig(format!(
+                    "cwd '{normalized_cwd}' does not exist or is not a directory"
+                )));
+            }
+            if mode_id.is_some() {
+                if let Some(client) = self.inner.providers.read().await.get(provider) {
+                    let catalog = client.fetch_catalog().await.ok();
+                    validate_catalog_mode(provider, catalog.as_ref(), mode_id.as_deref())?;
+                }
+            }
+        }
         // An `agent` target must name an existing agent now, not
         // fail every run later. A secondary/unstarted core may
         // hold a stale registry (the daemon created the agent
@@ -15375,6 +15522,154 @@ mod idle_collection_tests {
             .await
             .unwrap();
         assert!(!receipt.queued, "{receipt:?}");
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switch_and_schedule_admission_validate_known_mode_and_cwd() {
+        // A typo mode for a registered provider is refused at
+        // admission (same InvalidConfig taxonomy/message as
+        // agent creation) on both the provider-switch and
+        // schedule paths, with nothing queued/persisted and
+        // the record never claiming the typo. An unregistered
+        // provider has no catalog to check: the switch queues
+        // and holds at dispatch, the schedule is admitted
+        // (provider may register later; tick-time creation
+        // re-validates) — but a missing schedule cwd refuses
+        // either way.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                mode_id: Some("default".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "first").await.unwrap();
+
+        // Same-provider switch typo: refused, nothing queued,
+        // record still on the applied mode.
+        let err = core
+            .queue_provider_switch(
+                &record.id,
+                "mock",
+                ProviderSwitchSettings {
+                    mode_id: Some("paln".into()),
+                    ..Default::default()
+                },
+                "switch typo",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentsError::InvalidConfig(message)
+                if message == "unknown mode 'paln' for provider 'mock' (known: default, plan)"),
+            "{err:?}"
+        );
+        assert_eq!(err.wire_code(), "invalid_request");
+        assert!(core.queued_messages(&record.id).await.is_empty());
+        assert_eq!(
+            core.snapshot(&record.id)
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("default")
+        );
+
+        // Unregistered switch target: no catalog to check, so
+        // it queues and dispatch holds it pre-swap as before.
+        let err = core
+            .queue_provider_switch(
+                &record.id,
+                "no-such-provider",
+                ProviderSwitchSettings {
+                    mode_id: Some("paln".into()),
+                    ..Default::default()
+                },
+                "switch unknown",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::ProviderUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(core.queued_messages(&record.id).await.len(), 1);
+        assert_eq!(core.snapshot(&record.id).unwrap().record.provider, "mock");
+
+        // Schedule typo mode for the registered provider:
+        // refused at admission, nothing persisted.
+        let new_agent =
+            |provider: &str, cwd: &str, mode_id: Option<&str>| ScheduleTarget::NewAgent {
+                provider: provider.into(),
+                cwd: cwd.into(),
+                model: None,
+                mode_id: mode_id.map(str::to_string),
+                provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
+            };
+        let cadence = || ScheduleCadence::Every { every_ms: 60_000 };
+        let err = core
+            .create_schedule(
+                "hi".into(),
+                cadence(),
+                new_agent("mock", &cwd, Some("paln")),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentsError::InvalidConfig(message)
+                if message == "unknown mode 'paln' for provider 'mock' (known: default, plan)"),
+            "{err:?}"
+        );
+        // Missing cwd refuses for registered and unregistered
+        // providers alike, same message as agent creation.
+        let missing = home.path().join("no-such-dir");
+        let missing = missing.to_string_lossy().into_owned();
+        for provider in ["mock", "later-provider"] {
+            let err = core
+                .create_schedule("hi".into(), cadence(), new_agent(provider, &missing, None))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, AgentsError::InvalidConfig(message)
+                    if message.contains("does not exist or is not a directory")),
+                "{provider}: {err:?}"
+            );
+        }
+        assert!(core.list_schedules().await.is_empty());
+
+        // Unknown provider + existing cwd + unchecked mode is
+        // admitted (may register later); known provider +
+        // known mode is admitted too.
+        core.create_schedule(
+            "hi".into(),
+            cadence(),
+            new_agent("later-provider", &cwd, Some("paln")),
+        )
+        .await
+        .unwrap();
+        core.create_schedule(
+            "hi".into(),
+            cadence(),
+            new_agent("mock", &cwd, Some("plan")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.list_schedules().await.len(), 2);
         core.stop().await.unwrap();
     }
 

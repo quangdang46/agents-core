@@ -323,6 +323,9 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
                 .collect()
         })
         .unwrap_or_default();
+    // ACP advertises mode id/label/description only; whether
+    // a mode runs unattended is not on the wire, so
+    // `is_unattended: None` (absent), never a guessed `false`.
     let modes: Vec<AgentMode> = mode
         .map(|option| {
             option
@@ -334,7 +337,7 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
                     description: description.clone(),
                     icon: None,
                     color_tier: None,
-                    is_unattended: Some(false),
+                    is_unattended: None,
                 })
                 .collect()
         })
@@ -919,17 +922,7 @@ impl AgentClient for AcpClient {
                 Some(catalog) if !catalog.modes.is_empty() => {
                     (catalog.modes, catalog.default_mode_id)
                 }
-                _ => (
-                    vec![AgentMode {
-                        id: std::borrow::Cow::Borrowed("default").into(),
-                        label: std::borrow::Cow::Borrowed("Default").into(),
-                        description: None,
-                        icon: None,
-                        color_tier: None,
-                        is_unattended: Some(false),
-                    }],
-                    Some("default".into()),
-                ),
+                _ => (vec![acp_default_mode()], Some("default".into())),
             };
             return Ok(ProviderCatalog {
                 models: self.spec.models.clone(),
@@ -962,14 +955,7 @@ impl AgentClient for AcpClient {
                 default_thinking_option_id: None,
                 legacy: None,
             }],
-            modes: vec![AgentMode {
-                id: std::borrow::Cow::Borrowed("default").into(),
-                label: std::borrow::Cow::Borrowed("Default").into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            }],
+            modes: vec![acp_default_mode()],
             default_mode_id: Some("default".into()),
             incomplete: Some(true),
         })
@@ -978,6 +964,12 @@ impl AgentClient for AcpClient {
     async fn is_available(&self) -> bool {
         self.binary_path.is_some()
     }
+}
+
+/// Synthetic `default` mode before a session advertises
+/// real options: unattended semantics unknown (`None`).
+fn acp_default_mode() -> AgentMode {
+    crate::common::mode("default", "Default", None)
 }
 
 /// Synthetic catalog model id for an ACP provider with no
@@ -1649,14 +1641,7 @@ impl AgentSession for AcpSession {
                 return Ok(catalog.modes);
             }
         }
-        Ok(vec![AgentMode {
-            id: std::borrow::Cow::Borrowed("default").into(),
-            label: std::borrow::Cow::Borrowed("Default").into(),
-            description: None,
-            icon: None,
-            color_tier: None,
-            is_unattended: Some(false),
-        }])
+        Ok(vec![acp_default_mode()])
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
@@ -1785,6 +1770,26 @@ impl AgentSession for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovered_modes_publish_unknown_is_unattended() {
+        // ACP advertises id/label only: even a mode named
+        // like an unattended one publishes absent, not a
+        // guessed attended `false` (or invented `true`).
+        let options = parse_config_options(&serde_json::json!({"configOptions": [
+            {"id": "mode", "category": "mode", "currentValue": "build", "options": [
+                {"value": "build", "name": "Build"},
+                {"value": "full-access", "name": "Full access"},
+            ]},
+        ]}));
+        let catalog = catalog_from_options("cursor", &options).unwrap();
+        let modes: Vec<(&str, Option<bool>)> = catalog
+            .modes
+            .iter()
+            .map(|m| (m.id.as_str(), m.is_unattended))
+            .collect();
+        assert_eq!(modes, vec![("build", None), ("full-access", None)]);
+    }
 
     #[test]
     fn config_and_permission_parse_caps() {

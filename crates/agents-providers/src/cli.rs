@@ -84,8 +84,8 @@ pub struct ProviderSpec {
     pub rpc_timeout_ms: Option<u64>,
 }
 
-fn mode(id: &str, label: &str) -> AgentMode {
-    crate::common::mode(id, label)
+fn mode(id: &str, label: &str, is_unattended: Option<bool>) -> AgentMode {
+    crate::common::mode(id, label, is_unattended)
 }
 
 fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
@@ -105,10 +105,10 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             prompt_via_stdin: true,
             session_dir: Some("~/.claude/projects"),
             modes: vec![
-                mode("default", "Default"),
-                mode("plan", "Plan"),
-                mode("acceptEdits", "Accept edits"),
-                mode("bypassPermissions", "Bypass permissions"),
+                mode("default", "Default", Some(false)),
+                mode("plan", "Plan", Some(false)),
+                mode("acceptEdits", "Accept edits", Some(false)),
+                mode("bypassPermissions", "Bypass permissions", Some(true)),
             ],
             models: vec![model("claude", "claude-opus-4-6", "Claude Opus 4.6")],
             env: HashMap::new(),
@@ -126,9 +126,9 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             prompt_via_stdin: true,
             session_dir: Some("~/.codex/sessions"),
             modes: vec![
-                mode("auto", "Auto"),
-                mode("plan", "Plan"),
-                mode("full-access", "Full access"),
+                mode("auto", "Auto", Some(false)),
+                mode("plan", "Plan", Some(false)),
+                mode("full-access", "Full access", Some(true)),
             ],
             models: vec![model("codex", "gpt-5", "GPT-5")],
             env: HashMap::new(),
@@ -146,9 +146,9 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             prompt_via_stdin: false,
             session_dir: None,
             modes: vec![
-                mode("build", "Build"),
-                mode("plan", "Plan"),
-                mode("full-access", "Full access"),
+                mode("build", "Build", Some(false)),
+                mode("plan", "Plan", Some(false)),
+                mode("full-access", "Full access", Some(true)),
             ],
             models: vec![],
             env: HashMap::new(),
@@ -165,13 +165,17 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: Some("~/.pi/agent/sessions"),
-            modes: vec![mode("default", "Default")],
+            modes: vec![mode("default", "Default", Some(false))],
             models: vec![],
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
             models_configured: false,
         },
+        // Copilot/Antigravity run over ACP and Muse is
+        // catalog-only (MSP library-only): their mode
+        // unattended semantics are unknown, so `None` below,
+        // never a guessed attended `false`.
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("copilot"),
             base_id: "copilot",
@@ -181,7 +185,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
-            modes: vec![mode("default", "Default"), mode("plan", "Plan")],
+            modes: vec![mode("default", "Default", None), mode("plan", "Plan", None)],
             models: vec![],
             env: HashMap::new(),
             env_pass_through: Vec::new(),
@@ -197,7 +201,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
-            modes: vec![mode("default", "Default")],
+            modes: vec![mode("default", "Default", None)],
             models: vec![],
             env: HashMap::new(),
             env_pass_through: Vec::new(),
@@ -213,7 +217,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             one_shot_args: None,
             prompt_via_stdin: false,
             session_dir: None,
-            modes: vec![mode("default", "Default")],
+            modes: vec![mode("default", "Default", None)],
             models: vec![],
             env: HashMap::new(),
             env_pass_through: Vec::new(),
@@ -1503,7 +1507,7 @@ mod tests {
             one_shot_args: Some(vec!["--print"]),
             prompt_via_stdin: false,
             session_dir: None,
-            modes: vec![mode("default", "Default")],
+            modes: vec![mode("default", "Default", Some(false))],
             models: vec![],
             env: HashMap::new(),
             env_pass_through: Vec::new(),

@@ -200,7 +200,12 @@ those items dispatch first; a switch admitted mid-turn stays queued whatever the
 dispatches when the turn settles. Promoting the switch preflights the target (registered and
 available) before cutting the running turn, then dispatches in queue order. A chat already on the
 target takes the message and its settings as a plain prompt, with no marker and no handoff. A switch
-`thinkingOptionId` is validated against the target driver and catalog at dispatch and applied to the
+`modeId` for a registered target is validated at admission against the target catalog with the
+agent-creation rule (unknown mode is `invalid_request`, nothing queued, same- and cross-provider
+alike), and re-validated at dispatch — live-session modes first on a same-provider switch — so a
+restored row or a changed catalog cannot land on the driver default while the record claims a
+typo; an unregistered target has no catalog to check and still queues, failing pre-swap at
+dispatch with the batch held. A switch `thinkingOptionId` is validated against the target driver and catalog at dispatch and applied to the
 live session (respawn/reconfigure per driver; Pi refuses a change on a live session) or at target
 session creation; an undeliverable or undeclared id fails before the swap with the queue held,
 instead of stamping runtime info the session never applied (see [providers.md](providers.md)). A
