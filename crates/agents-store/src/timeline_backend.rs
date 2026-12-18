@@ -185,6 +185,16 @@ pub struct RetireResult {
     pub head: TimelineHead,
 }
 
+/// [`SqliteTimelineBackend::retire_light`] outcome: the same
+/// retirement as [`RetireResult`] without materializing the
+/// retired rows (the core caller only ever kept the head).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetireLightResult {
+    pub retirement: Value,
+    pub retired_child_ids: Vec<String>,
+    pub head: TimelineHead,
+}
+
 #[derive(Debug)]
 pub enum TimelineError {
     Sqlite(rusqlite::Error),
@@ -645,50 +655,97 @@ impl SqliteTimelineBackend {
                 }
             }
         }
-        tx.execute(
-            "UPDATE timeline_source_ranges SET row_seq_start = NULL WHERE scope_id = ?1 AND start_seq >= ?2 AND row_seq_start >= ?3",
-            params![record.id, retire_from_seq, retire_from_seq],
+        let retired_count = retired_rows.len() as i64;
+        let head = finalize_retire(
+            &tx,
+            &mut record,
+            scope,
+            retire_from_seq,
+            retired_child_ids,
+            retired_count,
         )?;
-        tx.execute(
-            "INSERT INTO timeline_source_ranges (scope_id, start_seq, end_seq, row_seq_start) VALUES (?1, ?2, ?3, NULL)",
-            params![record.id, record.next_seq, record.next_seq],
-        )?;
-        tx.execute(
-            "INSERT INTO timeline_retirements (scope_id, seq, retire_from_seq) VALUES (?1, ?2, ?3)",
-            params![record.id, record.next_seq, retire_from_seq],
-        )?;
-        for subagent_id in retired_child_ids {
-            tx.execute(
-                "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ?1 AND subagent_id = ?2",
-                params![scope.agent_id, subagent_id],
-            )?;
-        }
-        let retirement_seq = record.next_seq;
-        record.next_seq = checked_inc("next_seq", record.next_seq)?;
-        if record.min_seq == 0 {
-            record.min_seq = retirement_seq;
-        }
-        record.retirement_count = checked_inc("retirement_count", record.retirement_count)?;
-        record.active_count = record
-            .active_count
-            .checked_sub(retired_rows.len() as i64)
-            .ok_or_else(|| {
-                TimelineError::Message(
-                    "timeline active_count underflow; refusing to wrap".to_string(),
-                )
-            })?;
-        record.active_max_seq_end = active_max_seq_end(&tx, record.id)?;
-        record.rewind = None;
-        save_scope_counters(&tx, &record)?;
-        tx.execute(
-            "UPDATE timeline_scopes SET rewind = NULL WHERE id = ?1",
-            params![record.id],
-        )?;
-        let head = describe(&record)?;
         tx.commit()?;
         Ok(RetireResult {
             retirement,
             retired_rows,
+            retired_child_ids: retired_child_ids.to_vec(),
+            head,
+        })
+    }
+
+    /// Retire without materializing the retired suffix: the
+    /// core path discards `retired_rows`, so reading every
+    /// retired row (plus its streamed text) only to recover
+    /// each tool `callId` and `turnId` made a rewind cost
+    /// O(suffix bytes). The retired keys are instead derived
+    /// in SQL from the light columns the fold already
+    /// maintains (`seq_start` / `item_type` / `identity` —
+    /// the tool `callId` — / `turn_id`): identity keys for
+    /// the suffix's tool calls, and a turn key per distinct
+    /// suffix `turn_id` that has no active row left after
+    /// the active segment start and before the cut (the
+    /// `seq_start < retire_from_seq` bound is what the
+    /// post-update active check in [`retire`](Self::retire)
+    /// sees, evaluated here before the update). Everything
+    /// else — source ranges, retirement record, child flags,
+    /// counters, head — is the shared `finalize_retire` tail,
+    /// so the two paths land identical state on rows the
+    /// fold wrote. `retire` stays the contract path: it
+    /// returns the retired rows and reads `callId`/`turnId`
+    /// from the row JSON itself.
+    pub fn retire_light(
+        &self,
+        scope: &TimelineScope,
+        retire_from_seq: i64,
+        retired_child_ids: &[String],
+    ) -> Result<RetireLightResult> {
+        let tx = self.begin()?;
+        let mut record = require_scope(&tx, scope)?;
+        let retirement = json!({ "seq": record.next_seq, "retireFromSeq": retire_from_seq });
+        // Identity keys: one INSERT..SELECT over the active
+        // suffix; OR IGNORE absorbs duplicate callIds.
+        tx.execute(
+            "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) \
+             SELECT scope_id, 'identity', identity FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 \
+             AND item_type = 'tool_call' AND identity IS NOT NULL",
+            params![record.id, retire_from_seq],
+        )?;
+        // Turn keys: dedupe the suffix turn ids first, then
+        // keep only those with no surviving active row in
+        // (active_segment_start_seq, retire_from_seq) — a
+        // turn active only at/before the segment start does
+        // not keep its key alive, matching `has_active_turn`.
+        tx.execute(
+            "INSERT OR IGNORE INTO timeline_retired_keys (scope_id, kind, key) \
+             SELECT ?1, 'turn', turn_id FROM ( \
+               SELECT DISTINCT turn_id FROM timeline_rows \
+               WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 \
+               AND turn_id IS NOT NULL \
+             ) AS suffix_turns \
+             WHERE NOT EXISTS ( \
+               SELECT 1 FROM timeline_rows AS active \
+               WHERE active.scope_id = ?1 AND active.retired_by IS NULL \
+               AND active.seq_start > ?3 AND active.seq_start < ?2 \
+               AND active.turn_id = suffix_turns.turn_id \
+             )",
+            params![record.id, retire_from_seq, record.active_segment_start_seq],
+        )?;
+        let retired_count = tx.execute(
+            "UPDATE timeline_rows SET retired_by = ?1, identity_live = 0 WHERE scope_id = ?2 AND retired_by IS NULL AND seq_start >= ?3",
+            params![record.next_seq, record.id, retire_from_seq],
+        )? as i64;
+        let head = finalize_retire(
+            &tx,
+            &mut record,
+            scope,
+            retire_from_seq,
+            retired_child_ids,
+            retired_count,
+        )?;
+        tx.commit()?;
+        Ok(RetireLightResult {
+            retirement,
             retired_child_ids: retired_child_ids.to_vec(),
             head,
         })
@@ -1043,7 +1100,7 @@ impl SqliteTimelineBackend {
         offset: usize,
     ) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT row FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL \
              ORDER BY seq_start DESC LIMIT ?2 OFFSET ?3",
@@ -1056,10 +1113,12 @@ impl SqliteTimelineBackend {
             ],
             read_row_record,
         )?;
-        let mut out = Vec::new();
+        let mut rows = Vec::new();
         for r in records {
-            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
+            rows.push(parse_row(&r?)?);
         }
+        drop(stmt);
+        let mut out = with_text_batch(&self.conn, record.id, rows)?;
         out.reverse();
         Ok(out)
     }
@@ -1081,7 +1140,7 @@ impl SqliteTimelineBackend {
         limit: usize,
     ) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT row FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 \
              ORDER BY seq_start LIMIT ?3",
@@ -1094,11 +1153,12 @@ impl SqliteTimelineBackend {
             ],
             read_row_record,
         )?;
-        let mut out = Vec::new();
+        let mut rows = Vec::new();
         for r in records {
-            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
+            rows.push(parse_row(&r?)?);
         }
-        Ok(out)
+        drop(stmt);
+        with_text_batch(&self.conn, record.id, rows)
     }
 
     pub fn last_item(&self, scope: &TimelineScope) -> Result<Option<Value>> {
@@ -1129,37 +1189,38 @@ impl SqliteTimelineBackend {
         let Some(last_seq_start) = last_seq_start else {
             return Ok(None);
         };
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start <= ? ORDER BY seq_start DESC",
         )?;
         let records = stmt.query_map(params![record.id, last_seq_start], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        let mut rows: Vec<Value> = Vec::new();
+        let mut parsed_rows: Vec<Value> = Vec::new();
         for record_row in records {
             let (item_type_str, row_json) = record_row?;
             if item_type_str != "assistant_message" && item_type_str != "notification" {
                 break;
             }
-            let parsed: Value = parse_row_json(&row_json)?;
-            rows.push(with_text(&self.conn, record.id, parsed)?);
+            parsed_rows.push(parse_row_json(&row_json)?);
         }
+        drop(stmt);
+        let rows = with_text_batch(&self.conn, record.id, parsed_rows)?;
         // rows are newest-first; readLastAssistantMessage expects that order.
         Ok(last_assistant_message_from_rows(&rows))
     }
 
     pub fn retired_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NOT NULL ORDER BY retired_by, seq_start",
         )?;
-        let records =
-            stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
-        let mut out = Vec::new();
+        let records = stmt.query_map(params![record.id], read_row_record)?;
+        let mut rows = Vec::new();
         for r in records {
-            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
+            rows.push(parse_row(&r?)?);
         }
-        Ok(out)
+        drop(stmt);
+        with_text_batch(&self.conn, record.id, rows)
     }
 }
 
@@ -1628,6 +1689,20 @@ fn exec_cached(sql: &Connection, statement: &str, params: impl rusqlite::Params)
     Ok(())
 }
 
+/// `query_row` through the prepared-statement cache, for the
+/// fixed-shape point queries the fetch page selection runs on
+/// every page. Returns the rusqlite result so callers keep
+/// `.optional()` for the no-row case.
+fn query_row_cached<T>(
+    sql: &Connection,
+    statement: &str,
+    params: impl rusqlite::Params,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let mut stmt = sql.prepare_cached(statement)?;
+    stmt.query_row(params, f)
+}
+
 fn last_source_range(sql: &Connection, scope_id: i64) -> Result<Option<SourceRangeRecord>> {
     let mut stmt = sql.prepare_cached("SELECT start_seq,end_seq,row_seq_start FROM timeline_source_ranges WHERE scope_id=?1 ORDER BY start_seq DESC LIMIT 1")?;
     Ok(stmt
@@ -1699,42 +1774,168 @@ fn insert_text(
         ],
     )
 }
-fn with_text(sql: &Connection, scope_id: i64, row: Value) -> Result<Value> {
-    let t = row
-        .get("item")
-        .and_then(|i| i.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if t != "assistant_message" && t != "reasoning" {
-        return Ok(row);
-    }
-    let ss = seq_of(&row, "seqStart").unwrap_or(0);
-    let mut stmt = sql.prepare(
-        "SELECT text_json FROM timeline_text WHERE scope_id=?1 AND seq_start=?2 ORDER BY seq",
-    )?;
-    let chunks = stmt.query_map(params![scope_id, ss], |r| r.get::<_, String>(0))?;
-    let mut text = String::new();
-    for c in chunks {
-        let cj = c?;
-        let d: String = serde_json::from_str(&cj)
-            .map_err(|e| TimelineError::Message(format!("corrupt timeline text JSON: {e}")))?;
-        text.push_str(&d);
-    }
-    let mut o = row.as_object().cloned().unwrap_or_default();
-    if let Some(io) = o.get_mut("item").and_then(Value::as_object_mut) {
-        io.insert("text".into(), json!(text));
-    }
-    Ok(Value::Object(o))
+/// Bind-list chunk for batched `IN (...)` reads: well under
+/// SQLite's variable limit on every build, large enough that
+/// a fetch page (default limit 200) is a single query.
+const BATCH_IN_CHUNK: usize = 500;
+
+fn in_placeholders(count: usize) -> String {
+    vec!["?"; count].join(",")
 }
+
+/// Fold streamed text into one row (single-row callers:
+/// turn-metrics stamp, last item). Page reads use
+/// [`with_text_batch`] instead of paying a prepare + query
+/// per assistant/reasoning row.
+fn with_text(sql: &Connection, scope_id: i64, row: Value) -> Result<Value> {
+    Ok(with_text_batch(sql, scope_id, vec![row])?
+        .into_iter()
+        .next()
+        .expect("one row in, one row out"))
+}
+
+/// Fold streamed text into a page of rows with one batched
+/// `timeline_text` query per [`BATCH_IN_CHUNK`] text rows
+/// instead of a prepare + query per row. The `IN` list is
+/// exactly the assistant/reasoning rows' `seqStart`s, so the
+/// chunk set read is the same set the per-row queries read:
+/// chunks of retired or non-text rows in the same seq span
+/// are never touched (a corrupt chunk there cannot fail the
+/// page), a text row with no chunks assembles to `""`, and
+/// chunks concatenate in `seq` order per row.
+fn with_text_batch(sql: &Connection, scope_id: i64, mut rows: Vec<Value>) -> Result<Vec<Value>> {
+    let mut text_seq_starts: Vec<i64> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut duplicate_text_seq_start = false;
+    for row in &rows {
+        let item_type = row
+            .get("item")
+            .and_then(|item| item.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_text_item_type(item_type) {
+            let seq_start = seq_of(row, "seqStart").unwrap_or(0);
+            if seen.insert(seq_start) {
+                text_seq_starts.push(seq_start);
+            } else {
+                duplicate_text_seq_start = true;
+            }
+        }
+    }
+    if text_seq_starts.is_empty() {
+        return Ok(rows);
+    }
+    let mut text_by_seq_start: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::with_capacity(text_seq_starts.len());
+    for chunk in text_seq_starts.chunks(BATCH_IN_CHUNK) {
+        let query = format!(
+            "SELECT seq_start, text_json FROM timeline_text \
+             WHERE scope_id = ? AND seq_start IN ({}) ORDER BY seq_start, seq",
+            in_placeholders(chunk.len())
+        );
+        let mut stmt = sql.prepare_cached(&query)?;
+        let mut binds: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        binds.push(scope_id.into());
+        binds.extend(chunk.iter().copied().map(rusqlite::types::Value::from));
+        let chunks = stmt.query_map(rusqlite::params_from_iter(binds), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for chunk_row in chunks {
+            let (seq_start, text_json) = chunk_row?;
+            let text: String = serde_json::from_str(&text_json)
+                .map_err(|e| TimelineError::Message(format!("corrupt timeline text JSON: {e}")))?;
+            text_by_seq_start
+                .entry(seq_start)
+                .or_default()
+                .push_str(&text);
+        }
+    }
+    for row in &mut rows {
+        let item_type = row
+            .get("item")
+            .and_then(|item| item.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !is_text_item_type(&item_type) {
+            continue;
+        }
+        let seq_start = seq_of(row, "seqStart").unwrap_or(0);
+        // Move the assembled text out on the unique-row fast
+        // path; a duplicate seqStart (foreign rows sharing an
+        // anchor) clones so every copy carries the full text,
+        // as the per-row fold gave each of them.
+        let text = if duplicate_text_seq_start {
+            text_by_seq_start
+                .get(&seq_start)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            text_by_seq_start.remove(&seq_start).unwrap_or_default()
+        };
+        if let Some(item) = row
+            .as_object_mut()
+            .and_then(|object| object.get_mut("item"))
+            .and_then(Value::as_object_mut)
+        {
+            item.insert("text".into(), json!(text));
+        }
+    }
+    Ok(rows)
+}
+
 fn read_row(sql: &Connection, scope_id: i64, seq_start: i64) -> Result<Value> {
-    let rec: RowRecord = sql.query_row(
-        "SELECT row FROM timeline_rows WHERE scope_id=?1 AND seq_start=?2",
-        params![scope_id, seq_start],
-        read_row_record,
-    )?;
+    let mut stmt =
+        sql.prepare_cached("SELECT row FROM timeline_rows WHERE scope_id=?1 AND seq_start=?2")?;
+    let rec: RowRecord = stmt.query_row(params![scope_id, seq_start], read_row_record)?;
     with_text(sql, scope_id, parse_row(&rec)?)
 }
+
+/// Batch-read rows by `seq_start` (the `select_after`
+/// anchors, sorted ascending and deduped by the caller):
+/// one `IN` query per chunk plus the batched text fold,
+/// returned in anchor order. A missing anchor row is the
+/// same `QueryReturnedNoRows` the per-anchor `read_row`
+/// raised — corrupt source ranges fail closed instead of
+/// silently dropping an entry from the page.
+fn read_rows_by_seq_start(
+    sql: &Connection,
+    scope_id: i64,
+    seq_starts: &[i64],
+) -> Result<Vec<Value>> {
+    let mut rows: Vec<Value> = Vec::with_capacity(seq_starts.len());
+    for chunk in seq_starts.chunks(BATCH_IN_CHUNK) {
+        let query = format!(
+            "SELECT seq_start, row FROM timeline_rows \
+             WHERE scope_id = ? AND seq_start IN ({}) ORDER BY seq_start",
+            in_placeholders(chunk.len())
+        );
+        let mut stmt = sql.prepare_cached(&query)?;
+        let mut binds: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        binds.push(scope_id.into());
+        binds.extend(chunk.iter().copied().map(rusqlite::types::Value::from));
+        let records = stmt.query_map(rusqlite::params_from_iter(binds), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut found: Vec<(i64, String)> = Vec::with_capacity(chunk.len());
+        for record in records {
+            found.push(record?);
+        }
+        if found.len() != chunk.len()
+            || found
+                .iter()
+                .zip(chunk.iter())
+                .any(|((found_seq, _), anchor)| found_seq != anchor)
+        {
+            return Err(TimelineError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        for (_, row_json) in found {
+            rows.push(parse_row_json(&row_json)?);
+        }
+    }
+    with_text_batch(sql, scope_id, rows)
+}
+
 fn read_active_rows(
     sql: &Connection,
     scope_id: i64,
@@ -1743,13 +1944,14 @@ fn read_active_rows(
 ) -> Result<Vec<Value>> {
     let from = from_seq.unwrap_or(i64::MIN / 4);
     let before = before_seq.unwrap_or(i64::MAX / 4);
-    let mut stmt=sql.prepare("SELECT row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL AND seq_start>=?2 AND seq_start<?3 ORDER BY seq_start")?;
-    let recs = stmt.query_map(params![scope_id, from, before], read_row_record)?;
-    let mut out = Vec::new();
-    for r in recs {
-        out.push(with_text(sql, scope_id, parse_row(&r?)?)?);
+    let mut stmt = sql.prepare_cached("SELECT row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL AND seq_start>=?2 AND seq_start<?3 ORDER BY seq_start")?;
+    let records = stmt.query_map(params![scope_id, from, before], read_row_record)?;
+    let mut rows = Vec::new();
+    for record in records {
+        rows.push(parse_row(&record?)?);
     }
-    Ok(out)
+    drop(stmt);
+    with_text_batch(sql, scope_id, rows)
 }
 fn last_active_text_row(sql: &Connection, scope_id: i64) -> Result<Option<Value>> {
     let mut stmt = sql.prepare_cached("SELECT CASE WHEN item_type IN ('assistant_message','reasoning') THEN row END AS row FROM timeline_rows WHERE scope_id=?1 AND retired_by IS NULL ORDER BY seq_start DESC LIMIT 1")?;
@@ -1793,6 +1995,62 @@ fn add_retired_key(sql: &Connection, scope_id: i64, kind: &str, key: &str) -> Re
         params![scope_id, kind, key],
     )?;
     Ok(())
+}
+
+/// Shared retire tail for `retire` / `retire_light`, run
+/// inside the caller's transaction after the suffix rows are
+/// marked retired and their retired keys recorded: null the
+/// suffix source ranges, record the retirement range and
+/// row, flag retired children, advance the counters by
+/// `retired_count`, and return the new head. Any error
+/// (counter exhaustion, active_count underflow) rolls the
+/// whole retire back with the transaction.
+fn finalize_retire(
+    tx: &Transaction<'_>,
+    record: &mut ScopeRecord,
+    scope: &TimelineScope,
+    retire_from_seq: i64,
+    retired_child_ids: &[String],
+    retired_count: i64,
+) -> Result<TimelineHead> {
+    tx.execute(
+        "UPDATE timeline_source_ranges SET row_seq_start = NULL WHERE scope_id = ?1 AND start_seq >= ?2 AND row_seq_start >= ?3",
+        params![record.id, retire_from_seq, retire_from_seq],
+    )?;
+    tx.execute(
+        "INSERT INTO timeline_source_ranges (scope_id, start_seq, end_seq, row_seq_start) VALUES (?1, ?2, ?3, NULL)",
+        params![record.id, record.next_seq, record.next_seq],
+    )?;
+    tx.execute(
+        "INSERT INTO timeline_retirements (scope_id, seq, retire_from_seq) VALUES (?1, ?2, ?3)",
+        params![record.id, record.next_seq, retire_from_seq],
+    )?;
+    for subagent_id in retired_child_ids {
+        tx.execute(
+            "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ?1 AND subagent_id = ?2",
+            params![scope.agent_id, subagent_id],
+        )?;
+    }
+    let retirement_seq = record.next_seq;
+    record.next_seq = checked_inc("next_seq", record.next_seq)?;
+    if record.min_seq == 0 {
+        record.min_seq = retirement_seq;
+    }
+    record.retirement_count = checked_inc("retirement_count", record.retirement_count)?;
+    record.active_count = record
+        .active_count
+        .checked_sub(retired_count)
+        .ok_or_else(|| {
+            TimelineError::Message("timeline active_count underflow; refusing to wrap".to_string())
+        })?;
+    record.active_max_seq_end = active_max_seq_end(tx, record.id)?;
+    record.rewind = None;
+    save_scope_counters(tx, record)?;
+    tx.execute(
+        "UPDATE timeline_scopes SET rewind = NULL WHERE id = ?1",
+        params![record.id],
+    )?;
+    describe(record)
 }
 fn cover_source_seq(sql: &Connection, rec: &mut ScopeRecord, seq: i64, row: &Value) -> Result<()> {
     rec.active_max_seq_end = rec
@@ -2405,7 +2663,8 @@ impl StoredPageSelection<'_> {
     }
 
     fn first_active(&self) -> Result<i64> {
-        Ok(self.sql.query_row(
+        Ok(query_row_cached(
+            self.sql,
             "SELECT seq_start FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL ORDER BY seq_start LIMIT 1",
             params![self.record.id],
             |row| row.get(0),
@@ -2413,18 +2672,18 @@ impl StoredPageSelection<'_> {
     }
 
     fn nth_active_from_end(&self, n: i64, at_or_before: i64) -> Result<Option<i64>> {
-        Ok(self
-            .sql
-            .query_row(
-                "SELECT seq_start FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start <= ?2 ORDER BY seq_start DESC LIMIT 1 OFFSET ?3",
-                params![self.record.id, at_or_before, n - 1],
-                |row| row.get(0),
-            )
-            .optional()?)
+        Ok(query_row_cached(
+            self.sql,
+            "SELECT seq_start FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start <= ?2 ORDER BY seq_start DESC LIMIT 1 OFFSET ?3",
+            params![self.record.id, at_or_before, n - 1],
+            |row| row.get(0),
+        )
+        .optional()?)
     }
 
     fn span_start_at_or_before(&self, seq_start: i64) -> Result<i64> {
-        Ok(self.sql.query_row(
+        Ok(query_row_cached(
+            self.sql,
             "SELECT seq_start FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND span_start = 1 AND seq_start <= ?2 ORDER BY seq_start DESC LIMIT 1",
             params![self.record.id, seq_start],
             |row| row.get(0),
@@ -2432,19 +2691,19 @@ impl StoredPageSelection<'_> {
     }
 
     fn has_active_anchor_in(&self, start_seq: i64, end_seq: i64) -> Result<bool> {
-        let found: Option<i64> = self
-            .sql
-            .query_row(
-                "SELECT 1 FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start < ?3 LIMIT 1",
-                params![self.record.id, start_seq, end_seq],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let found: Option<i64> = query_row_cached(
+            self.sql,
+            "SELECT 1 FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start < ?3 LIMIT 1",
+            params![self.record.id, start_seq, end_seq],
+            |row| row.get(0),
+        )
+        .optional()?;
         Ok(found.is_some())
     }
 
     fn shape(&self, seq_start: i64) -> Result<RowShape> {
-        Ok(self.sql.query_row(
+        Ok(query_row_cached(
+            self.sql,
             &format!(
                 "SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND seq_start = ?2"
             ),
@@ -2457,7 +2716,7 @@ impl StoredPageSelection<'_> {
         let mut start = requested;
         loop {
             let mut next = self.shape(start)?;
-            let mut stmt = self.sql.prepare(
+            let mut stmt = self.sql.prepare_cached(
                 &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start < ?2 ORDER BY seq_start DESC"),
             )?;
             let shapes = stmt.query_map(params![self.record.id, start], read_shape)?;
@@ -2478,7 +2737,7 @@ impl StoredPageSelection<'_> {
     }
 
     fn retirements_in_span(&self, start_seq: i64, end_seq: i64) -> Result<Vec<Value>> {
-        let mut stmt = self.sql.prepare(
+        let mut stmt = self.sql.prepare_cached(
             "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq",
         )?;
         let records = stmt.query_map(params![self.record.id, start_seq, end_seq], |row| {
@@ -2492,15 +2751,41 @@ impl StoredPageSelection<'_> {
             let record = record?;
             retirements.push(json!({ "seq": record.seq, "retireFromSeq": record.retire_from_seq }));
         }
-        let has_anchor = |start: i64, end: i64| -> bool {
-            self.has_active_anchor_in(start, end).unwrap_or(false)
-        };
-        Ok(coalesce_timeline_retirements(&retirements, &has_anchor))
+        drop(stmt);
+        self.coalesce(&retirements)
     }
 
+    /// Coalesce with the active-anchor predicate answered
+    /// from one batched anchor load + binary search instead
+    /// of a query per neighbouring retirement pair. Every
+    /// predicate interval is `[prev_seq, retire_from)`, so
+    /// anchors in `[min seq, max retire_from)` cover them
+    /// all; outside that span no interval can reach.
     fn coalesce(&self, retirements: &[Value]) -> Result<Vec<Value>> {
+        if retirements.len() < 2 {
+            return Ok(retirements.to_vec());
+        }
+        let lo = retirements.iter().filter_map(|r| seq_of(r, "seq")).min();
+        let hi = retirements
+            .iter()
+            .filter_map(|r| seq_of(r, "retireFromSeq"))
+            .max();
+        let mut anchors: Vec<i64> = Vec::new();
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            if hi > lo {
+                let mut stmt = self.sql.prepare_cached(
+                    "SELECT seq_start FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start < ?3 ORDER BY seq_start",
+                )?;
+                let records =
+                    stmt.query_map(params![self.record.id, lo, hi], |row| row.get::<_, i64>(0))?;
+                for record in records {
+                    anchors.push(record?);
+                }
+            }
+        }
         let has_anchor = |start: i64, end: i64| -> bool {
-            self.has_active_anchor_in(start, end).unwrap_or(false)
+            let index = anchors.partition_point(|anchor| *anchor < start);
+            anchors.get(index).is_some_and(|anchor| *anchor < end)
         };
         Ok(coalesce_timeline_retirements(retirements, &has_anchor))
     }
@@ -2554,19 +2839,47 @@ impl StoredPageSelection<'_> {
             .and_then(Value::as_i64)
             .unwrap_or(0)
             .max(0);
-        let mut anchors: Vec<i64> = Vec::new();
+        // HashSet, not a Vec scan: a page anchored by many
+        // source ranges (identity-folded tool rows repeat
+        // their anchor) made dedupe O(limit^2).
+        let mut anchors: std::collections::HashSet<i64> = std::collections::HashSet::new();
         let mut covered: Vec<Value> = Vec::new();
         let mut retirements: Vec<Value> = Vec::new();
-        let first: i64 = self
-            .sql
-            .query_row(
-                "SELECT start_seq FROM timeline_source_ranges WHERE scope_id = ?1 AND start_seq <= ?2 ORDER BY start_seq DESC LIMIT 1",
-                params![self.record.id, start_seq],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(i64::MIN / 4);
-        let mut stmt = self.sql.prepare(
+        let first_range_start: Option<i64> = query_row_cached(
+            self.sql,
+            "SELECT start_seq FROM timeline_source_ranges WHERE scope_id = ?1 AND start_seq <= ?2 ORDER BY start_seq DESC LIMIT 1",
+            params![self.record.id, start_seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+        let first = first_range_start.unwrap_or(i64::MIN / 4);
+        // One batched retirement load for the span the range
+        // scan can reach, instead of a point query per
+        // covered range. The scan only looks a retirement up
+        // by its range's start_seq, and only for ranges in
+        // [first, max_seq], so this map answers every lookup
+        // (and the limit break below still counts exactly the
+        // covered ranges that carry a retirement).
+        let retirement_by_seq: std::collections::HashMap<i64, i64> = {
+            let mut stmt = self.sql.prepare_cached(
+                "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq",
+            )?;
+            let records = stmt.query_map(
+                params![
+                    self.record.id,
+                    first_range_start.unwrap_or(start_seq),
+                    max_seq
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            let mut map = std::collections::HashMap::new();
+            for record in records {
+                let (seq, retire_from_seq) = record?;
+                map.insert(seq, retire_from_seq);
+            }
+            map
+        };
+        let mut stmt = self.sql.prepare_cached(
             "SELECT start_seq, end_seq, row_seq_start FROM timeline_source_ranges WHERE scope_id = ?1 AND start_seq >= ?2 ORDER BY start_seq",
         )?;
         let ranges = stmt.query_map(params![self.record.id, first], |row| {
@@ -2585,34 +2898,24 @@ impl StoredPageSelection<'_> {
                 break;
             }
             if let Some(row_seq_start) = range.row_seq_start {
-                if !anchors.contains(&row_seq_start) {
-                    anchors.push(row_seq_start);
-                }
+                anchors.insert(row_seq_start);
             } else {
                 covered.push(
                     json!({ "startSeq": range.start_seq.max(start_seq), "endSeq": range.end_seq }),
                 );
-                let retirement: Option<RetirementRecord> = self
-                    .sql
-                    .query_row(
-                        "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ?1 AND seq = ?2",
-                        params![self.record.id, range.start_seq],
-                        |row| Ok(RetirementRecord { seq: row.get(0)?, retire_from_seq: row.get(1)? }),
-                    )
-                    .optional()?;
-                if let Some(retirement) = retirement {
-                    retirements.push(json!({ "seq": retirement.seq, "retireFromSeq": retirement.retire_from_seq }));
+                if let Some(retire_from_seq) = retirement_by_seq.get(&range.start_seq) {
+                    retirements
+                        .push(json!({ "seq": range.start_seq, "retireFromSeq": retire_from_seq }));
                 }
             }
             if limit > 0 && (anchors.len() + retirements.len()) as i64 >= limit {
                 break;
             }
         }
+        drop(stmt);
+        let mut anchors: Vec<i64> = anchors.into_iter().collect();
         anchors.sort_unstable();
-        let mut entries = Vec::new();
-        for anchor in anchors {
-            entries.push(read_row(self.sql, self.record.id, anchor)?);
-        }
+        let entries = read_rows_by_seq_start(self.sql, self.record.id, &anchors)?;
         let selected =
             select_projected_entries_after(&entries, &covered, start_seq, max_seq, limit);
         let end_seq = selected.get("endSeq").and_then(Value::as_i64);
@@ -2648,14 +2951,13 @@ impl StoredPageSelection<'_> {
                 .map(|cursor| cursor.saturating_sub(1))
                 .unwrap_or(max_seq),
         );
-        let last_in_page: Option<RowShape> = self
-            .sql
-            .query_row(
-                &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start <= ?2 ORDER BY seq_start DESC LIMIT 1"),
-                params![self.record.id, end_seq],
-                read_shape,
-            )
-            .optional()?;
+        let last_in_page: Option<RowShape> = query_row_cached(
+            self.sql,
+            &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start <= ?2 ORDER BY seq_start DESC LIMIT 1"),
+            params![self.record.id, end_seq],
+            read_shape,
+        )
+        .optional()?;
         if end_seq < min_seq || last_in_page.is_none() {
             return Ok(page_json(vec![], None, None, false, true, vec![]));
         }
@@ -2679,18 +2981,17 @@ impl StoredPageSelection<'_> {
         } else {
             requested
         };
-        let mut after: Option<RowShape> = self
-            .sql
-            .query_row(
-                &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 ORDER BY seq_start LIMIT 1"),
-                params![self.record.id, end_seq],
-                read_shape,
-            )
-            .optional()?;
+        let mut after: Option<RowShape> = query_row_cached(
+            self.sql,
+            &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 ORDER BY seq_start LIMIT 1"),
+            params![self.record.id, end_seq],
+            read_shape,
+        )
+        .optional()?;
         if whole_turns && after.is_some() {
             let mut previous = last_in_page;
             after = None;
-            let mut stmt = self.sql.prepare(
+            let mut stmt = self.sql.prepare_cached(
                 &format!("SELECT {SHAPE_COLUMNS} FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 ORDER BY seq_start"),
             )?;
             let shapes = stmt.query_map(params![self.record.id, end_seq], read_shape)?;
@@ -2819,5 +3120,442 @@ mod corrupt_tests {
         assert_eq!(outcome.rows_staged, 0);
         assert_eq!(outcome.head.size, 0);
         assert_eq!(outcome.next_seq, 1);
+    }
+}
+
+#[cfg(test)]
+mod fetch_retire_batch_tests {
+    use super::*;
+
+    fn entry(item: Value, turn: &str) -> TimelineEntry {
+        TimelineEntry::with_turn(item, turn, "2026-11-25T10:00:00.000Z")
+    }
+
+    fn user(text: &str, id: &str, turn: &str) -> TimelineEntry {
+        entry(
+            json!({"type":"user_message","text":text,"messageId":id,"clientMessageId":id}),
+            turn,
+        )
+    }
+
+    fn assistant(text: &str, turn: &str) -> TimelineEntry {
+        entry(json!({"type":"assistant_message","text":text}), turn)
+    }
+
+    fn tool(call_id: &str, status: &str, turn: &str) -> TimelineEntry {
+        entry(
+            json!({"type":"tool_call","callId":call_id,"name":"shell","status":status,"error":null,"detail":{"type":"plain_text","label":call_id}}),
+            turn,
+        )
+    }
+
+    fn backend_with(agent: &str) -> (SqliteTimelineBackend, TimelineScope) {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root(agent);
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("e".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (b, scope)
+    }
+
+    fn texts(rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .map(|row| row["item"]["text"].as_str().unwrap_or("<none>").to_string())
+            .collect()
+    }
+
+    fn seq_starts(rows: &[Value]) -> Vec<i64> {
+        rows.iter()
+            .map(|row| row["seqStart"].as_i64().unwrap())
+            .collect()
+    }
+
+    /// Row identity without timestamps (two scopes appended
+    /// in sequence can straddle a clock tick).
+    fn projection(rows: &[Value]) -> Vec<Value> {
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "seqStart": row["seqStart"],
+                    "seqEnd": row["seqEnd"],
+                    "turnId": row["turnId"],
+                    "item": row["item"],
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batched_text_assembly_multi_chunk_empty_interleaved() {
+        let (b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[
+                user("q1", "m1", "t1"),                                  // 1
+                assistant("Hel", "t1"),                                  // 2
+                assistant("lo ", "t1"),                                  // 3, folds into 2
+                entry(json!({"type":"reasoning","text":"think"}), "t1"), // 4
+                entry(json!({"type":"reasoning","text":"ing"}), "t1"),   // 5, folds into 4
+                tool("c1", "running", "t1"),                             // 6
+                assistant("", "t1"),                                     // 7, empty text row
+                user("q2", "m2", "t2"),                                  // 8
+                assistant("A", "t2"),                                    // 9
+                assistant("", "t2"),                                     // 10, empty chunk
+                assistant("B", "t2"),                                    // 11, folds into 9
+            ],
+        )
+        .unwrap();
+        // Extra chunks for row 2 inserted out of order (one
+        // empty), the empty row's chunk deleted entirely, and
+        // corrupt chunks planted on non-text rows: the batch
+        // IN list names only text rows, so assembly orders by
+        // chunk seq, a chunkless text row reads "", and the
+        // corrupt non-text chunks are never read.
+        b.conn
+            .execute_batch(
+                "INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 2, 100, '\"!\"' FROM timeline_scopes;
+                 INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 2, 50, '\"\"' FROM timeline_scopes;
+                 INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 2, 60, '\"?\"' FROM timeline_scopes;
+                 DELETE FROM timeline_text WHERE seq_start = 7;
+                 INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 1, 1, '{bad' FROM timeline_scopes;
+                 INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 6, 6, '{bad' FROM timeline_scopes;",
+            )
+            .unwrap();
+
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(seq_starts(&rows), vec![1, 2, 4, 6, 7, 8, 9]);
+        assert_eq!(
+            texts(&rows),
+            vec!["q1", "Hello ?!", "thinking", "<none>", "", "q2", "AB"]
+        );
+        assert_eq!(
+            b.last_assistant_message(&scope).unwrap().as_deref(),
+            Some("AB")
+        );
+
+        // Every page shape assembles the same text as the
+        // full read.
+        let tail = b
+            .fetch(&scope, json!({"direction":"tail","limit":3}))
+            .unwrap();
+        assert_eq!(seq_starts(tail["rows"].as_array().unwrap()), vec![7, 8, 9]);
+        assert_eq!(
+            texts(tail["rows"].as_array().unwrap()),
+            vec!["", "q2", "AB"]
+        );
+
+        let after = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":1,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert_eq!(
+            projection(after["rows"].as_array().unwrap()),
+            projection(&rows[1..])
+        );
+        assert_eq!(after["endSeq"], 11);
+
+        let before = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":3,"cursor":{"epoch":"e","seq":8,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert_eq!(
+            seq_starts(before["rows"].as_array().unwrap()),
+            vec![4, 6, 7]
+        );
+        assert_eq!(
+            texts(before["rows"].as_array().unwrap()),
+            vec!["thinking", "<none>", ""]
+        );
+
+        assert_eq!(
+            projection(&b.read_rows_page_after(&scope, None, 100).unwrap()),
+            projection(&rows)
+        );
+        let tail_page = b.read_rows_tail_page(&scope, 3, 0).unwrap();
+        assert_eq!(texts(&tail_page), vec!["", "q2", "AB"]);
+        assert!(b.retired_rows(&scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batched_reads_cross_the_in_chunk_boundary() {
+        // 600 rows: the anchor batch and the text batch both
+        // span more than one IN chunk.
+        let (b, scope) = backend_with("agent");
+        let mut entries = Vec::new();
+        for i in 0..300 {
+            entries.push(user(&format!("q{i}"), &format!("m{i}"), &format!("t{i}")));
+            entries.push(assistant(&format!("a{i}"), &format!("t{i}")));
+        }
+        b.append(&scope, &entries).unwrap();
+
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows.len(), 600);
+        assert_eq!(rows[1]["item"]["text"], "a0");
+        assert_eq!(rows[599]["item"]["text"], "a299");
+
+        let after = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":1000,"cursor":{"epoch":"e","seq":0,"retirementCount":0}}),
+            )
+            .unwrap();
+        let page = after["rows"].as_array().unwrap();
+        assert_eq!(page.len(), 600);
+        assert_eq!(projection(page), projection(&rows));
+        assert_eq!(after["endSeq"], 600);
+        assert_eq!(after["hasNewer"], false);
+    }
+
+    #[test]
+    fn select_after_duplicate_anchor_and_across_retirement() {
+        let (b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[
+                user("q1", "m1", "t1"),         // 1
+                assistant("old", "t1"),         // 2
+                tool("dup", "running", "t1"),   // 3
+                user("q2", "m2", "t2"),         // 4
+                tool("dup", "completed", "t1"), // 5, identity-folds into 3
+                assistant("newer", "t2"),       // 6
+            ],
+        )
+        .unwrap();
+        // The tool row is anchored by two source ranges; the
+        // page carries it once, with the folded status.
+        let after = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":0,"retirementCount":0}}),
+            )
+            .unwrap();
+        let page = after["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(page), vec![1, 2, 3, 4, 6]);
+        assert_eq!(page[2]["item"]["status"], "completed");
+        assert_eq!(after["endSeq"], 6);
+
+        // Retire from 4 (rows 4 and 6; the tool row anchored
+        // at 3 survives), then append a fresh turn.
+        b.retire(&scope, 4, &[]).unwrap(); // retirement seq 7
+        b.append(
+            &scope,
+            &[
+                user("q3", "m3", "t3"),                                // 8
+                assistant("fre", "t3"),                                // 9
+                assistant("sh", "t3"),                                 // 10, folds into 9
+                entry(json!({"type":"reasoning","text":"why"}), "t3"), // 11
+            ],
+        )
+        .unwrap();
+
+        let after = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":2,"retirementCount":1}}),
+            )
+            .unwrap();
+        let page = after["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(page), vec![3, 8, 9, 11]);
+        assert_eq!(texts(page), vec!["<none>", "q3", "fresh", "why"]);
+        assert_eq!(after["retirements"], json!([{"seq":7,"retireFromSeq":4}]));
+        assert_eq!(after["endSeq"], 11);
+        assert_eq!(after["hasNewer"], false);
+
+        // The retirement counts toward the page limit: with
+        // limit 2 the scan stops at the retirement range
+        // (tool anchor + retirement), so the fresh user row
+        // is not pulled into the page and the cursor ends at
+        // the retirement seq.
+        let limited = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":2,"cursor":{"epoch":"e","seq":2,"retirementCount":1}}),
+            )
+            .unwrap();
+        assert_eq!(seq_starts(limited["rows"].as_array().unwrap()), vec![3]);
+        assert_eq!(limited["endSeq"], 7);
+        assert_eq!(limited["retirements"], json!([{"seq":7,"retireFromSeq":4}]));
+        assert_eq!(limited["hasNewer"], true);
+    }
+
+    fn retired_keys(b: &SqliteTimelineBackend, agent: &str) -> Vec<(String, String)> {
+        let mut stmt = b
+            .conn
+            .prepare(
+                "SELECT kind, key FROM timeline_retired_keys
+                 WHERE scope_id = (SELECT id FROM timeline_scopes
+                                   WHERE agent_id = ?1 AND subagent_id IS NULL)
+                 ORDER BY kind, key",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![agent], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap();
+        rows.collect::<std::result::Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn retire_light_matches_contract_retire_including_pre_segment_turn() {
+        // Identical histories on two scopes: one retires via
+        // the contract path, one via the light path. The cut
+        // at 8 retires a turn active only before the provider
+        // segment (t_old: key recorded despite surviving
+        // pre-segment rows), a turn still active after the
+        // segment before the cut (t_keep: no key), and a turn
+        // wholly in the suffix (t_gone: key recorded).
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let history = vec![
+            user("before", "m0", "t_old"),       // 1
+            assistant("old answer", "t_old"),    // 2
+            tool("c_old", "completed", "t_old"), // 3
+            entry(
+                json!({"type":"provider_switch","fromProvider":"a","toProvider":"b"}),
+                "t_switch",
+            ), // 4, segment start
+            user("keep q", "m1", "t_keep"),      // 5
+            assistant("keep a", "t_keep"),       // 6
+            tool("c_keep", "completed", "t_keep"), // 7
+            user("again old turn", "m2", "t_old"), // 8
+            assistant("suffix old", "t_old"),    // 9
+            tool("c_suffix1", "completed", "t_old"), // 10
+            user("suffix keep", "m3", "t_keep"), // 11
+            assistant("suffix keep a", "t_keep"), // 12
+            tool("c_suffix2", "completed", "t_keep"), // 13
+            user("gone", "m4", "t_gone"),        // 14
+            assistant("gone a", "t_gone"),       // 15
+            tool("c_suffix3", "completed", "t_gone"), // 16
+        ];
+        let mut scopes = Vec::new();
+        for agent in ["light", "contract"] {
+            let scope = TimelineScope::root(agent);
+            b.create(
+                &scope,
+                TimelineSeed {
+                    epoch: Some("e".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            b.append(&scope, &history).unwrap();
+            b.set_child(&TimelineScope::child(agent, "child"), json!({"id":"child"}))
+                .unwrap();
+            scopes.push(scope);
+        }
+        let (light_scope, contract_scope) = (&scopes[0], &scopes[1]);
+
+        let light = b
+            .retire_light(light_scope, 8, &["child".to_string()])
+            .unwrap();
+        let contract = b.retire(contract_scope, 8, &["child".to_string()]).unwrap();
+
+        assert_eq!(contract.retired_rows.len(), 9);
+        assert_eq!(light.retirement, contract.retirement);
+        assert_eq!(light.retirement, json!({"seq":17,"retireFromSeq":8}));
+        assert_eq!(light.retired_child_ids, contract.retired_child_ids);
+        assert_eq!(light.head, contract.head);
+        assert_eq!(light.head.size, 7);
+        assert_eq!(light.head.seq, 17);
+        assert_eq!(light.head.retirement_count, 1);
+        assert_eq!(light.head.active_segment_start_seq, 4);
+
+        let expected_keys: Vec<(String, String)> = [
+            ("identity", "c_suffix1"),
+            ("identity", "c_suffix2"),
+            ("identity", "c_suffix3"),
+            ("turn", "t_gone"),
+            ("turn", "t_old"),
+        ]
+        .iter()
+        .map(|(kind, key)| (kind.to_string(), key.to_string()))
+        .collect();
+        assert_eq!(retired_keys(&b, "light"), expected_keys);
+        assert_eq!(retired_keys(&b, "contract"), expected_keys);
+
+        assert_eq!(
+            projection(&b.read_rows(light_scope).unwrap()),
+            projection(&b.read_rows(contract_scope).unwrap())
+        );
+        assert_eq!(
+            seq_starts(&b.read_rows(light_scope).unwrap()),
+            vec![1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            projection(&b.retired_rows(light_scope).unwrap()),
+            projection(&b.retired_rows(contract_scope).unwrap())
+        );
+        for scope in [light_scope, contract_scope] {
+            assert!(
+                b.child(&TimelineScope::child(&scope.agent_id, "child"))
+                    .unwrap()
+                    .unwrap()
+                    .retired
+            );
+            // Late arrivals: suffix tool/turns are retired,
+            // the surviving keep turn and its tool are not.
+            assert!(b
+                .is_retired(scope, &tool("c_suffix1", "completed", "t_new"))
+                .unwrap());
+            assert!(b.is_retired(scope, &user("late", "mx", "t_old")).unwrap());
+            assert!(b.is_retired(scope, &user("late", "mx", "t_gone")).unwrap());
+            assert!(!b.is_retired(scope, &user("late", "mx", "t_keep")).unwrap());
+            assert!(!b
+                .is_retired(scope, &tool("c_keep", "completed", "t_keep"))
+                .unwrap());
+        }
+
+        // An empty-suffix light retire still records the
+        // retirement and advances the head, keys untouched.
+        let empty = b.retire_light(light_scope, 999, &[]).unwrap();
+        assert_eq!(empty.head.size, 7);
+        assert_eq!(empty.head.seq, 18);
+        assert_eq!(empty.head.retirement_count, 2);
+        assert_eq!(retired_keys(&b, "light"), expected_keys);
+    }
+
+    #[test]
+    fn retire_light_never_reads_suffix_row_or_text_json() {
+        // The light path derives keys from columns, so a
+        // corrupt row/text JSON in the suffix cannot block
+        // the core rewind (the contract path, which returns
+        // the rows, still fails closed on it).
+        let (b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[
+                user("q", "m1", "t1"),
+                assistant("answer", "t1"),
+                tool("c_x", "completed", "t1"),
+            ],
+        )
+        .unwrap();
+        b.conn
+            .execute_batch(
+                "UPDATE timeline_rows SET row = '{bad' WHERE seq_start = 3;
+                 UPDATE timeline_text SET text_json = '{bad';",
+            )
+            .unwrap();
+        let light = b.retire_light(&scope, 1, &[]).unwrap();
+        assert_eq!(light.head.size, 0);
+        assert_eq!(light.head.retirement_count, 1);
+        assert!(b
+            .is_retired(&scope, &tool("c_x", "completed", "t2"))
+            .unwrap());
+        assert!(b.is_retired(&scope, &user("late", "mx", "t1")).unwrap());
     }
 }

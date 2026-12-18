@@ -105,6 +105,16 @@ pub trait TimelineStore {
         retired_child_ids: &[String],
     ) -> Result<RetireResult, StoreError>;
 
+    /// The core rewind path: same retirement as [`retire`](Self::retire)
+    /// without materializing the retired rows the caller would
+    /// discard. Returns the new head.
+    fn retire_light(
+        &self,
+        agent_id: &str,
+        retire_from_seq: i64,
+        retired_child_ids: &[String],
+    ) -> Result<TimelineHead, StoreError>;
+
     /// Delete the agent's timeline scope and all its rows.
     fn delete_timeline(&self, agent_id: &str) -> Result<(), StoreError>;
 
@@ -230,6 +240,22 @@ impl TimelineStore for SqliteStore {
             retire_from_seq,
             retired_child_ids,
         )?)
+    }
+
+    fn retire_light(
+        &self,
+        agent_id: &str,
+        retire_from_seq: i64,
+        retired_child_ids: &[String],
+    ) -> Result<TimelineHead, StoreError> {
+        Ok(self
+            .timeline_backend()
+            .retire_light(
+                &TimelineScope::root(agent_id),
+                retire_from_seq,
+                retired_child_ids,
+            )?
+            .head)
     }
 
     fn delete_timeline(&self, agent_id: &str) -> Result<(), StoreError> {
