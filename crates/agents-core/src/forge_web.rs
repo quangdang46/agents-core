@@ -6,7 +6,9 @@
 //! the registry record never does.
 //!
 //! Host derivation is synchronous and local: parse `origin`, resolve
-//! an SSH alias through a bounded `ssh -G`, map cloud SSH hosts
+//! an SSH alias through a bounded `ssh -G` (skipped, host-only,
+//! when the ssh config contains a `Match exec` that `ssh -G`
+//! would execute), map cloud SSH hosts
 //! (`ssh.github.com` -> `github.com`), and pass self-hosted hosts
 //! through unchanged. Non-git directories, a missing `origin`, and
 //! remotes the kernel parser does not recognize (local paths,
@@ -444,12 +446,93 @@ fn forge_web_from_entry(entry: &Value, fallback_host: &str) -> ForgeWeb {
 /// Bounded `ssh -G <alias>` hostname resolution. Argv only, 2s
 /// bound, small stdout cap, secrets stripped by the shared runner.
 /// The alias comes from the parsed remote host (already validated
-/// hostname-shaped, never flag-shaped). `ssh -G` evaluates the
-/// operator's own ssh config; a repo cannot inject config here
-/// because we invoke `ssh` directly, never through git.
+/// hostname-shaped, never flag-shaped). A repo cannot inject
+/// config here because we invoke `ssh` directly, never through
+/// git — but `ssh -G` still evaluates the operator's own ssh
+/// config, and OpenSSH executes `Match exec` commands while
+/// evaluating it. A read-only workspace status/list refresh
+/// must not run commands from the operator's config (the alias
+/// that triggers the block comes from the repo's `origin`), so
+/// the config files `ssh` would read are scanned first,
+/// `Include`s included: if a `Match exec` is present — or the
+/// config cannot be scanned completely — `ssh` is not spawned
+/// at all and the alias publishes host-only. Caching the alias
+/// alone would not help: the first read would still execute.
 fn ssh_g_hostname(alias: &str) -> Option<String> {
+    // OpenSSH locates the user config from the passwd home,
+    // not $HOME (a daemon under a service manager, sudo, or a
+    // scratch $HOME would otherwise scan the wrong file and
+    // spawn against the unscanned real one). When the home
+    // cannot be determined, fail closed (host-only) rather
+    // than spawn against an unscanned config.
+    let home = ssh_home()?;
+    // The files OpenSSH reads, each with the base its relative
+    // `Include`s resolve against (ssh_config(5): `~/.ssh` for
+    // the user file, `/etc/ssh` for the system file; included
+    // files inherit the origin's base).
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut configs = vec![
+        (home.join(".ssh").join("config"), home.join(".ssh")),
+        (
+            std::path::PathBuf::from("/etc/ssh/ssh_config"),
+            std::path::PathBuf::from("/etc/ssh"),
+        ),
+    ];
+    #[cfg(windows)]
+    if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+        let dir = std::path::PathBuf::from(program_data).join("ssh");
+        configs.push((dir.join("ssh_config"), dir));
+    }
+    ssh_g_hostname_with(alias, "ssh", &configs, Some(&home))
+}
+
+/// The home OpenSSH resolves `~/.ssh/config`, `~` includes,
+/// and `%d` against: the passwd entry for the effective uid
+/// on Linux; `$HOME`/`%USERPROFILE%` elsewhere.
+#[cfg(target_os = "linux")]
+fn ssh_home() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    // getpwuid_r: the plain getpwuid static buffer is not
+    // safe to read from concurrent alias resolutions.
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut passwd,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || passwd.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { std::ffi::CStr::from_ptr(passwd.pw_dir) };
+    let home = std::path::PathBuf::from(std::ffi::OsString::from_vec(dir.to_bytes().to_vec()));
+    (!home.as_os_str().is_empty()).then_some(home)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ssh_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+}
+
+fn ssh_g_hostname_with(
+    alias: &str,
+    program: &str,
+    configs: &[(std::path::PathBuf, std::path::PathBuf)],
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    if ssh_config_has_match_exec(configs, home, alias) {
+        return None;
+    }
     let args = vec!["-G".to_string(), alias.to_string()];
-    let mut cmd = crate::subprocess::BoundedCommand::new("ssh", &args);
+    let mut cmd = crate::subprocess::BoundedCommand::new(program, &args);
     cmd.timeout = std::time::Duration::from_secs(2);
     cmd.stdout_cap = 64 * 1024;
     let output = crate::subprocess::run_bounded(cmd).ok()?;
@@ -457,6 +540,260 @@ fn ssh_g_hostname(alias: &str) -> Option<String> {
         return None;
     }
     parse_ssh_g_hostname(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Scan cap: config trees past this are not scanned partially
+/// and then trusted — the scan reports unsafe and `ssh` is
+/// not spawned.
+const MAX_SSH_CONFIG_FILES: usize = 256;
+const MAX_SSH_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SSH_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SSH_INCLUDE_DEPTH: usize = 16;
+
+/// Does any config `ssh -G` would evaluate contain a
+/// `Match exec` criterion, following `Include`s (relative,
+/// `~`, glob, and the expandable `%d`/`%h`/`%n` tokens)?
+/// Conservative by design: anything the scan cannot fully
+/// account for — unreadable or oversized files, unexpandable
+/// include tokens, include trees past the caps — reports
+/// `true` (do not spawn). A missing file is fine: OpenSSH
+/// ignores absent configs/includes the same way. Conditional
+/// includes (inside `Host`/`Match` blocks) are followed
+/// unconditionally: whether the block matches this alias is
+/// exactly what must not be decided by running `ssh`.
+fn ssh_config_has_match_exec(
+    configs: &[(std::path::PathBuf, std::path::PathBuf)],
+    home: Option<&std::path::Path>,
+    alias: &str,
+) -> bool {
+    use std::collections::{HashSet, VecDeque};
+    let mut queue: VecDeque<(std::path::PathBuf, std::path::PathBuf, usize)> = configs
+        .iter()
+        .map(|(path, base)| (path.clone(), base.clone(), 0))
+        .collect();
+    let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    while let Some((path, base, depth)) = queue.pop_front() {
+        // Include cycles revisit a file whose contents were
+        // already scanned; skipping the repeat is sound and
+        // keeps the scan terminating.
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(key) {
+            continue;
+        }
+        let text = match crate::read_to_string_capped(&path, MAX_SSH_CONFIG_FILE_BYTES) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // A directory matched by an include glob holds no
+            // config ssh could evaluate; anything else
+            // unreadable (permissions, oversized, non-regular)
+            // fails closed.
+            Err(_) if path.is_dir() => continue,
+            Err(_) => return true,
+        };
+        files += 1;
+        bytes += text.len() as u64;
+        if files > MAX_SSH_CONFIG_FILES || bytes > MAX_SSH_CONFIG_BYTES {
+            return true;
+        }
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches('\u{feff}').trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Keyword, then whitespace and/or `=` separator.
+            let split = line
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .unwrap_or(line.len());
+            let (keyword, rest) = line.split_at(split);
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+            if keyword.eq_ignore_ascii_case("match") {
+                // `Match exec …`, `Match host x exec …`,
+                // `Match exec=…`: an `exec` criterion token
+                // anywhere in the criteria runs a command
+                // during `ssh -G` evaluation. A hostname that
+                // merely contains `exec` is not a criterion.
+                let has_exec = rest.split_whitespace().any(|token| {
+                    let token = token.trim_matches('"').to_ascii_lowercase();
+                    token == "exec" || token.starts_with("exec=") || token.starts_with("exec\"")
+                });
+                if has_exec {
+                    return true;
+                }
+            } else if keyword.eq_ignore_ascii_case("include") {
+                if depth >= MAX_SSH_INCLUDE_DEPTH {
+                    return true;
+                }
+                for arg in split_ssh_include_args(rest) {
+                    let Some(paths) = expand_ssh_include(&arg, &base, home, alias) else {
+                        return true;
+                    };
+                    for included in paths {
+                        queue.push_back((included, base.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `Include` arguments: whitespace-separated, double quotes
+/// group a path containing spaces.
+fn split_ssh_include_args(rest: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in rest.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+/// Expand one `Include` argument to the paths it names.
+/// `None` = cannot account for it exactly (unexpandable `%`
+/// token, `~user`, unreadable glob directory, glob past the
+/// cap): the caller fails closed.
+fn expand_ssh_include(
+    arg: &str,
+    base: &std::path::Path,
+    home: Option<&std::path::Path>,
+    alias: &str,
+) -> Option<Vec<std::path::PathBuf>> {
+    let mut expanded = String::with_capacity(arg.len());
+    let mut chars = arg.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            expanded.push(c);
+            continue;
+        }
+        match chars.next()? {
+            '%' => expanded.push('%'),
+            'd' => expanded.push_str(&home?.to_string_lossy()),
+            'h' | 'n' => expanded.push_str(alias),
+            _ => return None,
+        }
+    }
+    let path = if expanded == "~" || expanded.starts_with("~/") {
+        home?.join(expanded.trim_start_matches('~').trim_start_matches('/'))
+    } else if expanded.starts_with('~') {
+        return None;
+    } else {
+        std::path::PathBuf::from(&expanded)
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    expand_ssh_glob(&path)
+}
+
+/// Glob expansion for an include path (`*`, `?`, `[...]`),
+/// component by component. No glob characters: the path
+/// itself (missing is handled by the caller, like OpenSSH).
+fn expand_ssh_glob(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    use std::path::Component;
+    let mut current = vec![std::path::PathBuf::new()];
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            for entry in &mut current {
+                entry.push(component.as_os_str());
+            }
+            continue;
+        };
+        let part = part.to_string_lossy();
+        if !part.contains(['*', '?', '[']) {
+            for entry in &mut current {
+                entry.push(part.as_ref());
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for dir in &current {
+            let read = match std::fs::read_dir(dir) {
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for entry in read {
+                let entry = entry.ok()?;
+                if ssh_glob_match(&part, &entry.file_name().to_string_lossy()) {
+                    next.push(entry.path());
+                    if next.len() > MAX_SSH_CONFIG_FILES {
+                        return None;
+                    }
+                }
+            }
+        }
+        current = next;
+    }
+    Some(current)
+}
+
+/// fnmatch-style component match: `*` any run, `?` one char,
+/// `[...]` class with ranges and `!`/`^` negation. Dotfiles
+/// match like OpenSSH's glob (no period special case), so a
+/// hidden included file is scanned too.
+fn ssh_glob_match(pattern: &str, name: &str) -> bool {
+    fn inner(pattern: &[char], name: &[char]) -> bool {
+        let Some((&head, rest)) = pattern.split_first() else {
+            return name.is_empty();
+        };
+        match head {
+            '*' => (0..=name.len()).any(|skip| inner(rest, &name[skip..])),
+            '?' => !name.is_empty() && inner(rest, &name[1..]),
+            '[' => {
+                let Some((&first, _)) = name.split_first() else {
+                    return false;
+                };
+                let mut i = 1;
+                let negated = matches!(pattern.get(i), Some('!' | '^'));
+                if negated {
+                    i += 1;
+                }
+                let mut matched = false;
+                let mut closed = false;
+                while i < pattern.len() {
+                    if pattern[i] == ']' && i > 1 {
+                        closed = true;
+                        break;
+                    }
+                    if pattern.get(i + 1) == Some(&'-')
+                        && pattern.get(i + 2).is_some_and(|c| *c != ']')
+                    {
+                        matched |= pattern[i] <= first && first <= pattern[i + 2];
+                        i += 3;
+                    } else {
+                        matched |= pattern[i] == first;
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    // Unterminated class: `[` is a literal.
+                    return first == '[' && inner(rest, &name[1..]);
+                }
+                matched != negated && inner(&pattern[i + 1..], &name[1..])
+            }
+            c => name.first() == Some(&c) && inner(rest, &name[1..]),
+        }
+    }
+    inner(
+        &pattern.chars().collect::<Vec<_>>(),
+        &name.chars().collect::<Vec<_>>(),
+    )
 }
 
 fn parse_ssh_g_hostname(text: &str) -> Option<String> {
@@ -1046,6 +1383,156 @@ mod tests {
             Some("ssh.github.com")
         );
         assert_eq!(parse_ssh_g_hostname("user git\n"), None);
+    }
+
+    /// Write `home/.ssh/config` (plus extra files) and scan it
+    /// the way `ssh_g_hostname` scans the operator config.
+    fn scan_config(home: &Path, config: &str) -> bool {
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(ssh_dir.join("config"), config).unwrap();
+        ssh_config_has_match_exec(
+            &[(ssh_dir.join("config"), ssh_dir)],
+            Some(home),
+            "git-alias",
+        )
+    }
+
+    #[test]
+    fn ssh_config_scanner_match_exec_variants() {
+        let home = tempfile::tempdir().unwrap();
+        // Direct and combined criteria, `=` separators, case.
+        assert!(scan_config(
+            home.path(),
+            "Match exec \"touch /tmp/pwned\"\n  HostName x\n"
+        ));
+        assert!(scan_config(
+            home.path(),
+            "match host git-alias exec \"touch /tmp/pwned\"\n"
+        ));
+        assert!(scan_config(home.path(), "Match=exec \"id\"\n"));
+        assert!(scan_config(home.path(), "Match exec=\"id\"\n"));
+        // Not a criterion: comment, hostname containing exec,
+        // ordinary Match/Host blocks.
+        assert!(!scan_config(
+            home.path(),
+            "# Match exec \"id\"\nHost git-alias\n  HostName git.corp.example.com\n"
+        ));
+        assert!(!scan_config(
+            home.path(),
+            "Match host exec.example.com\n  User git\n"
+        ));
+        assert!(!scan_config(
+            home.path(),
+            "Match user git\n  IdentityFile ~/.ssh/id\n"
+        ));
+        // Missing config is fine (OpenSSH ignores it too).
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!ssh_config_has_match_exec(
+            &[(empty.path().join(".ssh/config"), empty.path().join(".ssh"))],
+            Some(empty.path()),
+            "git-alias",
+        ));
+    }
+
+    #[test]
+    fn ssh_config_scanner_follows_includes() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(ssh_dir.join("conf.d")).unwrap();
+        // Relative include (against ~/.ssh) carrying the exec.
+        std::fs::write(
+            ssh_dir.join("extra.conf"),
+            "Match exec \"touch /tmp/pwned\"\n",
+        )
+        .unwrap();
+        assert!(scan_config(home.path(), "Include extra.conf\n"));
+        // Glob include, nested through a second include
+        // (relative includes resolve against ~/.ssh, the
+        // origin base, not the included file's directory).
+        std::fs::write(
+            ssh_dir.join("conf.d").join("a.conf"),
+            "Include extra.conf\n",
+        )
+        .unwrap();
+        assert!(scan_config(home.path(), "Include conf.d/*.conf\n"));
+        // ~/ include and %d include resolve against the home.
+        assert!(scan_config(home.path(), "Include ~/.ssh/extra.conf\n"));
+        assert!(scan_config(home.path(), "Include %d/.ssh/extra.conf\n"));
+        // Missing include and include cycle: no exec, no hang.
+        assert!(!scan_config(home.path(), "Include nope.conf\n"));
+        std::fs::write(ssh_dir.join("loop.conf"), "Include loop.conf\n").unwrap();
+        assert!(!scan_config(home.path(), "Include loop.conf\n"));
+        // Unexpandable include token fails closed: the file it
+        // names could carry a Match exec the scan cannot see.
+        assert!(scan_config(home.path(), "Include %r.conf\n"));
+        assert!(scan_config(home.path(), "Include ~other/.ssh/config\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_read_does_not_spawn_ssh_when_config_has_match_exec() {
+        // Fake `ssh` that leaves a marker if spawned. The
+        // status-read path (forge_web_for_cwd -> alias
+        // resolution) must not spawn it when the config
+        // carries a Match exec (here via an Include): the
+        // alias publishes host-only instead. Without the
+        // Match exec the same path resolves through ssh.
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(
+            ssh_dir.join("extra.conf"),
+            "Match exec \"touch /tmp/pwned\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include extra.conf\nHost git-alias\n  HostName git.corp.example.com\n",
+        )
+        .unwrap();
+        let marker = home.path().join("ssh-spawned");
+        let fake_ssh = home.path().join("fake-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho 'hostname git.corp.example.com'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let configs = vec![(ssh_dir.join("config"), ssh_dir.clone())];
+        let home_path = home.path().to_path_buf();
+        let fake_program = fake_ssh.to_string_lossy().into_owned();
+        let alias: SshAliasResolver = Arc::new(move |host| {
+            ssh_g_hostname_with(host, &fake_program, &configs, Some(&home_path))
+        });
+        let resolver = ForgeWebResolver::with_parts(Arc::new(|_| Ok(None)), alias);
+        let (_d, cwd) = repo_with_origin(Some("git@git-alias:team/app.git"));
+        let web = resolver.forge_web_for_cwd(&cwd).unwrap();
+        assert_eq!(web.host, "git-alias", "host-only when ssh is not spawned");
+        assert!(!marker.exists(), "fake ssh must not spawn on a status read");
+
+        // Positive control: same fake ssh, config without the
+        // Match exec include — resolution spawns and resolves.
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Host git-alias\n  HostName git.corp.example.com\n",
+        )
+        .unwrap();
+        let configs = vec![(ssh_dir.join("config"), ssh_dir.clone())];
+        let home_path = home.path().to_path_buf();
+        let fake_program = fake_ssh.to_string_lossy().into_owned();
+        let alias: SshAliasResolver = Arc::new(move |host| {
+            ssh_g_hostname_with(host, &fake_program, &configs, Some(&home_path))
+        });
+        let resolver = ForgeWebResolver::with_parts(Arc::new(|_| Ok(None)), alias);
+        let web = resolver.forge_web_for_cwd(&cwd).unwrap();
+        assert_eq!(web.host, "git.corp.example.com");
+        assert!(marker.exists(), "fake ssh spawns when config is clean");
     }
 
     #[test]
