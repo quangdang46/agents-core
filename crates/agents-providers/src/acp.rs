@@ -782,8 +782,22 @@ impl AgentClient for AcpClient {
             .unwrap_or_else(|| self.capabilities.clone())
     }
 
+    fn validate_mcp_servers(
+        &self,
+        servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
+    ) -> Result<()> {
+        // ACP mcpServers carries stdio/http/sse + headers,
+        // but has no alwaysLoad field: reject, never drop.
+        agents_core::provider::validate_mcp_servers_for_format(
+            &self.spec.id,
+            agents_core::provider::McpServerFormat::Acp,
+            servers,
+        )
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             config.thinking_option_id.as_deref(),
             config.model.as_deref(),
@@ -844,6 +858,7 @@ impl AgentClient for AcpClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             overrides.thinking_option_id.as_deref(),
             overrides.model.as_deref(),

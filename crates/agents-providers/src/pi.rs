@@ -728,6 +728,7 @@ impl PiClient {
         resume: Option<PersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             config.thinking_option_id.as_deref(),
             config.model.as_deref(),

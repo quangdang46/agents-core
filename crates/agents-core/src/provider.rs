@@ -161,6 +161,17 @@ pub enum McpServerConfig {
     },
 }
 
+impl McpServerConfig {
+    /// The configured `alwaysLoad`, whichever transport.
+    pub fn always_load(&self) -> Option<bool> {
+        match self {
+            McpServerConfig::Stdio { always_load, .. }
+            | McpServerConfig::Http { always_load, .. }
+            | McpServerConfig::Sse { always_load, .. } => *always_load,
+        }
+    }
+}
+
 impl std::fmt::Debug for McpServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // env/header values hold credentials; names only.
@@ -306,7 +317,10 @@ impl<'de> Deserialize<'de> for McpServerConfig {
 
 /// ACP `mcpServers` array shape: stdio servers as
 /// `{name, command, args, env:[{name,value}]}`, http/sse as
-/// `{name, type, url, headers:[{name,value}]}`.
+/// `{name, type, url, headers:[{name,value}]}`. The ACP shape
+/// has no `alwaysLoad` field: callers validate first
+/// ([`validate_mcp_servers_for_format`]) so a set `alwaysLoad`
+/// rejects at creation instead of being dropped here.
 pub fn mcp_servers_acp(servers: &HashMap<String, McpServerConfig>) -> Value {
     let mut names: Vec<&String> = servers.keys().collect();
     names.sort();
@@ -365,8 +379,13 @@ fn header_list(headers: &Option<HashMap<String, String>>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Codex thread/start `config.mcp_servers` map (stdio only;
-/// http servers use `url`).
+/// Codex thread/start `config.mcp_servers` map: stdio as
+/// `{command, args, env?}`, http as `{url}`. Nothing in-tree
+/// proves a Codex key for http `headers`, an `sse` transport,
+/// or `alwaysLoad`, so callers validate first
+/// ([`validate_mcp_servers_for_format`]): those shapes reject
+/// at creation with a key-specific error instead of being
+/// dropped or conflated with http here.
 pub fn mcp_servers_codex_config(servers: &HashMap<String, McpServerConfig>) -> Value {
     let mut map = serde_json::Map::new();
     for (name, server) in servers {
@@ -392,11 +411,15 @@ pub fn mcp_servers_codex_config(servers: &HashMap<String, McpServerConfig>) -> V
     Value::Object(map)
 }
 
-/// Claude `--mcp-config` JSON: `{"mcpServers": {...}}`.
+/// Claude `--mcp-config` JSON: `{"mcpServers": {...}}`. This
+/// is the format `alwaysLoad` belongs to (the core
+/// `McpServerConfig` shape mirrors it), so every field —
+/// stdio/http/sse, `headers`, and `alwaysLoad` when set —
+/// passes through.
 pub fn mcp_servers_claude_json(servers: &HashMap<String, McpServerConfig>) -> String {
     let mut map = serde_json::Map::new();
     for (name, server) in servers {
-        let value = match server {
+        let mut value = match server {
             McpServerConfig::Stdio {
                 command, args, env, ..
             } => {
@@ -424,9 +447,114 @@ pub fn mcp_servers_claude_json(servers: &HashMap<String, McpServerConfig>) -> St
                 v
             }
         };
+        if let Some(always_load) = server.always_load() {
+            value["alwaysLoad"] = serde_json::json!(always_load);
+        }
         map.insert(name.clone(), value);
     }
     serde_json::json!({ "mcpServers": Value::Object(map) }).to_string()
+}
+
+/// The per-session MCP wire format a driver delivers
+/// `mcpServers` through. Only shapes proven in-tree are
+/// listed; a field a format cannot carry rejects at creation
+/// ([`validate_mcp_servers_for_format`]) instead of being
+/// silently dropped by its converter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpServerFormat {
+    /// Claude `--mcp-config` JSON: stdio/http/sse, `headers`,
+    /// and `alwaysLoad` all pass through.
+    Claude,
+    /// Codex thread `config.mcp_servers`: stdio and http
+    /// `url` only. No in-tree proof of a header key, an `sse`
+    /// transport, or `alwaysLoad`.
+    Codex,
+    /// ACP `mcpServers` array: stdio/http/sse with `headers`,
+    /// but no `alwaysLoad` field.
+    Acp,
+    /// No per-session MCP surface is wired (OpenCode serve,
+    /// Pi, Muse/MSP, the non-Claude one-shot fallback): any
+    /// configured server rejects.
+    Unsupported,
+}
+
+/// Validate `mcpServers` against the wire format a driver
+/// actually delivers, key-specific (`mcpServers["<name>"].<field>`)
+/// so a client can point at the exact field. Servers are
+/// checked in sorted name order, so the reported key is
+/// deterministic. Absent/empty maps always pass;
+/// `alwaysLoad: false` and empty `headers: {}` are the
+/// delivered default everywhere, so they pass formats that
+/// cannot carry the field. Header values (credentials) never
+/// appear in errors.
+pub fn validate_mcp_servers_for_format(
+    provider: &str,
+    format: McpServerFormat,
+    servers: Option<&HashMap<String, McpServerConfig>>,
+) -> Result<()> {
+    let Some(servers) = servers.filter(|servers| !servers.is_empty()) else {
+        return Ok(());
+    };
+    if format == McpServerFormat::Claude {
+        return Ok(());
+    }
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+    for name in names {
+        let server = &servers[name];
+        let key = format!("mcpServers[{name:?}]");
+        if format == McpServerFormat::Unsupported {
+            return Err(AgentsError::InvalidConfig(format!(
+                "{key}: mcpServers are not supported by provider '{provider}' \
+                 (capability supportsMcpServers is false; no per-session MCP \
+                 surface is wired for this driver): remove mcpServers or \
+                 choose a provider that supports them (docs/providers.md \
+                 capability matrix)"
+            )));
+        }
+        if format == McpServerFormat::Codex {
+            match server {
+                McpServerConfig::Sse { .. } => {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "{key}.type: 'sse' MCP servers are not supported by \
+                         provider '{provider}' (the Codex thread config shape \
+                         wired here carries stdio and http url only; no sse \
+                         transport is proven in-tree): use type 'http' or \
+                         'stdio', or choose a provider that supports sse \
+                         (docs/providers.md)"
+                    )));
+                }
+                McpServerConfig::Http {
+                    headers: Some(headers),
+                    ..
+                } if !headers.is_empty() => {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "{key}.headers: MCP http headers are not supported by \
+                         provider '{provider}' (no Codex header key is proven \
+                         in-tree, so the headers would be dropped): remove \
+                         headers or choose a provider that delivers them \
+                         (docs/providers.md)"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if server.always_load() == Some(true) {
+            let shape = match format {
+                McpServerFormat::Codex => {
+                    "the Codex thread config shape wired here has no alwaysLoad field"
+                }
+                _ => "the ACP mcpServers shape has no alwaysLoad field",
+            };
+            return Err(AgentsError::InvalidConfig(format!(
+                "{key}.alwaysLoad: alwaysLoad is not supported by provider \
+                 '{provider}' ({shape}, so it would be dropped): remove \
+                 alwaysLoad or choose a provider that delivers it \
+                 (docs/providers.md)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Configuration for creating an agent session.
@@ -457,6 +585,9 @@ pub struct AgentSessionConfig {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<HashMap<String, Value>>,
+    /// Per-session MCP servers. Only fields the driver's wire
+    /// format carries may be set; the rest reject at creation
+    /// (see [`AgentClient::validate_mcp_servers`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, McpServerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1458,6 +1589,33 @@ pub trait AgentClient: Send + Sync {
         Ok(())
     }
 
+    /// Validate per-session MCP servers for this client. The
+    /// default derives from the capability flag alone: a
+    /// driver declaring `supports_mcp_servers: false` rejects
+    /// any configured server ([`McpServerFormat::Unsupported`]);
+    /// a supporting driver accepts, because the core cannot
+    /// know an embedder driver's wire format. Built-in drivers
+    /// override this with their proven format
+    /// ([`validate_mcp_servers_for_format`]): Claude carries
+    /// every field, Codex rejects `sse`/`headers`/`alwaysLoad`,
+    /// ACP rejects `alwaysLoad`. The core calls this at agent
+    /// creation before any record exists; each adapter also
+    /// calls it at the top of `create_session`/`resume_session`
+    /// so direct session callers, legacy records, and provider
+    /// switches reject explicitly instead of a field being
+    /// silently dropped by the converter. An adapter must not
+    /// override this to accept more than its converter
+    /// delivers.
+    fn validate_mcp_servers(
+        &self,
+        servers: Option<&HashMap<String, McpServerConfig>>,
+    ) -> Result<()> {
+        if self.capabilities_snapshot().supports_mcp_servers {
+            return Ok(());
+        }
+        validate_mcp_servers_for_format(self.provider(), McpServerFormat::Unsupported, servers)
+    }
+
     /// Best-effort native archive hook: `archive_agent` calls
     /// this after the record is durably archived, only when
     /// the record carries a persistence handle and this client
@@ -1686,23 +1844,191 @@ mod tests {
 
     #[test]
     fn mcp_server_shapes_per_provider() {
-        let servers = HashMap::from([(
-            "paseo".to_string(),
-            McpServerConfig::Stdio {
-                command: "/bin/agents-mcp".into(),
-                args: Some(vec!["--home".into(), "/h".into()]),
-                env: None,
-                always_load: None,
-            },
-        )]);
+        let headers = || {
+            Some(HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer secret".to_string(),
+            )]))
+        };
+        let servers = HashMap::from([
+            (
+                "paseo".to_string(),
+                McpServerConfig::Stdio {
+                    command: "/bin/agents-mcp".into(),
+                    args: Some(vec!["--home".into(), "/h".into()]),
+                    env: None,
+                    always_load: Some(true),
+                },
+            ),
+            (
+                "web".to_string(),
+                McpServerConfig::Http {
+                    url: "https://example.invalid/mcp".into(),
+                    headers: headers(),
+                    always_load: Some(false),
+                },
+            ),
+            (
+                "stream".to_string(),
+                McpServerConfig::Sse {
+                    url: "https://example.invalid/sse".into(),
+                    headers: headers(),
+                    always_load: Some(true),
+                },
+            ),
+        ]);
+        // ACP: stdio/http/sse + headers carried, sorted by
+        // name; no alwaysLoad key exists in the shape.
         let acp = mcp_servers_acp(&servers);
         assert_eq!(acp[0]["name"], "paseo");
         assert_eq!(acp[0]["command"], "/bin/agents-mcp");
         assert_eq!(acp[0]["args"][1], "/h");
-        let codex = mcp_servers_codex_config(&servers);
+        assert_eq!(acp[1]["name"], "stream");
+        assert_eq!(acp[1]["type"], "sse");
+        assert_eq!(acp[1]["headers"][0]["name"], "Authorization");
+        assert_eq!(acp[2]["name"], "web");
+        assert_eq!(acp[2]["type"], "http");
+        assert_eq!(acp[2]["headers"][0]["value"], "Bearer secret");
+        for entry in acp.as_array().unwrap() {
+            assert!(entry.get("alwaysLoad").is_none(), "{entry}");
+        }
+        // Codex: the validated subset only (stdio + http url);
+        // sse/headers/alwaysLoad reject before this converter
+        // (validate_mcp_servers_for_format below).
+        let codex_servers = HashMap::from([
+            (
+                "paseo".to_string(),
+                McpServerConfig::Stdio {
+                    command: "/bin/agents-mcp".into(),
+                    args: Some(vec!["--home".into(), "/h".into()]),
+                    env: None,
+                    always_load: None,
+                },
+            ),
+            (
+                "web".to_string(),
+                McpServerConfig::Http {
+                    url: "https://example.invalid/mcp".into(),
+                    headers: None,
+                    always_load: None,
+                },
+            ),
+        ]);
+        let codex = mcp_servers_codex_config(&codex_servers);
         assert_eq!(codex["paseo"]["command"], "/bin/agents-mcp");
+        assert_eq!(
+            codex["web"],
+            serde_json::json!({"url": "https://example.invalid/mcp"})
+        );
+        // Claude: every field passes, alwaysLoad included
+        // (true and explicit false alike).
         let claude: Value = serde_json::from_str(&mcp_servers_claude_json(&servers)).unwrap();
         assert_eq!(claude["mcpServers"]["paseo"]["args"][0], "--home");
+        assert_eq!(claude["mcpServers"]["paseo"]["alwaysLoad"], true);
+        assert_eq!(claude["mcpServers"]["web"]["type"], "http");
+        assert_eq!(
+            claude["mcpServers"]["web"]["headers"]["Authorization"],
+            "Bearer secret"
+        );
+        assert_eq!(claude["mcpServers"]["web"]["alwaysLoad"], false);
+        assert_eq!(claude["mcpServers"]["stream"]["type"], "sse");
+        assert_eq!(
+            claude["mcpServers"]["stream"]["headers"]["Authorization"],
+            "Bearer secret"
+        );
+        assert_eq!(claude["mcpServers"]["stream"]["alwaysLoad"], true);
+    }
+
+    #[test]
+    fn mcp_server_format_validation_is_key_specific() {
+        let one = |server: McpServerConfig| HashMap::from([("docs".to_string(), server)]);
+        let stdio = |always_load| McpServerConfig::Stdio {
+            command: "docs-mcp".into(),
+            args: None,
+            env: None,
+            always_load,
+        };
+        let http = |headers, always_load| McpServerConfig::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers,
+            always_load,
+        };
+        let sse = |headers, always_load| McpServerConfig::Sse {
+            url: "https://example.invalid/sse".into(),
+            headers,
+            always_load,
+        };
+        let auth = || {
+            Some(HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer secret".to_string(),
+            )]))
+        };
+        use McpServerFormat::*;
+        // Claude carries everything; absent/empty passes all.
+        for format in [Claude, Codex, Acp, Unsupported] {
+            assert!(validate_mcp_servers_for_format("p", format, None).is_ok());
+            assert!(validate_mcp_servers_for_format("p", format, Some(&HashMap::new())).is_ok());
+        }
+        for server in [
+            stdio(Some(true)),
+            http(auth(), Some(true)),
+            sse(auth(), Some(true)),
+        ] {
+            assert!(validate_mcp_servers_for_format("claude", Claude, Some(&one(server))).is_ok());
+        }
+        // Codex: stdio + bare http pass; false/empty are the
+        // delivered default and pass too.
+        for server in [
+            stdio(None),
+            stdio(Some(false)),
+            http(None, None),
+            http(Some(HashMap::new()), Some(false)),
+        ] {
+            assert!(validate_mcp_servers_for_format("codex", Codex, Some(&one(server))).is_ok());
+        }
+        // Codex rejects sse / headers / alwaysLoad, naming the
+        // exact key and never the header value.
+        for (server, key) in [
+            (sse(None, None), "mcpServers[\"docs\"].type"),
+            (sse(auth(), None), "mcpServers[\"docs\"].type"),
+            (http(auth(), None), "mcpServers[\"docs\"].headers"),
+            (stdio(Some(true)), "mcpServers[\"docs\"].alwaysLoad"),
+            (http(None, Some(true)), "mcpServers[\"docs\"].alwaysLoad"),
+        ] {
+            let err =
+                validate_mcp_servers_for_format("codex", Codex, Some(&one(server))).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+            assert!(err.to_string().contains("'codex'"), "{err}");
+            assert!(!err.to_string().contains("secret"), "{err}");
+        }
+        // ACP: headers/sse pass, alwaysLoad rejects.
+        for server in [stdio(None), http(auth(), None), sse(auth(), Some(false))] {
+            assert!(validate_mcp_servers_for_format("cursor", Acp, Some(&one(server))).is_ok());
+        }
+        let err = validate_mcp_servers_for_format("cursor", Acp, Some(&one(stdio(Some(true)))))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("mcpServers[\"docs\"].alwaysLoad"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("'cursor'"), "{err}");
+        // Unsupported: any server rejects, key-specific.
+        let err = validate_mcp_servers_for_format("pi", Unsupported, Some(&one(stdio(None))))
+            .unwrap_err();
+        assert!(err.to_string().contains("mcpServers[\"docs\"]"), "{err}");
+        assert!(err.to_string().contains("supportsMcpServers"), "{err}");
+        // Sorted names: the first offending server in name
+        // order is reported, whatever the map order.
+        let many = HashMap::from([
+            ("zeta".to_string(), http(auth(), None)),
+            ("alpha".to_string(), sse(None, None)),
+        ]);
+        let err = validate_mcp_servers_for_format("codex", Codex, Some(&many)).unwrap_err();
+        assert!(
+            err.to_string().contains("mcpServers[\"alpha\"].type"),
+            "{err}"
+        );
     }
 
     #[test]

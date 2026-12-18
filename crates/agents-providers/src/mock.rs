@@ -227,6 +227,7 @@ impl AgentClient for MockClient {
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.recorder
             .created_configs
             .lock()
@@ -257,6 +258,7 @@ impl AgentClient for MockClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         let mut config = overrides.clone();
         config.cwd = handle
             .metadata

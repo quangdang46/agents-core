@@ -244,7 +244,12 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
     let runnable = spec.base_id == "claude" || spec.one_shot_args.is_some();
     AgentCapabilityFlags {
         supports_streaming: runnable,
-        supports_mcp_servers: runnable,
+        // Only the Claude one-shot argv delivers mcpServers
+        // (--mcp-config); codex exec / opencode run have no
+        // MCP surface wired in this fallback, so they must
+        // not claim it (the registered interactive drivers
+        // are separate clients).
+        supports_mcp_servers: spec.base_id == "claude",
         supports_tool_invocations: runnable,
         supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
         supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
@@ -309,6 +314,21 @@ impl AgentClient for CliProviderClient {
         crate::common::validate_provider_options(self.spec.base_id, &self.spec.id, options)
     }
 
+    fn validate_mcp_servers(
+        &self,
+        servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
+    ) -> Result<()> {
+        // Claude base: --mcp-config carries every field.
+        // Every other base delivers no mcpServers in this
+        // fallback: reject instead of dropping.
+        let format = if self.spec.base_id == "claude" {
+            agents_core::provider::McpServerFormat::Claude
+        } else {
+            agents_core::provider::McpServerFormat::Unsupported
+        };
+        agents_core::provider::validate_mcp_servers_for_format(&self.spec.id, format, servers)
+    }
+
     fn validate_thinking_option(
         &self,
         thinking_option_id: Option<&str>,
@@ -337,6 +357,7 @@ impl AgentClient for CliProviderClient {
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             config.thinking_option_id.as_deref(),
             config.model.as_deref(),
@@ -362,6 +383,7 @@ impl AgentClient for CliProviderClient {
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
+        self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             overrides.thinking_option_id.as_deref(),
             overrides.model.as_deref(),
