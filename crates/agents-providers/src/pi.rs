@@ -223,7 +223,7 @@ pub struct PiTransport {
     write_poisoned: Arc<AtomicBool>,
     detached: Arc<Semaphore>,
     // Sole strong owner: the reader holds only a Weak, so dropping
-    // the transport drops stdin + child (kill_on_drop) instead of
+    // the transport group-kills the child (see Drop) instead of
     // the reader Arc-cycle leaking the process and keeping the
     // events channel open forever (audit loop 8).
     _child: Arc<Mutex<Option<Child>>>,
@@ -347,6 +347,19 @@ impl PiTransport {
             }
         });
         Ok((transport, events_rx))
+    }
+}
+
+impl Drop for PiTransport {
+    fn drop(&mut self) {
+        // Last owner gone without shutdown — e.g. the
+        // spawn-readiness `get_state` future was aborted
+        // before a session took ownership. Dropping the
+        // child slot alone is leader-only `kill_on_drop`
+        // and orphans grandchildren; group-kill like
+        // shutdown's backstop. After an orderly shutdown
+        // the slot is already empty, so this is a no-op.
+        crate::process::kill_child_slot(&self._child);
     }
 }
 
@@ -1600,6 +1613,9 @@ impl AgentSession for PiSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        // A turn in flight settles canceled, not as a
+        // provider failure from the shutdown kill.
+        self.cancelled.store(true, Ordering::SeqCst);
         self.transport.shutdown().await;
         Ok(())
     }
@@ -2139,6 +2155,38 @@ done
             pi_launch_args(PiProtocolMode::RpcUi, None, None, None, true),
             vec!["--mode", "rpc-ui", "--no-session"]
         );
+    }
+
+    #[tokio::test]
+    async fn abort_during_get_state_readiness_group_kills_grandchildren() {
+        // Spawn readiness (get_state) never answers;
+        // aborting the owning future drops the transport,
+        // whose Drop group-kills instead of orphaning
+        // grandchildren behind leader-only kill_on_drop.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "mock-pi.sh",
+            &format!(
+                "#!/bin/sh\n(sleep 1; touch {}) & while IFS= read -r line; do :; done\n",
+                marker.display()
+            ),
+        );
+        let task = tokio::spawn(async move {
+            let (transport, _events) =
+                PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
+                    .await
+                    .unwrap();
+            transport
+                .request(json!({ "type": "get_state" }), None)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived get_state abort");
     }
 
     /// Full Pi loop against a mock `pi` (shell script speaking Pi's JSONL

@@ -1084,7 +1084,7 @@ pub async fn spawn_server_with_env_and_declared(
     let port = free_port().await?;
     let port_arg = port.to_string();
     let password = generate_server_password();
-    let mut child = crate::process::spawn_retrying_etxtbsy(|| {
+    let child = crate::process::spawn_retrying_etxtbsy(|| {
         let mut cmd = tokio::process::Command::new(binary);
         cmd.args(extra_args)
             .args(["serve", "--port", &port_arg, "--hostname", "127.0.0.1"])
@@ -1105,7 +1105,12 @@ pub async fn spawn_server_with_env_and_declared(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    let _ = crate::process::drain_child_stderr(&mut child);
+    // Guarded until readiness transfers ownership to the
+    // caller: aborting this future during the health poll
+    // group-kills serve + grandchildren instead of the
+    // leader-only kill_on_drop orphaning them.
+    let mut guard = crate::process::SpawnGuard::new(child);
+    let _ = crate::process::drain_child_stderr(guard.child_mut());
     let mut http = OpenCodeHttp::new("127.0.0.1", port);
     http.password = Some(password);
     // Poll child liveness while waiting: free_port() drops its
@@ -1117,7 +1122,7 @@ pub async fn spawn_server_with_env_and_declared(
     let ready = async {
         let start = tokio::time::Instant::now();
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = guard.child_mut().try_wait() {
                 return Err(AgentsError::provider(
                     "opencode",
                     format!("OpenCode server exited during startup: {status}"),
@@ -1131,7 +1136,7 @@ pub async fn spawn_server_with_env_and_declared(
                     // Re-check liveness after a 200: the answer
                     // must come from our child, not a squatter
                     // that raced it.
-                    if let Ok(Some(status)) = child.try_wait() {
+                    if let Ok(Some(status)) = guard.child_mut().try_wait() {
                         return Err(AgentsError::provider(
                             "opencode",
                             format!("OpenCode server exited during startup: {status}"),
@@ -1153,12 +1158,15 @@ pub async fn spawn_server_with_env_and_declared(
     }
     .await;
     match ready {
-        Ok(()) => Ok((http, child)),
+        Ok(()) => Ok((http, guard.into_child())),
         Err(e) => {
             // Kill the whole group, not just the leader: serve
             // grandchildren must not outlive a failed startup.
-            crate::process::kill_child_group(&mut child);
-            let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            crate::process::kill_child_group(guard.child_mut());
+            let _ = timeout(Duration::from_secs(5), guard.child_mut().wait()).await;
+            // Disarm after the reap attempt: dropping the
+            // guard would re-kill a possibly reused pid.
+            drop(guard.into_child());
             Err(e)
         }
     }
@@ -3982,6 +3990,30 @@ mod tests {
         drop(guard);
         drop(value);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn abort_during_serve_readiness_group_kills_grandchildren() {
+        // Serve never becomes ready; aborting the spawn
+        // future during the health poll must group-kill
+        // (spawn guard), not orphan grandchildren behind
+        // leader-only kill_on_drop.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "opencode",
+            &format!(
+                "#!/bin/sh\n(sleep 1; touch {}) & sleep 30\n",
+                marker.display()
+            ),
+        );
+        let spawn = tokio::spawn(async move { spawn_server(&script, "/tmp").await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        spawn.abort();
+        assert!(spawn.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived readiness abort");
     }
 
     #[tokio::test]
