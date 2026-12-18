@@ -154,31 +154,57 @@ pub type InboundGuard = agents_core::parse_budget::ParseGuard;
 /// lengths + per-node overhead), capped early: charging a
 /// long-RPC clone must not serialize it to measure.
 fn estimate_value_bytes(value: &Value, budget: &mut usize) -> usize {
-    fn walk(value: &Value, total: &mut usize, budget: &mut usize, depth: usize) {
-        if *total > *budget || depth > 64 {
-            return;
-        }
+    // Iterative with an explicit stack: the recursive walk
+    // returned at depth > 64 without charging the subtree
+    // below the cut, so a body nested past it (serde_json
+    // parses to depth 128) retained its long-RPC clone nearly
+    // free — ~90 MiB of payload under 65 array levels charged
+    // a few KiB. Every node charges however deep it sits;
+    // nodes charge when pushed, so the walk still stops as
+    // soon as the total passes the budget instead of first
+    // queueing a wide container's children uncharged.
+    fn charge(total: &mut usize, value: &Value) {
         // Matches the parse-budget node charge: a `Value`
         // slot plus container capacity slack.
-        *total += 64;
+        *total = total.saturating_add(64);
+        if let Value::String(s) = value {
+            *total = total.saturating_add(s.len());
+        }
+    }
+    let mut total = 0;
+    charge(&mut total, value);
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        if total > *budget {
+            break;
+        }
         match value {
-            Value::String(s) => *total += s.len(),
             Value::Array(items) => {
                 for item in items {
-                    walk(item, total, budget, depth + 1);
+                    charge(&mut total, item);
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push(item);
+                    }
+                    if total > *budget {
+                        break;
+                    }
                 }
             }
             Value::Object(map) => {
                 for (key, item) in map {
-                    *total += key.len();
-                    walk(item, total, budget, depth + 1);
+                    total = total.saturating_add(key.len());
+                    charge(&mut total, item);
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push(item);
+                    }
+                    if total > *budget {
+                        break;
+                    }
                 }
             }
             _ => {}
         }
     }
-    let mut total = 0;
-    walk(value, &mut total, budget, 0);
     total
 }
 
@@ -12383,6 +12409,33 @@ mod hostlink_daemon_tests {
         let mut budget = MAX_GLOBAL_INBOUND_BYTES;
         let est = estimate_value_bytes(&json!({ "prompt": "x".repeat(1000) }), &mut budget);
         assert!(est >= 1000, "{est}");
+    }
+
+    #[test]
+    fn estimate_value_bytes_charges_below_former_depth_cut() {
+        // Regression: the recursive walk returned at depth
+        // > 64 without charging the subtree, so a long-RPC
+        // body nested past the cut retained its clone nearly
+        // free against the inbound budget.
+        let mut value = json!("x".repeat(1_000_000));
+        for _ in 0..100 {
+            value = Value::Array(vec![value]);
+        }
+        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
+        let est = estimate_value_bytes(&value, &mut budget);
+        assert!(est >= 1_000_000, "{est}");
+        // A small budget trips on the deep payload instead of
+        // the estimate slipping under it.
+        let mut small = 4096;
+        assert!(estimate_value_bytes(&value, &mut small) > small);
+        // Deep but tiny still estimates tiny: the charge is
+        // the real subtree, not a depth sentinel refusal.
+        let mut tiny = json!(1);
+        for _ in 0..100 {
+            tiny = Value::Array(vec![tiny]);
+        }
+        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
+        assert_eq!(estimate_value_bytes(&tiny, &mut budget), 101 * 64);
     }
 
     #[test]
