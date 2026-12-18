@@ -109,7 +109,13 @@ maximum-size string-heavy frame still fits alone. The
 settle-answered operations run under that same cap: they used
 to spawn unbounded detached tasks inside the handler, so one
 connection could queue unlimited stale runs behind an agent's
-operation lock and disconnect.
+operation lock and disconnect. An `agent.create` initial
+`prompt` turn is admitted the same way before the agent is
+created — a second slot plus an inbound charge for the
+retained prompt, held by the detached turn until it settles —
+so past either cap the create answers `resource_limit` and
+creates no agent, and eviction or attenuation aborts the
+initial turn like any other spawned RPC.
 
 Responses may therefore arrive out of order; correlate by
 `requestId`. A pipelined call is **not** ordered behind a
