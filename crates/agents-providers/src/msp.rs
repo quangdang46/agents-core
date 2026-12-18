@@ -308,13 +308,26 @@ impl MspTransport {
         Err(AgentsError::provider("muse", "command retries exhausted"))
     }
 
-    /// A plain request (used for `view/page`, which is not a command).
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    /// A plain request with a response-wait deadline (used
+    /// for `view/page`, which is not a command): a server
+    /// that never answers must fail bounded instead of
+    /// hanging the turn loop that awaits the page. The
+    /// pending waiter is removed on expiry, so a late
+    /// response resolves into the void.
+    pub async fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
         let id = Value::String(format!(
             "req-{}",
             self.next_req.fetch_add(1, Ordering::SeqCst)
         ));
-        self.inner.request_with_id(id, method, params).await
+        self.inner
+            .request_with_id_raw_timeout(id, method, params, limit)
+            .await
+            .map_err(|e| AgentsError::provider("muse", json_rpc_error_message(&e)))
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -519,6 +532,7 @@ impl AgentClient for MspClient {
                     .clone()
                     .unwrap_or_else(|| "default".to_string()),
             ),
+            backfill_timeout: crate::SETUP_RPC_TIMEOUT,
         }))
     }
 
@@ -610,6 +624,7 @@ impl AgentClient for MspClient {
                     .clone()
                     .unwrap_or_else(|| "default".to_string()),
             ),
+            backfill_timeout: crate::SETUP_RPC_TIMEOUT,
         }))
     }
 
@@ -642,6 +657,8 @@ pub struct MspSession {
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
+    /// Per-page `view/page` response deadline (tests shrink it).
+    backfill_timeout: Duration,
 }
 
 impl MspSession {
@@ -686,7 +703,14 @@ impl MspSession {
         let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
         let mut collected = Vec::new();
         for _ in 0..MAX_BACKFILL_PAGES {
-            let mut page_fut = Box::pin(self.transport.request(
+            // Interrupt/close must not wait on a page that may
+            // never come: the caller re-enters its cancel path
+            // (turn/interrupt ack, or kill before acceptance)
+            // when this returns interrupted.
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(AgentsError::provider("muse", "turn interrupted"));
+            }
+            let mut page_fut = Box::pin(self.transport.request_timeout(
                 "view/page",
                 json!({
                     "sessionId": self.native_id,
@@ -694,13 +718,35 @@ impl MspSession {
                     "direction": "forward",
                     "limit": 1000,
                 }),
+                self.backfill_timeout,
             ));
             let page = loop {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    // Dropping page_fut removes its pending
+                    // waiter; a late page response then
+                    // resolves into the void.
+                    return Err(AgentsError::provider("muse", "turn interrupted"));
+                }
                 tokio::select! {
                     biased;
-                    page = &mut page_fut => break page?,
-                    msg = incoming.recv() => match msg {
-                        Some(msg) => {
+                    page = &mut page_fut => match page {
+                        Ok(page) => break page,
+                        Err(e) => {
+                            if e.to_string().contains("view/page timed out") {
+                                // Wedged server: the turn may
+                                // still be running unseen, so
+                                // kill + close instead of
+                                // leaving a reusable session
+                                // whose stale completion could
+                                // settle the next turn.
+                                self.closed.store(true, Ordering::SeqCst);
+                                self.transport.kill_child();
+                            }
+                            return Err(e);
+                        }
+                    },
+                    msg = timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()) => match msg {
+                        Ok(Some(msg)) => {
                             retained_bytes =
                                 retained_bytes.saturating_add(incoming_bytes(&msg));
                             if pending.len() >= MAX_PENDING_INCOMING
@@ -713,12 +759,13 @@ impl MspSession {
                             }
                             pending.push_back(msg);
                         }
-                        None => {
+                        Ok(None) => {
                             return Err(AgentsError::provider(
                                 "muse",
                                 "MSP process ended during view backfill",
                             ));
                         }
+                        Err(_) => {} // tick: re-check the cancel flag
                     },
                 }
             };
@@ -1003,6 +1050,17 @@ impl AgentSession for MspSession {
                                     }
                                 }
                                 Err(e) => {
+                                    if self.cancelled.load(Ordering::SeqCst) {
+                                        // Backfill aborted for
+                                        // interrupt/close: loop
+                                        // top runs the cancel
+                                        // path (turn/interrupt
+                                        // ack, or kill before
+                                        // acceptance) instead of
+                                        // settling here with the
+                                        // server turn still live.
+                                        continue;
+                                    }
                                     outcome = Err(e);
                                     break;
                                 }
@@ -1043,6 +1101,25 @@ impl AgentSession for MspSession {
         incoming.restore();
         *self.active_turn_id.lock().unwrap() = None;
         *self.native_turn_id.lock().unwrap() = None;
+        if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
+            // Interrupt/close settles canceled, not as a
+            // provider error (the kill/ack paths above already
+            // bounded the server turn).
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: "muse".to_string(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.native_id.clone(),
+                final_text,
+                usage: None,
+                timeline: Vec::new(),
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         match outcome {
             Ok(()) => {
                 let _ = events.send(AgentStreamEvent::TurnCompleted {
@@ -1116,6 +1193,9 @@ impl AgentSession for MspSession {
 
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
+        // A turn in flight settles canceled, not as a
+        // provider failure from the shutdown kill.
+        self.cancelled.store(true, Ordering::SeqCst);
         self.transport.kill_child();
         Ok(())
     }
@@ -1651,7 +1731,7 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        let (tx, _rx) = agents_core::agent_event_channel();
+        let (tx, mut rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1659,9 +1739,208 @@ done
         let result = tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .expect("cancel before acceptance must settle bounded")
+            .unwrap()
             .unwrap();
-        assert!(result.is_err(), "interrupted turn errors: {result:?}");
+        assert!(result.canceled, "interrupt settles canceled: {result:?}");
+        let (canceled, failed) = drain_terminal(&mut rx).await;
+        assert!(canceled && !failed, "canceled={canceled} failed={failed}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock MSP server for cancel/backfill tests: accepts
+    /// turn/start (then optionally emits view/gap), never
+    /// answers view/page, acks turn/interrupt. Requests of
+    /// interest land in `log`.
+    fn msp_turn_script(log: &std::path::Path, gap: bool) -> String {
+        let gap_line = if gap {
+            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"view/gap\",\"params\":{\"sessionId\":\"ses_1\",\"after\":\"cur-1\"}}'"
+        } else {
+            ":"
+        };
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"disposition\":\"started\",\"turnId\":\"turn-1\"}}}}"
+      {gap_line}
+      ;;
+    *'"method":"view/page"'*)
+      echo page >> '{log}'
+      ;;
+    *'"method":"turn/interrupt"'*)
+      echo interrupt >> '{log}'
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+  esac
+done
+"#,
+            log = log.display(),
+            gap_line = gap_line,
+        )
+    }
+
+    async fn msp_manual_session(
+        script: &std::path::Path,
+        backfill_timeout: Duration,
+    ) -> Arc<MspSession> {
+        let (transport, incoming) = MspTransport::spawn(script, &[], "/tmp").await.unwrap();
+        Arc::new(MspSession {
+            native_id: "ses_1".into(),
+            view_cursor: Mutex::new(Some("cur-1".into())),
+            transport,
+            incoming: Arc::new(Mutex::new(Some(incoming))),
+            cancelled: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new("default".into()),
+            backfill_timeout,
+        })
+    }
+
+    async fn drain_terminal(rx: &mut agents_core::provider::AgentEventReceiver) -> (bool, bool) {
+        let mut canceled = false;
+        let mut failed = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentStreamEvent::TurnCanceled { .. } => canceled = true,
+                AgentStreamEvent::TurnFailed { .. } => failed = true,
+                _ => {}
+            }
+        }
+        (canceled, failed)
+    }
+
+    async fn wait_log(log: &std::path::Path, needle: &str) {
+        for _ in 0..100 {
+            if std::fs::read_to_string(log)
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "{needle} never reached the mock server; log: {:?}",
+            std::fs::read_to_string(log)
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_close_settle_canceled_not_failed() {
+        // Accepted turn, then silence: interrupt acked by the
+        // server and close killing the child both used to
+        // settle TurnFailed + Err. Both settle canceled.
+        for action in ["interrupt", "close"] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("requests.log");
+            let script =
+                crate::write_mock_script(dir.path(), "mock-muse.sh", &msp_turn_script(&log, false));
+            let session = msp_manual_session(&script, crate::SETUP_RPC_TIMEOUT).await;
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let run_session = session.clone();
+            let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(session.is_turn_active(), "{action}: turn not active");
+            if action == "interrupt" {
+                session.interrupt().await.unwrap();
+            } else {
+                session.close().await.unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap_or_else(|_| panic!("{action} must settle bounded"))
+                .unwrap()
+                .unwrap();
+            assert!(result.canceled, "{action} settles canceled: {result:?}");
+            let (canceled, failed) = drain_terminal(&mut rx).await;
+            assert!(
+                canceled && !failed,
+                "{action}: canceled={canceled} failed={failed}"
+            );
+            if action == "interrupt" {
+                wait_log(&log, "interrupt").await;
+                assert!(!session.is_dead(), "acked interrupt leaves session usable");
+                session.close().await.unwrap();
+            } else {
+                assert!(session.is_dead(), "closed session must read dead");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_interrupt_or_close_settles_canceled() {
+        // view/page never answers: interrupt/close used to
+        // hang in backfill forever (no cancel check, no
+        // timeout). Backfill returns interrupted and the turn
+        // loop runs its cancel path: interrupt is acked by
+        // the server and leaves the session usable; close
+        // kills the child and reads dead. Both settle
+        // canceled, not failed.
+        for action in ["interrupt", "close"] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("requests.log");
+            let script =
+                crate::write_mock_script(dir.path(), "mock-muse.sh", &msp_turn_script(&log, true));
+            let session = msp_manual_session(&script, crate::SETUP_RPC_TIMEOUT).await;
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let run_session = session.clone();
+            let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+            wait_log(&log, "page").await;
+            if action == "interrupt" {
+                session.interrupt().await.unwrap();
+            } else {
+                session.close().await.unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .unwrap_or_else(|_| panic!("{action} during backfill must settle bounded"))
+                .unwrap()
+                .unwrap();
+            assert!(result.canceled, "{action} in backfill canceled: {result:?}");
+            let (canceled, failed) = drain_terminal(&mut rx).await;
+            assert!(
+                canceled && !failed,
+                "{action}: canceled={canceled} failed={failed}"
+            );
+            if action == "interrupt" {
+                wait_log(&log, "interrupt").await;
+                assert!(!session.is_dead(), "acked interrupt leaves session usable");
+                session.close().await.unwrap();
+            } else {
+                assert!(session.is_dead(), "closed session must read dead");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_page_timeout_kills_and_fails_bounded() {
+        // No interrupt: a view/page that never answers fails
+        // at the per-page deadline instead of hanging, and
+        // the wedged child is killed + session closed so a
+        // stale completion cannot settle the next turn.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests.log");
+        let script =
+            crate::write_mock_script(dir.path(), "mock-muse.sh", &msp_turn_script(&log, true));
+        let session = msp_manual_session(&script, Duration::from_millis(300)).await;
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("backfill timeout must settle bounded")
+            .unwrap_err();
+        assert!(err.to_string().contains("view/page timed out"), "{err}");
+        drop(tx);
+        let (canceled, failed) = drain_terminal(&mut rx).await;
+        assert!(!canceled && failed, "canceled={canceled} failed={failed}");
+        assert!(session.is_dead(), "timed-out backfill must mark dead");
+        assert!(session.closed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1684,6 +1963,7 @@ done
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             mode: Mutex::new("default".into()),
+            backfill_timeout: crate::SETUP_RPC_TIMEOUT,
         });
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();

@@ -737,6 +737,7 @@ pub struct CliSession {
     config: AgentSessionConfig,
     capabilities: AgentCapabilityFlags,
     cancelled: AtomicBool,
+    closed: AtomicBool,
     active: AtomicBool,
     mode: Mutex<String>,
     model: Mutex<Option<String>>,
@@ -775,6 +776,7 @@ impl CliSession {
             config,
             capabilities,
             cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             mode: Mutex::new(mode),
             model: Mutex::new(model),
@@ -795,7 +797,9 @@ impl CliSession {
     /// stream-json line to core events (assistant text, tool calls, tool
     /// results). Captures the provider session id for resume.
     async fn run_claude(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
-        self.cancelled.store(false, Ordering::SeqCst);
+        // `cancelled` was reset (and `closed` rechecked) by
+        // `run` before dispatch; resetting here could clear a
+        // close that landed between claim and dispatch.
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id(&self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
@@ -955,6 +959,12 @@ impl AgentSession for CliSession {
         &self.capabilities
     }
 
+    fn is_dead(&self) -> bool {
+        // A closed one-shot session refuses later runs; the
+        // orchestrator must evict/resume instead of reusing it.
+        self.closed.load(Ordering::SeqCst)
+    }
+
     fn is_turn_active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
     }
@@ -969,6 +979,16 @@ impl AgentSession for CliSession {
         // instead of clearing `cancelled` under this turn or
         // spawning a second one-shot child on one session.
         let _turn_claim = crate::common::claim_turn(&self.active, &self.spec.id, "CLI")?;
+        // Reset, then recheck `closed`: a close that landed
+        // before the claim (or races it) sets closed+cancelled,
+        // and the reset must not resurrect the session into
+        // spawning a child nobody owns. Leave `cancelled`
+        // standing on the closed path.
+        self.cancelled.store(false, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            self.cancelled.store(true, Ordering::SeqCst);
+            return Err(AgentsError::provider(&*self.spec.id, "session is closed"));
+        }
         // Claude runs in stream-json mode (see claude.rs): streaming text,
         // tool calls, and a resumable provider session id.
         if self.spec.base_id == "claude" {
@@ -980,7 +1000,6 @@ impl AgentSession for CliSession {
                 self.spec.id
             ))
         })?;
-        self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id(&self.spec.id, turn_no);
         let _ = events.send(AgentStreamEvent::TurnStarted {
@@ -1182,6 +1201,14 @@ impl AgentSession for CliSession {
     }
 
     async fn close(&self) -> Result<()> {
+        // Not a no-op: latch closed so later runs refuse
+        // instead of spawning a fresh one-shot child on a
+        // session the caller already tore down, and set
+        // cancelled so a turn in flight is group-killed by
+        // run_one_shot's poll and settles TurnCanceled.
+        // Idempotent: both flags only latch.
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1998,6 +2025,113 @@ mod tests {
         assert!(stdin_log.contains("hello"), "stdin log: {stdin_log}");
         assert!(stdin_log.contains("again"), "stdin log: {stdin_log}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn close_kills_active_turn_and_refuses_later_runs() {
+        // close() was a no-op: a turn in flight kept running
+        // unseen and later runs spawned fresh children on the
+        // torn-down session. Close latches closed+cancelled,
+        // so run_one_shot group-kills the child and the turn
+        // settles canceled; later runs refuse as closed.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "fake-cli",
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\necho ready\nsleep 30\n",
+                marker.display()
+            ),
+        );
+        let spec = ProviderSpec {
+            id: std::borrow::Cow::Borrowed("test-cli"),
+            base_id: "test-cli",
+            extra_args: Vec::new(),
+            label: std::borrow::Cow::Borrowed("Test CLI"),
+            binary: std::borrow::Cow::Owned(script.to_string_lossy().into_owned()),
+            one_shot_args: Some(vec![]),
+            prompt_via_stdin: false,
+            session_dir: None,
+            modes: vec![mode("default", "Default", Some(false))],
+            models: vec![],
+            env: HashMap::new(),
+            env_pass_through: Vec::new(),
+            rpc_timeout_ms: None,
+            models_configured: false,
+        };
+        let session = std::sync::Arc::new(CliSession::new(
+            spec.clone(),
+            script.clone(),
+            AgentSessionConfig {
+                provider: "test-cli".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            },
+        ));
+        assert!(!session.is_dead());
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(marker.exists(), "one-shot child never started");
+        session.close().await.unwrap();
+        assert!(session.is_dead(), "closed session must read dead");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("close must settle the active turn bounded")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled, "close settles canceled: {result:?}");
+        let mut saw_canceled = false;
+        let mut saw_failed = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentStreamEvent::TurnCanceled { .. } => saw_canceled = true,
+                AgentStreamEvent::TurnFailed { .. } => saw_failed = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_canceled && !saw_failed,
+            "canceled={saw_canceled} failed={saw_failed}"
+        );
+        // Later runs refuse instead of spawning again; close
+        // stays idempotent.
+        session.close().await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.run("again", &tx),
+        )
+        .await
+        .expect("closed run must refuse bounded")
+        .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+        // Close before any run: the run gate's cancelled reset
+        // must not resurrect the session.
+        let fresh = CliSession::new(
+            spec,
+            script,
+            AgentSessionConfig {
+                provider: "test-cli".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            },
+        );
+        fresh.close().await.unwrap();
+        assert!(fresh.is_dead());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), fresh.run("hi", &tx))
+            .await
+            .expect("close-before-run must refuse bounded")
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 
     #[tokio::test]
