@@ -155,7 +155,11 @@ fn mock_capabilities() -> AgentCapabilityFlags {
         supports_system_prompt: Some(false),
         // The mock's thinking selection is recorded session
         // state (like mode/model) and reported in runtime
-        // info, so switch tests observe it applied.
+        // info, so switch tests observe it applied. The
+        // catalog declares the accepted ids
+        // (`mock_thinking_options`); anything else rejects
+        // at create/resume/`set_thinking_option` instead of
+        // being recorded as if applied.
         supports_thinking_option: Some(true),
         // The mock delivers no provider options anywhere:
         // reject like any driver without an options surface,
@@ -166,6 +170,15 @@ fn mock_capabilities() -> AgentCapabilityFlags {
         // is trivially applied (recorded for assertions).
         supports_rewind_conversation: Some(true),
         supports_fork_current: Some(true),
+        // No file-restore rewind, session listing, or
+        // native core-tools delivery is wired for any
+        // built-in driver (rewind cuts conversation only;
+        // core tools ride MCP injection): provable `false`,
+        // not unknown (docs/providers.md).
+        supports_rewind_files: Some(false),
+        supports_rewind_both: Some(false),
+        supports_session_listing: Some(false),
+        supports_native_agents_tools: Some(false),
         ..Default::default()
     }
 }
@@ -243,6 +256,51 @@ fn mock_modes() -> Vec<AgentMode> {
     ]
 }
 
+/// The mock catalog's declared thinking options: the single
+/// source catalog publication and thinking validation both
+/// read. No default: a session with no selection reports
+/// none, matching the catalog.
+fn mock_thinking_options() -> Vec<agents_core::agent::AgentSelectOption> {
+    ["low", "medium", "high"]
+        .into_iter()
+        .map(|id| agents_core::agent::AgentSelectOption {
+            id: id.to_string(),
+            label: format!("{}{}", id[..1].to_uppercase(), &id[1..]),
+            description: None,
+            is_default: false,
+        })
+        .collect()
+}
+
+/// The mock's catalog models: the single source catalog
+/// publication and thinking validation both read.
+fn mock_models(provider: &str) -> Vec<AgentModelDefinition> {
+    vec![AgentModelDefinition {
+        provider: provider.to_string(),
+        id: "mock-1".into(),
+        aliases: None,
+        is_selectable: Some(true),
+        label: "Mock 1".into(),
+        description: Some("In-process fake model for tests".into()),
+        is_default: Some(true),
+        context_window_max_tokens: Some(200_000),
+        thinking_options: Some(mock_thinking_options()),
+        default_thinking_option_id: None,
+        legacy: None,
+    }]
+}
+
+/// Reject a thinking selection the mock catalog does not
+/// declare. Blank/absent selects nothing and passes.
+fn validate_mock_thinking(provider: &str, thinking_option_id: Option<&str>) -> Result<()> {
+    agents_core::provider::validate_thinking_option_catalog(
+        provider,
+        &crate::common::models_catalog(&mock_models(provider)),
+        None,
+        thinking_option_id,
+    )
+}
+
 #[async_trait]
 impl AgentClient for MockClient {
     fn provider(&self) -> &str {
@@ -253,10 +311,42 @@ impl AgentClient for MockClient {
         &self.capabilities
     }
 
+    fn validate_thinking_option(
+        &self,
+        thinking_option_id: Option<&str>,
+        model: Option<&str>,
+        catalog: Option<&ProviderCatalog>,
+    ) -> Result<()> {
+        agents_core::provider::validate_thinking_option(
+            &self.provider,
+            &self.capabilities,
+            thinking_option_id,
+        )?;
+        if let Some(catalog) = catalog {
+            agents_core::provider::validate_thinking_option_catalog(
+                &self.provider,
+                catalog,
+                model,
+                thinking_option_id,
+            )?;
+        }
+        // The declared set bounds the selection even when
+        // the caller supplied no catalog (or a model the
+        // catalog does not describe): the mock catalog is
+        // complete, so an undeclared id is unknown, never
+        // recorded as applied.
+        validate_mock_thinking(&self.provider, thinking_option_id)
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
+        self.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            Some(&crate::common::models_catalog(&mock_models(&self.provider))),
+        )?;
         crate::common::validate_mode(&self.provider, &mock_modes(), config.mode_id.as_deref())?;
         self.recorder
             .created_configs
@@ -290,6 +380,11 @@ impl AgentClient for MockClient {
         self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
+        self.validate_thinking_option(
+            overrides.thinking_option_id.as_deref(),
+            overrides.model.as_deref(),
+            Some(&crate::common::models_catalog(&mock_models(&self.provider))),
+        )?;
         crate::common::validate_mode(&self.provider, &mock_modes(), overrides.mode_id.as_deref())?;
         let mut config = overrides.clone();
         config.cwd = handle
@@ -308,22 +403,12 @@ impl AgentClient for MockClient {
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
         Ok(ProviderCatalog {
-            models: vec![AgentModelDefinition {
-                provider: self.provider.clone(),
-                id: "mock-1".into(),
-                aliases: None,
-                is_selectable: Some(true),
-                label: "Mock 1".into(),
-                description: Some("In-process fake model for tests".into()),
-                is_default: Some(true),
-                context_window_max_tokens: Some(200_000),
-                thinking_options: None,
-                default_thinking_option_id: None,
-                legacy: None,
-            }],
+            models: mock_models(&self.provider),
             modes: mock_modes(),
             default_mode_id: Some("default".into()),
-            incomplete: None,
+            // The mock catalog is fixed and fully known
+            // in-process: complete, not unknown (`None`).
+            incomplete: Some(false),
         })
     }
 
@@ -626,6 +711,9 @@ impl AgentSession for MockSession {
     }
 
     async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        validate_mock_thinking(&self.provider, thinking_option_id)?;
+        // Blank clears, like `None` (trait contract).
+        let thinking_option_id = thinking_option_id.filter(|id| !id.trim().is_empty());
         *self.state.thinking_option_id.lock().unwrap() = thinking_option_id.map(str::to_string);
         self.recorder.thinking_set.lock().unwrap().push((
             self.id.clone().unwrap_or_default(),
@@ -869,6 +957,69 @@ mod tests {
         let catalog = client.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.default_mode_id.as_deref(), Some("default"));
+        // Fixed in-process catalog: complete, with declared
+        // thinking options validation bounds selections to.
+        assert_eq!(catalog.incomplete, Some(false));
+        let thinking: Vec<&str> = catalog.models[0]
+            .thinking_options
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        assert_eq!(thinking, ["low", "medium", "high"]);
+        // Unknown thinkingOptionId rejects at create/resume/
+        // set and in the client validator (no catalog
+        // supplied); a declared id applies and clears.
+        let bad_thinking = AgentSessionConfig {
+            thinking_option_id: Some("turbo".into()),
+            ..config.clone()
+        };
+        for err in [
+            client.create_session(&bad_thinking).await.err().unwrap(),
+            client
+                .resume_session(
+                    &PersistenceHandle {
+                        provider: "mock".into(),
+                        session_id: "sess-1".into(),
+                        native_handle: None,
+                        metadata: None,
+                    },
+                    &bad_thinking,
+                )
+                .await
+                .err()
+                .unwrap(),
+            session
+                .set_thinking_option(Some("turbo"))
+                .await
+                .unwrap_err(),
+            client
+                .validate_thinking_option(Some("turbo"), None, None)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("unknown thinkingOptionId 'turbo'")
+                    && err.to_string().contains("low, medium, high"),
+                "{err:?}"
+            );
+        }
+        session.set_thinking_option(Some("high")).await.unwrap();
+        assert_eq!(
+            session
+                .get_runtime_info()
+                .await
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("high")
+        );
+        session.set_thinking_option(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().thinking_option_id,
+            None
+        );
         // Unknown mode rejects at create/resume/set_mode
         // against the mock's own catalog modes.
         let bad = AgentSessionConfig {

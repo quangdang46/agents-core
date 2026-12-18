@@ -767,6 +767,11 @@ pub fn provider_override_field_no_consumer(base: &str, field: &[&str]) -> bool {
 /// stored-no-consumer, never a registration error). A Pi
 /// `options.rpcTimeoutMs` that is not a positive integer is
 /// included: the driver would silently keep its default.
+/// Likewise an `options.supportsMcpServers` that is not a
+/// boolean (`"false"`, `0`, …): the opt-out read would
+/// silently treat it as supported and inject MCP servers
+/// the operator meant to disable. `null` means unset for
+/// both keys and passes.
 pub fn provider_override_no_consumer_fields(
     id: &str,
     over: &ProviderOverride,
@@ -802,6 +807,16 @@ pub fn provider_override_no_consumer_fields(
             fields.push("options.rpcTimeoutMs");
         } else if !value.as_u64().is_some_and(|ms| ms > 0) {
             fields.push("options.rpcTimeoutMs (must be a positive integer)");
+        }
+    }
+    if let Some(value) = over
+        .options
+        .as_ref()
+        .and_then(|options| options.get("supportsMcpServers"))
+        .filter(|value| !value.is_null())
+    {
+        if !value.is_boolean() {
+            fields.push("options.supportsMcpServers (must be a boolean)");
         }
     }
     fields
@@ -928,6 +943,11 @@ impl ProviderOverride {
         }
     }
 
+    /// Only the boolean `false` opts out; the registry
+    /// diagnoses a non-boolean value instead of registering
+    /// the entry (`provider_override_no_consumer_fields`),
+    /// so an ill-typed `"false"` never reaches this read
+    /// as a registered provider.
     pub fn supports_mcp_servers(&self) -> bool {
         self.options
             .as_ref()

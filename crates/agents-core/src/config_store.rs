@@ -825,16 +825,28 @@ fn is_stored_no_consumer_path(path: &[String], doc: &Value) -> bool {
         }
         // A Pi rpcTimeoutMs that is not a positive integer is
         // ignored by the driver (registry diagnostic), so it
-        // is stored, not restart-required.
-        if base == "pi" && matches!(field, ["options", "rpcTimeoutMs", ..]) {
+        // is stored, not restart-required. An ill-typed
+        // supportsMcpServers (`"false"`, `0`) is the same
+        // class on every base: the opt-out read ignores it
+        // (registry diagnostic), so a patch must not report
+        // it applied/live.
+        if matches!(
+            field,
+            ["options", "rpcTimeoutMs", ..] | ["options", "supportsMcpServers", ..]
+        ) {
+            let key = field[1];
             let value = doc
                 .get("agents")
                 .and_then(|agents| agents.get("providers"))
                 .and_then(|providers| providers.get(id))
                 .and_then(|entry| entry.get("options"))
-                .and_then(|options| options.get("rpcTimeoutMs"));
+                .and_then(|options| options.get(key));
             if let Some(value) = value.filter(|value| !value.is_null()) {
-                return !value.as_u64().is_some_and(|ms| ms > 0);
+                return if key == "rpcTimeoutMs" {
+                    base == "pi" && !value.as_u64().is_some_and(|ms| ms > 0)
+                } else {
+                    !value.is_boolean()
+                };
             }
         }
     }
@@ -1868,6 +1880,20 @@ mod tests {
                 &[],
                 &["agents.providers.pi.options.rpcTimeoutMs"],
                 &[],
+            ),
+            (
+                // Ill-typed supportsMcpServers is ignored by
+                // the opt-out read (registry diagnostic), so
+                // it is stored, never applied/live; the
+                // boolean form is live (classification test
+                // above).
+                "supportsMcpServers ill-typed",
+                json!({"agents": {"providers": {"claude": {
+                    "options": {"supportsMcpServers": "false"},
+                }}}}),
+                &[],
+                &[],
+                &["agents.providers.claude.options.supportsMcpServers"],
             ),
             (
                 "rpcTimeoutMs invalid on Pi",

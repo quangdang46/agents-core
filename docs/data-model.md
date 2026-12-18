@@ -352,7 +352,9 @@ on `update`, stored paths on `get`): `log.*`, `daemon.log.*`, `daemon.trustedPro
 `requireProtectedSecurity`), `daemon.browserTools.*`,
 `agents.providers.<id>.options.clientCapabilities`,
 `agents.providers.<id>.options.rpcTimeoutMs` on every base except Pi
-(and a non-positive-integer value on Pi), the launch fields
+(and a non-positive-integer value on Pi), a non-boolean
+`agents.providers.<id>.options.supportsMcpServers` (`"false"`, `0`;
+the boolean form is live), the launch fields
 (`command`/`args`/`env`/`envPassThrough`) of a `mock`- or
 `muse`-base entry plus a `mock`-base entry's
 `models`/`additionalModels` (mock is in-process with a fixed

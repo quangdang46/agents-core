@@ -622,6 +622,7 @@ fn registry_with_discovered_claude_models(
                     env: resolved_env(over),
                     extra_args,
                     models: merged_models(id, configured_models(id, over), over),
+                    models_configured: !over.models.is_empty(),
                 })),
                 metadata,
             );
@@ -663,6 +664,7 @@ fn registry_with_discovered_claude_models(
                     configured_models(id, over)
                 };
                 spec.models = merged_models(id, base, over);
+                spec.models_configured = !over.models.is_empty();
             }
             let metadata = metadata(over, &spec.label);
             registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
@@ -997,6 +999,22 @@ mod tests {
                 caps.supports_http_mcp_servers,
                 opt(&row[9]),
                 "{id} http mcp"
+            );
+            // Not matrix columns: no built-in wires file
+            // rewind, session listing, or native core-tools
+            // delivery, so all four are provable `false`,
+            // never absent/unknown (docs/providers.md).
+            assert_eq!(caps.supports_rewind_files, Some(false), "{id} rewind files");
+            assert_eq!(caps.supports_rewind_both, Some(false), "{id} rewind both");
+            assert_eq!(
+                caps.supports_session_listing,
+                Some(false),
+                "{id} session listing"
+            );
+            assert_eq!(
+                caps.supports_native_agents_tools,
+                Some(false),
+                "{id} native tools"
             );
         }
         // Acceptance spot-checks, spelled out.
@@ -1777,13 +1795,23 @@ mod tests {
         // Claude/Codex static lists are partial
         // (incomplete: true); explicit `models` replaces them
         // and is complete; `additionalModels` over the static
-        // base stays incomplete.
+        // base stays incomplete. Pi/OpenCode/ACP have empty
+        // built-in model lists, so an `additionalModels`-only
+        // entry is a non-empty list that must still stay
+        // incomplete — only explicit `models` completes it
+        // (ACP also needs advertised modes, below). The mock
+        // catalog is fixed in-process and complete.
         let registry = registry_with_overrides_and_claude_settings(&HashMap::new(), None);
-        for id in ["claude", "codex"] {
+        for id in ["claude", "codex", "pi", "opencode"] {
             let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
             assert_eq!(catalog.incomplete, Some(true), "{id} static");
+        }
+        for id in ["claude", "codex"] {
+            let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
             assert!(!catalog.models.is_empty(), "{id} static models");
         }
+        let catalog = registry.get("mock").unwrap().fetch_catalog().await.unwrap();
+        assert_eq!(catalog.incomplete, Some(false), "mock complete");
         let registry = registry_with_overrides_and_claude_settings(
             &overrides_from_json(serde_json::json!({
                 "claude": { "models": ["xxx"] },
@@ -1795,6 +1823,31 @@ mod tests {
                 "codex-plus": {
                     "extends": "codex",
                     "additionalModels": ["www"]
+                },
+                "pi": { "models": ["ultra/xxx"] },
+                "opencode": { "models": ["ultra/xxx"] },
+                "pi-plus": {
+                    "extends": "pi",
+                    "additionalModels": ["ultra/yyy"]
+                },
+                "opencode-plus": {
+                    "extends": "opencode",
+                    "additionalModels": ["ultra/yyy"]
+                },
+                "acp-custom": {
+                    "extends": "acp",
+                    "command": ["my-agent", "acp"],
+                    "models": ["fast"]
+                },
+                "acp-plus": {
+                    "extends": "acp",
+                    "command": ["my-agent", "acp"],
+                    "additionalModels": ["experimental"]
+                },
+                "cursor": { "models": ["fast"] },
+                "cursor-plus": {
+                    "extends": "cursor",
+                    "additionalModels": ["experimental"]
                 }
             })),
             None,
@@ -1804,9 +1857,25 @@ mod tests {
             ("codex", false),
             ("claude-plus", true),
             ("codex-plus", true),
+            ("pi", false),
+            ("opencode", false),
+            // Additional-only over an empty base: non-empty
+            // list, still incomplete.
+            ("pi-plus", true),
+            ("opencode-plus", true),
+            // ACP pre-spawn: modes are unknown until a
+            // session advertises them, so even explicit
+            // `models` stays incomplete here; the
+            // explicit-vs-additional split lands once modes
+            // are known (acp.rs catalog tests).
+            ("acp-custom", true),
+            ("acp-plus", true),
+            ("cursor", true),
+            ("cursor-plus", true),
         ] {
             let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
             assert_eq!(catalog.incomplete, Some(incomplete), "{id}");
+            assert!(!catalog.models.is_empty(), "{id} models present");
         }
     }
 
@@ -1852,9 +1921,12 @@ mod tests {
         // Fields the resolved base never reads must not
         // register as if applied: mock launch/models, muse
         // launch fields, and options.rpcTimeoutMs off Pi
-        // diagnose naming the fields. The same fields on a
-        // consuming base (claude env/models, muse models, Pi
-        // rpcTimeoutMs, clientCapabilities storage) register.
+        // diagnose naming the fields, as do ill-typed
+        // rpcTimeoutMs/supportsMcpServers values. The same
+        // fields on a consuming base (claude env/models,
+        // muse models, Pi rpcTimeoutMs, boolean/null
+        // supportsMcpServers, clientCapabilities storage)
+        // register.
         let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
             "mocky": {
                 "extends": "mock",
@@ -1871,6 +1943,15 @@ mod tests {
                 "extends": "pi",
                 "options": { "rpcTimeoutMs": "soon" }
             },
+            "mcp-string": {
+                "extends": "acp",
+                "command": ["my-agent", "acp"],
+                "options": { "supportsMcpServers": "false" }
+            },
+            "mcp-zero": {
+                "extends": "claude",
+                "options": { "supportsMcpServers": 0 }
+            },
             "claude-ok": {
                 "extends": "claude",
                 "env": { "TOKEN": "x" },
@@ -1882,20 +1963,36 @@ mod tests {
                 "extends": "pi",
                 "options": { "rpcTimeoutMs": 5000 }
             },
+            "mcp-ok": {
+                "extends": "acp",
+                "command": ["my-agent", "acp"],
+                "options": { "supportsMcpServers": false }
+            },
+            "mcp-null": {
+                "extends": "claude",
+                "options": { "supportsMcpServers": null }
+            },
             "mock-off": {
                 "extends": "mock",
                 "env": { "TOKEN": "x" },
                 "enabled": false
             }
         })));
-        for id in ["mocky", "musey", "claude-rpc", "pi-rpc-bad"] {
+        for id in [
+            "mocky",
+            "musey",
+            "claude-rpc",
+            "pi-rpc-bad",
+            "mcp-string",
+            "mcp-zero",
+        ] {
             assert!(registry.get(id).is_none(), "{id} must not register");
             assert!(
                 registry.listing_ids().iter().any(|listed| listed == id),
                 "{id} lists with its error"
             );
         }
-        for id in ["claude-ok", "muse-ok", "pi-ok"] {
+        for id in ["claude-ok", "muse-ok", "pi-ok", "mcp-ok", "mcp-null"] {
             assert!(registry.get(id).is_some(), "{id} registers");
             assert!(registry.diagnostic(id).is_none(), "{id} no diagnostic");
         }
@@ -1915,6 +2012,18 @@ mod tests {
         assert!(diagnostics["claude-rpc"].contains("'options.rpcTimeoutMs'"));
         assert!(diagnostics["claude-rpc"].contains("base 'claude'"));
         assert!(diagnostics["pi-rpc-bad"].contains("positive integer"));
+        // Ill-typed supportsMcpServers would silently read
+        // as supported (MCP injected despite the intended
+        // opt-out): diagnose like ill-typed rpcTimeoutMs.
+        // Boolean false and null (unset) register.
+        assert!(
+            diagnostics["mcp-string"].contains("'options.supportsMcpServers (must be a boolean)'"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["mcp-zero"].contains("'options.supportsMcpServers (must be a boolean)'"),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

@@ -39,6 +39,11 @@ pub const PROVIDER_MOCK: &str = "mock";
 pub struct AgentCapabilityFlags {
     pub supports_streaming: bool,
     pub supports_session_persistence: bool,
+    /// The driver can list the provider's existing
+    /// sessions. No built-in driver wires a listing
+    /// surface, so built-ins declare `Some(false)`;
+    /// absent/`None` (an embedder client that never
+    /// declared it) means unknown, never unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_session_listing: Option<bool>,
     pub supports_dynamic_modes: bool,
@@ -94,6 +99,10 @@ pub struct AgentCapabilityFlags {
     /// not this flag (docs/providers.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
+    /// The driver receives the core tool catalog natively
+    /// instead of through injected MCP. No built-in driver
+    /// does (core tools ride MCP injection), so built-ins
+    /// declare `Some(false)`; absent/`None` means unknown.
     // Wire key stays `supportsNativePaseoTools` until the alias unit.
     #[serde(
         default,
@@ -107,6 +116,11 @@ pub struct AgentCapabilityFlags {
     pub supports_rewind_conversation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_fork_current: Option<bool>,
+    /// Rewind also restores workspace files (alone, or
+    /// together with the conversation). No built-in driver
+    /// wires a file restore — rewind cuts conversation
+    /// only — so built-ins declare `Some(false)` for both;
+    /// absent/`None` means unknown, never unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_rewind_files: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -693,6 +693,7 @@ pub struct PiClient {
     args: Vec<String>,
     env: HashMap<String, String>,
     models: Vec<AgentModelDefinition>,
+    models_configured: bool,
     modes: Vec<AgentMode>,
     rpc_timeout: Duration,
 }
@@ -718,6 +719,7 @@ impl PiClient {
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
             models: spec.models.clone(),
+            models_configured: spec.models_configured,
             modes: if spec.modes.is_empty() {
                 crate::cli::builtin_modes("pi")
             } else {
@@ -746,6 +748,7 @@ impl PiClient {
             args,
             env: HashMap::new(),
             models: Vec::new(),
+            models_configured: false,
             modes: crate::cli::builtin_modes("pi"),
             rpc_timeout: DEFAULT_TIMEOUT,
         }
@@ -861,6 +864,15 @@ fn pi_caps() -> &'static AgentCapabilityFlags {
         supports_provider_options: Some(false),
         supports_rewind_conversation: Some(true),
         supports_fork_current: Some(true),
+        // No file-restore rewind, session listing, or
+        // native core-tools delivery is wired for any
+        // built-in driver (rewind cuts conversation only;
+        // core tools ride MCP injection): provable `false`,
+        // not unknown (docs/providers.md).
+        supports_rewind_files: Some(false),
+        supports_rewind_both: Some(false),
+        supports_session_listing: Some(false),
+        supports_native_agents_tools: Some(false),
         ..Default::default()
     })
 }
@@ -927,7 +939,12 @@ impl AgentClient for PiClient {
             self.models.clone()
         };
         Ok(ProviderCatalog {
-            incomplete: Some(self.models.is_empty()),
+            // Only explicit user-configured `models` are a
+            // complete catalog: the synthetic entry and an
+            // `additionalModels`-only list over the empty
+            // built-in base are partial (registry sets
+            // `models_configured` from `models` alone).
+            incomplete: Some(!self.models_configured),
             models,
             modes: self.modes.clone(),
             default_mode_id: Some("default".into()),

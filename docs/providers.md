@@ -91,6 +91,14 @@ Notes:
 - Pi/Codex rewind+fork are wired (Pi fork-style cut, Codex
   `thread/fork`); Claude/OpenCode/ACP have no wired conversation
   rewind. ACP `session/fork` clones at the current position only.
+- Four optional flags are not matrix columns because every
+  built-in answers the same: `supportsRewindFiles`,
+  `supportsRewindBoth`, `supportsSessionListing`, and
+  `supportsNativePaseoTools` are `false` for all built-ins —
+  rewind cuts conversation only (no file restore), no driver
+  wires a session-listing surface, and core tools ride MCP
+  injection rather than native delivery. Absent still means
+  unknown for an embedder client that never declares them.
 - ACP fork/persistence/http-MCP are learned from `initialize`
   (`sessionCapabilities.fork` / `agentCapabilities.loadSession` /
   `agentCapabilities.mcpCapabilities.http`), and dynamic modes
@@ -142,7 +150,10 @@ Notes:
   `effort` id included) — an ACP agent that does not advertise
   that select, or advertises values not containing the id,
   rejects the selection at session creation. The one-shot CLI
-  fallback delivers it for Claude/Codex bases only. OpenCode
+  fallback delivers it for Claude/Codex bases only. The mock
+  records it as session state and declares `low`/`medium`/`high`
+  in its (complete) catalog; an undeclared id rejects at
+  create/resume and on a live `set_thinking_option`. OpenCode
   serve, Muse, and every other driver reject a non-blank
   `thinkingOptionId` at agent creation and again at session
   creation/resume: `providerOptions.variant` is a proven
@@ -244,7 +255,10 @@ Notes:
   `set_config_option` response must report the requested
   mode as current or the selection fails unstamped.
   Runtime and current mode report only what the agent
-  advertised (absent when it advertised none). Three
+  advertised (absent when it advertised none), and the
+  catalog `defaultModeId` is only the mode select's reported
+  current value — an advertised select with no current value
+  publishes no default, never its first entry. Three
   `providerOptions` override the mode preset at
   create/resume (Claude `permissionMode`, Codex
   `approval_policy`/`sandbox_mode`, OpenCode `agent`;

@@ -141,7 +141,10 @@ default, it does not make a typo'd key known). The core-owned keys
 `rpcTimeoutMs` is consumed only for Pi (a positive integer;
 anything else is a registry diagnostic, below), so a Pi profile
 may set `options.rpcTimeoutMs` and every other base rejects it
-the same way. `clientCapabilities` has no consumer on any base
+the same way. `supportsMcpServers` must be a boolean (`null`
+means unset): an ill-typed value such as `"false"` or `0` is a
+registry diagnostic naming the field instead of silently
+reading as supported and injecting MCP servers. `clientCapabilities` has no consumer on any base
 and is stored for forward compatibility. Validation runs on
 the merged record at agent creation, before the agent record exists, so a bad key in provider
 defaults — including any non-`null` default on a provider that
@@ -682,7 +685,7 @@ Required fields for ACP providers:
 - `label`
 - `command` — the command to spawn the agent process (must support ACP over stdio)
 
-Core tools such as subagent creation come from the shared internal tool catalog. ACP providers receive those tools through the MCP fallback by default because ACP exposes `mcpServers`, not the core's native tool catalog. Some ACP adapters cannot create sessions when `mcpServers` is non-empty. Disable injected MCP for those providers with `options.supportsMcpServers: false`:
+Core tools such as subagent creation come from the shared internal tool catalog. ACP providers receive those tools through the MCP fallback by default because ACP exposes `mcpServers`, not the core's native tool catalog. Some ACP adapters cannot create sessions when `mcpServers` is non-empty. Disable injected MCP for those providers with `options.supportsMcpServers: false` (the boolean; `"false"`/`0` diagnose and do not register):
 
 ```json
 {
@@ -832,7 +835,12 @@ instead. Malformed ids (empty, or a `/` with an empty side)
 reject on both drivers at create/resume and on `set_model`. With configured
 `models` the catalog is exactly those models and no synthetic entry
 exists, but it stays `incomplete: true` with no modes until a
-session advertises them; only then is it complete. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
+session advertises them; only then is it complete. An
+`additionalModels`-only entry stays `incomplete: true` even after
+modes are known: additions over the empty built-in base are not
+the agent's complete model list. `defaultModeId` is only the
+mode select's reported current value; an advertised select with
+no current value publishes no default, never its first entry. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
 
 ```json
 {
@@ -942,7 +950,7 @@ Each entry in the `models` array:
 
 The built-in `claude` provider appends concrete model IDs from `~/.claude/settings.json` to its first-party Claude model list. the core reads the top-level `model` field and these `env` keys: `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_FABLE_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, and `ANTHROPIC_DEFAULT_HAIKU_MODEL`.
 
-This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in the core. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top. Catalog completeness follows the same rule for Claude and Codex: the static first-party list (plus settings discovery, for Claude) reports `incomplete: true`; only explicit `models` reports `incomplete: false`, and `additionalModels` over the static base stays incomplete.
+This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in the core. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top. Catalog completeness follows one rule for every provider: the static first-party list (plus settings discovery, for Claude) reports `incomplete: true`; only explicit `models` reports `incomplete: false`, and `additionalModels` over a static or empty base stays incomplete — including Pi, OpenCode, and ACP, whose built-in model lists are empty, so an `additionalModels`-only entry is a non-empty list that is still not the complete catalog. ACP additionally stays incomplete until a session advertises its modes. The mock catalog is fixed in-process and reports `incomplete: false`.
 
 the core's effort selector does not inherit `effortLevel` from Claude's settings.json. Select an effort in the core to choose a specific value. A missing, malformed, or oversized (over 1 MiB) settings file contributes no entries, and discovery applies to the built-in `claude` provider only — a custom provider extending `claude` does not inherit it.
 

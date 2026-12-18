@@ -1497,6 +1497,7 @@ pub struct OpenCodeClient {
     id: String,
     fixed_http: Option<OpenCodeHttp>,
     models: Vec<agents_core::provider::AgentModelDefinition>,
+    models_configured: bool,
     modes: Vec<AgentMode>,
     server: Option<std::sync::Arc<OpenCodeServer>>,
 }
@@ -1645,6 +1646,7 @@ impl OpenCodeClient {
             id: std::borrow::Cow::Borrowed("opencode").to_string(),
             fixed_http: Some(http),
             models: Vec::new(),
+            models_configured: false,
             modes: crate::cli::builtin_modes("opencode"),
             server: None,
         }
@@ -1663,6 +1665,7 @@ impl OpenCodeClient {
             id: spec.id.to_string(),
             fixed_http: None,
             models: spec.models.clone(),
+            models_configured: spec.models_configured,
             modes: if spec.modes.is_empty() {
                 crate::cli::builtin_modes("opencode")
             } else {
@@ -1773,6 +1776,15 @@ fn opencode_caps() -> &'static AgentCapabilityFlags {
         supports_provider_options: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
+        // No file-restore rewind, session listing, or
+        // native core-tools delivery is wired for any
+        // built-in driver (rewind cuts conversation only;
+        // core tools ride MCP injection): provable `false`,
+        // not unknown (docs/providers.md).
+        supports_rewind_files: Some(false),
+        supports_rewind_both: Some(false),
+        supports_session_listing: Some(false),
+        supports_native_agents_tools: Some(false),
         ..Default::default()
     })
 }
@@ -1920,7 +1932,12 @@ impl AgentClient for OpenCodeClient {
             models: self.models.clone(),
             modes: self.modes.clone(),
             default_mode_id: Some("build".into()),
-            incomplete: Some(self.models.is_empty()),
+            // Only explicit user-configured `models` are a
+            // complete catalog: an `additionalModels`-only
+            // list over the empty built-in base is partial
+            // (registry sets `models_configured` from
+            // `models` alone).
+            incomplete: Some(!self.models_configured),
         })
     }
 
