@@ -187,7 +187,7 @@ Notes:
   session create/resume and `set_mode` against its own spec —
   the static mode list for Claude, Codex, OpenCode, Pi (only
   `default`), the one-shot CLI fallback, Muse/MSP, and mock, and
-  the advertised `configOptions` values for ACP once known. An
+  the advertised `configOptions` values for ACP. An
   unknown id is `invalid_request` (`unknown mode '<id>' for
   provider '<provider>' (known: ...)`), never a silent landing
   on the driver default (Claude no `--permission-mode`, Codex
@@ -200,10 +200,39 @@ Notes:
   with configured models — so a real advertised mode is not
   blocked pre-spawn and no synthetic `default` mode claims a
   complete catalog; the requested mode is then validated
-  against the advertised values at session creation. Runtime
-  and current mode report only what the agent advertised
-  (absent when it advertised none). Custom providers inherit
-  their base driver's mode list through `extends`.
+  against the advertised values at session creation — an
+  ACP agent that advertises no mode select rejects the
+  mode instead of receiving it blind, and the
+  `set_config_option` response must report the requested
+  mode as current or the selection fails unstamped.
+  Runtime and current mode report only what the agent
+  advertised (absent when it advertised none). Custom
+  providers inherit their base driver's mode list through
+  `extends`.
+- Models (`model` / `set_model`): clearing the model
+  (`model: null` on the set-model RPC) returns the session
+  to its catalog/agent default — the same effective model
+  create/resume with no model lands on — and runtime info
+  stamps that effective model while the persisted config
+  stays cleared. Claude respawns with the default in argv,
+  Codex/OpenCode carry it on the next `turn/start`/prompt
+  body, the one-shot CLI fallback in the next turn's argv,
+  and Pi/ACP apply it live through `set_model` /
+  `session/set_config_option` when the default is known
+  and sendable (Pi needs the `provider/model` shape; ACP
+  needs the advertised model select, a declared value,
+  and a response reporting it current — the same
+  advertised/declared/verified rule as ACP mode and
+  thinking selections, at create/resume and on the
+  setters). Where no clear shape exists — Pi/ACP with an
+  unknown or unsendable default, MSP with no live model
+  surface — a live clear refuses explicitly and leaves
+  the current model and stamp untouched; clearing when
+  already on the default is a no-op. The synthetic
+  `<provider>-default` (ACP) and `pi-default` catalog
+  entries are clears in this sense, never sent to the
+  agent. With no live session, a cleared config applies
+  the default at the next create/resume.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

@@ -385,7 +385,10 @@ impl MockSession {
                         .clone()
                         .unwrap_or_else(|| "default".to_string()),
                 ),
-                model: Mutex::new(config.model.clone()),
+                // No model is the catalog default (`mock-1`),
+                // like the real drivers; a live clear returns
+                // to it instead of stamping `None`.
+                model: Mutex::new(config.model.clone().or_else(|| Some("mock-1".to_string()))),
                 thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
                 pending_permissions: Mutex::new(Vec::new()),
                 scripted: Mutex::new(Vec::new()),
@@ -612,7 +615,9 @@ impl AgentSession for MockSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.state.model.lock().unwrap() = model_id.map(str::to_string);
+        *self.state.model.lock().unwrap() = model_id
+            .map(str::to_string)
+            .or_else(|| Some("mock-1".to_string()));
         self.recorder.models_set.lock().unwrap().push((
             self.id.clone().unwrap_or_default(),
             model_id.map(str::to_string),
@@ -891,6 +896,18 @@ mod tests {
         assert_eq!(
             session.get_current_mode().await.unwrap().as_deref(),
             Some("default")
+        );
+        // No model is the catalog default; a live clear
+        // returns to it instead of stamping None.
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("mock-1")
+        );
+        session.set_model(Some("mock-9")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("mock-1")
         );
     }
 }

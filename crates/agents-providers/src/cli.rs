@@ -733,7 +733,13 @@ impl CliSession {
                 .map(|mode| mode.id.clone())
                 .unwrap_or_else(|| "default".to_string())
         });
-        let model = config.model.clone();
+        // No model is the catalog default, like the
+        // interactive drivers; a live clear returns to it
+        // in the next turn's one-shot argv.
+        let model = config
+            .model
+            .clone()
+            .or_else(|| crate::common::default_model(&spec.models));
         let thinking_option_id = config.thinking_option_id.clone();
         let capabilities = cli_capabilities(&spec);
         CliSession {
@@ -1186,7 +1192,12 @@ impl AgentSession for CliSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        // One-shot argv is built per turn; clear returns
+        // to the catalog default the next turn launches
+        // with, matching create/resume with no model.
+        *self.model.lock().unwrap() = model_id
+            .map(str::to_string)
+            .or_else(|| crate::common::default_model(&self.spec.models));
         Ok(())
     }
 
@@ -1268,6 +1279,38 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_model_returns_to_catalog_default() {
+        // One-shot argv per turn: create with no model and
+        // a live clear both land on the catalog default.
+        let mut spec = builtin_specs()
+            .into_iter()
+            .find(|spec| spec.base_id == "codex")
+            .unwrap();
+        let mut default = crate::common::model("codex", "xxx", "xxx");
+        default.is_default = Some(true);
+        spec.models = vec![default];
+        let session = CliSession::new(
+            spec,
+            PathBuf::from("/bin/true"),
+            AgentSessionConfig {
+                provider: "codex".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        session.set_model(Some("yyy")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
     }
 
     #[tokio::test]

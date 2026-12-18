@@ -1335,6 +1335,7 @@ impl ClaudeClient {
                     .clone()
                     .or_else(|| crate::common::default_model(&self.models)),
             ),
+            default_model: crate::common::default_model(&self.models),
             mode: Mutex::new(
                 config
                     .mode_id
@@ -1502,6 +1503,10 @@ pub struct ClaudeSession {
     pending_steers: AtomicU64,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Catalog default a clear (`set_model(None)`) returns
+    /// to, matching create/resume with no model; `None`
+    /// means the CLI's own default (no `--model` argv).
+    default_model: Option<String>,
     mode: Mutex<String>,
     session_id: Mutex<Option<String>>,
     task_state: Mutex<ClaudeTaskState>,
@@ -2245,7 +2250,13 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        // Clear returns to the catalog default (respawn
+        // argv), the same effective model create/resume
+        // with no model launches — never bare `None` past
+        // a configured default the CLI would not pick.
+        *self.model.lock().unwrap() = model_id
+            .map(str::to_string)
+            .or_else(|| self.default_model.clone());
         if self.stdin.lock().await.is_some() {
             self.respawn_needed.store(true, Ordering::SeqCst);
         }
@@ -2292,6 +2303,40 @@ impl AgentSession for ClaudeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clear_model_returns_to_catalog_default() {
+        // Live clear lands on the same effective model as
+        // create/resume with no model (the catalog
+        // default, respawn argv), not bare None past a
+        // configured default; with no catalog default the
+        // clear is the CLI default (None, no --model).
+        let mut client = ClaudeClient::with_command(PathBuf::from("/bin/true"), Vec::new());
+        let mut default = crate::common::model("claude", "xxx", "xxx");
+        default.is_default = Some(true);
+        client.models = vec![default];
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        session.set_model(Some("yyy")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        let client = ClaudeClient::with_command(PathBuf::from("/bin/true"), Vec::new());
+        let session = client.make_session(&config, None).unwrap();
+        session.set_model(Some("yyy")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+    }
 
     fn assistant_line(blocks: &str) -> String {
         format!(r#"{{"type":"assistant","message":{{"role":"assistant","content":{blocks}}}}}"#)
