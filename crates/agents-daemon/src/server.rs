@@ -43,10 +43,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use uuid::Uuid;
 
@@ -68,6 +69,46 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// is closed. Host-link keepalive already pings at this cadence.
 pub const IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Writer stall bound: one outbound frame may take as long as
+/// it keeps making write progress (a large frame on a slow
+/// link), but `WRITE_STALL_TIMEOUT` with zero bytes written
+/// means a dead/slow consumer — the writer exits and drops
+/// the socket instead of pinning the frame's outbound-budget
+/// reservation (and every frame queued behind it, close
+/// included) forever. Same bound as the host-link writer's
+/// per-frame deadline, progress-based here because daemon
+/// frames can be far larger than host-link control frames.
+pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Await `fut` (one socket write) while `progress` (bytes
+/// written to the socket) keeps advancing; `None` when a
+/// whole `stall` window passes with no progress. Progress
+/// is sampled at each window expiry, so a write that moved
+/// just before the deadline gets one more window — the
+/// bound is between one and two stall windows of silence.
+async fn await_write_progress<F: Future>(
+    fut: F,
+    progress: &AtomicU64,
+    stall: Duration,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    let mut last = progress.load(Ordering::SeqCst);
+    let mut deadline = tokio::time::Instant::now() + stall;
+    loop {
+        match tokio::time::timeout_at(deadline, &mut fut).await {
+            Ok(output) => return Some(output),
+            Err(_) => {
+                let now = progress.load(Ordering::SeqCst);
+                if now == last {
+                    return None;
+                }
+                last = now;
+                deadline = tokio::time::Instant::now() + stall;
+            }
+        }
+    }
+}
 
 fn idle_expired(
     admitted: bool,
@@ -148,6 +189,9 @@ struct AllowStd {
     inner: TcpStream,
     read_proxy: Arc<WakerProxy>,
     write_proxy: Arc<WakerProxy>,
+    /// Total bytes written to the socket; the writer task's
+    /// stall bound samples this (see `await_write_progress`).
+    bytes_written: Arc<AtomicU64>,
 }
 
 impl AllowStd {
@@ -156,6 +200,7 @@ impl AllowStd {
             inner,
             read_proxy: Arc::default(),
             write_proxy: Arc::default(),
+            bytes_written: Arc::new(AtomicU64::new(0)),
         };
         this.set_read_waker(waker);
         this
@@ -190,7 +235,12 @@ impl std::io::Write for AllowStd {
         let waker = waker_ref(&self.write_proxy);
         let mut cx = Context::from_waker(&waker);
         match Pin::new(&mut self.inner).poll_write(&mut cx, buf) {
-            Poll::Ready(result) => result,
+            Poll::Ready(Ok(written)) => {
+                self.bytes_written
+                    .fetch_add(written as u64, Ordering::SeqCst);
+                Ok(written)
+            }
+            Poll::Ready(Err(err)) => Err(err),
             Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
         }
     }
@@ -217,6 +267,9 @@ struct WsShared {
 #[derive(Clone)]
 struct AsyncWs {
     shared: Arc<std::sync::Mutex<WsShared>>,
+    /// Socket write progress, shared with the `AllowStd`
+    /// inside the tungstenite stream (see `WRITE_STALL_TIMEOUT`).
+    bytes_written: Arc<AtomicU64>,
 }
 
 impl AsyncWs {
@@ -405,6 +458,7 @@ where
         match result {
             Ok(inner) => {
                 this.state = AcceptState::Done;
+                let bytes_written = inner.get_ref().bytes_written.clone();
                 Poll::Ready(Ok(AsyncWs {
                     shared: Arc::new(std::sync::Mutex::new(WsShared {
                         inner,
@@ -412,6 +466,7 @@ where
                         closing: false,
                         ended: false,
                     })),
+                    bytes_written,
                 }))
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -1320,6 +1375,31 @@ impl HandshakePolicy {
     }
 }
 
+/// Writer task's outbound queue, released on drop however
+/// the task ends — close flushed, write error/stall, or the
+/// reader aborting it after its flush bound. Without this,
+/// frames queued behind a close frame or a stalled write
+/// (and the in-flight frame an abort interrupts) leaked
+/// their daemon-wide outbound-budget reservations.
+struct WriterQueueGuard {
+    out: Out,
+    rx: mpsc::UnboundedReceiver<Outbound>,
+    /// Budget bytes of the frame currently being written,
+    /// released by the writer after the attempt; nonzero on
+    /// drop means an abort interrupted the write.
+    in_flight: usize,
+}
+
+impl Drop for WriterQueueGuard {
+    fn drop(&mut self) {
+        if self.in_flight > 0 {
+            self.out.release(self.in_flight);
+            self.in_flight = 0;
+        }
+        self.out.close_writer_queue(&mut self.rx);
+    }
+}
+
 async fn serve_connection(
     stream: TcpStream,
     addr: SocketAddr,
@@ -1426,7 +1506,7 @@ async fn serve_connection(
     let channel =
         Out::channel_with_global(MAX_OUTBOUND_QUEUED_BYTES, Some(ctx.global_outbound.clone()));
     let tx = channel.out;
-    let mut rx = channel.rx;
+    let rx = channel.rx;
     let writer_out = tx.clone();
     let mut overflow_rx = channel.overflow_rx;
     let mut writer_overflow = overflow_rx.clone();
@@ -1457,10 +1537,25 @@ async fn serve_connection(
 
     // Writer task: outbound queue -> socket. A Close unit sends the
     // close frame (after any queued text, FIFO) and ends the task.
+    // Every write is stall-bounded by progress (see
+    // WRITE_STALL_TIMEOUT): a slow consumer cannot pin the
+    // queue — close frame included — behind one blocked write
+    // forever. The guard releases queued/in-flight budget
+    // reservations however the task ends.
+    let write_progress = sink.bytes_written.clone();
     let mut writer = tokio::spawn(async move {
+        let mut queue = WriterQueueGuard {
+            out: writer_out,
+            rx,
+            in_flight: 0,
+        };
+        // A stalled/errored write leaves the sink unusable:
+        // dropping it closes the socket, a close handshake
+        // attempt would only stall another window.
+        let mut sink_broken = false;
         loop {
             let outbound = tokio::select! {
-                outbound = rx.recv() => match outbound {
+                outbound = queue.rx.recv() => match outbound {
                     Some(outbound) => outbound,
                     None => break,
                 },
@@ -1479,32 +1574,51 @@ async fn serve_connection(
                             sink.send(Message::Close(Some(frame))),
                         )
                         .await;
+                        sink_broken = true;
                         break;
                     }
                     continue;
                 }
             };
             let byte_len = outbound.byte_len();
-
-            let failed = match outbound {
-                Outbound::Text(text) => sink.send(Message::Text(text.into())).await.is_err(),
-                Outbound::Pong(payload) => sink.send(Message::Pong(payload.into())).await.is_err(),
-                Outbound::Ping(payload) => sink.send(Message::Ping(payload.into())).await.is_err(),
-                Outbound::Close(code, reason) => {
-                    let frame = CloseFrame {
-                        code: code.into(),
-                        reason: reason.into(),
-                    };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
+            queue.in_flight = byte_len;
+            let message = match outbound {
+                Outbound::Text(text) => Message::Text(text.into()),
+                Outbound::Pong(payload) => Message::Pong(payload.into()),
+                Outbound::Ping(payload) => Message::Ping(payload.into()),
+                Outbound::Close(code, reason) => Message::Close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: reason.into(),
+                })),
+            };
+            let is_close = matches!(message, Message::Close(_));
+            let failed = match await_write_progress(
+                sink.send(message),
+                &write_progress,
+                WRITE_STALL_TIMEOUT,
+            )
+            .await
+            {
+                Some(Ok(())) => is_close,
+                // Write error, or a whole stall window with no
+                // bytes written: drop the socket.
+                Some(Err(_)) | None => {
+                    sink_broken = true;
                     true
                 }
             };
-            writer_out.release(byte_len);
+            queue.out.release(byte_len);
+            queue.in_flight = 0;
             if failed {
                 break;
             }
         }
-        let _ = sink.close().await;
+        // Release queued reservations and wake the reader
+        // before the close handshake, which may itself stall.
+        drop(queue);
+        if !sink_broken {
+            let _ = await_write_progress(sink.close(), &write_progress, WRITE_STALL_TIMEOUT).await;
+        }
     });
 
     // Reader loop: inbound frames -> RPC dispatch, with a hello deadline
@@ -1573,6 +1687,15 @@ async fn serve_connection(
         };
         match msg {
             Message::Text(text) => {
+                // Closed is terminal: an external eviction
+                // while this reader was idle queued its close
+                // frame behind the writer, so a pipelined frame
+                // (a valid hello included) must not dispatch
+                // and re-admit the dying socket. Checked before
+                // dispatch, not only after the previous frame.
+                if session.lock().await.closed {
+                    break;
+                }
                 handle_inbound(&ctx, &session, &tx, &text).await;
                 if session.lock().await.closed {
                     break;
@@ -2141,6 +2264,44 @@ mod bind_policy_tests {
         ));
         assert_eq!(MAX_CONNECTIONS, 256);
         assert_eq!(MAX_FANOUT_BATCH, 128);
+    }
+
+    #[tokio::test]
+    async fn write_stall_bound_kills_silence_not_progress() {
+        // No bytes written for a whole stall window: the
+        // write is abandoned (slow/dead consumer) instead of
+        // pinning the outbound queue behind it forever.
+        let progress = Arc::new(AtomicU64::new(0));
+        assert!(
+            await_write_progress(
+                std::future::pending::<()>(),
+                &progress,
+                Duration::from_millis(30),
+            )
+            .await
+            .is_none(),
+            "stalled write must time out"
+        );
+        // A large frame on a slow link keeps making progress
+        // and outlives several stall windows: never cut.
+        let ticker = {
+            let progress = progress.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    progress.fetch_add(4096, Ordering::SeqCst);
+                }
+            })
+        };
+        let done = await_write_progress(
+            tokio::time::sleep(Duration::from_millis(160)),
+            &progress,
+            Duration::from_millis(60),
+        )
+        .await;
+        ticker.abort();
+        assert!(done.is_some(), "progressing write must complete");
+        assert_eq!(WRITE_STALL_TIMEOUT, Duration::from_secs(30));
     }
 
     #[test]

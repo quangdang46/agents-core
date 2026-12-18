@@ -211,6 +211,16 @@ struct OutBudget {
     /// Daemon-wide account this socket also reserves against
     /// (`None` in unit tests / standalone channels).
     global: Option<Arc<GlobalOutbound>>,
+    /// The physical writer task has exited (close flushed,
+    /// write error/stall, abort): every later send refuses,
+    /// Close included, so no reservation is charged into a
+    /// queue nobody drains. Set under `lock` by
+    /// `Out::close_writer_queue`, which drains and releases
+    /// the frames still queued at exit in the same critical
+    /// section — queued behind a close frame or a stalled
+    /// write, they otherwise leaked their daemon-wide
+    /// reservation for the life of the process.
+    dead: AtomicBool,
 }
 
 impl OutBudget {
@@ -333,6 +343,7 @@ impl Out {
             budget,
             lock: std::sync::Mutex::new(()),
             global,
+            dead: AtomicBool::new(false),
         }))
     }
 
@@ -369,6 +380,11 @@ impl Out {
         // in the queue before any drain-release can run.
         let _guard = self.state.budget_state.lock.lock().unwrap();
         let _global_guard = self.state.budget_state.lock_global();
+        if self.state.budget_state.dead.load(Ordering::SeqCst) {
+            // Writer gone: even a Close frame is undeliverable
+            // and must not charge a reservation nobody releases.
+            return Err(());
+        }
         if self.state.overflowed.load(Ordering::SeqCst) && !is_close {
             return Err(());
         }
@@ -408,7 +424,9 @@ impl Out {
         let len = outbound.byte_len();
         let _guard = self.state.budget_state.lock.lock().unwrap();
         let _global_guard = self.state.budget_state.lock_global();
-        if self.state.overflowed.load(Ordering::SeqCst) {
+        if self.state.overflowed.load(Ordering::SeqCst)
+            || self.state.budget_state.dead.load(Ordering::SeqCst)
+        {
             return false;
         }
         let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
@@ -456,10 +474,12 @@ impl Out {
             .budget_state
             .global_queued()
             .saturating_sub(replaced_bytes);
-        if self.state.overflowed.load(Ordering::SeqCst) {
-            // Physical queue already overflowed/closing: still
-            // release the channel frame's reservation so the
-            // shared counter never leaks it.
+        if self.state.overflowed.load(Ordering::SeqCst)
+            || self.state.budget_state.dead.load(Ordering::SeqCst)
+        {
+            // Physical queue already overflowed/closing, or its
+            // writer is gone: still release the channel frame's
+            // reservation so the shared counter never leaks it.
             self.state.budget_state.set_queued(base, global_base);
             return Err(());
         }
@@ -488,6 +508,37 @@ impl Out {
     /// drained it).
     pub fn release(&self, bytes: usize) {
         self.state.release(bytes);
+    }
+
+    /// The physical writer task is exiting: mark the shared
+    /// budget dead and drain-release every frame still queued
+    /// on `rx`, atomically against racing sends (same lock
+    /// order as `send`). Frames queued behind a close frame
+    /// or a stalled write are never written; without this
+    /// their per-socket and daemon-wide reservations leaked.
+    /// Also flips this sender's overflow signal so the reader
+    /// loop stops instead of dispatching into a dead socket.
+    /// Virtual-channel queues sharing the budget are not
+    /// drained here: their forwarders release each frame via
+    /// `send_replacing`'s dead path or their own exit drain.
+    pub(crate) fn close_writer_queue(&self, rx: &mut mpsc::UnboundedReceiver<Outbound>) {
+        let _guard = self.state.budget_state.lock.lock().unwrap();
+        let _global_guard = self.state.budget_state.lock_global();
+        self.state.budget_state.dead.store(true, Ordering::SeqCst);
+        self.state.overflowed.store(true, Ordering::SeqCst);
+        let _ = self.state.overflow_tx.send(true);
+        let mut drained = 0usize;
+        while let Ok(frame) = rx.try_recv() {
+            drained = drained.saturating_add(frame.byte_len());
+        }
+        if drained > 0 {
+            let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
+            let global_queued = self.state.budget_state.global_queued();
+            self.state.budget_state.set_queued(
+                queued.saturating_sub(drained),
+                global_queued.saturating_sub(drained),
+            );
+        }
     }
 
     /// Bytes currently queued against the shared budget.
@@ -591,7 +642,10 @@ pub struct SessionState {
     pub pending_bearer: Option<String>,
     /// A close frame has been queued; the reader loop stops after the
     /// current frame so a rejected/evicted client cannot keep trying
-    /// on the same socket. Cleared by a successful re-admission.
+    /// on the same socket. Terminal for this physical session: never
+    /// cleared, so a hello pipelined behind a blocked writer (close
+    /// frame still queued) cannot re-admit a session eviction already
+    /// removed from the registry — the client must reconnect.
     pub closed: bool,
     /// Admitted virtual channels by channel id (physical sessions
     /// only; a virtual session never admits sub-channels).
@@ -710,7 +764,18 @@ impl SessionState {
             && self.subscriptions.contains(&None)
     }
 
-    fn admit(&mut self, who: Authenticated, session_permissions: Option<Vec<String>>) {
+    /// Admit a verified identity. Returns `false` without
+    /// mutating anything when the session is already closed
+    /// and unauthenticated: `closed` is terminal (see the
+    /// field), and eviction removed the registry entry a
+    /// re-admission would need for later revocation/fan-out
+    /// to find this socket again. Checked here, under the
+    /// caller's session lock, so an eviction landing during
+    /// hello verification cannot race past it.
+    fn admit(&mut self, who: Authenticated, session_permissions: Option<Vec<String>>) -> bool {
+        if self.closed && !self.authenticated {
+            return false;
+        }
         let effective: HashSet<String> = match session_permissions {
             // Attenuation: intersection only, widening is impossible.
             Some(requested) => who
@@ -728,10 +793,10 @@ impl SessionState {
         self.auth_kind = Some(who.kind.to_string());
         self.permissions = effective;
         self.pending_bearer = None;
-        self.closed = false;
         self.admission_generation = self.admission_generation.wrapping_add(1);
         self.authority_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
     }
 
     /// Re-hello attenuation: intersect the live grants with
@@ -1548,6 +1613,20 @@ pub async fn handle_inbound(
     out: &Out,
     raw: &str,
 ) {
+    // Terminal close: an evicted/rejected physical session
+    // whose close frame is still queued behind a blocked
+    // writer must not dispatch pipelined frames — a valid
+    // hello would re-admit a socket eviction already removed
+    // from the registry, invisible to later revocation. The
+    // client reconnects on a fresh socket instead. (Re-hello
+    // attenuation on a live, non-closed admitted session is
+    // unaffected: it is authenticated, not closed.)
+    {
+        let s = session.lock().await;
+        if s.closed && !s.authenticated {
+            return;
+        }
+    }
     let authenticated = is_authenticated(session).await;
     if raw.len() > MAX_PRE_AUTH_FRAME_BYTES && !authenticated {
         close_session(
@@ -2341,6 +2420,11 @@ enum AdmitOutcome {
     Rejected,
     /// No credential slot free for the revalidation reload.
     Throttled,
+    /// Session already closed and unauthenticated (evicted
+    /// while the hello was pipelined or verifying): terminal,
+    /// a close frame is already queued and the client must
+    /// reconnect. No rejection frame is sent behind it.
+    Closed,
 }
 
 async fn admit_and_greet(
@@ -2350,6 +2434,15 @@ async fn admit_and_greet(
     who: Authenticated,
     session_permissions: Option<Vec<String>>,
 ) -> AdmitOutcome {
+    // Terminal close, checked before any revalidation work
+    // and again atomically inside `admit` under the session
+    // lock below (eviction can land during verification).
+    {
+        let s = session.lock().await;
+        if s.closed && !s.authenticated {
+            return AdmitOutcome::Closed;
+        }
+    }
     // Credential admission revalidates against a freshly
     // reloaded store immediately before admitting: the proof
     // was checked on a blocking thread, and a revocation
@@ -2382,7 +2475,9 @@ async fn admit_and_greet(
     };
     let payload = {
         let mut s = session.lock().await;
-        s.admit(who, session_permissions);
+        if !s.admit(who, session_permissions) {
+            return AdmitOutcome::Closed;
+        }
         session_server_info(ctx, &s)
     };
     send(
@@ -2406,6 +2501,9 @@ async fn admit_credential_or_reject(
 ) {
     match admit_and_greet(ctx, session, out, who, session_permissions).await {
         AdmitOutcome::Admitted => {}
+        // Close frame already queued by the eviction; a
+        // rejection behind it would never be written.
+        AdmitOutcome::Closed => {}
         AdmitOutcome::Rejected => {
             reject_hello(ctx, session, out, hello, "invalid_credential").await
         }
@@ -2646,6 +2744,12 @@ async fn handle_hello(
     };
     {
         let mut s = session.lock().await;
+        if s.closed && !s.authenticated {
+            // Evicted after `handle_inbound`'s check (or a
+            // pipelined hello on a dying socket): terminal,
+            // do not even record the hello's identity fields.
+            return;
+        }
         s.client_id = hello.client_id.clone();
         s.client_type = hello.client_type.clone();
         s.protocol_version = hello.protocol_version;
@@ -9053,6 +9157,181 @@ mod bounds_tests {
     }
 
     #[tokio::test]
+    async fn evicted_session_pipelined_hello_cannot_readmit_off_registry() {
+        // External eviction while the reader is idle and the
+        // writer is blocked behind a slow consumer: the close
+        // frame queues FIFO behind undrained frames and the
+        // registry entry is already gone. A valid hello
+        // pipelined on the dying socket must not re-admit —
+        // the re-admitted session would be absent from the
+        // registry, so a later revocation could never find
+        // or kill it. Closed is terminal; reconnect instead.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        let owner = owner_permissions();
+        let redeem = |auth: &AuthManager| {
+            let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+            auth.redeem_invitation(&created.code).unwrap()
+        };
+        let cred_a = redeem(&auth);
+        let cred_b = redeem(&auth);
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: auth.clone(),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let conn_id = Uuid::new_v4();
+        let session = Arc::new(Mutex::new(SessionState {
+            conn_id: Some(conn_id),
+            ..Default::default()
+        }));
+        // The outbound receiver is never drained: greeting,
+        // the large frame below, and later the close frame
+        // all stay queued, as behind a blocked writer.
+        let mut channel = Out::channel(1 << 20);
+        ctx.registry.lock().await.insert(
+            conn_id,
+            ConnHandle {
+                tx: channel.out.clone(),
+                session: session.clone(),
+            },
+        );
+        let hello = |token: &str| {
+            json!({
+                "type": "hello",
+                "clientId": "client-1",
+                "auth": { "kind": "credential", "token": token },
+            })
+            .to_string()
+        };
+        handle_inbound(&ctx, &session, &channel.out, &hello(&cred_a.token)).await;
+        {
+            let s = session.lock().await;
+            assert!(s.authenticated, "credential A admits");
+            assert_eq!(
+                s.credential_id.as_deref(),
+                Some(cred_a.credential_id.as_str())
+            );
+            assert!(!s.permissions.is_empty());
+        }
+        // Legitimate re-hello on the live admitted session
+        // still attenuates (intersection only), closed or not
+        // being the only difference after eviction below.
+        let kept = session
+            .lock()
+            .await
+            .permissions
+            .iter()
+            .min()
+            .expect("grants")
+            .clone();
+        let rehello = json!({
+            "type": "hello",
+            "clientId": "client-1",
+            "sessionPermissions": [kept],
+        })
+        .to_string();
+        handle_inbound(&ctx, &session, &channel.out, &rehello).await;
+        {
+            let s = session.lock().await;
+            assert!(s.authenticated, "re-hello keeps the live session admitted");
+            assert_eq!(s.permissions, [kept].into_iter().collect());
+            assert!(!s.closed);
+        }
+        // Slow consumer: a large frame the writer is blocked
+        // on, ahead of the close frame eviction queues next.
+        channel
+            .out
+            .send(Outbound::Text("x".repeat(100_000)))
+            .expect("large frame queues");
+
+        // Revoke A externally; the revalidation tick evicts.
+        assert!(auth.revoke_credential(&cred_a.credential_id).unwrap());
+        assert_eq!(evict_revoked_sessions(&ctx).await, 1);
+        {
+            let s = session.lock().await;
+            assert!(!s.authenticated);
+            assert!(s.closed);
+        }
+        assert!(
+            !ctx.registry.lock().await.contains_key(&conn_id),
+            "eviction removed the registry entry"
+        );
+
+        // Pipelined valid hello (credential B, still live)
+        // before the close frame flushes: no re-admission.
+        handle_inbound(&ctx, &session, &channel.out, &hello(&cred_b.token)).await;
+        {
+            let s = session.lock().await;
+            assert!(
+                !s.authenticated,
+                "pipelined hello re-admitted a dying socket"
+            );
+            assert!(s.closed, "closed stays terminal");
+            assert!(s.credential_id.is_none());
+            assert!(s.permissions.is_empty());
+        }
+        assert!(
+            ctx.registry.lock().await.is_empty(),
+            "registry stays consistent: no off-registry admission"
+        );
+        // Defense in depth: admission itself refuses even if
+        // a caller bypasses the reader/inbound checks (the
+        // evict-during-hello-verification race).
+        let who_b = auth.authenticate_credential(&cred_b.token).unwrap();
+        assert_eq!(
+            admit_and_greet(&ctx, &session, &channel.out, who_b, None).await,
+            AdmitOutcome::Closed
+        );
+        assert!(!session.lock().await.authenticated);
+
+        // Revoking B afterwards has nothing to kill on this
+        // socket — and needs nothing: it never re-admitted.
+        assert!(auth.revoke_credential(&cred_b.credential_id).unwrap());
+        assert_eq!(evict_revoked_sessions(&ctx).await, 0);
+        let s = session.lock().await;
+        assert!(!s.authenticated && s.closed);
+        drop(s);
+
+        // Exactly the pre-eviction frames plus the close:
+        // no greeting for the pipelined hello queued behind it.
+        let mut frames = Vec::new();
+        while let Ok(frame) = channel.rx.try_recv() {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 4, "greeting, re-hello status, large, close");
+        match frames.last() {
+            Some(Outbound::Close(code, _)) => assert_eq!(*code, close_code::AUTH_FAILED),
+            other => panic!("expected queued close last, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn evicted_sessions_long_rpc_cannot_complete_mutation() {
         // A long RPC that passed its gate and is awaiting
         // (here: a notify standing in for an op lock/provider)
@@ -9330,6 +9609,65 @@ mod bounds_tests {
             MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
             4 * MAX_OUTBOUND_QUEUED_BYTES
         );
+    }
+
+    #[test]
+    fn writer_exit_drains_queued_reservations_and_refuses_later_sends() {
+        // Writer exits (close flushed, write stall/error,
+        // abort) with frames still queued behind the close:
+        // their reservations must return to the per-socket
+        // and daemon-wide accounts, and later sends — Close
+        // included — must refuse instead of charging a queue
+        // nobody drains.
+        let global = GlobalOutbound::new(1 << 20);
+        let mut physical = Out::channel_with_global(1 << 20, Some(global.clone()));
+        let mut channel = physical.out.channel_sharing_budget();
+        physical
+            .out
+            .send(Outbound::Text("x".repeat(1000)))
+            .expect("physical frame queues");
+        physical
+            .out
+            .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
+            .expect("close queues behind it");
+        channel
+            .out
+            .send(Outbound::Text("y".repeat(500)))
+            .expect("channel frame queues on the shared budget");
+        assert_eq!(global.queued_bytes(), 1000 + MIN_OUTBOUND_FRAME_BYTES + 500);
+
+        physical.out.close_writer_queue(&mut physical.rx);
+        // Physical queue drained and released; the channel
+        // frame's reservation remains until its forwarder
+        // runs (below).
+        assert_eq!(global.queued_bytes(), 500);
+        assert_eq!(physical.out.queued_bytes(), 500);
+        assert!(physical.rx.try_recv().is_err(), "queue drained");
+
+        // Later sends refuse without charging, Close included;
+        // the channel sender sharing the dead budget too.
+        assert!(physical.out.send(Outbound::Text("late".into())).is_err());
+        assert!(physical
+            .out
+            .send(Outbound::Close(close_code::AUTH_FAILED, "late".into()))
+            .is_err());
+        assert!(channel.out.send(Outbound::Text("late".into())).is_err());
+        assert_eq!(global.queued_bytes(), 500);
+
+        // The forwarder's replacing send into the dead
+        // physical queue releases the channel reservation.
+        let frame = channel.rx.try_recv().expect("channel frame queued");
+        let inner_len = frame.byte_len();
+        assert!(physical
+            .out
+            .send_replacing(
+                Outbound::Text("wrapped".into()),
+                inner_len,
+                &channel.out.state,
+            )
+            .is_err());
+        assert_eq!(global.queued_bytes(), 0);
+        assert_eq!(physical.out.queued_bytes(), 0);
     }
 
     #[tokio::test]
