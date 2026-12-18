@@ -1180,6 +1180,18 @@ pub trait AgentClient: Send + Sync {
     fn provider(&self) -> &str;
     fn capabilities(&self) -> &AgentCapabilityFlags;
 
+    /// Owned capability view for wire/catalog consumers.
+    /// Defaults to [`AgentClient::capabilities`]; a client
+    /// whose flags are learned at spawn (ACP `loadSession` /
+    /// fork, known only after `initialize`) overrides this to
+    /// serve the learned cache once a session has spawned,
+    /// and its pre-spawn view (fork unknown/`None`) before
+    /// that. Catalog listings use this, never the borrowed
+    /// pre-spawn view alone.
+    fn capabilities_snapshot(&self) -> AgentCapabilityFlags {
+        self.capabilities().clone()
+    }
+
     async fn create_session(
         &self,
         config: &AgentSessionConfig,

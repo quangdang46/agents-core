@@ -285,6 +285,17 @@ pub struct ProviderCatalogEntry {
     pub incomplete: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Capability flags as the client reports them
+    /// (`AgentClient::capabilities_snapshot`): rewind/fork,
+    /// dynamic modes, MCP, persistence, … Additive and
+    /// skip-if-absent: diagnostic entries (broken config, no
+    /// client) omit it, and old payloads without it mean
+    /// "unknown", never "unsupported". For ACP, fork is
+    /// absent inside the flags (`supportsForkCurrent`
+    /// omitted) until a session's `initialize` teaches it;
+    /// after the first spawn the learned value is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::provider::AgentCapabilityFlags>,
 }
 
 /// Point-in-time view of an agent (record + live state).
@@ -2662,7 +2673,8 @@ impl AgentsCore {
         self.inner.providers.read().await.diagnostics().to_vec()
     }
 
-    /// Catalog (models/modes/availability) for every registered
+    /// Catalog (models/modes/availability/capabilities) for
+    /// every registered
     /// provider, or one `provider_id`. A provider whose catalog
     /// fetch fails degrades to an entry with empty models/modes
     /// and `error` set — it never fails the whole list. Config
@@ -2751,6 +2763,10 @@ impl AgentsCore {
             let diagnostic_error = diagnostic.map(|d| d.error);
             let runnable =
                 diagnostic_error.is_none() && client.as_ref().is_some_and(|c| c.runnable());
+            // Caps are known even when the catalog probe
+            // fails/times out; only a diagnostic (no client)
+            // entry omits them.
+            let capabilities = client.as_ref().map(|c| c.capabilities_snapshot());
             let entry = match client {
                 None => ProviderCatalogEntry {
                     provider: id,
@@ -2764,6 +2780,7 @@ impl AgentsCore {
                     default_mode_id: None,
                     incomplete: Some(true),
                     error: diagnostic_error,
+                    capabilities,
                 },
                 Some(client) => {
                     let probe = async {
@@ -2783,6 +2800,7 @@ impl AgentsCore {
                             default_mode_id: catalog.default_mode_id,
                             incomplete: catalog.incomplete,
                             error: diagnostic_error,
+                            capabilities: capabilities.clone(),
                         },
                         Ok((available, Err(e))) => ProviderCatalogEntry {
                             provider: id,
@@ -2799,6 +2817,7 @@ impl AgentsCore {
                                 Some(diagnostic) => format!("{diagnostic}; {e}"),
                                 None => e.to_string(),
                             }),
+                            capabilities: capabilities.clone(),
                         },
                         Err(_elapsed) => {
                             let timeout_error = format!(
@@ -2822,6 +2841,7 @@ impl AgentsCore {
                                     }
                                     None => timeout_error,
                                 }),
+                                capabilities,
                             }
                         }
                     }
@@ -4533,7 +4553,7 @@ impl AgentsCore {
                     .try_read()
                     .ok()
                     .and_then(|providers| providers.get(&record.provider))
-                    .map(|client| !client.capabilities().supports_mcp_servers)
+                    .map(|client| !client.capabilities_snapshot().supports_mcp_servers)
                     .unwrap_or(false);
             if policy.enabled && !opted_out {
                 if let Some(binary) = find_agents_mcp_binary() {
@@ -10072,7 +10092,7 @@ impl AgentsCore {
                 .read()
                 .await
                 .get(&record.provider)
-                .map(|client| client.capabilities().supports_fork_current)
+                .map(|client| client.capabilities_snapshot().supports_fork_current)
                 .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?,
         };
         if supported == Some(false) {
@@ -10211,7 +10231,7 @@ impl AgentsCore {
                 .read()
                 .await
                 .get(&record.provider)
-                .map(|client| client.capabilities().supports_rewind_conversation)
+                .map(|client| client.capabilities_snapshot().supports_rewind_conversation)
                 .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?,
         };
         if supported != Some(true) {
@@ -14534,7 +14554,12 @@ mod idle_collection_tests {
         assert!(!failing.available);
         assert!(failing.models.is_empty() && failing.modes.is_empty());
         assert!(failing.error.as_deref().unwrap().contains("catalog boom"));
+        // Capabilities ride the wire even when the catalog
+        // probe degraded; the JSON key is camelCase and a
+        // diagnostic-only entry omits it entirely.
+        assert!(failing.capabilities.is_some());
         let mock = entries.iter().find(|e| e.provider == "mock").unwrap();
+        assert!(mock.capabilities.is_some());
         assert!(mock.error.is_none());
         assert!(mock.modes.iter().any(|m| m.id == "plan"));
         assert!(matches!(

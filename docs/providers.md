@@ -32,6 +32,55 @@ an ACP spec wins over a one-shot spec for the same id — Copilot and
 Antigravity run over ACP, their one-shot forms unavailable). Muse
 Code stays catalog/library only until its live proof unblocks.
 
+## Capability matrix
+
+`provider.list` (and `agents provider catalog <id>`) carries each
+provider's `capabilities` flags as the client reports them
+(`AgentClient::capabilities_snapshot`); diagnostic entries (broken
+config, no client) omit the field, and an absent field or absent
+optional flag means unknown, never unsupported. This matrix is the
+pre-spawn view of the built-in registry and is drift-tested against
+the constructors (`capability_matrix_matches_constructors` in
+`crates/agents-providers/src/registry.rs`): change a flag and this
+table in the same commit.
+
+| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mock` | yes | yes | yes | yes | yes | no |
+| `claude` | no | no | yes | yes | yes | yes |
+| `codex` | yes | yes | yes | yes | yes | yes |
+| `opencode` | no | no | yes | no | yes | yes |
+| `pi` | yes | yes | no | no | yes | yes |
+| `muse` | no | no | no | no | no | no |
+| `cursor` | no | unknown | yes | yes | unknown | yes |
+| `kimi` | no | unknown | yes | yes | unknown | yes |
+| `kiro` | no | unknown | yes | yes | unknown | yes |
+| `trae` | no | unknown | yes | yes | unknown | yes |
+| `copilot` | no | unknown | yes | yes | unknown | yes |
+| `antigravity` | no | unknown | yes | yes | unknown | yes |
+| `opencode-acp` | no | unknown | yes | yes | unknown | yes |
+
+Notes:
+
+- Claude dynamic modes are real: mode is launch argv, so `set_mode`
+  respawns the session with `--resume` and the new mode on the next
+  turn. Codex likewise respawns and `thread/resume`s; OpenCode reads
+  the mode per prompt/permission ask; Pi accepts only its `default`
+  mode, hence no dynamic modes.
+- Pi/Codex rewind+fork are wired (Pi fork-style cut, Codex
+  `thread/fork`); Claude/OpenCode/ACP have no wired conversation
+  rewind. ACP `session/fork` clones at the current position only.
+- ACP fork/persistence are learned from `initialize`
+  (`sessionCapabilities.fork` / `agentCapabilities.loadSession`):
+  before the first spawn fork is unknown (flag absent) and
+  persistence is unproven (reported `false`, never claimed); after
+  any session spawns, the client caches the learned flags and
+  `provider.list` reports them. A custom `extends: "acp"` provider
+  follows the same rule.
+- `muse` is catalog-only (`runnable: false`) until its live proof
+  unblocks, so it claims no run capabilities. Custom providers
+  inherit their base adapter's flags.
+
 ## The contract
 
 `AgentClient` is the provider-level handle: `provider()`,
