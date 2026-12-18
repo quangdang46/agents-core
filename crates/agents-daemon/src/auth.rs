@@ -1964,20 +1964,25 @@ impl AuthManager {
         })
     }
 
-    pub fn principal_kind_of(&self, id: &str) -> Option<PrincipalKind> {
+    /// Kind of a stored principal, for the service-principal
+    /// revoke guard. `Ok(None)` is a genuinely absent row; a
+    /// store load error stays an `Err` so the guard fails
+    /// closed instead of reading "not a service principal"
+    /// off a corrupt/unreadable store and letting the revoke
+    /// through.
+    pub fn principal_kind_of(&self, id: &str) -> AuthResult<Option<PrincipalKind>> {
         self.read_store(|s| s.principals.iter().find(|p| p.id == id).map(|p| p.kind))
-            .ok()
-            .flatten()
     }
 
-    pub fn credential_owner(&self, id: &str) -> Option<(String, PrincipalKind)> {
+    /// Owning principal + kind of a stored credential, for
+    /// the service-principal revoke guard. Same fail-closed
+    /// contract as [`Self::principal_kind_of`].
+    pub fn credential_owner(&self, id: &str) -> AuthResult<Option<(String, PrincipalKind)>> {
         self.read_store(|s| {
             let cred = s.credentials.iter().find(|c| c.id == id)?;
             let principal = s.principals.iter().find(|p| p.id == cred.principal_id)?;
             Some((principal.id.clone(), principal.kind))
         })
-        .ok()
-        .flatten()
     }
 
     // -- pairing --------------------------------------------------------------
