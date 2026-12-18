@@ -408,6 +408,187 @@ fn create_rejects_missing_cwd_and_unknown_mode() {
     }
 }
 
+/// Local `run --detach` on an unknown/archived agent must not
+/// report detached success for a worker that dies unseen (its
+/// stdio is discarded and it claimed the pid file before
+/// `run_agent` refused): unknown is exit 3 `agent_not_found`,
+/// archived keeps the foreground taxonomy (exit 1
+/// `agent_archived`), and neither leaves a pid file. Blank
+/// `--model`/`--thinking` on create/run/switch are exit 2
+/// `invalid_config` with no agent created, matching MCP.
+#[test]
+fn detach_unknown_or_archived_and_blank_model_or_thinking_rejected() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    for args in [
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--model",
+            "",
+        ],
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--thinking",
+            " ",
+        ],
+        vec![
+            "--json",
+            "run",
+            "hi",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--model",
+            "  ",
+        ],
+        vec![
+            "--json",
+            "run",
+            "hi",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--thinking",
+            "",
+        ],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    let out = agents(home.path(), &["--json", "ls", "--all"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "[]",
+        "blank create/run left an agent behind"
+    );
+
+    // Unknown detach: exit 3, no pid file, no detached claim.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hi",
+            "--agent-id",
+            "nope-detach",
+            "--detach",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+    assert!(doc.get("detached").is_none(), "{doc}");
+    assert!(
+        !home.path().join("workers/nope-detach.pid").exists(),
+        "unknown detach left a pid file"
+    );
+
+    // A real agent detaches and runs; blank switch settings on
+    // it are exit 2 before any switch is queued.
+    let out = agents(
+        home.path(),
+        &["--json", "create", "--provider", "mock", "--cwd", &cwd],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = doc["id"].as_str().unwrap().to_string();
+    for flag in ["--model", "--thinking"] {
+        let out = agents(
+            home.path(),
+            &["--json", "switch", &id, "mock", "--prompt", "go", flag, " "],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{flag}: {doc}");
+    }
+    let out = agents(
+        home.path(),
+        &["--json", "run", "hi", "--agent-id", &id, "--detach"],
+    );
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["detached"], true, "{doc}");
+    let out = agents(
+        home.path(),
+        &["--json", "wait", &id, "--timeout-secs", "10"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let pid_file = home.path().join(format!("workers/{id}.pid"));
+    for _ in 0..100 {
+        if !pid_file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!pid_file.exists(), "worker pid file released");
+
+    // Archived detach: refused before spawn, no pid file.
+    let out = agents(home.path(), &["--json", "archive", &id]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = agents(
+        home.path(),
+        &["--json", "run", "hi", "--agent-id", &id, "--detach"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_archived", "{doc}");
+    assert!(doc.get("detached").is_none(), "{doc}");
+    assert!(!pid_file.exists(), "archived detach left a pid file");
+}
+
 /// Regression (real dogfood 2026-12-15): a turn that settles in
 /// error — Claude permission-blocked, Codex bad model — made
 /// `agents run` exit 0 on both the secondary and daemon-routed

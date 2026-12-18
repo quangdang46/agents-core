@@ -166,6 +166,14 @@ only backgrounds the `run` process/turn). `run --agent-id`
 conflicts with every new-agent flag. The JSON-object flags
 and a blank `--workspace-id` are validated before routing:
 exit `2`, no agent created, whichever path would have run.
+A blank `--model` or `--thinking` is likewise exit `2`
+(`invalid_config`) on create/run and on `switch` settings,
+local and routed alike; omit the flag for the provider
+default. `run --agent-id <id> --detach` refuses an unknown
+agent (exit `3`, `agent_not_found`) or an archived one
+(exit `1`, `agent_archived`) before spawning the detached
+worker, so it never reports detached success for a worker
+that cannot run.
 
 Background agents and workspaces are excluded from `ls` /
 `workspace ls` by default; `ls --background` and

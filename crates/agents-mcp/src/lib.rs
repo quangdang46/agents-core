@@ -5061,6 +5061,10 @@ mod tests {
                 json!({ "agentId": "a", "provider": "mock2", "prompt": "go", "model": " " }),
             ),
             (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "prompt": "go", "thinkingOptionId": "" }),
+            ),
+            (
                 "create_workspace",
                 json!({ "cwd": "/tmp", "projectId": " " }),
             ),
