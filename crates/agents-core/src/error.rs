@@ -88,6 +88,13 @@ pub enum AgentsError {
     #[error("plugin '{0}' not found")]
     PluginNotFound(String),
 
+    /// A command naming a plugin while `pluginsEnabled` is
+    /// false (or that plugin's entry is disabled). Wire code
+    /// `plugins_disabled` (CLI exit 2, local and daemon-routed
+    /// alike); listing plugins is not an error — it is empty.
+    #[error("plugins are disabled: set pluginsEnabled=true in config.json")]
+    PluginsDisabled,
+
     #[error("invalid lifecycle transition: {from} -> {to}")]
     InvalidTransition { from: String, to: String },
 
@@ -277,6 +284,7 @@ impl AgentsError {
             AgentsError::ScheduleNotFound(_) => "schedule_not_found",
             AgentsError::HostNotFound(_) => "host_not_found",
             AgentsError::PluginNotFound(_) => "plugin_not_found",
+            AgentsError::PluginsDisabled => "plugins_disabled",
             AgentsError::InvalidTransition { .. } => "invalid_transition",
             // Canonical wire spelling; CLI presents the
             // documented `invalid_config` alias (cli_code).
@@ -349,7 +357,9 @@ impl AgentsError {
             | AgentsError::PermissionRequestNotFound(_)
             | AgentsError::QueuedMessageNotFound { .. }
             | AgentsError::RewindMessageNotFound { .. } => 3,
-            AgentsError::WorkspaceLabelInvalid(_) | AgentsError::InvalidConfig(_) => 2,
+            AgentsError::WorkspaceLabelInvalid(_)
+            | AgentsError::InvalidConfig(_)
+            | AgentsError::PluginsDisabled => 2,
             AgentsError::Timeout { .. } => 124,
             AgentsError::TurnStartCanceled | AgentsError::WorkspaceArchiveCanceled => 130,
             AgentsError::NotStarted
@@ -407,6 +417,7 @@ impl AgentsError {
             "schedule_not_found" => ("schedule_not_found", 3),
             "host_not_found" => ("host_not_found", 3),
             "plugin_not_found" => ("plugin_not_found", 3),
+            "plugins_disabled" => ("plugins_disabled", 2),
             "invalid_transition" => ("invalid_transition", 1),
             "invalid_request" | INVALID_CONFIG_CLI_ALIAS => ("invalid_request", 2),
             "provider_error" => ("provider_error", 1),
@@ -469,6 +480,7 @@ mod wire_code_tests {
             E::ScheduleNotFound("s".into()),
             E::HostNotFound("h".into()),
             E::PluginNotFound("p".into()),
+            E::PluginsDisabled,
             E::InvalidTransition {
                 from: "a".into(),
                 to: "b".into(),

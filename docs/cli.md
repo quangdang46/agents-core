@@ -166,6 +166,10 @@ daemon-routed paths alike: `--provider`, `--cwd`, `--model`,
 `--mode`,
 `--thinking`, `--title`, `--workspace-id`, `--background`,
 `--auto-archive` (archive after the first terminal turn),
+`--notify-on-finish` / `--no-notify-on-finish` (daemon
+`notifyOnFinish`; default on, persists on the agent — with
+`run --agent-id` they apply to the existing agent like a
+prompt follow-up, local and routed alike),
 `--system-prompt` (Claude/OpenCode drivers only; other
 providers reject it at creation, exit `2` — see the
 capability matrix in [providers.md](providers.md)),
@@ -178,7 +182,8 @@ the new agent). `create` also accepts `--idempotency-key <key>`
 the same agent, local and routed alike). `--background` marks a background agent,
 hidden from default listings; it is not `--detach` (which
 only backgrounds the `run` process/turn). `run --agent-id`
-conflicts with every new-agent flag. The JSON-object flags
+conflicts with every new-agent flag except the notify pair
+above. The JSON-object flags
 and a blank `--workspace-id` are validated before routing:
 exit `2`, no agent created, whichever path would have run.
 A blank `--model` or `--thinking` is likewise exit `2`
@@ -223,6 +228,26 @@ applies and the message id is core-generated. Send
 `agent.prompt.request` over the daemon RPC for either field
 (`switch --behavior` and `queue promote --behavior` are the
 CLI's behavior flags, for those operations only).
+
+Schedule and plugin state is reported as stored, never
+hardcoded: human `schedule create|pause|resume` prints the
+schedule's real status (`active`/`paused`/`completed` — a
+`--max-runs 0` create and pausing/resuming a completed
+schedule all read `completed`). An empty `schedule update`
+(no field flags) is refused (`invalid_config`, exit `2`; the
+core refuses the same no-op for daemon RPC and MCP, so no
+surface reports a change that never happened). With
+`pluginsEnabled: false`, `plugin ls` and `plugin usage
+reports` are empty success (exit `0`, `{"plugins": []}` /
+`{"reports": []}` under `--json`) whether or not a daemon
+holds the home, and a command naming a plugin is
+`plugins_disabled` (exit `2`) on both paths — the same code
+`plugin reload` gives for a disabled entry. `forge github pr
+poll --targets` takes 1..=50 entries (duplicates included,
+the one cap core/RPC/CLI share): an all-empty list
+(`--targets ",,,"`) or more than 50 is `invalid_config`
+(exit `2`) before any forge CLI spawns, matching the RPC's
+`invalid_request` (see [forge-providers.md](forge-providers.md)).
 
 ## Provider `ls` / `catalog` / `doctor` shapes
 
@@ -376,7 +401,8 @@ exits `2` with code `managed_by_env`, matching the local
 `too_many_principals`, and `password_changed` exit `1`.
 Local plugin and forge failures carry the routed codes too:
 `plugin_error` / `forge_error` at exit `1` (typed refusals
-keep their code: `plugin_not_found` `3`, `permission_denied`
+keep their code: `plugin_not_found` `3`, `plugins_disabled`
+`2`, `permission_denied`
 `1`, a plugin deadline `timeout` `124`, invalid-params and
 forge trust-gate `invalid_config` `2`), never the generic
 `error`. A plugin that never answers — on a fresh start, on
@@ -448,8 +474,11 @@ The matrix in detail:
   `--provider-options`/`--feature-values`/`--mcp-servers` JSON
   or a blank `--workspace-id` (validated before routing, no
   agent created), `daemon pair` permission/kind/ttl/label/external-subject
-  validation, `plugin validate`/`init` manifest/id errors and
-  plugins-disabled, forge repo/host/number trust-gate refusals,
+  validation, `plugin validate`/`init` manifest/id errors,
+  a named plugin while plugins are disabled
+  (`plugins_disabled`; `plugin ls` itself is empty success),
+  forge repo/host/number trust-gate refusals and poll
+  empty/over-50 targets,
   `host add --credential-env` naming an unset/empty variable,
   `workspace create --action` without `--kind worktree` and
   `--slug` (local and routed; the daemon rejects a bare

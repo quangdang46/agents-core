@@ -242,3 +242,63 @@ fn forge_cli_local_failure_json_code_is_forge_error() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Loop-51: poll targets empty after parsing (`",,,"`) and
+/// over the one 50-target cap refuse as `invalid_config`
+/// exit 2 before any forge CLI spawns — the RPC's
+/// `invalid_request`, never an empty success or `forge_error`.
+#[test]
+fn forge_poll_empty_and_over_cap_targets_refuse_invalid_config() {
+    let base =
+        std::env::temp_dir().join(format!("agents-cli-forge-poll-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = base.join("gh-called");
+    let fake = bin.join("gh");
+    std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let over_cap = (1..=51)
+        .map(|n| format!("o/r#{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    // 51 duplicates of one target also exceed the raw cap.
+    let dup_over_cap = vec!["o/r#1"; 51].join(",");
+    for targets in [",,,", "", "  ", over_cap.as_str(), dup_over_cap.as_str()] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(base.join("home"))
+            .args([
+                "--json",
+                "forge",
+                "github",
+                "pr",
+                "poll",
+                "--targets",
+                targets,
+            ])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "targets={targets:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "targets={targets:?}: {doc}");
+    }
+    assert!(!marker.exists(), "forge CLI spawned despite poll gate");
+    let _ = std::fs::remove_dir_all(&base);
+}

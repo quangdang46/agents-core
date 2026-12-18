@@ -285,6 +285,13 @@ To add `acme`:
   until GitHub's reset time when the reserve is exhausted. Never add a
   per-target GitHub request to the poll path. Resolve fork requests
   through their parent repository without abandoning the shared batch.
+  One wave is 1..=50 targets (duplicates included) on every surface
+  — core `MAX_POLL_TARGETS`, the daemon gate, and CLI
+  `forge github pr poll --targets` share the cap; zero targets
+  (including a CLI list that is empty after dropping blank entries,
+  `--targets ",,,"`) or more than 50 is `invalid_request`
+  (CLI `invalid_config`, exit `2`) before any forge CLI spawns,
+  never an empty success or a `forge_error`.
 - GitLab and Gitea polling is not settled here: no batched read shape or
   account budget is defined for `glab`/`tea`, so there is no
   `forge.gitlab.*.poll` or `forge.gitea.*.poll` RPC. The facts RPCs are

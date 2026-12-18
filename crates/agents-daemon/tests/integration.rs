@@ -6232,6 +6232,8 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
     // Blank update fields are invalid_request and leave the
     // record untouched; clearing the name with null still works.
     for (request_id, mut frame) in [
+        // Empty update: core refuses the no-op on this surface too.
+        ("s-update-empty", json!({})),
         ("s-update-blank-name", json!({ "name": "  " })),
         ("s-update-blank-prompt", json!({ "prompt": "" })),
         (
@@ -7111,6 +7113,137 @@ async fn agent_prompt_notify_on_finish_strict_persistent_and_gated() {
     assert!(
         labels(&mut client, &agent_id).await["paseo.notify-on-finish"].is_null(),
         "true must clear the opt-out"
+    );
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+/// Loop-51 parity bundle, daemon RPC side: with
+/// `pluginsEnabled: false` the list is empty success and a
+/// named plugin is `plugins_disabled` (call and reload alike);
+/// forge poll empty/over-50 targets are `invalid_request`
+/// (the one 50 cap, duplicates included); `agent.run`
+/// `notifyOnFinish` is strict-boolean and persists.
+#[tokio::test]
+async fn loop51_plugins_disabled_forge_poll_cap_and_run_notify() {
+    let daemon = start_daemon_seeded(
+        Some(
+            r#"{"version":1,"pluginsEnabled":false,"plugins":{"echo":{"source":"directory","path":"/nonexistent-echo","enabled":true}}}"#,
+        ),
+        |_| {},
+    )
+    .await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+
+    client
+        .send(json!({ "type": "plugin.list.request", "requestId": "p-list" }))
+        .await;
+    let listed = client.next_of_type("plugin.list.response").await;
+    assert_eq!(
+        listed["payload"]["plugins"],
+        json!([]),
+        "disabled list is empty success: {listed}"
+    );
+    for frame in [
+        json!({
+            "type": "plugin.tool.call.request", "requestId": "p-call",
+            "pluginId": "echo", "tool": "echo", "arguments": {},
+        }),
+        json!({
+            "type": "plugin.reload.request", "requestId": "p-reload",
+            "pluginId": "echo",
+        }),
+        json!({
+            "type": "plugin.logs.request", "requestId": "p-logs",
+            "pluginId": "echo",
+        }),
+    ] {
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "plugins_disabled", "{err}");
+    }
+
+    // Forge poll: empty and 51 targets (distinct or duplicate)
+    // are invalid_request at the gate, before any forge CLI.
+    let distinct: Vec<Value> = (1..=51)
+        .map(|n| json!({ "repo": "o/r", "number": n }))
+        .collect();
+    let duplicates: Vec<Value> = (0..51)
+        .map(|_| json!({ "repo": "o/r", "number": 1 }))
+        .collect();
+    for (request_id, targets) in [
+        ("f-empty", json!([])),
+        ("f-over", json!(distinct)),
+        ("f-dup-over", json!(duplicates)),
+    ] {
+        client
+            .send(json!({
+                "type": "forge.github.pull_request.poll.request",
+                "requestId": request_id,
+                "targets": targets,
+            }))
+            .await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "{request_id}: {err}"
+        );
+    }
+
+    // agent.run notifyOnFinish: wrong type refuses before the
+    // turn; false persists the opt-out label.
+    client
+        .send(json!({
+            "type": "agent.create.request",
+            "requestId": "run-notify-create",
+            "provider": "mock",
+            "cwd": daemon.home.path().to_string_lossy(),
+        }))
+        .await;
+    let created = client.next_of_type("agent.create.response").await;
+    let agent_id = created["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "run-notify-bad",
+            "agentId": agent_id,
+            "prompt": "hello",
+            "notifyOnFinish": "no",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    client
+        .send(json!({
+            "type": "agent.run.request",
+            "requestId": "run-notify-off",
+            "agentId": agent_id,
+            "prompt": "hello",
+            "notifyOnFinish": false,
+        }))
+        .await;
+    let ran = client.next_of_type("agent.run.response").await;
+    assert_eq!(ran["payload"]["error"], Value::Null, "{ran}");
+    client
+        .send(json!({
+            "type": "agent.list.request",
+            "requestId": "run-notify-list",
+        }))
+        .await;
+    let listed = client.next_of_type("agent.list.response").await;
+    let agents = listed["payload"]["agents"].as_array().expect("agents");
+    let agent = agents
+        .iter()
+        .find(|a| a["id"] == json!(agent_id))
+        .expect("created agent listed");
+    assert_eq!(
+        agent["labels"]["paseo.notify-on-finish"], "false",
+        "{listed}"
     );
     client.close().await;
     let _ = daemon.shutdown.send(());

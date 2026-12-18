@@ -505,7 +505,12 @@ The flag means this daemon implements the `plugin.*` RPC surface; it
 is advertised whether or not `pluginsEnabled` is set and whether or
 not any plugin is configured or running. With plugins disabled the
 list is empty, not an error — check `plugin.list`, not the flag, for
-what is actually running.
+what is actually running. The CLI gives the same shape without a
+daemon: `plugin ls` / `plugin usage reports` are empty success
+(exit `0`), and any command/RPC naming a plugin while
+`pluginsEnabled: false` (or reloading a disabled entry) is the
+typed `plugins_disabled` error (CLI exit `2`), never
+`plugin_not_found` on one path and a config error on the other.
 
 | RPC | Permission |
 | --- | --- |
