@@ -6978,6 +6978,11 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
+            // A label a secondary process (CLI/MCP) created
+            // must list now, not after the next agent/workspace
+            // list happens to refresh: the fingerprint covers
+            // the label catalog files.
+            ctx.core.refresh_external_state().await;
             send(
                 out,
                 rpc_response(
@@ -7974,6 +7979,10 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
+            // Same for schedules: a secondary create/edit/
+            // delete lists now instead of at the next tick's
+            // fingerprint reload (up to a tick interval stale).
+            ctx.core.refresh_external_schedules().await;
             let schedules = ctx.core.list_schedules().await;
             send(
                 out,

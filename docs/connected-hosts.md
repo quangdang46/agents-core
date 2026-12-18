@@ -84,7 +84,13 @@ public `wss` endpoint. The credential is read from the named
 environment variable, never argv; `--auth-kind` says how that
 credential authenticates at the destination and is inert without
 one. `--update` replaces a changed registration for the same
-source key.
+source key. Add and remove route through the daemon when it
+holds the home (the local-credential session registers under
+the same `local` producer as the direct path), so a retarget
+or removal invalidates the daemon's cached link; without a
+daemon they update the registry directly. Removing an unknown
+registration prints the `removed: false` report and exits `3`
+on both paths.
 `agents host update <registration-id>` changes label
 (`--label`/`--clear-label`), enabled state
 (`--enable`/`--disable`), or identity pinning

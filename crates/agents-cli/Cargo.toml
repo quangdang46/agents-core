@@ -32,3 +32,10 @@ futures-util.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# Fake destination host for the routed host add/remove
+# link-invalidation contract test.
+futures-util.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true

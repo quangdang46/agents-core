@@ -2256,6 +2256,218 @@ fn spawn_daemon(home: &std::path::Path) -> (std::process::Child, String) {
     panic!("daemon did not come up on port {port}");
 }
 
+/// Routed `host add --update` / `host remove` against a real
+/// daemon close its cached link to the destination (the peer
+/// observes the socket close), preserving the local shapes:
+/// add prints the host view (producer `local`, no credential),
+/// remove prints `{registrationId, removed}`, and an unknown
+/// remove is that report with `removed: false` at exit 3.
+#[tokio::test(flavor = "multi_thread")]
+async fn routed_host_add_remove_close_daemon_link() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // Minimal destination host: hello -> server_info, then
+    // report when the physical link closes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    {
+        let connections = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let closed = closed_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let _ = ws.next().await; // hello
+                    let info = serde_json::json!({
+                        "type": "session",
+                        "message": { "payload": {
+                            "status": "server_info",
+                            "serverId": "dest-server",
+                            "features": { "dottedRpc": true, "hostMultiplexing": false },
+                            "permissions": ["workspace.read"],
+                        }}
+                    });
+                    if ws
+                        .send(Message::Text(info.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    while let Some(Ok(frame)) = ws.next().await {
+                        match frame {
+                            Message::Ping(payload) => {
+                                let _ = ws.send(Message::Pong(payload)).await;
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    let _ = closed.send(());
+                });
+            }
+        });
+    }
+
+    let home = TempHome::new();
+    let home_path = home.path().to_path_buf();
+    let (mut daemon, url) = tokio::task::spawn_blocking(move || spawn_daemon(&home_path))
+        .await
+        .unwrap();
+    async fn routed(home: std::path::PathBuf, url: String, args: Vec<String>) -> Output {
+        tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_agents"))
+                .arg("--home")
+                .arg(&home)
+                .arg("--daemon-url")
+                .arg(&url)
+                .args(&args)
+                .env("FAKE_HOST_CRED", "test-credential")
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+    let args = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    let add_args = |label: &str, update: bool| {
+        let mut items = vec![
+            "--json".to_string(),
+            "host".to_string(),
+            "add".to_string(),
+            "dest".to_string(),
+            fake_url.clone(),
+            "--label".to_string(),
+            label.to_string(),
+            "--credential-env".to_string(),
+            "FAKE_HOST_CRED".to_string(),
+            "--auth-kind".to_string(),
+            "credential".to_string(),
+        ];
+        if update {
+            items.push("--update".to_string());
+        }
+        items
+    };
+    let added = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        add_args("Desk", false),
+    )
+    .await;
+    let added_doc: serde_json::Value =
+        serde_json::from_slice(&added.stdout).unwrap_or(serde_json::Value::Null);
+    let registration_id = added_doc["registrationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let probed = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        args(&["--json", "host", "probe", &registration_id]),
+    )
+    .await;
+    // Retarget-by-label via routed add --update: the cached
+    // link must close instead of riding on to the old socket.
+    let updated = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        add_args("Desk 2", true),
+    )
+    .await;
+    let closed_after_update =
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx.recv())
+            .await
+            .map(|event| event.is_some())
+            .unwrap_or(false);
+    let reprobed = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        args(&["--json", "host", "probe", &registration_id]),
+    )
+    .await;
+    let removed = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        args(&["--json", "host", "remove", &registration_id]),
+    )
+    .await;
+    let closed_after_remove =
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx.recv())
+            .await
+            .map(|event| event.is_some())
+            .unwrap_or(false);
+    let removed_again = routed(
+        home.path().to_path_buf(),
+        url.clone(),
+        args(&["--json", "host", "remove", &registration_id]),
+    )
+    .await;
+    let connection_count = connections.load(Ordering::SeqCst);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    let doc = |out: &Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not one JSON doc: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+    assert_eq!(added.status.code(), Some(0), "{added_doc}");
+    assert!(!registration_id.is_empty(), "{added_doc}");
+    assert_eq!(added_doc["producer"], "local", "{added_doc}");
+    assert_eq!(added_doc["sourceKey"], "dest", "{added_doc}");
+    assert!(
+        !added_doc.to_string().contains("test-credential"),
+        "credential leaked: {added_doc}"
+    );
+    assert_eq!(probed.status.code(), Some(0), "{}", doc(&probed));
+    assert_eq!(doc(&probed)["status"], "connected");
+    assert_eq!(updated.status.code(), Some(0), "{}", doc(&updated));
+    assert_eq!(doc(&updated)["label"], "Desk 2", "{}", doc(&updated));
+    assert!(
+        closed_after_update,
+        "routed host add --update must close the daemon's cached link"
+    );
+    assert_eq!(reprobed.status.code(), Some(0), "{}", doc(&reprobed));
+    assert_eq!(removed.status.code(), Some(0), "{}", doc(&removed));
+    assert_eq!(
+        doc(&removed),
+        serde_json::json!({ "registrationId": registration_id, "removed": true })
+    );
+    assert!(
+        closed_after_remove,
+        "routed host remove must close the daemon's cached link"
+    );
+    assert_eq!(
+        removed_again.status.code(),
+        Some(3),
+        "{}",
+        doc(&removed_again)
+    );
+    assert_eq!(
+        doc(&removed_again),
+        serde_json::json!({ "registrationId": registration_id, "removed": false })
+    );
+    assert_eq!(connection_count, 2, "probe + reprobe after invalidation");
+}
+
 /// Routed parity against a real daemon: `host update`
 /// not-found is exit 3 / `host_not_found`, `delete --json` is
 /// exactly `{agentId}`, and plugin call/settings/tunnel/ls

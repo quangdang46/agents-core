@@ -2279,6 +2279,82 @@ async fn host_registry_rpc_and_persistent_identity() {
     assert!(daemon.home.path().join("hosts.json").exists());
 }
 
+/// A label and a schedule a secondary process creates list
+/// on the daemon's next `workspace.labels.list` /
+/// `schedule.list` — no agent/workspace list (the old
+/// refresh trigger) and no schedule tick in between.
+#[tokio::test]
+async fn secondary_label_and_schedule_visible_on_list_rpcs() {
+    use agents_core::{ScheduleCadence, ScheduleTarget, StartMode};
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    // Prime both fingerprints on the empty state.
+    owner
+        .send(json!({ "type": "workspace.labels.list.request", "requestId": "sl1" }))
+        .await;
+    let listed = owner.next_of_type("workspace.labels.list.response").await;
+    assert_eq!(listed["payload"]["labels"], json!([]), "{listed}");
+    owner
+        .send(json!({ "type": "schedule.list.request", "requestId": "sl2" }))
+        .await;
+    let listed = owner.next_of_type("schedule.list.response").await;
+    assert_eq!(listed["payload"]["schedules"], json!([]), "{listed}");
+
+    // Secondary core over the same home, like the CLI/MCP.
+    let secondary = AgentsCore::new(CoreConfig::new(daemon.home.path().to_path_buf()));
+    secondary
+        .start_with_mode(StartMode::Secondary)
+        .await
+        .unwrap();
+    secondary
+        .create_workspace_label("Secondary", "violet")
+        .await
+        .unwrap();
+    let schedule = secondary
+        .create_schedule(
+            "secondary schedule".to_string(),
+            ScheduleCadence::Every {
+                every_ms: 3_600_000,
+            },
+            ScheduleTarget::NewAgent {
+                provider: "mock".to_string(),
+                cwd: daemon.home.path().to_string_lossy().into_owned(),
+                model: None,
+                mode_id: None,
+                provider_options: None,
+                thinking_option_id: None,
+                title: None,
+                feature_values: None,
+                system_prompt: None,
+                mcp_servers: None,
+            },
+        )
+        .await
+        .unwrap();
+    secondary.stop().await.unwrap();
+
+    owner
+        .send(json!({ "type": "workspace.labels.list.request", "requestId": "sl3" }))
+        .await;
+    let listed = owner.next_of_type("workspace.labels.list.response").await;
+    assert_eq!(
+        listed["payload"]["labels"][0]["name"], "Secondary",
+        "secondary label must list without an agent/workspace list first: {listed}"
+    );
+    owner
+        .send(json!({ "type": "schedule.list.request", "requestId": "sl4" }))
+        .await;
+    let listed = owner.next_of_type("schedule.list.response").await;
+    assert_eq!(
+        listed["payload"]["schedules"][0]["id"], schedule.id,
+        "secondary schedule must list without waiting for a tick: {listed}"
+    );
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
 #[tokio::test]
 async fn host_link_probe_and_forwarded_agent_list() {
     // Destination daemon B.
