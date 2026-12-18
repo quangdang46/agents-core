@@ -14,10 +14,16 @@
 > `daemon.config.update` patch touching `agents.providers` rebuilds
 > the provider registry live (new/changed providers apply to new
 > sessions and catalogs without a daemon restart; idle sessions of
-> a removed/disabled provider are evicted and closed, a mid-turn
-> session finishes its turn and is evicted once idle, and retired
-> clients shut down at daemon stop so shared processes such as
-> OpenCode serve do not orphan). The injected MCP server
+> a removed/disabled provider are evicted and closed, and so are
+> idle sessions of a same-id provider whose config changed — each
+> provider carries a config fingerprint, a hash of its override
+> JSON and resolved `extends` plus resolved env, so patching one
+> provider's env/command/models/options respawns its idle sessions
+> under the new config on the next turn while unchanged providers
+> keep their live sessions across the rebuild-all; a mid-turn or
+> permission-pending session finishes first and is evicted once
+> idle, and retired clients shut down at daemon stop so shared
+> processes such as OpenCode serve do not orphan). The injected MCP server
 > re-fingerprints `config.json` per `tools/list`/`tools/call`
 > and applies provider and tool-policy changes the same way,
 > so an already-running agent session sees them without a
