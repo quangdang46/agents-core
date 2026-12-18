@@ -451,7 +451,23 @@ impl AgentRegistry {
     }
 
     /// Insert a new record (fails if the id already exists) and persist it.
-    pub fn insert(&mut self, mut record: AgentRecord) -> Result<AgentRecord> {
+    pub fn insert(&mut self, record: AgentRecord) -> Result<AgentRecord> {
+        self.insert_gated(record, None)
+    }
+
+    /// [`Self::insert`] with a commit guard claimed inside
+    /// the per-record flock, after the disk exists/corrupt
+    /// checks and immediately before the persist: a session
+    /// evicted/attenuated, or a handler aborted, while the
+    /// create queued on the flock (up to 10s) inserts
+    /// nothing (`permission_denied`) instead of committing
+    /// the record after eviction. `None` is the unguarded
+    /// local/CLI/MCP path.
+    pub fn insert_gated(
+        &mut self,
+        mut record: AgentRecord,
+        guard: Option<&CommitGuard>,
+    ) -> Result<AgentRecord> {
         if self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentAlreadyExists(record.id.clone()));
         }
@@ -471,6 +487,7 @@ impl AgentRegistry {
             }
             DiskRecord::Missing => {}
         }
+        claim_guard(guard)?;
         record.touch();
         self.persist(&record)?;
         self.corrupt_ids.remove(&record.id);

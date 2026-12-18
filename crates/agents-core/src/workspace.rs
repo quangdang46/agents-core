@@ -1142,22 +1142,48 @@ impl WorkspaceRegistry {
 
     /// Find an active project by exact root (idempotent open), or create one.
     pub fn find_or_create_project(&mut self, root_path: &str) -> Result<Project> {
+        self.find_or_create_project_gated(root_path, None)
+    }
+
+    /// [`Self::find_or_create_project`] with a commit guard
+    /// claimed inside the registry flock: this is the first
+    /// commit point of a gated `workspace.create`, so a
+    /// session evicted/attenuated, or a handler aborted,
+    /// while queued on the flock (up to 10s) creates no
+    /// project and proceeds no further (`permission_denied`).
+    /// The claim also lands when the project already exists:
+    /// the create's later worktree/workspace commit points
+    /// recheck the epoch, and a handler abort after this
+    /// claim lets the detached unit finish instead of
+    /// stranding a project with no workspace. `None` is the
+    /// unguarded local/CLI/MCP path.
+    pub fn find_or_create_project_gated(
+        &mut self,
+        root_path: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Project> {
         self.begin_write()?;
-        let result = self.find_or_create_project_locked(root_path);
+        let result = self.find_or_create_project_locked(root_path, guard);
         self.end_write();
         result
     }
 
-    fn find_or_create_project_locked(&mut self, root_path: &str) -> Result<Project> {
+    fn find_or_create_project_locked(
+        &mut self,
+        root_path: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Project> {
         let root_path = &canonical_workspace_path(root_path);
         if let Some(p) = self
             .projects
             .iter()
             .find(|p| &p.root_path == root_path && p.archived_at.is_none())
         {
+            claim_guard(guard)?;
             return Ok(p.clone());
         }
         self.ensure_not_frozen()?;
+        claim_guard(guard)?;
         let project = Project::new(root_path.clone());
         self.projects.push(project.clone());
         self.save()?;
@@ -1219,6 +1245,48 @@ impl WorkspaceRegistry {
         background: Option<bool>,
         parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
+        self.create_workspace_detailed_with_id_gated(
+            workspace_id,
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+            background,
+            parent_workspace_id,
+            None,
+        )
+    }
+
+    /// [`Self::create_workspace_detailed_with_id`] with a
+    /// commit guard claimed inside the registry flock, after
+    /// the disk refresh and existence/project checks and
+    /// before any mutation: the workspace commit point of a
+    /// gated `workspace.create`. A session evicted/
+    /// attenuated while the create queued on the flock, cut
+    /// a worktree, or waited on a plugin manager refuses
+    /// here (`permission_denied`) and the caller rolls the
+    /// worktree/receipt back instead of recording a
+    /// workspace under revoked authority; a handler abort
+    /// before the first claim refuses the same way, and an
+    /// abort after an earlier claim lets the detached unit
+    /// record the workspace. The claim also lands on the
+    /// idempotent-existing return, so an evicted retry does
+    /// not hand back the record. `None` is the unguarded
+    /// local/CLI/MCP path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workspace_detailed_with_id_gated(
+        &mut self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: HashMap<String, Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
         let result = self.create_workspace_detailed_with_id_locked(
             workspace_id,
@@ -1229,6 +1297,7 @@ impl WorkspaceRegistry {
             metadata,
             background,
             parent_workspace_id,
+            guard,
         );
         self.end_write();
         result
@@ -1245,14 +1314,17 @@ impl WorkspaceRegistry {
         metadata: HashMap<String, Value>,
         background: Option<bool>,
         parent_workspace_id: Option<String>,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         if let Some(existing) = self.get_workspace(&workspace_id) {
+            claim_guard(guard)?;
             return Ok(existing.clone());
         }
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
+        claim_guard(guard)?;
         let mut ws = Workspace::with_id(
             workspace_id,
             project_id.to_string(),
@@ -1311,6 +1383,41 @@ impl WorkspaceRegistry {
         background: Option<bool>,
         parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
+        self.create_workspace_worktree_with_id_gated(
+            workspace_id,
+            project_id,
+            cwd,
+            worktree_root,
+            branch,
+            base_branch,
+            main_repo_root,
+            background,
+            parent_workspace_id,
+            None,
+        )
+    }
+
+    /// [`Self::create_workspace_worktree_with_id`] with a
+    /// commit guard claimed inside the registry flock (see
+    /// [`Self::create_workspace_detailed_with_id_gated`]):
+    /// eviction/attenuation between the native `git worktree
+    /// add` and this record refuses here and the caller
+    /// rolls the checkout back, leaving no orphan worktree
+    /// or workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workspace_worktree_with_id_gated(
+        &mut self,
+        workspace_id: String,
+        project_id: &str,
+        cwd: String,
+        worktree_root: String,
+        branch: String,
+        base_branch: Option<String>,
+        main_repo_root: String,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
         let result = self.create_workspace_worktree_locked(
             workspace_id,
@@ -1322,6 +1429,7 @@ impl WorkspaceRegistry {
             main_repo_root,
             background,
             parent_workspace_id,
+            guard,
         );
         self.end_write();
         result
@@ -1339,14 +1447,17 @@ impl WorkspaceRegistry {
         main_repo_root: String,
         background: Option<bool>,
         parent_workspace_id: Option<String>,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         if let Some(existing) = self.get_workspace(&workspace_id) {
+            claim_guard(guard)?;
             return Ok(existing.clone());
         }
         if self.get_project(project_id).is_none() {
             return Err(AgentsError::ProjectNotFound(project_id.to_string()));
         }
+        claim_guard(guard)?;
         let mut ws = Workspace::with_id(
             workspace_id,
             project_id.to_string(),
@@ -1367,20 +1478,43 @@ impl WorkspaceRegistry {
 
     /// Clear `archivedAt` (workspace unarchive/recovery).
     pub fn unarchive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.unarchive_workspace_gated(workspace_id, None)
+    }
+
+    /// [`Self::unarchive_workspace`] with a commit guard
+    /// claimed inside the registry flock, after the disk
+    /// refresh and existence check and before any mutation:
+    /// the workspace commit point of a gated restore. A
+    /// session evicted/attenuated while the restore queued
+    /// on the lane/flock or recreated the worktree refuses
+    /// here (`permission_denied`) and the caller rolls the
+    /// recreated checkout back instead of unarchiving under
+    /// revoked authority. `None` is the unguarded
+    /// local/CLI path.
+    pub fn unarchive_workspace_gated(
+        &mut self,
+        workspace_id: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.unarchive_workspace_locked(workspace_id);
+        let result = self.unarchive_workspace_locked(workspace_id, guard);
         self.end_write();
         result
     }
 
-    fn unarchive_workspace_locked(&mut self, workspace_id: &str) -> Result<Workspace> {
+    fn unarchive_workspace_locked(
+        &mut self,
+        workspace_id: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
-        self.ensure_not_frozen()?;
-        let ws = self
+        let index = self
             .workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
+            .iter()
+            .position(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        claim_guard(guard)?;
+        let ws = &mut self.workspaces[index];
         ws.archived_at = None;
         ws.updated_at = Utc::now();
         let out = ws.clone();
@@ -1587,19 +1721,43 @@ impl WorkspaceRegistry {
     /// Archive a workspace (soft delete). Agents keep their `workspaceId`;
     /// history must not infer workspace lifecycle from agent state.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<Workspace> {
+        self.archive_workspace_gated(workspace_id, None)
+    }
+
+    /// [`Self::archive_workspace`] with a commit guard
+    /// claimed inside the registry flock, after the disk
+    /// refresh and existence check and before any mutation:
+    /// the workspace commit point of a gated archive. A
+    /// session evicted/attenuated while the archive queued
+    /// on the lane/flock or cascaded into its agents refuses
+    /// here (`permission_denied`) and the caller rolls the
+    /// stamped agents back instead of archiving under
+    /// revoked authority. `None` is the unguarded
+    /// local/CLI path.
+    pub fn archive_workspace_gated(
+        &mut self,
+        workspace_id: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.archive_workspace_locked(workspace_id);
+        let result = self.archive_workspace_locked(workspace_id, guard);
         self.end_write();
         result
     }
 
-    fn archive_workspace_locked(&mut self, workspace_id: &str) -> Result<Workspace> {
+    fn archive_workspace_locked(
+        &mut self,
+        workspace_id: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
-        let ws = self
+        let index = self
             .workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
+            .iter()
+            .position(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        claim_guard(guard)?;
+        let ws = &mut self.workspaces[index];
         ws.archived_at = Some(Utc::now());
         ws.updated_at = Utc::now();
         let out = ws.clone();

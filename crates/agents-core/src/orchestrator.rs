@@ -915,6 +915,16 @@ impl AgentsHandle {
         self.core.create_agent(config).await
     }
 
+    /// [`Self::create`] with a commit guard claimed at the
+    /// record insert (see [`AgentsCore::create_agent_gated`]).
+    pub async fn create_gated(
+        &self,
+        config: AgentSessionConfig,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
+        self.core.create_agent_gated(config, guard).await
+    }
+
     pub fn get(&self, id: &str) -> Option<AgentSnapshot> {
         self.core.snapshot(id)
     }
@@ -4752,7 +4762,28 @@ impl AgentsCore {
     // -- agents ------------------------------------------------------------
 
     pub async fn create_agent(&self, config: AgentSessionConfig) -> Result<AgentRecord> {
-        self.create_agent_with_id(config, new_agent_id()).await
+        self.create_agent_gated(config, None).await
+    }
+
+    /// [`Self::create_agent`] with a commit guard claimed
+    /// inside the per-record flock at the record insert
+    /// (`AgentRegistry::insert_gated`), not before creation
+    /// starts: validation (provider catalog fetch included)
+    /// and the flock wait both precede the claim, so a
+    /// session evicted/attenuated, or a handler aborted,
+    /// during either inserts nothing (`permission_denied`)
+    /// instead of committing the record after eviction.
+    /// Once claimed, the caller's detached unit inserts the
+    /// machine entry and publishes, so an abort after the
+    /// claim cannot strand a record with no machine.
+    /// `None` is the unguarded local/CLI/MCP path.
+    pub async fn create_agent_gated(
+        &self,
+        config: AgentSessionConfig,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
+        self.create_agent_with_id_gated(config, new_agent_id(), guard)
+            .await
     }
 
     /// Provider option defaults for `provider` from
@@ -4966,13 +4997,20 @@ impl AgentsCore {
         Ok(())
     }
 
-    async fn create_agent_with_id(
+    async fn create_agent_with_id_gated(
         &self,
         config: AgentSessionConfig,
         id: String,
+        guard: Option<CommitGuard>,
     ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("create_agent")?;
+        // Epoch check before the first commit (and before
+        // validation spends a catalog fetch): an already
+        // evicted/aborted caller creates nothing. The claim
+        // itself lands at the insert below, after validation
+        // and inside the record flock.
+        check_guard(guard.as_ref())?;
         self.validate_create_options(&config).await?;
         // Normalize the cwd to an absolute path: the on-disk layout keys
         // agent files by cwd (`agents/{sanitized-cwd}/{id}.json`), and a
@@ -5017,7 +5055,9 @@ impl AgentsCore {
             record.internal = Some(internal);
         }
         let record = self
-            .registry_blocking(move |registry| registry.insert(record))
+            .registry_blocking_gated(guard, move |registry, guard| {
+                registry.insert_gated(record, guard)
+            })
             .await?;
         self.inner
             .machines
@@ -5046,6 +5086,7 @@ impl AgentsCore {
         hash: &str,
         assigned_id: &str,
         result_field: &str,
+        guard: Option<CommitGuard>,
     ) -> Result<(String, bool)> {
         if key.is_empty() || key.len() > 256 {
             return Err(AgentsError::InvalidConfig(
@@ -5059,16 +5100,25 @@ impl AgentsCore {
             let now = Utc::now().to_rfc3339();
             let (namespace, key, hash) = (namespace.to_string(), key.to_string(), hash.to_string());
             let (key_op, hash_op) = (key.clone(), hash.clone());
+            // The receipt journal is the first commit of an
+            // idempotent creation: claim the guard inside the
+            // sqlite closure, immediately before the claim
+            // lands, so eviction/abort while queued on the
+            // creation lock or the store mutex journals
+            // nothing. Later commit points (record insert,
+            // worktree, workspace record) recheck the epoch;
+            // a refusal there rolls this receipt back.
             let Some(claim) = self
-                .sqlite_blocking(move |sqlite| {
-                    sqlite.claim_receipt(
+                .sqlite_blocking(move |sqlite| -> Result<_> {
+                    claim_guard(guard.as_ref())?;
+                    Ok(sqlite.claim_receipt(
                         &namespace,
                         CREATION_RECEIPT_SCOPE,
                         &key_op,
                         &hash_op,
                         Some(&result_json),
                         &now,
-                    )
+                    ))
                 })
                 .await
             else {
@@ -5076,7 +5126,7 @@ impl AgentsCore {
                     "idempotency receipt journal unavailable (paseo.db is not open); creation not attempted",
                 ));
             };
-            let claim = claim?;
+            let claim = claim??;
             match claim {
                 ReceiptClaim::Claimed(_) => Ok((assigned_id.to_string(), false)),
                 ReceiptClaim::Existing(record) => {
@@ -5104,7 +5154,7 @@ impl AgentsCore {
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            let _ = (namespace, hash, assigned_id, result_field);
+            let _ = (namespace, hash, assigned_id, result_field, guard);
             Err(AgentsError::storage(
                 "idempotency receipt journal unavailable (core built without sqlite); creation not attempted",
             ))
@@ -5211,8 +5261,27 @@ impl AgentsCore {
         config: AgentSessionConfig,
         key: &str,
     ) -> Result<(AgentRecord, bool)> {
+        self.create_agent_idempotent_gated(config, key, None).await
+    }
+
+    /// [`Self::create_agent_idempotent`] with a commit
+    /// guard: claimed at the receipt journal (the first
+    /// commit) and rechecked at the record insert inside
+    /// its flock, so eviction/abort during validation, the
+    /// creation-lock wait, or the insert flock wait commits
+    /// no agent and leaves no receipt behind (a refusal at
+    /// the insert rolls a fresh receipt back; an admitted
+    /// receipt from an earlier attempt stays for retry).
+    /// `None` is the unguarded local/CLI/MCP path.
+    pub async fn create_agent_idempotent_gated(
+        &self,
+        config: AgentSessionConfig,
+        key: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<(AgentRecord, bool)> {
         self.require_started()?;
         self.require_writable("create_agent")?;
+        check_guard(guard.as_ref())?;
         // Validate before claiming so a rejected creation leaves
         // no receipt and the key stays retryable.
         self.validate_create_options(&config).await?;
@@ -5295,6 +5364,7 @@ impl AgentsCore {
                 &hash,
                 &new_agent_id(),
                 "agentId",
+                guard.clone(),
             )
             .await?;
         if existing {
@@ -5304,6 +5374,10 @@ impl AgentsCore {
                     .await
             };
             if let Some(record) = existing_record {
+                // Duplicate retry: handing back the record
+                // (and completing the receipt) is this call's
+                // commit point; an evicted caller gets neither.
+                check_guard(guard.as_ref())?;
                 self.complete_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
                 return Ok((record, true));
@@ -5337,7 +5411,10 @@ impl AgentsCore {
                 }
             }
         }
-        match self.create_agent_with_id(config, assigned_id).await {
+        match self
+            .create_agent_with_id_gated(config, assigned_id, guard)
+            .await
+        {
             Ok(record) => {
                 self.complete_creation(AGENT_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
@@ -13049,10 +13126,25 @@ impl AgentsCore {
     // -- workspaces ----------------------------------------------------------
 
     pub async fn create_project(&self, root_path: &str) -> Result<Project> {
+        self.create_project_gated(root_path, None).await
+    }
+
+    /// [`Self::create_project`] with a commit guard claimed
+    /// inside the workspace registry flock (see
+    /// `WorkspaceRegistry::find_or_create_project_gated`):
+    /// the first commit point of a gated `workspace.create`.
+    pub async fn create_project_gated(
+        &self,
+        root_path: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<Project> {
         self.require_writable("create_project")?;
+        check_guard(guard.as_ref())?;
         let root_path = root_path.to_string();
-        self.workspace_blocking(move |workspaces| workspaces.find_or_create_project(&root_path))
-            .await
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.find_or_create_project_gated(&root_path, guard)
+        })
+        .await
     }
 
     pub async fn create_workspace(
@@ -13162,12 +13254,47 @@ impl AgentsCore {
         background: Option<bool>,
         parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
+        self.create_workspace_detailed_with_background_gated(
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+            background,
+            parent_workspace_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_workspace_detailed_with_background`]
+    /// with a commit guard claimed inside the workspace
+    /// registry flock at the record write (see
+    /// `WorkspaceRegistry::create_workspace_detailed_with_id_gated`):
+    /// the workspace commit point of a gated
+    /// `workspace.create`, rechecking the epoch after the
+    /// project/worktree commit points. Observation starts
+    /// in the caller's detached unit after the claim, so an
+    /// abort after it cannot strand an unobserved record.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_workspace_detailed_with_background_gated(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
+        check_guard(guard.as_ref())?;
         let project_id = project_id.to_string();
         let workspace_id = crate::ids::new_workspace_id();
         let workspace = self
-            .workspace_blocking(move |workspaces| {
-                workspaces.create_workspace_detailed_with_id(
+            .workspace_blocking_gated(guard, move |workspaces, guard| {
+                workspaces.create_workspace_detailed_with_id_gated(
                     workspace_id,
                     &project_id,
                     cwd,
@@ -13176,6 +13303,7 @@ impl AgentsCore {
                     metadata,
                     background,
                     parent_workspace_id,
+                    guard,
                 )
             })
             .await?;
@@ -13226,7 +13354,42 @@ impl AgentsCore {
         parent_workspace_id: Option<String>,
         key: &str,
     ) -> Result<(Workspace, bool)> {
+        self.create_workspace_detailed_idempotent_gated(
+            project_id,
+            cwd,
+            kind,
+            worktree_root,
+            metadata,
+            background,
+            parent_workspace_id,
+            key,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_workspace_detailed_idempotent`] with
+    /// a commit guard: claimed at the receipt journal (the
+    /// first commit) and rechecked at the workspace record
+    /// inside its flock, so eviction/abort during the
+    /// creation-lock or flock waits records no workspace
+    /// and leaves no fresh receipt behind. `None` is the
+    /// unguarded local/CLI/MCP path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_workspace_detailed_idempotent_gated(
+        &self,
+        project_id: &str,
+        cwd: String,
+        kind: WorkspaceKind,
+        worktree_root: Option<String>,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        key: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<(Workspace, bool)> {
         self.require_writable("create_workspace")?;
+        check_guard(guard.as_ref())?;
         let _guard = self.inner.creation_lock.lock().await;
         let kind_name = format!("{kind:?}");
         // Canonical sorted metadata: HashMap iteration order
@@ -13256,10 +13419,12 @@ impl AgentsCore {
                 &hash,
                 &crate::ids::new_workspace_id(),
                 "workspaceId",
+                guard.clone(),
             )
             .await?;
         if existing {
             if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
+                check_guard(guard.as_ref())?;
                 self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
                 return Ok((workspace, true));
@@ -13279,8 +13444,8 @@ impl AgentsCore {
         }
         let project_id = project_id.to_string();
         let created = self
-            .workspace_blocking(move |registry| {
-                registry.create_workspace_detailed_with_id(
+            .workspace_blocking_gated(guard, move |registry, guard| {
+                registry.create_workspace_detailed_with_id_gated(
                     assigned_id,
                     &project_id,
                     cwd,
@@ -13289,6 +13454,7 @@ impl AgentsCore {
                     metadata,
                     background,
                     parent_workspace_id,
+                    guard,
                 )
             })
             .await;
@@ -13751,7 +13917,43 @@ impl AgentsCore {
         background: Option<bool>,
         parent_workspace_id: Option<String>,
     ) -> Result<Workspace> {
+        self.create_native_worktree_workspace_with_background_gated(
+            project_id,
+            cwd,
+            slug,
+            ref_name,
+            action,
+            background,
+            parent_workspace_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_native_worktree_workspace_with_background`]
+    /// with a commit guard: claimed immediately before
+    /// `git worktree add` (the worktree commit point) and
+    /// rechecked at the workspace record inside its flock.
+    /// Eviction/attenuation before the add cuts no worktree;
+    /// between the add and the record it refuses the record
+    /// and rolls the checkout (and new branch) back, so no
+    /// orphan worktree or workspace remains. A handler abort
+    /// after the claim lets the detached unit record the
+    /// workspace. `None` is the unguarded local/CLI/MCP path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_native_worktree_workspace_with_background_gated(
+        &self,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("create_workspace")?;
+        check_guard(guard.as_ref())?;
         Self::validate_native_worktree(slug, ref_name, action)?;
         self.create_native_worktree_inner(
             crate::ids::new_workspace_id(),
@@ -13763,6 +13965,7 @@ impl AgentsCore {
             background,
             parent_workspace_id,
             false,
+            guard,
         )
         .await
     }
@@ -13790,7 +13993,43 @@ impl AgentsCore {
         parent_workspace_id: Option<String>,
         key: &str,
     ) -> Result<(Workspace, bool)> {
+        self.create_native_worktree_workspace_idempotent_gated(
+            project_id,
+            cwd,
+            slug,
+            ref_name,
+            action,
+            background,
+            parent_workspace_id,
+            key,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_native_worktree_workspace_idempotent`]
+    /// with a commit guard: claimed at the receipt journal
+    /// (the first commit, before `git worktree add`),
+    /// rechecked at the worktree add and at the workspace
+    /// record inside its flock. Eviction/abort before the
+    /// add journals/cuts nothing; between the add and the
+    /// record it rolls the checkout and a fresh receipt
+    /// back. `None` is the unguarded local/CLI/MCP path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_native_worktree_workspace_idempotent_gated(
+        &self,
+        project_id: &str,
+        cwd: &str,
+        slug: &str,
+        ref_name: Option<&str>,
+        action: &str,
+        background: Option<bool>,
+        parent_workspace_id: Option<String>,
+        key: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<(Workspace, bool)> {
         self.require_writable("create_workspace")?;
+        check_guard(guard.as_ref())?;
         // Validate before claiming so a rejected creation
         // leaves no receipt and the key stays retryable.
         Self::validate_native_worktree(slug, ref_name, action)?;
@@ -13820,10 +14059,12 @@ impl AgentsCore {
                 &hash,
                 &crate::ids::new_workspace_id(),
                 "workspaceId",
+                guard.clone(),
             )
             .await?;
         if existing {
             if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
+                check_guard(guard.as_ref())?;
                 self.complete_creation(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
                     .await;
                 return Ok((workspace, true));
@@ -13848,6 +14089,7 @@ impl AgentsCore {
                 background,
                 parent_workspace_id,
                 existing,
+                guard,
             )
             .await
         {
@@ -13882,8 +14124,17 @@ impl AgentsCore {
         background: Option<bool>,
         parent_workspace_id: Option<String>,
         reuse_existing: bool,
+        guard: Option<CommitGuard>,
     ) -> Result<Workspace> {
         let root = self.native_worktrees_root().await?;
+        // Worktree commit point: claim immediately before
+        // the blocking `git worktree add` abort cannot
+        // recall. Eviction/attenuation (or a pre-claim
+        // handler abort) landing during the config read
+        // above cuts no worktree; one landing during the add
+        // is caught at the workspace record below and rolls
+        // the checkout back.
+        claim_guard(guard.as_ref())?;
         let (cwd_owned, slug_owned, ref_owned, action_owned) = (
             cwd.to_string(),
             slug.to_string(),
@@ -13906,8 +14157,8 @@ impl AgentsCore {
         let (cwd_path, root_path) = (path.clone(), path.clone());
         let (branch_owned, main_root_owned) = (branch.clone(), main_root.clone());
         let created = self
-            .workspace_blocking(move |workspaces| {
-                workspaces.create_workspace_worktree_with_id(
+            .workspace_blocking_gated(guard, move |workspaces, guard| {
+                workspaces.create_workspace_worktree_with_id_gated(
                     workspace_id,
                     &project_id,
                     cwd_path,
@@ -13917,6 +14168,7 @@ impl AgentsCore {
                     main_root_owned,
                     background,
                     parent_workspace_id,
+                    guard,
                 )
             })
             .await;
@@ -13957,7 +14209,31 @@ impl AgentsCore {
     /// A dirty owned worktree refuses the whole archive (no
     /// data loss); ordinary directories stay intact.
     pub async fn archive_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.archive_workspace_gated(workspace_id, None).await
+    }
+
+    /// [`Self::archive_workspace`] with a commit guard for
+    /// the multi-commit cascade: epoch-checked before the
+    /// first commit, claimed at the first agent stamp (or
+    /// the workspace record / worktree removal when there is
+    /// no cascade), and rechecked at the workspace record
+    /// inside its flock and at the worktree removal. A
+    /// session evicted/attenuated, or a handler aborted
+    /// before the first claim, while queued on the lane or
+    /// a flock archives nothing; eviction between commit
+    /// points refuses the remaining commits and rolls the
+    /// stamped agents (and, after the record, the whole
+    /// archive) back instead of stranding a half-archive.
+    /// A handler abort after the first claim lets the
+    /// detached unit complete the cascade, record, and
+    /// removal. `None` is the unguarded local/CLI path.
+    pub async fn archive_workspace_gated(
+        &self,
+        workspace_id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("archive_workspace")?;
+        check_guard(guard.as_ref())?;
         // A frozen registry refuses before the agent cascade, so
         // archive cannot half-apply against uncertain label state.
         self.workspace_read(|workspaces| workspaces.ensure_not_frozen())
@@ -13966,7 +14242,9 @@ impl AgentsCore {
         let seq = lane.arrive();
         lane.archive_arrived(seq);
         let _guard = lane.lock.lock().await;
-        let result = self.archive_workspace_inner(workspace_id, &lane, seq).await;
+        let result = self
+            .archive_workspace_inner(workspace_id, &lane, seq, guard.as_ref())
+            .await;
         lane.archive_finished(seq);
         result
     }
@@ -13976,6 +14254,7 @@ impl AgentsCore {
         workspace_id: &str,
         lane: &WorkspaceLane,
         seq: u64,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         let workspace = self
             .list_workspaces(true)
@@ -13990,6 +14269,10 @@ impl AgentsCore {
             // workspace state the earlier archive left.
             return Err(AgentsError::WorkspaceArchiveCanceled);
         }
+        // Epoch check before the first commit: eviction/
+        // attenuation (or a pre-claim handler abort) while
+        // queued on the lane archives nothing.
+        check_guard(guard)?;
         if workspace.is_archived() {
             // Retryable partial archive: an earlier attempt may
             // have archived the record and then failed (or
@@ -14003,7 +14286,11 @@ impl AgentsCore {
                     // included) stays for the restore behind.
                     return Err(AgentsError::WorkspaceArchiveCanceled);
                 }
-                self.remove_owned_worktree(&workspace, &root).await?;
+                // Worktree commit point of the retry: claim
+                // before the removal; a refusal leaves the
+                // archived workspace and checkout retryable.
+                claim_guard(guard)?;
+                self.remove_owned_worktree(&workspace, &root, guard).await?;
             }
             return Ok(workspace);
         }
@@ -14034,30 +14321,52 @@ impl AgentsCore {
                 self.unarchive_stamped_agents(workspace_id).await?;
                 return Err(AgentsError::WorkspaceArchiveCanceled);
             }
+            // Epoch check before each cascade commit: an
+            // eviction between agents rolls the stamped
+            // agents back instead of archiving the rest
+            // under revoked authority.
+            if let Err(e) = check_guard(guard) {
+                let _ = self.unarchive_stamped_agents(workspace_id).await;
+                return Err(e);
+            }
             // Stamp provenance BEFORE archiving: a crash
             // between the two saves then leaves an active
             // stamped agent (restore clears the stamp, retry
             // re-includes it) instead of an archived agent with
-            // no provenance restore can never unarchive.
+            // no provenance restore can never unarchive. The
+            // stamp save claims the guard inside the record
+            // flock (the first commit point when it is the
+            // first cascade step).
             {
                 let owned_id = agent_id.clone();
                 let owned_workspace = workspace_id.to_string();
-                self.registry_blocking(move |registry| -> Result<()> {
-                    if let Some(record) = registry.get_mut(&owned_id) {
-                        label_insert_both(
-                            &mut record.labels,
-                            "archived-by-workspace",
-                            owned_workspace,
-                        );
-                        record.touch();
-                        let snapshot = record.clone();
-                        registry.save(&snapshot)?;
+                let stamped = self
+                    .registry_blocking_gated(guard.cloned(), move |registry, guard| {
+                        if let Some(mut record) = registry.get(&owned_id).cloned() {
+                            label_insert_both(
+                                &mut record.labels,
+                                "archived-by-workspace",
+                                owned_workspace,
+                            );
+                            record.touch();
+                            registry.save_gated(&record, guard)?;
+                        }
+                        Ok::<(), AgentsError>(())
+                    })
+                    .await;
+                if let Err(e) = stamped {
+                    if matches!(e, AgentsError::PermissionDenied(_)) {
+                        let _ = self.unarchive_stamped_agents(workspace_id).await;
                     }
-                    Ok(())
-                })
-                .await?;
+                    return Err(e);
+                }
             }
-            self.archive_agent(agent_id).await?;
+            if let Err(e) = self.archive_agent_gated(agent_id, guard.cloned()).await {
+                if matches!(e, AgentsError::PermissionDenied(_)) {
+                    let _ = self.unarchive_stamped_agents(workspace_id).await;
+                }
+                return Err(e);
+            }
         }
         // Unsubscribe barrier: no observed-status event can
         // publish after archive resolves.
@@ -14067,24 +14376,65 @@ impl AgentsCore {
         }
         if lane.cancel_requested(seq) {
             self.unarchive_stamped_agents(workspace_id).await?;
+            if self.is_started() {
+                self.observe_workspace(&workspace).await;
+            }
             return Err(AgentsError::WorkspaceArchiveCanceled);
         }
+        // Epoch check before the workspace commit point; the
+        // record write below claims inside the registry
+        // flock, so eviction while queued there also refuses
+        // and rolls the cascade back.
+        if let Err(e) = check_guard(guard) {
+            let _ = self.unarchive_stamped_agents(workspace_id).await;
+            if self.is_started() {
+                self.observe_workspace(&workspace).await;
+            }
+            return Err(e);
+        }
         let workspace_id_owned = workspace_id.to_string();
-        let archived = self
-            .workspace_blocking(move |workspaces| workspaces.archive_workspace(&workspace_id_owned))
-            .await?;
+        let archived = match self
+            .workspace_blocking_gated(guard.cloned(), move |workspaces, guard| {
+                workspaces.archive_workspace_gated(&workspace_id_owned, guard)
+            })
+            .await
+        {
+            Ok(archived) => archived,
+            Err(e) => {
+                if matches!(e, AgentsError::PermissionDenied(_)) {
+                    let _ = self.unarchive_stamped_agents(workspace_id).await;
+                }
+                if self.is_started() {
+                    self.observe_workspace(&workspace).await;
+                }
+                return Err(e);
+            }
+        };
         if lane.cancel_requested(seq) {
             // Point of no return not yet passed for the worktree;
             // roll the whole archive back.
-            let _ = self.restore_workspace_inner(workspace_id).await;
+            let _ = self.restore_workspace_inner(workspace_id, None).await;
             return Err(AgentsError::WorkspaceArchiveCanceled);
         }
         if let Some(root) = remove_root {
-            // A remove failure is surfaced, never swallowed as
-            // success: the workspace stays archived with its
-            // checkout still present, and retrying archive
-            // completes the removal (restore also still works).
-            self.remove_owned_worktree(&archived, &root).await?;
+            // Worktree commit point: an epoch that moved
+            // after the workspace record rolls the whole
+            // archive back instead of removing the checkout
+            // under revoked authority. A remove failure is
+            // surfaced, never swallowed as success: the
+            // workspace stays archived with its checkout
+            // still present, and retrying archive completes
+            // the removal (restore also still works).
+            if let Err(e) = check_guard(guard) {
+                let _ = self.restore_workspace_inner(workspace_id, None).await;
+                return Err(e);
+            }
+            if let Err(e) = self.remove_owned_worktree(&archived, &root, guard).await {
+                if matches!(e, AgentsError::PermissionDenied(_)) {
+                    let _ = self.restore_workspace_inner(workspace_id, None).await;
+                }
+                return Err(e);
+            }
         }
         Ok(archived)
     }
@@ -14129,8 +14479,19 @@ impl AgentsCore {
     /// Only a checkout that vanished underneath us (directory
     /// already gone / stale admin) counts as removed, after a
     /// prune so recovery can re-add the branch.
-    async fn remove_owned_worktree(&self, workspace: &Workspace, root: &str) -> Result<()> {
+    async fn remove_owned_worktree(
+        &self,
+        workspace: &Workspace,
+        root: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<()> {
+        // Worktree commit point: claim before the clean
+        // check and recheck the epoch after it, immediately
+        // before the blocking `git worktree remove` abort
+        // cannot recall.
+        claim_guard(guard)?;
         Self::check_worktree_clean(root).await?;
+        check_guard(guard)?;
         let main_root = workspace
             .main_repo_root
             .clone()
@@ -14236,27 +14597,64 @@ impl AgentsCore {
     /// still archived completes their unarchive instead of
     /// reporting success.
     pub async fn restore_workspace(&self, workspace_id: &str) -> Result<Workspace> {
+        self.restore_workspace_gated(workspace_id, None).await
+    }
+
+    /// [`Self::restore_workspace`] with a commit guard for
+    /// the multi-commit restore: epoch-checked before the
+    /// first commit, claimed at the worktree recreation
+    /// (or the workspace record when no recreation is
+    /// needed), and rechecked at the workspace record
+    /// inside its flock and before each stamped agent's
+    /// unarchive hook/save. A session evicted/attenuated,
+    /// or a handler aborted before the first claim, while
+    /// queued on the lane or a flock restores nothing;
+    /// eviction between commit points refuses the remaining
+    /// commits and rolls back (recreated checkout removed,
+    /// processed agents re-stamped, workspace re-archived)
+    /// instead of stranding a half-restore. A handler abort
+    /// after the first claim lets the detached unit finish
+    /// the record, agents, hooks, and observation. `None`
+    /// is the unguarded local/CLI path (archive rollback).
+    pub async fn restore_workspace_gated(
+        &self,
+        workspace_id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("restore_workspace")?;
+        check_guard(guard.as_ref())?;
         self.workspace_read(|workspaces| workspaces.ensure_not_frozen())
             .await?;
         let lane = self.workspace_lane(workspace_id).await;
         let seq = lane.arrive();
         lane.undo_arrived(seq);
         let _guard = lane.lock.lock().await;
-        self.restore_workspace_inner(workspace_id).await
+        self.restore_workspace_inner(workspace_id, guard.as_ref())
+            .await
     }
 
-    async fn restore_workspace_inner(&self, workspace_id: &str) -> Result<Workspace> {
+    async fn restore_workspace_inner(
+        &self,
+        workspace_id: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         let workspace = self
             .list_workspaces(true)
             .await
             .into_iter()
             .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        // Epoch check before the first commit: eviction/
+        // attenuation (or a pre-claim handler abort) while
+        // queued on the lane restores nothing, not even the
+        // idempotent no-op success.
+        check_guard(guard)?;
+        let was_archived = workspace.is_archived();
         let stamped = self.stamped_agent_ids(workspace_id).await;
         if !workspace.is_archived() && stamped.is_empty() {
             return Ok(workspace);
         }
+        let mut recreated_root: Option<String> = None;
         // Partial-failure retry: the workspace record may
         // already be active while stamped agents are still
         // archived (an earlier restore unarchived the record,
@@ -14275,6 +14673,13 @@ impl AgentsCore {
                             )))
                         }
                     };
+                    // Worktree commit point: claim immediately
+                    // before the blocking `git worktree add`
+                    // abort cannot recall. Eviction during
+                    // the add is caught at the workspace
+                    // record below and rolls the recreated
+                    // checkout back.
+                    claim_guard(guard)?;
                     let root_owned = root.clone();
                     tokio::task::spawn_blocking(move || {
                         let _ = git_text(&main_root, &["worktree", "prune"]);
@@ -14282,6 +14687,7 @@ impl AgentsCore {
                     })
                     .await
                     .map_err(|e| AgentsError::Other(format!("worktree restore task: {e}")))??;
+                    recreated_root = Some(root.clone());
                     // Restore the relative cwd subpath inside the
                     // recreated checkout when it differs.
                     if workspace.cwd != *root {
@@ -14290,21 +14696,148 @@ impl AgentsCore {
                 }
             }
         }
+        // Workspace commit point: epoch-checked here and
+        // claimed inside the registry flock by the record
+        // write, so eviction while queued there (or during
+        // the worktree recreation) refuses and rolls the
+        // recreated checkout back.
+        if let Err(e) = check_guard(guard) {
+            return Err(self
+                .rollback_restore(
+                    workspace_id,
+                    was_archived,
+                    &[],
+                    recreated_root.as_deref(),
+                    e,
+                )
+                .await);
+        }
         let restored = if workspace.is_archived() {
             let workspace_id_owned = workspace_id.to_string();
-            self.workspace_blocking(move |workspaces| {
-                workspaces.unarchive_workspace(&workspace_id_owned)
-            })
-            .await?
+            match self
+                .workspace_blocking_gated(guard.cloned(), move |workspaces, guard| {
+                    workspaces.unarchive_workspace_gated(&workspace_id_owned, guard)
+                })
+                .await
+            {
+                Ok(restored) => restored,
+                Err(e) if matches!(e, AgentsError::PermissionDenied(_)) => {
+                    return Err(self
+                        .rollback_restore(
+                            workspace_id,
+                            was_archived,
+                            &[],
+                            recreated_root.as_deref(),
+                            e,
+                        )
+                        .await);
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             workspace
         };
-        self.unarchive_stamped_agents_with_hooks(workspace_id, true)
-            .await?;
+        let mut processed: Vec<String> = Vec::new();
+        if let Err(e) = self
+            .unarchive_stamped_agents_with_hooks(workspace_id, true, guard, &mut processed)
+            .await
+        {
+            if matches!(e, AgentsError::PermissionDenied(_)) {
+                return Err(self
+                    .rollback_restore(
+                        workspace_id,
+                        was_archived,
+                        &processed,
+                        recreated_root.as_deref(),
+                        e,
+                    )
+                    .await);
+            }
+            return Err(e);
+        }
         if self.is_started() {
             self.observe_workspace(&restored).await;
         }
         Ok(restored)
+    }
+
+    /// Roll a gated restore back to its pre-call state
+    /// after an epoch refusal between commit points:
+    /// re-stamp/re-archive the agents already unarchived,
+    /// re-archive the workspace record when it was archived
+    /// before the call, and remove a checkout this call
+    /// recreated (only once the workspace is archived again
+    /// and no other active workspace references the root).
+    /// Best-effort per step; a rollback failure is folded
+    /// into the returned `permission_denied` message and
+    /// the remaining state stays retryable by a later
+    /// restore/archive.
+    async fn rollback_restore(
+        &self,
+        workspace_id: &str,
+        was_archived: bool,
+        processed: &[String],
+        recreated_root: Option<&str>,
+        error: AgentsError,
+    ) -> AgentsError {
+        let mut rollback_error: Option<String> = None;
+        for agent_id in processed {
+            let owned_id = agent_id.clone();
+            let owned_workspace = workspace_id.to_string();
+            let bus = self.inner.bus.clone();
+            let result = self
+                .registry_blocking(move |registry| -> Result<()> {
+                    if let Some(mut record) = registry.get(&owned_id).cloned() {
+                        record.archived_at = Some(Utc::now());
+                        label_insert_both(
+                            &mut record.labels,
+                            "archived-by-workspace",
+                            owned_workspace,
+                        );
+                        record.touch();
+                        registry.save(&record)?;
+                    }
+                    bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+                    Ok(())
+                })
+                .await;
+            if let Err(e) = result {
+                rollback_error.get_or_insert_with(|| e.to_string());
+            }
+        }
+        if was_archived {
+            let owned_workspace = workspace_id.to_string();
+            if let Err(e) = self
+                .workspace_blocking(move |workspaces| {
+                    workspaces.archive_workspace(&owned_workspace)
+                })
+                .await
+            {
+                rollback_error.get_or_insert_with(|| e.to_string());
+            }
+            if let Some(root) = recreated_root {
+                if let Some(workspace) = self
+                    .list_workspaces(true)
+                    .await
+                    .into_iter()
+                    .find(|w| w.workspace_id == workspace_id)
+                {
+                    if self.pending_worktree_removal(&workspace).await.as_deref() == Some(root) {
+                        if let Err(e) = self.remove_owned_worktree(&workspace, root, None).await {
+                            rollback_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        match (error, rollback_error) {
+            (AgentsError::PermissionDenied(message), Some(rollback)) => {
+                AgentsError::PermissionDenied(format!(
+                    "{message}; restore rollback failed: {rollback}"
+                ))
+            }
+            (error, _) => error,
+        }
     }
 
     /// Unarchive only the agents this workspace's archive stamped
@@ -14313,7 +14846,9 @@ impl AgentsCore {
     /// partway leaves the remaining agents stamped, so a retry
     /// completes exactly those.
     async fn unarchive_stamped_agents(&self, workspace_id: &str) -> Result<()> {
-        self.unarchive_stamped_agents_with_hooks(workspace_id, false)
+        // Rollback path: unguarded, it must complete even
+        // though the issuing session was evicted.
+        self.unarchive_stamped_agents_with_hooks(workspace_id, false, None, &mut Vec::new())
             .await
     }
 
@@ -14321,8 +14856,14 @@ impl AgentsCore {
         &self,
         workspace_id: &str,
         run_hooks: bool,
+        guard: Option<&CommitGuard>,
+        processed: &mut Vec<String>,
     ) -> Result<()> {
         for agent_id in self.stamped_agent_ids(workspace_id).await {
+            // Epoch check before each agent's hook/save
+            // commit point; the save below also claims inside
+            // the record flock.
+            check_guard(guard)?;
             if run_hooks {
                 let (provider, handle) = {
                     let owned_id = agent_id.clone();
@@ -14350,18 +14891,18 @@ impl AgentsCore {
             }
             let owned_id = agent_id.clone();
             let bus = self.inner.bus.clone();
-            self.registry_blocking(move |registry| -> Result<()> {
-                if let Some(record) = registry.get_mut(&owned_id) {
+            self.registry_blocking_gated(guard.cloned(), move |registry, guard| {
+                if let Some(mut record) = registry.get(&owned_id).cloned() {
                     record.archived_at = None;
                     label_remove_both(&mut record.labels, "archived-by-workspace");
                     record.touch();
-                    let snapshot = record.clone();
-                    registry.save(&snapshot)?;
+                    registry.save_gated(&record, guard)?;
                 }
                 bus.publish(CoreEvent::AgentState { agent_id: owned_id });
-                Ok(())
+                Ok::<(), AgentsError>(())
             })
             .await?;
+            processed.push(agent_id);
         }
         Ok(())
     }
@@ -18070,6 +18611,433 @@ mod idle_collection_tests {
             .await
             .unwrap();
         assert!(core.snapshot(&record.id).is_none());
+        core.stop().await.unwrap();
+    }
+    /// Multi-commit gated units (agent.create insert,
+    /// workspace.create project/record/native worktree,
+    /// workspace archive cascade/record, restore
+    /// recreate/record): eviction or a pre-claim handler
+    /// abort while queued on a flock commits nothing, an
+    /// epoch move between commit points rolls the earlier
+    /// steps back (no orphan worktree, no half-archive/
+    /// restore), and a post-claim abort still completes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_create_archive_restore_refused_or_rolled_back_when_evicted_or_aborted_during_flock_wait(
+    ) {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        let agent = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guard = |epoch: &Arc<AtomicU64>| {
+            Some(CommitGuard::new(
+                CommitGate::new(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ))
+        };
+        let hold_workspace_flock = |home: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &home.join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        let hold_record_flock = |path: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(path),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        async fn wait_queued() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        async fn wait_path(path: &std::path::Path, exists: bool) {
+            for _ in 0..500 {
+                if path.exists() == exists {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!(
+                "path {} exists={} expected {exists}",
+                path.display(),
+                path.exists()
+            );
+        }
+
+        // agent.create insert, evicted during the record
+        // flock: no record in memory or on disk. The claim
+        // lands at the insert, not before creation starts.
+        for abort in [false, true] {
+            let id = if abort {
+                "gated-agent-abort"
+            } else {
+                "gated-agent-evict"
+            };
+            let record_path = core
+                .inner
+                .registry
+                .read()
+                .unwrap()
+                .path_for(&AgentRecord::new(
+                    id.to_string(),
+                    "mock".into(),
+                    cwd.clone(),
+                ));
+            let gate = CommitGate::new();
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            let held = hold_record_flock(&record_path);
+            let task = {
+                let (core, cwd, wid) = (core.clone(), cwd.clone(), workspace.workspace_id.clone());
+                tokio::spawn(async move {
+                    core.create_agent_with_id_gated(
+                        AgentSessionConfig {
+                            provider: "mock".into(),
+                            cwd,
+                            workspace_id: Some(wid),
+                            ..Default::default()
+                        },
+                        id.to_string(),
+                        g,
+                    )
+                    .await
+                })
+            };
+            wait_queued().await;
+            if abort {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(held);
+            assert_eq!(
+                task.await.unwrap().unwrap_err().wire_code(),
+                "permission_denied",
+                "agent.create abort={abort}"
+            );
+            assert!(core.snapshot(id).is_none(), "agent.create abort={abort}");
+            assert!(!record_path.exists(), "agent.create abort={abort}");
+        }
+
+        // workspace.create record, evicted/aborted during
+        // the registry flock: no workspace recorded.
+        for abort in [false, true] {
+            let gate = CommitGate::new();
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            let held = hold_workspace_flock(home.path());
+            let task = {
+                let (core, pid, cwd) = (core.clone(), project.project_id.clone(), cwd.clone());
+                tokio::spawn(async move {
+                    core.create_workspace_detailed_with_background_gated(
+                        &pid,
+                        cwd,
+                        WorkspaceKind::Directory,
+                        None,
+                        std::collections::HashMap::new(),
+                        None,
+                        None,
+                        g,
+                    )
+                    .await
+                })
+            };
+            wait_queued().await;
+            if abort {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(held);
+            assert_eq!(
+                task.await.unwrap().unwrap_err().wire_code(),
+                "permission_denied",
+                "workspace.create abort={abort}"
+            );
+            assert_eq!(core.list_workspaces(true).await.len(), 1);
+        }
+
+        // Project find-or-create (first commit point),
+        // evicted during the flock: no project persisted.
+        let projects_before = core
+            .workspace_read(|workspaces| workspaces.projects.len())
+            .await;
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, g) = (core.clone(), guard(&epoch));
+            let root = home
+                .path()
+                .join("other-root")
+                .to_string_lossy()
+                .into_owned();
+            tokio::spawn(async move { core.create_project_gated(&root, g).await })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(
+            core.workspace_read(|workspaces| workspaces.projects.len())
+                .await,
+            projects_before,
+            "evicted project create persisted a project"
+        );
+
+        // Workspace archive cascade, evicted/aborted while
+        // the agent stamp queues on the record flock: the
+        // agent and workspace stay active and unstamped.
+        let agent_path = core.inner.registry.read().unwrap().path_for(&agent);
+        for abort in [false, true] {
+            let gate = CommitGate::new();
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            let held = hold_record_flock(&agent_path);
+            let task = {
+                let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+                tokio::spawn(async move { core.archive_workspace_gated(&wid, g).await })
+            };
+            wait_queued().await;
+            if abort {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(held);
+            assert_eq!(
+                task.await.unwrap().unwrap_err().wire_code(),
+                "permission_denied",
+                "workspace.archive abort={abort}"
+            );
+            assert!(!core.list_workspaces(true).await[0].is_archived());
+            let record = core.snapshot(&agent.id).unwrap().record;
+            assert!(!record.is_archived(), "workspace.archive abort={abort}");
+            assert!(label_get(&record.labels, "archived-by-workspace").is_none());
+        }
+        // Positive control: current-epoch archive commits
+        // the cascade and the record.
+        core.archive_workspace_gated(&workspace.workspace_id, guard(&epoch))
+            .await
+            .unwrap();
+        assert!(core.list_workspaces(true).await[0].is_archived());
+        assert!(core.snapshot(&agent.id).unwrap().record.is_archived());
+
+        // Restore, evicted/aborted while the workspace
+        // record queues on the registry flock: everything
+        // stays archived and stamped.
+        for abort in [false, true] {
+            let gate = CommitGate::new();
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            let held = hold_workspace_flock(home.path());
+            let task = {
+                let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+                tokio::spawn(async move { core.restore_workspace_gated(&wid, g).await })
+            };
+            wait_queued().await;
+            if abort {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(held);
+            assert_eq!(
+                task.await.unwrap().unwrap_err().wire_code(),
+                "permission_denied",
+                "workspace.restore abort={abort}"
+            );
+            assert!(core.list_workspaces(true).await[0].is_archived());
+            let record = core.snapshot(&agent.id).unwrap().record;
+            assert!(record.is_archived(), "workspace.restore abort={abort}");
+            assert!(label_get(&record.labels, "archived-by-workspace").is_some());
+        }
+        core.restore_workspace_gated(&workspace.workspace_id, guard(&epoch))
+            .await
+            .unwrap();
+        assert!(!core.list_workspaces(true).await[0].is_archived());
+        assert!(!core.snapshot(&agent.id).unwrap().record.is_archived());
+
+        // Native worktree create: eviction after the git
+        // add, while the workspace record queues on the
+        // flock, refuses the record and rolls the checkout
+        // and branch back (no orphan worktree/workspace).
+        let repo_dir = home.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo = repo_dir.to_string_lossy().into_owned();
+        git_text(&repo, &["init", "-b", "main"]).unwrap();
+        std::fs::write(repo_dir.join("f.txt"), "hi\n").unwrap();
+        git_text(&repo, &["add", "."]).unwrap();
+        git_text(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        let repo_project = core.create_project(&repo).await.unwrap();
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, pid, repo, g) = (
+                core.clone(),
+                repo_project.project_id.clone(),
+                repo.clone(),
+                guard(&epoch),
+            );
+            tokio::spawn(async move {
+                core.create_native_worktree_workspace_with_background_gated(
+                    &pid,
+                    &repo,
+                    "feat-gated",
+                    None,
+                    "branch-off",
+                    None,
+                    None,
+                    g,
+                )
+                .await
+            })
+        };
+        let gated_root = home.path().join("worktrees/feat-gated");
+        wait_path(&gated_root, true).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        wait_path(&gated_root, false).await;
+        assert!(
+            git_text(&repo, &["branch", "--list", "feat-gated"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "evicted native create left its branch behind"
+        );
+        assert!(
+            core.list_workspaces(true)
+                .await
+                .iter()
+                .all(|w| w.branch.as_deref() != Some("feat-gated")),
+            "evicted native create recorded a workspace"
+        );
+
+        // Post-claim abort completes: the gate claimed at
+        // the worktree add, so cancelling it while the
+        // record queues on the flock does not strand the
+        // checkout without a workspace.
+        let gate = CommitGate::new();
+        let g = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, pid, repo) = (core.clone(), repo_project.project_id.clone(), repo.clone());
+            tokio::spawn(async move {
+                core.create_native_worktree_workspace_with_background_gated(
+                    &pid,
+                    &repo,
+                    "feat-abort",
+                    None,
+                    "branch-off",
+                    None,
+                    None,
+                    g,
+                )
+                .await
+            })
+        };
+        let abort_root = home.path().join("worktrees/feat-abort");
+        wait_path(&abort_root, true).await;
+        gate.cancel_if_pending();
+        drop(held);
+        let native = task.await.unwrap().unwrap();
+        assert!(abort_root.exists());
+        assert_eq!(native.branch.as_deref(), Some("feat-abort"));
+
+        // Restore recreate rollback: archive removes the
+        // checkout; an eviction after the recreate, while
+        // the workspace record queues on the flock, refuses
+        // the record and removes the recreated checkout.
+        core.archive_workspace(&native.workspace_id).await.unwrap();
+        wait_path(&abort_root, false).await;
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, wid, g) = (core.clone(), native.workspace_id.clone(), guard(&epoch));
+            tokio::spawn(async move { core.restore_workspace_gated(&wid, g).await })
+        };
+        wait_path(&abort_root, true).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        wait_path(&abort_root, false).await;
+        assert!(
+            core.list_workspaces(true)
+                .await
+                .iter()
+                .find(|w| w.workspace_id == native.workspace_id)
+                .unwrap()
+                .is_archived(),
+            "evicted restore unarchived the workspace"
+        );
+
+        // Post-claim abort completes the restore: the gate
+        // claimed at the recreation, so cancelling it while
+        // the record queues still restores record + checkout.
+        let gate = CommitGate::new();
+        let g = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, wid) = (core.clone(), native.workspace_id.clone());
+            tokio::spawn(async move { core.restore_workspace_gated(&wid, g).await })
+        };
+        wait_path(&abort_root, true).await;
+        gate.cancel_if_pending();
+        drop(held);
+        let restored = task.await.unwrap().unwrap();
+        assert!(!restored.is_archived());
+        assert!(abort_root.exists());
         core.stop().await.unwrap();
     }
 }
@@ -27805,6 +28773,7 @@ mod queue_track_tests {
                 &hash,
                 &crate::ids::new_workspace_id(),
                 "workspaceId",
+                None,
             )
             .await
             .unwrap();
