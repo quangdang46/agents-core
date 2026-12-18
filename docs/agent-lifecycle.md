@@ -243,7 +243,9 @@ and a message is saved before its receipt is sent. Inline images are first saved
 queue holds references. Until attachment storage lands (owner design), this host refuses a
 non-empty `images`/`attachments` field on prompt-bearing requests with
 `attachments_unsupported` before any receipt is claimed, instead of silently dropping it;
-absent/`null`/empty stays compatible. An empty message is refused, and a recipient holds at most 100
+absent/`null`/empty stays compatible. Schedule create/update scan
+recursively, so a field nested in the schedule target is refused
+with its path too ([data model](data-model.md#3-schedule)). An empty message is refused, and a recipient holds at most 100
 messages.
 
 A message is marked `dispatching` before the provider can receive it and removed when the provider

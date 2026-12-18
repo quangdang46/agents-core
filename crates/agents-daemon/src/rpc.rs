@@ -4655,16 +4655,28 @@ async fn dispatch_admitted_inner(
     // Attachment honesty: non-empty images/attachments on a
     // prompt-bearing request are refused before any receipt is
     // claimed or agent created, never silently dropped.
+    // Schedule create/update scan recursively: the stored
+    // prompt's attachment field can sit nested in the target
+    // (`target.config.images`, a flat sibling, or an update
+    // body field the update parser does not consume), where a
+    // top-level-only check dropped it silently.
     if matches!(
         msg_type,
         "agent.create.request"
             | "agent.run.request"
             | "agent.prompt.request"
             | "agent.provider.switch.request"
-            | "schedule.create.request"
-            | "schedule.update.request"
     ) {
         if let Err(message) = agents_core::provider::reject_nonempty_attachments(body) {
+            err(out, request_id, "attachments_unsupported", &message);
+            return;
+        }
+    }
+    if matches!(
+        msg_type,
+        "schedule.create.request" | "schedule.update.request"
+    ) {
+        if let Err(message) = agents_core::provider::reject_nonempty_attachments_recursive(body) {
             err(out, request_id, "attachments_unsupported", &message);
             return;
         }
@@ -7829,14 +7841,14 @@ async fn dispatch_admitted_inner(
             {
                 return;
             }
-            let (Some(prompt), Some(cadence), Some(target)) = (
+            // Parse failures name the malformed field (a strict
+            // target parse rejects unknown config keys by name);
+            // only a genuinely absent field gets the requires
+            // message.
+            let (Some(prompt), Some(cadence_raw), Some(target_raw)) = (
                 req_str(body, "prompt"),
-                body.get("cadence")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok()),
-                body.get("target")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok()),
+                body.get("cadence").cloned(),
+                body.get("target").cloned(),
             ) else {
                 err(
                     out,
@@ -7845,6 +7857,30 @@ async fn dispatch_admitted_inner(
                     "schedule.create requires 'prompt', 'cadence' and 'target'",
                 );
                 return;
+            };
+            let cadence: agents_core::ScheduleCadence = match serde_json::from_value(cadence_raw) {
+                Ok(cadence) => cadence,
+                Err(e) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        &format!("schedule.create 'cadence' is malformed: {e}"),
+                    );
+                    return;
+                }
+            };
+            let target: agents_core::ScheduleTarget = match serde_json::from_value(target_raw) {
+                Ok(target) => target,
+                Err(e) => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        &format!("schedule.create 'target' is malformed: {e}"),
+                    );
+                    return;
+                }
             };
             // Optional name/maxRuns persist in the same write;
             // wrong types are invalid_request, never dropped.
