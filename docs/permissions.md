@@ -147,14 +147,25 @@ Either way the grant must be a subset of the issuer's own permissions
 `permission_denied` naming the permissions the issuer does not hold.
 The code itself is single-use and expiring (default 600 seconds);
 only its hash is stored.
-An RPC-issued invitation is bound to its issuing principal:
-redeem rechecks that the issuer still exists, is not revoked,
-and still holds every granted permission, and revoking a
-principal expires the live invitations it minted — revocation
-cuts off delegated access, not just existing credentials.
-CLI-issued invitations carry no issuer (filesystem trust), and
-invitations stored before issuer binding are grandfathered to
-their expiry.
+An RPC-issued invitation is bound to its issuing session's
+authority, and redeem rechecks that authority before creating
+anything. A credential session's invitation names its principal
+and credential: the principal must still exist, be unrevoked,
+and hold every granted permission, the credential must still be
+live, and revoking either the principal or that credential
+expires the live invitations it minted. Owner sessions have no
+principal row, so their invitations bind to what they proved
+instead: a password session's code carries the password epoch
+digest and dies when the password is rotated or cleared
+(including an env password changed across a restart), a
+local-credential session's code carries the hash of this run's
+local credential and dies on restart, and a code minted in the
+unsafe auth-disabled mode carries a `none` marker and redeems
+only while auth is still disabled. Revocation and rotation cut
+off delegated access, not just existing credentials and
+sessions. CLI-issued invitations carry no binding (filesystem
+trust), and invitations stored before issuer binding are
+grandfathered to their expiry.
 
 Permissions are additive allows. Missing authority denies the operation. Do not add deny precedence.
 

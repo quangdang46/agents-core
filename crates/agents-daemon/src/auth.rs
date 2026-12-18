@@ -613,6 +613,14 @@ fn check_store_caps(store: &AuthStore, path: &Path) -> AuthResult<()> {
                 || opt_field_over(&i.label, MAX_LABEL_BYTES)
                 || opt_field_over(&i.external_subject, MAX_STORE_EXTRA_BYTES)
                 || opt_field_over(&i.used_by_principal_id, MAX_STORE_ID_BYTES)
+                || opt_field_over(&i.issuer_principal_id, MAX_STORE_ID_BYTES)
+                || i.issuer_binding.as_ref().is_some_and(|b| {
+                    field_over(&b.kind, 64)
+                        || opt_field_over(&b.password_epoch_digest, MAX_STORE_HASH_BYTES)
+                        || opt_field_over(&b.local_credential_hash, MAX_STORE_HASH_BYTES)
+                        || opt_field_over(&b.issuer_credential_id, MAX_STORE_ID_BYTES)
+                        || extra_over_cap(&b.extra)
+                })
                 || i.permissions
                     .iter()
                     .any(|perm| field_over(perm, MAX_STORE_PERMISSION_BYTES))
@@ -740,6 +748,115 @@ struct Credential {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Authority an RPC-minted invitation is bound to, captured
+/// from the issuing session at mint and rechecked at redeem.
+/// Owner sessions have no principal row, so `issuer_principal_id`
+/// alone left their invitations unbound: a password rotation, a
+/// daemon restart (fresh local credential), or enabling auth
+/// after an unsafe no-auth run did not stop a code minted under
+/// the old authority from redeeming into a fresh principal.
+/// Exactly one shape per kind, enforced at mint and redeem
+/// (a malformed or unknown-kind row fails redeem closed, it
+/// does not brick the store):
+///
+/// - `password`: `password_epoch_digest` of the epoch the
+///   issuing session proved; rotation/clear moves the epoch.
+/// - `localCredential`: SHA-256 of the local-credential token
+///   the issuing session proved; a restart writes a fresh one.
+/// - `none`: marker for the unsafe auth-disabled mode; redeem
+///   refuses once the daemon requires auth.
+/// - `credential`: `issuer_credential_id` of the issuing
+///   credential (with `issuer_principal_id`); revoking that
+///   credential expires the invitation and redeem rechecks it.
+///
+/// `None` on the invitation itself is the local CLI
+/// (filesystem trust) or a legacy row written before binding
+/// existed; both are grandfathered to the ≤1h expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuerBinding {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_epoch_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credential_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_credential_id: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl IssuerBinding {
+    pub fn password(password_epoch_digest: Option<String>) -> Self {
+        Self {
+            kind: "password".to_string(),
+            password_epoch_digest,
+            local_credential_hash: None,
+            issuer_credential_id: None,
+            extra: Default::default(),
+        }
+    }
+
+    pub fn local_credential(local_credential_hash: String) -> Self {
+        Self {
+            kind: "localCredential".to_string(),
+            password_epoch_digest: None,
+            local_credential_hash: Some(local_credential_hash),
+            issuer_credential_id: None,
+            extra: Default::default(),
+        }
+    }
+
+    pub fn none() -> Self {
+        Self {
+            kind: "none".to_string(),
+            password_epoch_digest: None,
+            local_credential_hash: None,
+            issuer_credential_id: None,
+            extra: Default::default(),
+        }
+    }
+
+    pub fn credential(issuer_credential_id: String) -> Self {
+        Self {
+            kind: "credential".to_string(),
+            password_epoch_digest: None,
+            local_credential_hash: None,
+            issuer_credential_id: Some(issuer_credential_id),
+            extra: Default::default(),
+        }
+    }
+
+    /// The one-shape-per-kind invariant. A password binding
+    /// without a digest must never match a cleared password's
+    /// `None` epoch, and likewise for the other kinds.
+    fn is_well_formed(&self) -> bool {
+        match self.kind.as_str() {
+            "password" => {
+                self.password_epoch_digest.is_some()
+                    && self.local_credential_hash.is_none()
+                    && self.issuer_credential_id.is_none()
+            }
+            "localCredential" => {
+                self.password_epoch_digest.is_none()
+                    && self.local_credential_hash.is_some()
+                    && self.issuer_credential_id.is_none()
+            }
+            "none" => {
+                self.password_epoch_digest.is_none()
+                    && self.local_credential_hash.is_none()
+                    && self.issuer_credential_id.is_none()
+            }
+            "credential" => {
+                self.password_epoch_digest.is_none()
+                    && self.local_credential_hash.is_none()
+                    && self.issuer_credential_id.is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Invitation {
@@ -754,12 +871,18 @@ struct Invitation {
     /// Principal that minted this invitation over RPC, if
     /// any. Redeem rechecks it: a revoked issuer, or one
     /// whose grants no longer cover the invitation, cannot
-    /// delegate authority it no longer holds. `None` =
-    /// local CLI (filesystem trust) or a legacy store row
-    /// written before issuer binding (grandfathered to its
-    /// ≤1h expiry).
+    /// delegate authority it no longer holds. `None` on an
+    /// owner-minted RPC row (see `issuer_binding`), the
+    /// local CLI, or a legacy store row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer_principal_id: Option<String>,
+    /// Issuing-session authority binding (RPC rows only;
+    /// see [`IssuerBinding`]). `None` = local CLI
+    /// (filesystem trust) or a legacy store row written
+    /// before issuer binding (grandfathered to its ≤1h
+    /// expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer_binding: Option<IssuerBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     created_at: i64,
@@ -814,6 +937,12 @@ pub struct Authenticated {
     /// revalidation tick compares it against the current
     /// epoch's digest to evict after an external rotation.
     pub password_epoch_digest: Option<String>,
+    /// SHA-256 of the local-credential token proved at
+    /// admission (`localCredential` only; `None` otherwise),
+    /// carried onto the session so an invitation it mints
+    /// binds to this run's token, not whatever token is
+    /// current when the mint commits.
+    pub local_credential_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1588,6 +1717,21 @@ impl AuthManager {
         }
     }
 
+    /// SHA-256 (base64url) of a local-credential token, the
+    /// form an invitation binding stores. Never the token.
+    pub fn local_credential_hash(token: &str) -> String {
+        hash_secret(token)
+    }
+
+    /// Hash of this run's local credential, for the redeem
+    /// recheck. `None` when this manager wrote none (or it
+    /// was removed on shutdown): a bound invitation then
+    /// fails closed instead of matching an absent token.
+    fn current_local_credential_hash(&self) -> Option<String> {
+        self.local_credential()
+            .map(|token| Self::local_credential_hash(&token))
+    }
+
     // -- password -------------------------------------------------------------
 
     pub fn password_managed_by_env(&self) -> bool {
@@ -1624,8 +1768,12 @@ impl AuthManager {
     /// `set_password_hash_cas_guarded` additionally rechecks
     /// the stored hash under the flock.
     pub fn password_epoch(&self) -> Option<String> {
-        if self.env_password.is_some() {
-            return Some("env".to_string());
+        if let Some(env) = &self.env_password {
+            // Hash, never the password itself: rotating the
+            // env password across a restart must move the
+            // epoch, or invitations bound to the old epoch
+            // digest would survive the rotation.
+            return Some(format!("env:{}", hash_secret(env)));
         }
         let store_fingerprint = file_fingerprint(&self.store_path());
         {
@@ -1649,8 +1797,9 @@ impl AuthManager {
 
     /// Digest of the current password epoch (see
     /// `Authenticated::password_epoch_digest`). The env epoch
-    /// is the constant `"env"`, so env-managed sessions never
-    /// mismatch across store rewrites.
+    /// hashes the env password, so env-managed sessions never
+    /// mismatch across store rewrites, while an env rotation
+    /// across a restart moves the digest.
     pub fn password_epoch_digest(&self) -> Option<String> {
         Self::digest_password_epoch(&self.password_epoch())
     }
@@ -1862,6 +2011,7 @@ impl AuthManager {
                 principal_kind: Some(principal.kind),
                 external_subject: principal.external_subject.clone(),
                 password_epoch_digest: None,
+                local_credential_hash: None,
             })
         })?
     }
@@ -1923,6 +2073,7 @@ impl AuthManager {
                 principal_kind: Some(principal.kind),
                 external_subject: principal.external_subject.clone(),
                 password_epoch_digest: None,
+                local_credential_hash: None,
             })
         })?
     }
@@ -2041,9 +2192,12 @@ impl AuthManager {
     }
 
     /// Like [`Self::create_invitation_typed`], binding the
-    /// invitation to the issuing principal (RPC path) so
-    /// redeem can recheck the issuer still exists, is not
-    /// revoked, and still holds every granted permission.
+    /// invitation to the issuing principal so redeem can
+    /// recheck the issuer still exists, is not revoked, and
+    /// still holds every granted permission. No session
+    /// binding: the RPC path uses the guarded variant with an
+    /// [`IssuerBinding`]; this shape is the grandfathered
+    /// one (principal recheck only).
     #[allow(clippy::too_many_arguments)]
     pub fn create_invitation_from_issuer(
         &self,
@@ -2064,6 +2218,7 @@ impl AuthManager {
             kind,
             external_subject,
             None,
+            None,
         )
     }
 
@@ -2071,6 +2226,9 @@ impl AuthManager {
     /// session's authority rechecked at commit (see
     /// [`CommitAuthority`]): an issuer revoked while the
     /// mint waited on the store flock mints nothing.
+    /// `issuer_binding` is the issuing session's authority
+    /// snapshot (RPC rows always carry one, owner sessions
+    /// included); `None` is the CLI/grandfathered shape.
     #[allow(clippy::too_many_arguments)]
     pub fn create_invitation_from_issuer_guarded(
         &self,
@@ -2081,8 +2239,17 @@ impl AuthManager {
         label: Option<String>,
         kind: PrincipalKind,
         external_subject: Option<String>,
+        issuer_binding: Option<IssuerBinding>,
         authority: Option<&CommitAuthority>,
     ) -> AuthResult<CreatedInvitation> {
+        if issuer_binding
+            .as_ref()
+            .is_some_and(|binding| !binding.is_well_formed())
+        {
+            // A session whose authority cannot be bound must
+            // not mint an unbound (grandfathered-looking) row.
+            return Err(AuthError::AuthorityChanged);
+        }
         let external_subject = external_subject
             .as_deref()
             .map(validate_external_subject)
@@ -2128,6 +2295,7 @@ impl AuthManager {
                 code_hash: hash_secret(&secret),
                 permissions: permissions.clone(),
                 issuer_principal_id,
+                issuer_binding,
                 label,
                 created_at: now,
                 expires_at,
@@ -2147,7 +2315,23 @@ impl AuthManager {
 
     /// Redeem a pairing code: single-use, expiring. Creates the principal
     /// and its first credential; the token is returned exactly once.
+    /// Assumes the daemon requires auth, so an invitation bound
+    /// to the unsafe auth-disabled mode (`none`) refuses; the
+    /// RPC path passes its actual mode via
+    /// [`Self::redeem_invitation_with_auth_required`].
     pub fn redeem_invitation(&self, code: &str) -> AuthResult<RedeemedInvitation> {
+        self.redeem_invitation_with_auth_required(code, true)
+    }
+
+    /// `redeem_invitation` with the daemon's admission mode:
+    /// a `none`-bound invitation (minted while auth was
+    /// disabled) redeems only while auth is still disabled —
+    /// enabling auth must not leave a pre-auth owner code live.
+    pub fn redeem_invitation_with_auth_required(
+        &self,
+        code: &str,
+        auth_required: bool,
+    ) -> AuthResult<RedeemedInvitation> {
         let (id, secret) = split_token(code).ok_or(AuthError::InvalidCredential)?;
         let now = now_secs();
         self.with_store(|store| {
@@ -2165,6 +2349,60 @@ impl AuthManager {
             }
             if now >= invitation.expires_at {
                 return Err(AuthError::InvitationExpired);
+            }
+            if let Some(binding) = &invitation.issuer_binding {
+                // The issuing authority must still be the
+                // current one, rechecked under the store
+                // flock so a rotation/revoke that committed
+                // before this redeem cannot be overrun by it.
+                // CLI/legacy rows carry no binding and are
+                // grandfathered to expiry.
+                if !binding.is_well_formed() {
+                    return Err(AuthError::InvalidCredential);
+                }
+                let live = match binding.kind.as_str() {
+                    // Epoch digest captured from the session's
+                    // proof, compared to the epoch current at
+                    // redeem: rotation/clear (store, legacy,
+                    // or env across a restart) moves it.
+                    "password" => {
+                        binding.password_epoch_digest.is_some()
+                            && binding.password_epoch_digest == self.password_epoch_digest()
+                    }
+                    // This run's token: a restart writes a
+                    // fresh local credential, so a code minted
+                    // under the previous run dies with it.
+                    "localCredential" => {
+                        binding.local_credential_hash.is_some()
+                            && binding.local_credential_hash == self.current_local_credential_hash()
+                    }
+                    "none" => !auth_required,
+                    "credential" => {
+                        let credential_id = binding
+                            .issuer_credential_id
+                            .as_deref()
+                            .ok_or(AuthError::InvalidCredential)?;
+                        // The exact issuing credential, still
+                        // live and still on the issuing
+                        // principal: revoking it (another
+                        // credential of the same principal
+                        // surviving) cuts off its invitations.
+                        invitation
+                            .issuer_principal_id
+                            .as_deref()
+                            .is_some_and(|issuer_id| {
+                                store.credentials.iter().any(|c| {
+                                    c.id == credential_id
+                                        && c.principal_id == issuer_id
+                                        && c.revoked_at.is_none()
+                                })
+                            })
+                    }
+                    _ => false,
+                };
+                if !live {
+                    return Err(AuthError::InvalidCredential);
+                }
             }
             if let Some(issuer_id) = &invitation.issuer_principal_id {
                 // Delegated authority is rechecked at redeem,
@@ -2264,17 +2502,37 @@ impl AuthManager {
     ) -> AuthResult<bool> {
         let now = now_secs();
         self.with_store_guarded(authority, |store| {
-            match store
+            let found = match store
                 .credentials
                 .iter_mut()
                 .find(|c| c.id == credential_id && c.revoked_at.is_none())
             {
                 Some(cred) => {
                     cred.revoked_at = Some(now);
-                    Ok((true, true))
+                    true
                 }
-                None => Ok((false, false)),
+                None => false,
+            };
+            if found {
+                // Live invitations this credential minted die
+                // with it, the same as principal revocation:
+                // redeem's binding recheck is the backstop for
+                // a revoke landing outside this store write,
+                // expiring here makes the cutoff durable and
+                // answers `invitation_expired`. Legacy rows
+                // with no binding cannot name their credential
+                // and stay grandfathered to expiry.
+                for invitation in store.invitations.iter_mut().filter(|i| {
+                    i.used_at.is_none()
+                        && i.issuer_binding
+                            .as_ref()
+                            .and_then(|b| b.issuer_credential_id.as_deref())
+                            == Some(credential_id)
+                }) {
+                    invitation.expires_at = invitation.expires_at.min(now);
+                }
             }
+            Ok((found, found))
         })
     }
 
@@ -2908,6 +3166,213 @@ mod tests {
         ));
     }
 
+    fn mint_bound(
+        auth: &AuthManager,
+        issuer_principal_id: Option<String>,
+        binding: IssuerBinding,
+    ) -> CreatedInvitation {
+        auth.create_invitation_from_issuer_guarded(
+            issuer_principal_id,
+            &owner_permissions(),
+            None,
+            600,
+            None,
+            PrincipalKind::Device,
+            None,
+            Some(binding),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn password_bound_invitation_dies_on_rotation_and_clear_cli_survives() {
+        let (auth, home) = manager();
+        let owner = owner_permissions();
+        auth.set_password_hash(Some("hash-one".into())).unwrap();
+        let rotated = mint_bound(
+            &auth,
+            None,
+            IssuerBinding::password(auth.password_epoch_digest()),
+        );
+        let cli = auth.create_invitation(&owner, None, 600, None).unwrap();
+        // Rotation moves the epoch: the owner-minted code no
+        // longer redeems, the CLI code (filesystem trust, no
+        // binding) still does.
+        auth.set_password_hash(Some("hash-two".into())).unwrap();
+        assert!(matches!(
+            auth.redeem_invitation(&rotated.code),
+            Err(AuthError::InvalidCredential)
+        ));
+        assert!(auth.redeem_invitation(&cli.code).is_ok());
+        // A code bound to the current epoch redeems; clearing
+        // the password kills the next one.
+        let current = mint_bound(
+            &auth,
+            None,
+            IssuerBinding::password(auth.password_epoch_digest()),
+        );
+        assert!(auth.redeem_invitation(&current.code).is_ok());
+        let cleared = mint_bound(
+            &auth,
+            None,
+            IssuerBinding::password(auth.password_epoch_digest()),
+        );
+        auth.set_password_hash(None).unwrap();
+        assert!(auth.redeem_invitation(&cleared.code).is_err());
+        // Env-managed rotation across a restart moves the
+        // epoch too (the epoch hashes the env password).
+        let env_one = AuthManager::new(home.path().to_path_buf(), Some("env-one".into()));
+        let env_code = mint_bound(
+            &env_one,
+            None,
+            IssuerBinding::password(env_one.password_epoch_digest()),
+        );
+        let env_control = mint_bound(
+            &env_one,
+            None,
+            IssuerBinding::password(env_one.password_epoch_digest()),
+        );
+        assert!(env_one.redeem_invitation(&env_control.code).is_ok());
+        let env_two = AuthManager::new(home.path().to_path_buf(), Some("env-two".into()));
+        assert!(env_two.redeem_invitation(&env_code.code).is_err());
+        // A malformed binding mints nothing instead of an
+        // unbound grandfathered-looking row.
+        let before = auth.read_store(|s| s.invitations.len()).unwrap();
+        assert!(matches!(
+            auth.create_invitation_from_issuer_guarded(
+                None,
+                &owner,
+                None,
+                600,
+                None,
+                PrincipalKind::Device,
+                None,
+                Some(IssuerBinding::password(None)),
+                None,
+            ),
+            Err(AuthError::AuthorityChanged)
+        ));
+        assert_eq!(auth.read_store(|s| s.invitations.len()).unwrap(), before);
+    }
+
+    #[test]
+    fn local_and_none_bound_invitations_die_on_restart_and_auth_enable() {
+        let (auth, home) = manager();
+        // Local-credential binding: this run's token redeems,
+        // a restart's fresh token does not.
+        let token = auth.write_local_credential().unwrap();
+        let binding =
+            || IssuerBinding::local_credential(AuthManager::local_credential_hash(&token));
+        let control = mint_bound(&auth, None, binding());
+        assert!(auth.redeem_invitation(&control.code).is_ok());
+        let stale = mint_bound(&auth, None, binding());
+        let restarted = AuthManager::new(home.path().to_path_buf(), None);
+        restarted.write_local_credential().unwrap();
+        assert!(matches!(
+            restarted.redeem_invitation(&stale.code),
+            Err(AuthError::InvalidCredential)
+        ));
+        // None binding (unsafe auth-disabled mint): redeems
+        // only while auth is still disabled.
+        let none_control = mint_bound(&restarted, None, IssuerBinding::none());
+        assert!(restarted
+            .redeem_invitation_with_auth_required(&none_control.code, false)
+            .is_ok());
+        let none_stale = mint_bound(&restarted, None, IssuerBinding::none());
+        assert!(restarted
+            .redeem_invitation_with_auth_required(&none_stale.code, true)
+            .is_err());
+        // The default redeem assumes auth is required.
+        let none_default = mint_bound(&restarted, None, IssuerBinding::none());
+        assert!(restarted.redeem_invitation(&none_default.code).is_err());
+    }
+
+    #[test]
+    fn revoke_credential_expires_only_its_bound_invitations() {
+        let (auth, _home) = manager();
+        let owner = owner_permissions();
+        let issuer = auth
+            .redeem_invitation(
+                &auth
+                    .create_invitation(&owner, Some(owner.clone()), 600, None)
+                    .unwrap()
+                    .code,
+            )
+            .unwrap();
+        let other = auth
+            .redeem_invitation(
+                &auth
+                    .create_invitation(&owner, Some(owner.clone()), 600, None)
+                    .unwrap()
+                    .code,
+            )
+            .unwrap();
+        let delegated = mint_bound(
+            &auth,
+            Some(issuer.principal_id.clone()),
+            IssuerBinding::credential(issuer.credential_id.clone()),
+        );
+        let delegated_other = mint_bound(
+            &auth,
+            Some(other.principal_id.clone()),
+            IssuerBinding::credential(other.credential_id.clone()),
+        );
+        // Legacy shape: issuer principal, no binding. It
+        // cannot name its credential, so it is grandfathered.
+        let legacy = auth
+            .create_invitation_from_issuer(
+                Some(issuer.principal_id.clone()),
+                &owner,
+                None,
+                600,
+                None,
+                PrincipalKind::Device,
+                None,
+            )
+            .unwrap();
+        assert!(auth.revoke_credential(&issuer.credential_id).unwrap());
+        // The principal itself is not revoked; only the
+        // credential's invitations die (expired in the store).
+        assert!(auth
+            .list_principals()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == issuer.principal_id)
+            .is_some_and(|p| p.revoked_at.is_none()));
+        assert!(matches!(
+            auth.redeem_invitation(&delegated.code),
+            Err(AuthError::InvitationExpired)
+        ));
+        assert!(auth.redeem_invitation(&legacy.code).is_ok());
+        assert!(auth.redeem_invitation(&delegated_other.code).is_ok());
+    }
+
+    #[test]
+    fn legacy_invitation_row_without_binding_is_grandfathered() {
+        let (auth, home) = manager();
+        // A store row written before issuer binding existed:
+        // no issuerPrincipalId, no issuerBinding.
+        let store = serde_json::json!({
+            "version": 1,
+            "principals": [],
+            "credentials": [],
+            "invitations": [{
+                "id": "pair_legacy",
+                "codeHash": hash_secret("legacy-secret"),
+                "permissions": ["daemon.read"],
+                "createdAt": now_secs(),
+                "expiresAt": now_secs() + 600,
+            }],
+        });
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.redeem_invitation("pair_legacy.legacy-secret").is_ok());
+    }
+
     #[test]
     fn guarded_mutation_refused_when_revoked_during_flock_wait() {
         // The gate-to-commit window includes waiting on the
@@ -2939,6 +3404,7 @@ mod tests {
             None,
             PrincipalKind::Device,
             None,
+            Some(IssuerBinding::credential(issuer.credential_id.clone())),
             Some(&authority),
         )
         .unwrap();
@@ -2954,6 +3420,7 @@ mod tests {
             let auth = auth.clone();
             let owner = owner.clone();
             let principal_id = issuer.principal_id.clone();
+            let credential_id = issuer.credential_id.clone();
             std::thread::spawn(move || {
                 auth.create_invitation_from_issuer_guarded(
                     Some(principal_id),
@@ -2963,6 +3430,7 @@ mod tests {
                     None,
                     PrincipalKind::Device,
                     None,
+                    Some(IssuerBinding::credential(credential_id)),
                     Some(&authority),
                 )
             })
@@ -3063,6 +3531,7 @@ mod tests {
             code_hash: "hash".into(),
             permissions: vec![],
             issuer_principal_id: None,
+            issuer_binding: None,
             label: None,
             created_at: now - 100_000,
             expires_at,

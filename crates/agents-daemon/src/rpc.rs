@@ -43,9 +43,10 @@
 
 use crate::auth::{
     expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
-    PrincipalKind, DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, PERM_ACCESS_MANAGE,
-    PERM_AUTOMATION_MANAGE, PERM_DAEMON_MANAGE, PERM_DAEMON_READ, PERM_HUB_EXECUTE,
-    PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ, PERM_WORKSPACE_WRITE,
+    IssuerBinding, PrincipalKind, DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS,
+    PERM_ACCESS_MANAGE, PERM_AUTOMATION_MANAGE, PERM_DAEMON_MANAGE, PERM_DAEMON_READ,
+    PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ,
+    PERM_WORKSPACE_WRITE,
 };
 use crate::protocol::{
     agent_json, queue_invalidated_json, queue_snapshot_json_bounded, queue_snapshot_oversize,
@@ -647,6 +648,11 @@ pub struct SessionState {
     /// password sessions the same way an internal
     /// `daemon.auth.password.set` does.
     pub password_epoch_digest: Option<String>,
+    /// SHA-256 of the local-credential token this session
+    /// proved (`localCredential` auth only; never the token).
+    /// An invitation minted by this session binds to it, so a
+    /// restart's fresh local credential kills the code.
+    pub local_credential_hash: Option<String>,
     /// Typed principal kind (`device`/`service`) for credential
     /// admission; `None` on owner paths. Service sessions may not
     /// manage their own access (docs/hub.md).
@@ -719,6 +725,10 @@ impl std::fmt::Debug for SessionState {
             .field(
                 "password_epoch_digest",
                 &self.password_epoch_digest.as_ref().map(|_| "<digest>"),
+            )
+            .field(
+                "local_credential_hash",
+                &self.local_credential_hash.as_ref().map(|_| "<hash>"),
             )
             .field("principal_kind", &self.principal_kind)
             .field("permissions", &self.permissions)
@@ -812,6 +822,7 @@ impl SessionState {
         self.principal_kind = who.principal_kind;
         self.auth_kind = Some(who.kind.to_string());
         self.password_epoch_digest = who.password_epoch_digest;
+        self.local_credential_hash = who.local_credential_hash;
         self.permissions = effective;
         self.pending_bearer = None;
         self.admission_generation = self.admission_generation.wrapping_add(1);
@@ -890,6 +901,7 @@ impl SessionState {
         self.principal_kind = None;
         self.auth_kind = None;
         self.password_epoch_digest = None;
+        self.local_credential_hash = None;
         self.client_id = None;
         self.client_type = None;
         self.source_id = None;
@@ -2320,6 +2332,7 @@ async fn handle_channel_envelope(
                 principal_kind: physical.principal_kind,
                 auth_kind: physical.auth_kind.clone(),
                 password_epoch_digest: physical.password_epoch_digest.clone(),
+                local_credential_hash: physical.local_credential_hash.clone(),
                 permissions: effective,
                 virtual_channel: true,
                 ..Default::default()
@@ -2630,6 +2643,17 @@ fn owner_identity(kind: &'static str) -> Authenticated {
         principal_kind: None,
         external_subject: None,
         password_epoch_digest: None,
+        local_credential_hash: None,
+    }
+}
+
+/// Owner identity admitted by local-credential proof,
+/// carrying the hash of the token proved so invitations it
+/// mints bind to this run's token (see `IssuerBinding`).
+fn local_identity(token: &str) -> Authenticated {
+    Authenticated {
+        local_credential_hash: Some(AuthManager::local_credential_hash(token)),
+        ..owner_identity("localCredential")
     }
 }
 
@@ -3027,7 +3051,7 @@ async fn handle_hello(
                     ctx,
                     session,
                     out,
-                    owner_identity("localCredential"),
+                    local_identity(token),
                     session_permissions,
                 )
                 .await;
@@ -3081,7 +3105,7 @@ async fn handle_hello(
                     ctx,
                     session,
                     out,
-                    owner_identity("localCredential"),
+                    local_identity(&token),
                     session_permissions,
                 )
                 .await;
@@ -3184,11 +3208,14 @@ async fn handle_pairing_redeem(
     // the pairing limiter permit held above.
     let redeem_auth = ctx.auth.clone();
     let redeem_code = code.clone();
-    let redeemed = tokio::task::spawn_blocking(move || redeem_auth.redeem_invitation(&redeem_code))
-        .await
-        .unwrap_or(Err(crate::auth::AuthError::Io(std::io::Error::other(
-            "redeem task failed",
-        ))));
+    let auth_required = ctx.auth_required;
+    let redeemed = tokio::task::spawn_blocking(move || {
+        redeem_auth.redeem_invitation_with_auth_required(&redeem_code, auth_required)
+    })
+    .await
+    .unwrap_or(Err(crate::auth::AuthError::Io(std::io::Error::other(
+        "redeem task failed",
+    ))));
     match redeemed {
         Ok(redeemed) => {
             ctx.auth.pairing_limiter.record_success_from(peer_ip);
@@ -3378,12 +3405,46 @@ async fn handle_pairing_create(
             return;
         }
     }
-    let (issuer, issuer_principal): (Vec<String>, Option<String>) = {
+    // Bind the invitation to the issuing session's authority
+    // (see IssuerBinding): owner sessions have no principal
+    // row, so without this their codes survived password
+    // rotation, daemon restart, and enabling auth. A session
+    // whose authority cannot be bound mints nothing — an
+    // unbound row would look CLI/legacy-grandfathered.
+    let (issuer, issuer_principal, issuer_binding) = {
         let s = session.lock().await;
+        let binding = match s.auth_kind.as_deref() {
+            Some("password") => s
+                .password_epoch_digest
+                .clone()
+                .map(|digest| IssuerBinding::password(Some(digest))),
+            Some("localCredential") => s
+                .local_credential_hash
+                .clone()
+                .map(IssuerBinding::local_credential),
+            Some("credential") => s.credential_id.clone().map(IssuerBinding::credential),
+            // Auth-disabled admission: hello names it `none`;
+            // a socket admitted at upgrade in that mode has no
+            // auth kind yet. Both are the none marker, and
+            // only while auth is actually disabled.
+            Some("none") => Some(IssuerBinding::none()),
+            None if !ctx.auth_required => Some(IssuerBinding::none()),
+            _ => None,
+        };
         (
-            s.permissions.iter().cloned().collect(),
+            s.permissions.iter().cloned().collect::<Vec<String>>(),
             s.principal_id.clone(),
+            binding,
         )
+    };
+    let Some(issuer_binding) = issuer_binding else {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            "session authority cannot be bound to a pairing invitation",
+        );
+        return;
     };
     let Some(authority) = capture_commit_authority(
         session,
@@ -3405,6 +3466,7 @@ async fn handle_pairing_create(
             label,
             principal_kind,
             external_subject,
+            Some(issuer_binding),
             Some(&authority),
         )
     })
