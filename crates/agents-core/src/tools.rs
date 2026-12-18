@@ -244,6 +244,13 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
         ),
         ("list_agents", "List agents", "orchestration", true, false),
         (
+            "agent_logs",
+            "Read an agent's timeline logs (tail/after/before page)",
+            "orchestration",
+            true,
+            false,
+        ),
+        (
             "send_agent_message",
             "Send a message to an agent",
             "orchestration",
@@ -290,7 +297,7 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
             "Promote one queued message now (steer or interrupt; provider-switch rows delegate)",
             "orchestration",
             false,
-            false,
+            true,
         ),
         (
             "rewind_agent",
@@ -421,6 +428,9 @@ mod tests {
         };
         // Reads, destructive mutations, plain mutations.
         assert_eq!(hint("list_agents"), (true, false));
+        assert_eq!(hint("agent_logs"), (true, false));
+        // Promote can interrupt the running turn.
+        assert_eq!(hint("promote_queued_message"), (false, true));
         assert_eq!(hint("schedule_list"), (true, false));
         assert_eq!(hint("schedule_delete"), (false, true));
         assert_eq!(hint("rewind_agent"), (false, true));
