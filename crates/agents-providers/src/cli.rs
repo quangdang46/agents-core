@@ -65,6 +65,13 @@ pub struct ProviderSpec {
     pub session_dir: Option<&'static str>,
     pub modes: Vec<AgentMode>,
     pub models: Vec<AgentModelDefinition>,
+    /// `models` came from explicit user config
+    /// (`agents.providers.<id>.models`, registry) rather
+    /// than the static built-in list / settings discovery:
+    /// only then is the catalog complete
+    /// (`incomplete: false`). `additionalModels` over a
+    /// static base does not set this.
+    pub models_configured: bool,
     /// Extra env the provider needs (e.g. `TERM`).
     pub env: HashMap<String, String>,
     /// `envPassThrough` names declared for this provider
@@ -107,6 +114,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("codex"),
@@ -126,6 +134,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("opencode"),
@@ -145,6 +154,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("pi"),
@@ -160,6 +170,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("copilot"),
@@ -175,6 +186,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("antigravity"),
@@ -190,6 +202,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
         ProviderSpec {
             id: std::borrow::Cow::Borrowed("muse"),
@@ -205,6 +218,7 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         },
     ]
 }
@@ -324,7 +338,9 @@ impl AgentClient for CliProviderClient {
             models: self.spec.models.clone(),
             modes: self.spec.modes.clone(),
             default_mode_id: self.spec.modes.first().map(|m| m.id.clone()),
-            incomplete: Some(self.spec.models.is_empty()),
+            // Static/empty lists are partial; only explicit
+            // user-configured models are a complete catalog.
+            incomplete: Some(!self.spec.models_configured),
         })
     }
 
@@ -1064,6 +1080,7 @@ mod tests {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         };
         let client = CliProviderClient::new(spec);
         assert!(!client.is_available().await);
@@ -1266,6 +1283,7 @@ mod tests {
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         };
         let client = CliProviderClient::new(spec);
         assert!(client.is_available().await);

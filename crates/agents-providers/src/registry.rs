@@ -652,6 +652,7 @@ fn registry_with_discovered_claude_models(
             .and_then(|o| o.get("rpcTimeoutMs"))
             .and_then(|v| v.as_u64())
             .filter(|ms| *ms > 0);
+        spec.models_configured = !over.models.is_empty();
         if id == "claude" && over.models.is_empty() {
             // Built-in claude reconfigured in place: the base is
             // the first-party list plus settings-discovered ids;
@@ -981,6 +982,44 @@ mod tests {
 
     fn overrides_from_json(json: serde_json::Value) -> HashMap<String, ProviderOverride> {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn static_catalogs_incomplete_until_models_configured() {
+        // Claude/Codex static lists are partial
+        // (incomplete: true); explicit `models` replaces them
+        // and is complete; `additionalModels` over the static
+        // base stays incomplete.
+        let registry = registry_with_overrides_and_claude_settings(&HashMap::new(), None);
+        for id in ["claude", "codex"] {
+            let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
+            assert_eq!(catalog.incomplete, Some(true), "{id} static");
+            assert!(!catalog.models.is_empty(), "{id} static models");
+        }
+        let registry = registry_with_overrides_and_claude_settings(
+            &overrides_from_json(serde_json::json!({
+                "claude": { "models": ["xxx"] },
+                "codex": { "models": ["yyy"] },
+                "claude-plus": {
+                    "extends": "claude",
+                    "additionalModels": ["zzz"]
+                },
+                "codex-plus": {
+                    "extends": "codex",
+                    "additionalModels": ["www"]
+                }
+            })),
+            None,
+        );
+        for (id, incomplete) in [
+            ("claude", false),
+            ("codex", false),
+            ("claude-plus", true),
+            ("codex-plus", true),
+        ] {
+            let catalog = registry.get(id).unwrap().fetch_catalog().await.unwrap();
+            assert_eq!(catalog.incomplete, Some(incomplete), "{id}");
+        }
     }
 
     #[test]

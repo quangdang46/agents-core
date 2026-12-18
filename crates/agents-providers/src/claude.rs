@@ -1097,6 +1097,7 @@ pub struct ClaudeClient {
     args: Vec<String>,
     env: HashMap<String, String>,
     models: Vec<AgentModelDefinition>,
+    models_configured: bool,
     modes: Vec<AgentMode>,
 }
 
@@ -1113,6 +1114,7 @@ impl ClaudeClient {
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
             models: spec.models.clone(),
+            models_configured: spec.models_configured,
             modes: spec.modes.clone(),
         }
     }
@@ -1129,6 +1131,7 @@ impl ClaudeClient {
             args,
             env: HashMap::new(),
             models: Vec::new(),
+            models_configured: false,
             modes: Vec::new(),
         }
     }
@@ -1240,7 +1243,10 @@ impl AgentClient for ClaudeClient {
     }
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
         Ok(ProviderCatalog {
-            incomplete: Some(self.models.is_empty()),
+            // Static first-party + settings-discovered ids are
+            // partial; only explicit user-configured models
+            // (`agents.providers.<id>.models`) are complete.
+            incomplete: Some(!self.models_configured),
             models: self.models.clone(),
             modes: self.modes.clone(),
             default_mode_id: Some("default".into()),

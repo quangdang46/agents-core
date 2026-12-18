@@ -699,6 +699,11 @@ impl AcpClient {
             supports_fork: learned.fork,
             config_options: Mutex::new(config_options),
             catalog_cache: self.catalog_cache.clone(),
+            synthetic_model: self
+                .spec
+                .models
+                .is_empty()
+                .then(|| acp_synthetic_model(&self.spec.id)),
             capabilities: acp_capabilities(learned.load_session, Some(learned.fork)),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
@@ -884,11 +889,15 @@ impl AgentClient for AcpClient {
         Ok(ProviderCatalog {
             models: vec![AgentModelDefinition {
                 provider: self.spec.id.to_string(),
-                id: format!("{}-default", self.spec.id),
+                id: acp_synthetic_model(&self.spec.id),
                 aliases: None,
                 is_selectable: Some(true),
                 label: self.spec.label.to_string(),
-                description: None,
+                description: Some(
+                    "Synthetic entry: selecting it keeps the agent's own default \
+                     model; it is never sent to the agent."
+                        .to_string(),
+                ),
                 is_default: Some(true),
                 context_window_max_tokens: None,
                 thinking_options: None,
@@ -913,6 +922,17 @@ impl AgentClient for AcpClient {
     }
 }
 
+/// Synthetic catalog model id for an ACP provider with no
+/// configured models (`<id>-default`): selectable in
+/// listings (it means "the agent's own default"), but never
+/// sent to the agent — `apply_config`/`set_model` normalize
+/// it to no model override, which the agent would otherwise
+/// reject as an unknown model value. With configured models
+/// the catalog is those models and this id is not synthetic.
+fn acp_synthetic_model(provider: &str) -> String {
+    format!("{provider}-default")
+}
+
 /// One ACP session.
 pub struct AcpSession {
     provider: String,
@@ -926,6 +946,9 @@ pub struct AcpSession {
     supports_fork: bool,
     config_options: Mutex<Vec<AcpConfigOption>>,
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
+    /// Synthetic catalog model id to normalize away, when
+    /// no models are configured (see `acp_synthetic_model`).
+    synthetic_model: Option<String>,
     capabilities: AgentCapabilityFlags,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     /// Grace for `session/cancel` to resolve the prompt before
@@ -1023,7 +1046,11 @@ impl AcpSession {
     /// Apply requested model/mode from session config, skipping values
     /// the agent already reports as current.
     async fn apply_config(&self, config: &AgentSessionConfig) -> Result<()> {
-        if let Some(model) = config.model.as_deref() {
+        if let Some(model) = config
+            .model
+            .as_deref()
+            .filter(|model| self.synthetic_model.as_deref() != Some(model))
+        {
             if self.current_value("model").as_deref() != Some(model) {
                 self.set_config_option("model", model).await?;
             }
@@ -1521,8 +1548,11 @@ impl AgentSession for AcpSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        // ACP has no "clear model"; `None` keeps the agent's current.
-        let Some(model_id) = model_id else {
+        // ACP has no "clear model"; `None` — and the synthetic
+        // catalog id, normalized to it — keeps the agent's
+        // current model and sends nothing.
+        let Some(model_id) = model_id.filter(|id| self.synthetic_model.as_deref() != Some(id))
+        else {
             return Ok(());
         };
         if self.current_value("model").as_deref() == Some(model_id) {
@@ -1669,6 +1699,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            synthetic_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
@@ -1730,6 +1761,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            synthetic_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
@@ -1786,6 +1818,7 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            synthetic_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
@@ -2284,6 +2317,50 @@ done
         };
         let err = client.resume_session(&bad, &config).await.err().unwrap();
         assert!(err.is_stale_session_handle(), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn synthetic_catalog_model_not_sent_on_create_or_set_model() {
+        // Choosing the synthetic `<id>-default` catalog model
+        // means the agent's own default: apply_config and
+        // set_model send no set_config_option for it (the
+        // agent would reject the unknown value). The mock
+        // logs set_config_option frames and answers them, so
+        // a regression fails on the log instead of hanging.
+        let dir = std::env::temp_dir().join(format!("agents-acp-synth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("mock.log");
+        let script_text = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | grep -o '\"id\":[0-9]*' | grep -o '[0-9]*')\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"protocolVersion\\\":1,\\\"agentCapabilities\\\":{{}}}}}}\" ;;\n    *'\"method\":\"session/new\"'*) printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"acp-sess-1\\\"}}}}\" ;;\n    *'\"method\":\"session/set_config_option\"'*) printf '%s\\n' \"$line\" >> '{}'; printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{}}}}\" ;;\n  esac\ndone\n",
+            log.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", &script_text);
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].id, "mock-acp-default");
+        assert_eq!(catalog.incomplete, Some(true));
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            model: Some(catalog.models[0].id.clone()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        session.set_model(Some("mock-acp-default")).await.unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!logged.contains("set_config_option"), "log: {logged}");
+        assert!(!logged.contains("mock-acp-default"), "log: {logged}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
