@@ -614,7 +614,7 @@ impl MspSession {
         const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
         fn incoming_bytes(msg: &JsonRpcIncoming) -> usize {
             let (method, params) = match msg {
-                JsonRpcIncoming::Notification { method, params } => (method, params),
+                JsonRpcIncoming::Notification { method, params, .. } => (method, params),
                 JsonRpcIncoming::Request { method, params, .. } => (method, params),
             };
             method.len() + agents_core::serialized_len_capped(params, MAX_BACKFILL_BYTES)
@@ -889,7 +889,7 @@ impl AgentSession for MspSession {
                 }
             };
             match recv {
-                Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
+                Ok(Some(JsonRpcIncoming::Notification { method, params, .. })) => {
                     if let Some(cursor) = params.get("viewCursor").and_then(|v| v.as_str()) {
                         *self.view_cursor.lock().unwrap() = Some(cursor.to_string());
                     }

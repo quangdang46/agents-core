@@ -1036,7 +1036,7 @@ impl AcpSession {
         final_text: &mut String,
     ) {
         match msg {
-            JsonRpcIncoming::Notification { method, params } => {
+            JsonRpcIncoming::Notification { method, params, .. } => {
                 if method == "session/update" {
                     if let Some(update) = params.get("update") {
                         if update.get("sessionUpdate").and_then(|v| v.as_str())
@@ -1064,7 +1064,9 @@ impl AcpSession {
                     }
                 }
             }
-            JsonRpcIncoming::Request { id, method, params } => {
+            JsonRpcIncoming::Request {
+                id, method, params, ..
+            } => {
                 if method == "session/request_permission" {
                     // The request id is the JSON-RPC id; ACP params
                     // carry sessionId/toolCall/options, no requestId.

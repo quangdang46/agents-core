@@ -46,6 +46,15 @@
 //! `message_end` instead),
 //! and the `rpc-ui` mode (not in official Pi; OMP fork only).
 //!
+//! Every stdout line charges its estimated JSON parse
+//! expansion to the shared parse budget before parsing (see
+//! `jsonrpc.rs`): refusal kills the child group and breaks
+//! the reader like an oversize line, pending requests fail
+//! via the drain, and the guard travels with the queued
+//! event / response value until the consumer drops it. The
+//! events channel's raw-byte budget is charged on top,
+//! unchanged.
+//!
 //! Lifecycle guards: `steer` is only sent while a turn is
 //! active (idle steer would queue into a turn nobody streams),
 //! and `fork_current` is refused mid-turn. A fork whose
@@ -58,6 +67,7 @@
 //! recovered turn does not settle failed.
 
 use crate::process::find_binary;
+use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
     AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
@@ -127,14 +137,39 @@ pub fn pi_launch_args(
     argv
 }
 
-/// One incoming Pi event frame (anything that is not a `response`).
-pub type PiEvent = Value;
+/// One incoming Pi event frame (anything that is not a
+/// `response`), with the line's parse-expansion charge. The
+/// guard stays held while the event queues and while the
+/// consumer handles the frame, and releases when the event
+/// drops. Derefs to the frame value.
+#[derive(Debug)]
+pub struct PiEvent(pub Value, pub ParseGuard);
+
+impl std::ops::Deref for PiEvent {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
 
 /// JSONL-RPC transport over a Pi child process's stdio.
 /// Pending waiters keyed by request id; the token identifies
 /// one insertion so a guard dropping after its response removed
-/// the entry cannot remove a successor that reused the id.
-type PiPending = Mutex<HashMap<String, (u64, oneshot::Sender<std::result::Result<Value, String>>)>>;
+/// the entry cannot remove a successor that reused the id. A
+/// successful response carries its parse guard with the
+/// `data` value, held while it sits in the oneshot for a slow
+/// waiter; an error response is reduced to its message string
+/// in the reader, so its tree (and guard) drops there.
+type PiPending = Mutex<
+    HashMap<
+        String,
+        (
+            u64,
+            oneshot::Sender<std::result::Result<(Value, ParseGuard), String>>,
+        ),
+    >,
+>;
 
 /// RAII: dropping/aborting a request future must not leak its
 /// pending entry (see `jsonrpc::PendingRequestGuard`).
@@ -190,6 +225,30 @@ impl PiTransport {
         Arc<Self>,
         crate::transport_channel::ByteBoundedReceiver<PiEvent>,
     )> {
+        Self::spawn_with_parse_budget(
+            provider_id,
+            binary,
+            args,
+            cwd,
+            env,
+            agents_core::parse_budget::shared_parse_budget(),
+        )
+        .await
+    }
+
+    /// `spawn` against an explicit parse budget (production
+    /// passes the shared account; tests inject a small one).
+    pub(crate) async fn spawn_with_parse_budget(
+        provider_id: &str,
+        binary: &std::path::Path,
+        args: &[String],
+        cwd: &str,
+        env: &HashMap<String, String>,
+        parse_budget: Arc<ParseBudget>,
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<PiEvent>,
+    )> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, env, "Pi process")
                 .await
@@ -231,7 +290,17 @@ impl PiTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        if !handle_pi_line(&pending, &events_tx, &line).await {
+                        // Charge parse expansion before parsing;
+                        // refusal kills the child group and
+                        // breaks like an oversize line, so
+                        // pending requests fail via the drain
+                        // below instead of hanging.
+                        let Some(parse_guard) = parse_budget.try_acquire_json(line.as_bytes())
+                        else {
+                            kill_weak_child(&child_weak);
+                            break;
+                        };
+                        if !handle_pi_line(&pending, &events_tx, &line, parse_guard).await {
                             kill_weak_child(&child_weak);
                             break;
                         }
@@ -273,12 +342,16 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
 }
 
 /// Responses resolve their oneshot waiter directly; events await
-/// space in the bounded channel (idle backpressure). Returns
+/// space in the bounded channel (idle backpressure). The line
+/// is already charged to the parse budget (`guard`), which
+/// travels with the event / response `data`; `data` moves out
+/// of the parsed object by value instead of cloning. Returns
 /// false when the events receiver is gone.
 async fn handle_pi_line(
     pending: &PiPending,
     events_tx: &crate::transport_channel::ByteBoundedSender<PiEvent>,
     line: &str,
+    guard: ParseGuard,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return true;
@@ -287,13 +360,19 @@ async fn handle_pi_line(
         if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
             let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
             if let Some(tx) = tx {
-                let out = if value
+                let success = value
                     .get("success")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    Ok(value.get("data").cloned().unwrap_or(Value::Null))
+                    .unwrap_or(false);
+                let out = if success {
+                    let data = match value {
+                        Value::Object(mut obj) => obj.remove("data").unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    };
+                    Ok((data, guard))
                 } else {
+                    // Only the message string is retained; the
+                    // tree and its guard drop here.
                     Err(value
                         .get("error")
                         .and_then(|e| e.as_str())
@@ -307,7 +386,11 @@ async fn handle_pi_line(
             return true;
         }
     }
-    events_tx.send(value, line.len()).await.is_ok()
+    // Charged on the raw line bytes: that is what the queue pins.
+    events_tx
+        .send(PiEvent(value, guard), line.len())
+        .await
+        .is_ok()
 }
 
 impl PiTransport {
@@ -359,9 +442,14 @@ impl PiTransport {
         }
         self.send_frame(&frame).await?;
         let wait = async {
-            rx.await
+            // The response's parse guard held the charge while
+            // it sat in the oneshot; it releases here, where
+            // the value is handed to the caller.
+            let (value, _parse_guard) = rx
+                .await
                 .map_err(|_| AgentsError::provider(&self.provider_id, "Pi RPC request canceled"))?
-                .map_err(|e| AgentsError::provider(&self.provider_id, e))
+                .map_err(|e| AgentsError::provider(&self.provider_id, e))?;
+            Ok(value)
         };
         match wait_timeout {
             Some(limit) => match timeout(limit, wait).await {
@@ -2424,6 +2512,181 @@ done
             Some("xxx")
         );
         session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parse-budget mock: `hang` never answers, `dense-event`
+    /// emits a number-dense event (8000 nodes, ~16 KiB raw,
+    /// >512 KiB charged), `pad-event`/`pad-result` emit one
+    /// string of `size` bytes (charged ~2x raw).
+    const PARSE_SCRIPT: &str = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg.get('type')
+    if kind == 'hang':
+        continue
+    if kind == 'dense-event':
+        print(json.dumps({'type':'dense','data':[0]*8000}), flush=True)
+        continue
+    if kind == 'pad-event':
+        print(json.dumps({'type':'pad','pad':'x'*msg.get('size',0)}), flush=True)
+    if 'id' in msg:
+        if kind == 'pad-result':
+            data = {'pad':'x'*msg.get('size',0)}
+        else:
+            data = {'ok':True}
+        print(json.dumps({'type':'response','id':msg['id'],'success':True,'data':data}), flush=True)
+"#;
+
+    /// Small enough that the dense line is refused and a
+    /// 64 KiB string-heavy line still fits.
+    const SMALL_PARSE_BUDGET: usize = 256 * 1024;
+
+    async fn spawn_parse_mock(
+        name: &str,
+        budget: Arc<ParseBudget>,
+    ) -> (
+        std::path::PathBuf,
+        Arc<PiTransport>,
+        crate::transport_channel::ByteBoundedReceiver<PiEvent>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("agents-pi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "parse.py", PARSE_SCRIPT);
+        let (transport, events) = PiTransport::spawn_with_parse_budget(
+            "pi",
+            &script,
+            &[],
+            "/tmp",
+            &HashMap::new(),
+            budget,
+        )
+        .await
+        .unwrap();
+        (dir, transport, events)
+    }
+
+    async fn wait_child_dead(transport: &PiTransport) {
+        for _ in 0..50 {
+            if transport
+                ._child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("child was not killed");
+    }
+
+    #[tokio::test]
+    async fn dense_line_refused_child_killed_pending_fails() {
+        // A number-dense line whose parse expansion does not
+        // fit the budget is refused before parsing: the child
+        // group is killed like an oversize line and the
+        // pending request fails via the reader drain instead
+        // of hanging on a dropped line.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, mut events) = spawn_parse_mock("parse-dense", budget.clone()).await;
+        let hang = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request(json!({ "type": "hang" }), None).await })
+        };
+        for _ in 0..200 {
+            if transport.pending.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+        transport
+            .send(json!({ "type": "dense-event" }))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), hang)
+            .await
+            .expect("pending request must fail, not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("events channel must close on refusal");
+        assert!(closed.is_none());
+        assert!(transport.is_closed());
+        wait_child_dead(&transport).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn string_heavy_response_passes_small_budget() {
+        // One large string charges ~2x raw, not per byte of
+        // content as nodes: a 64 KiB pad fits the budget the
+        // 16 KiB dense line blew, and the response guard
+        // releases when the waiter takes the value.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, _events) = spawn_parse_mock("parse-string", budget.clone()).await;
+        let result = transport
+            .request(
+                json!({ "type": "pad-result", "size": 64 * 1024 }),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.get("pad").and_then(|p| p.as_str()).map(str::len),
+            Some(64 * 1024)
+        );
+        assert_eq!(budget.used_bytes(), 0);
+        let result = transport
+            .request(json!({ "type": "get_state" }), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_event_holds_guard_until_dropped() {
+        // The guard travels with the queued event: the charge
+        // is held while it sits in the events channel (on top
+        // of the channel's raw-byte charge) and after receipt,
+        // and releases only when the event drops.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, mut events) = spawn_parse_mock("parse-queue", budget.clone()).await;
+        let result = transport
+            .request(
+                json!({ "type": "pad-event", "size": 32 * 1024 }),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        assert_eq!(events.len(), 1);
+        assert!(events.queued_bytes() > 32 * 1024, "raw charge kept");
+        assert!(
+            budget.used_bytes() > 32 * 1024,
+            "queued guard held: {}",
+            budget.used_bytes()
+        );
+        let event = events.recv().await.unwrap();
+        assert_eq!(event.get("type").and_then(|t| t.as_str()), Some("pad"));
+        assert_eq!(
+            event.get("pad").and_then(|p| p.as_str()).map(str::len),
+            Some(32 * 1024)
+        );
+        assert!(event.1.charged_bytes() > 32 * 1024);
+        assert_eq!(budget.used_bytes(), event.1.charged_bytes());
+        drop(event);
+        assert_eq!(budget.used_bytes(), 0);
+        transport.kill_child();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

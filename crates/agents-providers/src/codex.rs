@@ -996,7 +996,7 @@ impl AgentSession for CodexSession {
                             biased;
                             _ = &mut ack => break,
                             msg = incoming.recv() => match msg {
-                                Some(JsonRpcIncoming::Notification { method, params })
+                                Some(JsonRpcIncoming::Notification { method, params, .. })
                                     if method == "turn/completed"
                                         && completion_matches(
                                             &params,
@@ -1026,7 +1026,7 @@ impl AgentSession for CodexSession {
                 let drain_native = self.native_turn_id.lock().unwrap().clone();
                 loop {
                     match timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()).await {
-                        Ok(Some(JsonRpcIncoming::Notification { method, params }))
+                        Ok(Some(JsonRpcIncoming::Notification { method, params, .. }))
                             if method == "turn/completed"
                                 && completion_matches(
                                     &params,
@@ -1103,7 +1103,7 @@ impl AgentSession for CodexSession {
                 msg = timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()) => msg,
             };
             match recv {
-                Ok(Some(JsonRpcIncoming::Notification { method, params })) => {
+                Ok(Some(JsonRpcIncoming::Notification { method, params, .. })) => {
                     // Child (collab subagent) threads share this
                     // transport: their deltas must not flatten into
                     // the parent text and their turn/completed must
@@ -1226,7 +1226,9 @@ impl AgentSession for CodexSession {
                         _ => {}
                     }
                 }
-                Ok(Some(JsonRpcIncoming::Request { id, method, params })) => {
+                Ok(Some(JsonRpcIncoming::Request {
+                    id, method, params, ..
+                })) => {
                     if is_approval_request(&method) {
                         // Surface as a pending permission; the turn
                         // waits until respond_to_permission answers
