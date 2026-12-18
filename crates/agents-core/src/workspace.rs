@@ -6,6 +6,7 @@
 //! id and must never be parsed back into a path; `cwd` is the exact
 //! execution directory, `worktreeRoot` the backing checkout root.
 
+use crate::commit_gate::{claim_guard, CommitGuard};
 use crate::error::{AgentsError, Result};
 use crate::ids::{new_project_id, new_workspace_id};
 use crate::registry::{write_json_atomic, write_json_atomic_capped};
@@ -836,13 +837,30 @@ impl WorkspaceRegistry {
     /// unique case-insensitively; definitions remain after their
     /// last assignment, so creation never touches workspaces.
     pub fn create_label(&mut self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+        self.create_label_gated(name, color, None)
+    }
+
+    /// [`Self::create_label`] with a commit guard claimed
+    /// inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub fn create_label_gated(
+        &mut self,
+        name: &str,
+        color: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.begin_write()?;
-        let result = self.create_label_locked(name, color);
+        let result = self.create_label_locked(name, color, guard);
         self.end_write();
         result
     }
 
-    fn create_label_locked(&mut self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+    fn create_label_locked(
+        &mut self,
+        name: &str,
+        color: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
         let name = normalized_label_name(name)?;
         let color = normalized_label_color(color)?;
@@ -856,6 +874,7 @@ impl WorkspaceRegistry {
         };
         let mut after = self.labels.clone();
         after.push(label.clone());
+        claim_guard(guard)?;
         self.commit_catalog(after)?;
         Ok(label)
     }
@@ -872,8 +891,21 @@ impl WorkspaceRegistry {
         new_name: Option<&str>,
         new_color: Option<&str>,
     ) -> Result<WorkspaceLabel> {
+        self.update_label_gated(name, new_name, new_color, None)
+    }
+
+    /// [`Self::update_label`] with a commit guard claimed
+    /// inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub fn update_label_gated(
+        &mut self,
+        name: &str,
+        new_name: Option<&str>,
+        new_color: Option<&str>,
+        guard: Option<&CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.begin_write()?;
-        let result = self.update_label_locked(name, new_name, new_color);
+        let result = self.update_label_locked(name, new_name, new_color, guard);
         self.end_write();
         result
     }
@@ -883,6 +915,7 @@ impl WorkspaceRegistry {
         name: &str,
         new_name: Option<&str>,
         new_color: Option<&str>,
+        guard: Option<&CommitGuard>,
     ) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
         if new_name.is_none() && new_color.is_none() {
@@ -914,6 +947,7 @@ impl WorkspaceRegistry {
         };
         let mut after_labels = self.labels.clone();
         after_labels[index] = edited.clone();
+        claim_guard(guard)?;
         if edited.name == old.name {
             self.commit_catalog(after_labels)?;
         } else {
@@ -941,13 +975,28 @@ impl WorkspaceRegistry {
     /// Delete a catalog label and strip it from every assignment,
     /// through the compound commit.
     pub fn delete_label(&mut self, name: &str) -> Result<WorkspaceLabel> {
+        self.delete_label_gated(name, None)
+    }
+
+    /// [`Self::delete_label`] with a commit guard claimed
+    /// inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub fn delete_label_gated(
+        &mut self,
+        name: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.begin_write()?;
-        let result = self.delete_label_locked(name);
+        let result = self.delete_label_locked(name, guard);
         self.end_write();
         result
     }
 
-    fn delete_label_locked(&mut self, name: &str) -> Result<WorkspaceLabel> {
+    fn delete_label_locked(
+        &mut self,
+        name: &str,
+        guard: Option<&CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
         let index = self
             .label_index(name)
@@ -969,6 +1018,7 @@ impl WorkspaceRegistry {
                 }
             }
         }
+        claim_guard(guard)?;
         self.commit_label_images(after_labels, after_workspaces)?;
         Ok(removed)
     }
@@ -983,8 +1033,20 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         names: &[String],
     ) -> Result<Workspace> {
+        self.set_workspace_labels_gated(workspace_id, names, None)
+    }
+
+    /// [`Self::set_workspace_labels`] with a commit guard
+    /// claimed inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub fn set_workspace_labels_gated(
+        &mut self,
+        workspace_id: &str,
+        names: &[String],
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.set_workspace_labels_locked(workspace_id, names);
+        let result = self.set_workspace_labels_locked(workspace_id, names, guard);
         self.end_write();
         result
     }
@@ -993,6 +1055,7 @@ impl WorkspaceRegistry {
         &mut self,
         workspace_id: &str,
         names: &[String],
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
         let mut assigned: Vec<String> = Vec::new();
@@ -1018,6 +1081,7 @@ impl WorkspaceRegistry {
         };
         workspace.updated_at = Utc::now();
         let out = workspace.clone();
+        claim_guard(guard)?;
         // Single-file write: swap in-memory only after it lands.
         write_json_atomic(&self.workspaces_path(), &after_workspaces)?;
         self.workspaces = after_workspaces;
@@ -1030,8 +1094,22 @@ impl WorkspaceRegistry {
     /// pinned workspace keeps the original timestamp so a retry
     /// cannot reorder the sidebar; a no-change set writes nothing.
     pub fn set_workspace_pinned(&mut self, workspace_id: &str, pinned: bool) -> Result<Workspace> {
+        self.set_workspace_pinned_gated(workspace_id, pinned, None)
+    }
+
+    /// [`Self::set_workspace_pinned`] with a commit guard
+    /// claimed inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]). Even a no-change
+    /// pin claims: the caller answers from this result, so a
+    /// revoked session must not be waved through as a success.
+    pub fn set_workspace_pinned_gated(
+        &mut self,
+        workspace_id: &str,
+        pinned: bool,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.set_workspace_pinned_locked(workspace_id, pinned);
+        let result = self.set_workspace_pinned_locked(workspace_id, pinned, guard);
         self.end_write();
         result
     }
@@ -1040,13 +1118,16 @@ impl WorkspaceRegistry {
         &mut self,
         workspace_id: &str,
         pinned: bool,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
-        let workspace = self
+        let index = self
             .workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
+            .iter()
+            .position(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        claim_guard(guard)?;
+        let workspace = &mut self.workspaces[index];
         let changed = pinned != workspace.pinned_at.is_some();
         if changed {
             workspace.pinned_at = pinned.then(Utc::now);
@@ -1406,8 +1487,28 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         title: Option<&str>,
     ) -> Result<Workspace> {
+        self.set_workspace_title_gated(workspace_id, title, None)
+    }
+
+    /// [`Self::set_workspace_title`] with a commit guard
+    /// claimed inside the registry flock, after the disk
+    /// refresh and existence/validation checks and before
+    /// any in-memory or durable mutation: a session
+    /// evicted/attenuated, or a handler aborted, while this
+    /// write queued on the flock (up to 10s) commits nothing
+    /// (`permission_denied`) instead of retitling under
+    /// revoked `workspace.manage`/`hub.execute` authority.
+    /// The label catalog/assignment, pin, and metadata
+    /// gated variants claim at the same point in their own
+    /// locked bodies. `None` is the unguarded local/CLI path.
+    pub fn set_workspace_title_gated(
+        &mut self,
+        workspace_id: &str,
+        title: Option<&str>,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.set_workspace_title_locked(workspace_id, title);
+        let result = self.set_workspace_title_locked(workspace_id, title, guard);
         self.end_write();
         result
     }
@@ -1416,13 +1517,16 @@ impl WorkspaceRegistry {
         &mut self,
         workspace_id: &str,
         title: Option<&str>,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
-        let ws = self
+        let index = self
             .workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
+            .iter()
+            .position(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        claim_guard(guard)?;
+        let ws = &mut self.workspaces[index];
         ws.title = title
             .map(str::trim)
             .filter(|t| !t.is_empty())
@@ -1441,8 +1545,20 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         metadata: HashMap<String, Value>,
     ) -> Result<Workspace> {
+        self.set_workspace_metadata_gated(workspace_id, metadata, None)
+    }
+
+    /// [`Self::set_workspace_metadata`] with a commit guard
+    /// claimed inside the registry flock (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub fn set_workspace_metadata_gated(
+        &mut self,
+        workspace_id: &str,
+        metadata: HashMap<String, Value>,
+        guard: Option<&CommitGuard>,
+    ) -> Result<Workspace> {
         self.begin_write()?;
-        let result = self.set_workspace_metadata_locked(workspace_id, metadata);
+        let result = self.set_workspace_metadata_locked(workspace_id, metadata, guard);
         self.end_write();
         result
     }
@@ -1451,13 +1567,16 @@ impl WorkspaceRegistry {
         &mut self,
         workspace_id: &str,
         metadata: HashMap<String, Value>,
+        guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
-        let ws = self
+        let index = self
             .workspaces
-            .iter_mut()
-            .find(|w| w.workspace_id == workspace_id)
+            .iter()
+            .position(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        claim_guard(guard)?;
+        let ws = &mut self.workspaces[index];
         ws.metadata = metadata;
         ws.updated_at = Utc::now();
         let out = ws.clone();

@@ -1013,16 +1013,21 @@ pub const MAX_FORGE_GLOBAL: usize = 8;
 pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 
 /// Detached multi-step mutations (config patch + reload,
-/// password commit + eviction, host registry + invalidate,
-/// agent create + initial turn, schedule persist/remove +
-/// map insert/remove, skills convergence/import) run behind
-/// a [`CommitGate`]: aborting the handler while the unit is
-/// still queued cancels it before anything commits, and
-/// aborting after the claim leaves the detached task to run
-/// its post-commit steps to completion instead of stranding
-/// them. Auth-store, schedule, skills, host-registry, and
-/// config mutations claim the gate inside the flock (see
-/// `agents_core::CommitGuard`).
+/// password/credential/principal revoke commit + eviction,
+/// host registry + invalidate, agent create + initial turn,
+/// schedule persist/remove + map insert/remove, skills
+/// convergence/import, agent archive/delete teardown,
+/// agent metadata/detach/acknowledge/mode/model, workspace
+/// title/pin/metadata/labels) run behind a [`CommitGate`]:
+/// aborting the handler while the unit is still queued
+/// cancels it before anything commits, and aborting after
+/// the claim leaves the detached task to run its
+/// post-commit steps to completion instead of stranding
+/// them. Auth-store, schedule, skills, host-registry,
+/// config, workspace-registry, and agent-record mutations
+/// claim the gate inside the flock; archive claims after
+/// its operation lock before teardown, mode/model before
+/// the provider apply (see `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -1049,6 +1054,22 @@ where
     let gate = CommitGate::new();
     let _cancel_on_drop = CancelCommitOnDrop(gate.clone());
     tokio::spawn(op(gate)).await
+}
+
+/// [`run_detached_commit`] with the epoch snapshot captured
+/// atomically with the grant check bundled into the
+/// [`CommitGuard`](agents_core::CommitGuard) the core
+/// mutation claims at its commit point.
+async fn run_detached_gated<T, F, Fut>(
+    epoch: agents_core::AuthorityEpochSnapshot,
+    op: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce(agents_core::CommitGuard) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    run_detached_commit(move |gate| op(agents_core::CommitGuard::new(gate, epoch))).await
 }
 
 /// One `daemon.config.update`: sparse patch plus, for a patch
@@ -1800,7 +1821,11 @@ async fn capture_commit_authority(
 /// commit point inside a flock (schedule create/update/
 /// pause/resume/delete, skills save-selection/reconcile/
 /// uninstall/import-legacy, host add/update/remove,
-/// daemon.config.update): the grant check and the epoch
+/// daemon.config.update, agent metadata/detach/acknowledge/
+/// delete, workspace title/pin/metadata/labels) or at its
+/// point of no return (agent archive after the operation
+/// lock, agent mode/model before the provider apply): the
+/// grant check and the epoch
 /// capture happen under the same session lock, so an
 /// attenuation/eviction between them cannot leave the
 /// snapshot holding the new epoch under the old grants.
@@ -4082,31 +4107,48 @@ async fn handle_credential_revoke(
     else {
         return;
     };
-    match auth_store_blocking(ctx, {
-        let credential_id = credential_id.clone();
-        move |auth| auth.revoke_credential_guarded(&credential_id, Some(&authority))
-    })
-    .await
-    {
-        Ok(revoked) => {
-            // Response first, then evict live sessions on the credential
-            // (including the caller on self-revoke; the writer is FIFO).
-            send(
-                out,
-                rpc_response(
-                    "daemon.auth.credential.revoke",
-                    request_id,
-                    json!({ "revoked": revoked, "credentialId": credential_id }),
-                ),
-            );
-            if revoked {
-                evict_sessions(ctx, None, |s| {
-                    s.credential_id.as_deref() == Some(credential_id.as_str())
-                })
-                .await;
-            }
+    // Commit + response + eviction as one detached unit,
+    // gate claimed inside the store flock: aborting this
+    // handler while queued revokes nothing; aborting after
+    // the claim still evicts instead of leaving the revoked
+    // credential's sessions live until the revalidation
+    // tick. Response first inside the unit, then evict
+    // (including the caller on self-revoke; writer is FIFO).
+    let detached_ctx = ctx.clone();
+    let detached_out = out.clone();
+    let detached_request_id = request_id.map(str::to_string);
+    let outcome = run_detached_commit(move |gate| async move {
+        let revoked = auth_store_blocking(&detached_ctx, {
+            let credential_id = credential_id.clone();
+            move |auth| auth.revoke_credential_gated(&credential_id, Some(&authority), Some(&gate))
+        })
+        .await?;
+        send(
+            &detached_out,
+            rpc_response(
+                "daemon.auth.credential.revoke",
+                detached_request_id.as_deref(),
+                json!({ "revoked": revoked, "credentialId": credential_id }),
+            ),
+        );
+        if revoked {
+            evict_sessions(&detached_ctx, None, |s| {
+                s.credential_id.as_deref() == Some(credential_id.as_str())
+            })
+            .await;
         }
-        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+        Ok::<(), crate::auth::AuthError>(())
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => err(out, request_id, e.code(), &e.to_string()),
+        Err(_) => err(
+            out,
+            request_id,
+            "auth_store_error",
+            "credential revoke task failed",
+        ),
     }
 }
 
@@ -4174,29 +4216,44 @@ async fn handle_principal_revoke(
     else {
         return;
     };
-    match auth_store_blocking(ctx, {
-        let principal_id = principal_id.clone();
-        move |auth| auth.revoke_principal_guarded(&principal_id, Some(&authority))
-    })
-    .await
-    {
-        Ok(revoked) => {
-            send(
-                out,
-                rpc_response(
-                    "daemon.auth.principal.revoke",
-                    request_id,
-                    json!({ "revoked": revoked, "principalId": principal_id }),
-                ),
-            );
-            if revoked {
-                evict_sessions(ctx, None, |s| {
-                    s.principal_id.as_deref() == Some(principal_id.as_str())
-                })
-                .await;
-            }
+    // Commit + response + eviction detached, as in
+    // credential revoke: abort after the claim still
+    // evicts the revoked principal's sessions.
+    let detached_ctx = ctx.clone();
+    let detached_out = out.clone();
+    let detached_request_id = request_id.map(str::to_string);
+    let outcome = run_detached_commit(move |gate| async move {
+        let revoked = auth_store_blocking(&detached_ctx, {
+            let principal_id = principal_id.clone();
+            move |auth| auth.revoke_principal_gated(&principal_id, Some(&authority), Some(&gate))
+        })
+        .await?;
+        send(
+            &detached_out,
+            rpc_response(
+                "daemon.auth.principal.revoke",
+                detached_request_id.as_deref(),
+                json!({ "revoked": revoked, "principalId": principal_id }),
+            ),
+        );
+        if revoked {
+            evict_sessions(&detached_ctx, None, |s| {
+                s.principal_id.as_deref() == Some(principal_id.as_str())
+            })
+            .await;
         }
-        Err(e) => err(out, request_id, e.code(), &e.to_string()),
+        Ok::<(), crate::auth::AuthError>(())
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => err(out, request_id, e.code(), &e.to_string()),
+        Err(_) => err(
+            out,
+            request_id,
+            "auth_store_error",
+            "principal revoke task failed",
+        ),
     }
 }
 
@@ -6835,16 +6892,16 @@ async fn dispatch_admitted_inner(
             }
         }
         "agent.metadata.update.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId") else {
                 err(
                     out,
@@ -6863,7 +6920,24 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.set_agent_metadata(&agent_id, metadata).await {
+            // Detached gated unit: the guard claims inside
+            // the per-record flock, so eviction/abort while
+            // queued replaces nothing; after the claim the
+            // persist + publish complete together.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .set_agent_metadata_gated(&detached_id, metadata, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.metadata.update task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(record) => {
                     let payload = match ctx.core.snapshot_async(&agent_id).await {
                         Some(s) => json!({ "agent": agent_json(&s) }),
@@ -6889,16 +6963,16 @@ async fn dispatch_admitted_inner(
         | "agent.attention.acknowledge.request"
         | "agent.mode.set.request"
         | "agent.model.set.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let rpc = msg_type.trim_end_matches(".request").to_string();
             let Some(agent_id) = req_str(body, "agentId") else {
                 err(
@@ -6909,11 +6983,20 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let result = match rpc.as_str() {
-                "agent.detach" => ctx.core.detach_agent(&agent_id).await,
-                "agent.attention.acknowledge" => ctx.core.acknowledge_attention(&agent_id).await,
+            // Parse the mode/model argument before the
+            // detached unit so a malformed request never
+            // reaches the commit gate.
+            enum AgentSetting {
+                Detach,
+                Acknowledge,
+                Mode(String),
+                Model(Option<String>),
+            }
+            let setting = match rpc.as_str() {
+                "agent.detach" => AgentSetting::Detach,
+                "agent.attention.acknowledge" => AgentSetting::Acknowledge,
                 "agent.mode.set" => match req_str(body, "modeId") {
-                    Some(mode) => ctx.core.set_mode(&agent_id, &mode).await,
+                    Some(mode) => AgentSetting::Mode(mode),
                     None => {
                         err(
                             out,
@@ -6928,9 +7011,9 @@ async fn dispatch_admitted_inner(
                     // modelId absent/null clears the model override;
                     // a non-string modelId is invalid, not a clear.
                     match body.get("modelId") {
-                        None | Some(Value::Null) => ctx.core.set_model(&agent_id, None).await,
+                        None | Some(Value::Null) => AgentSetting::Model(None),
                         Some(Value::String(model)) if !model.trim().is_empty() => {
-                            ctx.core.set_model(&agent_id, Some(model)).await
+                            AgentSetting::Model(Some(model.clone()))
                         }
                         Some(_) => {
                             err(
@@ -6944,6 +7027,45 @@ async fn dispatch_admitted_inner(
                     }
                 }
             };
+            // Detached gated unit: detach/acknowledge claim
+            // inside the per-record flock; mode/model claim
+            // before the provider apply. Eviction/abort
+            // before the claim changes nothing live or
+            // persisted; after it, apply + persist (or the
+            // record save + publish) complete together
+            // instead of diverging.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let result = run_detached_gated(epoch, move |guard| async move {
+                match setting {
+                    AgentSetting::Detach => {
+                        detached_core
+                            .detach_agent_gated(&detached_id, Some(guard))
+                            .await
+                    }
+                    AgentSetting::Acknowledge => {
+                        detached_core
+                            .acknowledge_attention_gated(&detached_id, Some(guard))
+                            .await
+                    }
+                    AgentSetting::Mode(mode) => {
+                        detached_core
+                            .set_mode_gated(&detached_id, &mode, Some(guard))
+                            .await
+                    }
+                    AgentSetting::Model(model) => {
+                        detached_core
+                            .set_model_gated(&detached_id, model.as_deref(), Some(guard))
+                            .await
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent setting task failed".to_string(),
+                ))
+            });
             match result {
                 Ok(()) => {
                     let payload = match ctx.core.snapshot_async(&agent_id).await {
@@ -6964,16 +7086,16 @@ async fn dispatch_admitted_inner(
             }
         }
         "agent.archive.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId") else {
                 err(
                     out,
@@ -6983,7 +7105,26 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.archive_agent(&agent_id).await {
+            // Detached gated unit: the guard claims after
+            // the operation lock, before cascade/session
+            // teardown, so eviction/abort while queued
+            // tears nothing down; after the claim the whole
+            // teardown completes instead of stranding a
+            // half-archived agent.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .archive_agent_gated(&detached_id, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.archive task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(record) => {
                     let snapshot = ctx.core.snapshot_async(&agent_id).await;
                     let payload = match snapshot {
@@ -7002,9 +7143,11 @@ async fn dispatch_admitted_inner(
         }
         "agent.delete.request" => {
             // workspace.write only — hub.execute does not delete.
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId") else {
                 err(
                     out,
@@ -7014,7 +7157,26 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.delete_agent(&agent_id).await {
+            // Detached gated unit: the guard claims inside
+            // the per-record flock before the record is
+            // unlinked, so eviction/abort while queued on
+            // the operation lock/flock deletes nothing; after
+            // the claim the session/queue/timeline teardown
+            // completes instead of stranding residue.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .delete_agent_gated(&detached_id, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.delete task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(record) => send(
                     out,
                     rpc_response("agent.delete", request_id, json!({ "agentId": record.id })),
@@ -7232,9 +7394,11 @@ async fn dispatch_admitted_inner(
             );
         }
         "workspace.metadata.update.request" => {
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(workspace_id) = req_str(body, "workspaceId") else {
                 err(
                     out,
@@ -7253,11 +7417,22 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx
-                .core
-                .set_workspace_metadata(&workspace_id, metadata)
-                .await
-            {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .set_workspace_metadata_gated(&workspace_id, metadata, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.metadata.update task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(workspace) => send(
                     out,
                     rpc_response(
@@ -7284,16 +7459,16 @@ async fn dispatch_admitted_inner(
             // docs/hub.md: a hub.execute session may title a
             // workspace without workspace.manage; either grant
             // admits, neither widens the other.
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(workspace_id) = req_str(body, "workspaceId") else {
                 err(
                     out,
@@ -7308,7 +7483,7 @@ async fn dispatch_admitted_inner(
             // request, not a clear, so a typo cannot erase a title.
             let title = match body.get("title") {
                 Some(Value::Null) => None,
-                Some(Value::String(t)) if !t.trim().is_empty() => Some(t.as_str()),
+                Some(Value::String(t)) if !t.trim().is_empty() => Some(t.clone()),
                 _ => {
                     err(
                         out,
@@ -7319,7 +7494,22 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            match ctx.core.set_workspace_title(&workspace_id, title).await {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .set_workspace_title_gated(&workspace_id, title.as_deref(), Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.title.set task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(workspace) => send(
                     out,
                     rpc_response(
@@ -7346,9 +7536,11 @@ async fn dispatch_admitted_inner(
             // Pinning is workspace management: workspace.manage
             // only (no hub.execute widening, unlike title.set).
             // Gate on server_info.features.workspacePinSet.
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(workspace_id) = req_str(body, "workspaceId") else {
                 err(
                     out,
@@ -7367,7 +7559,22 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.set_workspace_pinned(&workspace_id, pinned).await {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .set_workspace_pinned_gated(&workspace_id, pinned, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.pin.set task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(workspace) => send(
                     out,
                     rpc_response(
@@ -7410,9 +7617,11 @@ async fn dispatch_admitted_inner(
             );
         }
         "workspace.labels.create.request" => {
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(name), Some(color)) = (req_str(body, "name"), req_str(body, "color")) else {
                 err(
                     out,
@@ -7422,7 +7631,22 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.create_workspace_label(&name, &color).await {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .create_workspace_label_gated(&name, &color, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.labels.create task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(label) => send(
                     out,
                     rpc_response(
@@ -7440,9 +7664,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "workspace.labels.update.request" => {
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(name) = req_str(body, "name") else {
                 err(
                     out,
@@ -7471,11 +7697,28 @@ async fn dispatch_admitted_inner(
                     }
                 }
             }
-            match ctx
-                .core
-                .update_workspace_label(&name, fields[0].as_deref(), fields[1].as_deref())
-                .await
-            {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                let (new_name, new_color) = (fields[0].clone(), fields[1].clone());
+                detached_core
+                    .update_workspace_label_gated(
+                        &name,
+                        new_name.as_deref(),
+                        new_color.as_deref(),
+                        Some(guard),
+                    )
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.labels.update task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(label) => send(
                     out,
                     rpc_response(
@@ -7493,9 +7736,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "workspace.labels.delete.request" => {
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(name) = req_str(body, "name") else {
                 err(
                     out,
@@ -7505,7 +7750,22 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.core.delete_workspace_label(&name).await {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .delete_workspace_label_gated(&name, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.labels.delete task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(label) => send(
                     out,
                     rpc_response(
@@ -7523,9 +7783,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "workspace.labels.set.request" => {
-            if !require_any(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_WORKSPACE_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(workspace_id) = req_str(body, "workspaceId") else {
                 err(
                     out,
@@ -7571,7 +7833,22 @@ async fn dispatch_admitted_inner(
                     names.push(name.to_string());
                 }
             }
-            match ctx.core.set_workspace_labels(&workspace_id, &names).await {
+            // Detached gated unit: the guard claims inside
+            // the workspace registry flock, so eviction/
+            // abort while queued commits nothing.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .set_workspace_labels_gated(&workspace_id, &names, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "workspace.labels.set task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(workspace) => send(
                     out,
                     rpc_response(
@@ -12463,6 +12740,442 @@ mod bounds_tests {
             !ctx.registry.lock().await.contains_key(&victim_id),
             "evicted victim still registered"
         );
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort credential/principal revoke while queued on the
+    /// auth flock: nothing revokes, nobody evicts. Abort
+    /// after the commit claim (eviction blocked on a victim
+    /// session lock): the detached unit still evicts instead
+    /// of leaving revoked sessions live until the
+    /// revalidation tick.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoke_abort_queued_revokes_nothing_abort_after_claim_evicts() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let owner = owner_permissions();
+        let mint = |ctx: &RpcContext| {
+            let created = ctx.auth.create_invitation(&owner, None, 600, None).unwrap();
+            ctx.auth.redeem_invitation(&created.code).unwrap()
+        };
+        let cred_victim = mint(&ctx);
+        let principal_victim = mint(&ctx);
+        let caller = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            auth_kind: Some("localCredential".to_string()),
+            permissions: [PERM_ACCESS_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        async fn register_victim(
+            ctx: &RpcContext,
+            credential_id: &str,
+            principal_id: &str,
+        ) -> (Uuid, Arc<Mutex<SessionState>>) {
+            let id = Uuid::new_v4();
+            let session = Arc::new(Mutex::new(SessionState {
+                conn_id: Some(id),
+                authenticated: true,
+                auth_kind: Some("credential".to_string()),
+                credential_id: Some(credential_id.to_string()),
+                principal_id: Some(principal_id.to_string()),
+                ..Default::default()
+            }));
+            let channel = Out::channel(1 << 20);
+            ctx.registry.lock().await.insert(
+                id,
+                ConnHandle {
+                    tx: channel.out.clone(),
+                    session: session.clone(),
+                },
+            );
+            (id, session)
+        }
+        let (cred_victim_id, cred_victim_session) =
+            register_victim(&ctx, &cred_victim.credential_id, &cred_victim.principal_id).await;
+        let (principal_victim_id, principal_victim_session) = register_victim(
+            &ctx,
+            &principal_victim.credential_id,
+            &principal_victim.principal_id,
+        )
+        .await;
+
+        // Queued on the flock, then aborted: no revoke, no eviction.
+        let held = hold_auth_store_flock(&ctx);
+        let handler = {
+            let (ctx, caller) = (ctx.clone(), caller.clone());
+            let out = Out::channel(1 << 20).out;
+            let body = json!({ "credentialId": cred_victim.credential_id });
+            tokio::spawn(async move {
+                handle_credential_revoke(&ctx, &caller, &out, Some("r-cred"), &body).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            ctx.auth.authenticate_credential(&cred_victim.token).is_ok(),
+            "aborted queued credential revoke committed"
+        );
+        assert!(cred_victim_session.lock().await.authenticated);
+
+        // Post-claim abort, credential: eviction blocks on
+        // the victim lock after the commit lands.
+        let victim_guard = cred_victim_session.lock().await;
+        let handler = {
+            let (ctx, caller) = (ctx.clone(), caller.clone());
+            let out = Out::channel(1 << 20).out;
+            let body = json!({ "credentialId": cred_victim.credential_id });
+            tokio::spawn(async move {
+                handle_credential_revoke(&ctx, &caller, &out, Some("r-cred2"), &body).await
+            })
+        };
+        for _ in 0..200 {
+            if ctx
+                .auth
+                .authenticate_credential(&cred_victim.token)
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            ctx.auth
+                .authenticate_credential(&cred_victim.token)
+                .is_err(),
+            "credential committed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(victim_guard);
+        for _ in 0..200 {
+            if !cred_victim_session.lock().await.authenticated {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !cred_victim_session.lock().await.authenticated,
+            "post-claim abort lost the credential eviction"
+        );
+        assert!(!ctx.registry.lock().await.contains_key(&cred_victim_id));
+
+        // Post-claim abort, principal: same detached eviction.
+        let victim_guard = principal_victim_session.lock().await;
+        let handler = {
+            let (ctx, caller) = (ctx.clone(), caller.clone());
+            let out = Out::channel(1 << 20).out;
+            let body = json!({ "principalId": principal_victim.principal_id });
+            tokio::spawn(async move {
+                handle_principal_revoke(&ctx, &caller, &out, Some("r-principal"), &body).await
+            })
+        };
+        for _ in 0..200 {
+            if ctx
+                .auth
+                .authenticate_credential(&principal_victim.token)
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            ctx.auth
+                .authenticate_credential(&principal_victim.token)
+                .is_err(),
+            "principal committed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(victim_guard);
+        for _ in 0..200 {
+            if !principal_victim_session.lock().await.authenticated {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !principal_victim_session.lock().await.authenticated,
+            "post-claim abort lost the principal eviction"
+        );
+        assert!(!ctx.registry.lock().await.contains_key(&principal_victim_id));
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort workspace/agent mutations while queued on their
+    /// flock: nothing commits. Abort archive/mode/model
+    /// after the claim (persist/teardown queued on the
+    /// record flock): the detached unit completes, so the
+    /// archive lands and live mode/model match the record.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_agent_abort_queued_commits_nothing_post_claim_completes() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = ctx.core.create_project(&cwd).await.unwrap();
+        let workspace = ctx
+            .core
+            .create_workspace(
+                &project.project_id,
+                cwd.clone(),
+                agents_core::WorkspaceKind::Directory,
+            )
+            .await
+            .unwrap();
+        let record = ctx
+            .core
+            .create_agent(agents_core::AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Locate the record file for its flock.
+        let record_path = {
+            let mut found = None;
+            for entry in std::fs::read_dir(home.path().join("agents")).unwrap() {
+                let dir = entry.unwrap().path();
+                let candidate = dir.join(format!("{}.json", record.id));
+                if candidate.exists() {
+                    found = Some(candidate);
+                }
+            }
+            found.expect("record file")
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [
+                PERM_WORKSPACE_WRITE.to_string(),
+                PERM_WORKSPACE_MANAGE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        let spawn_rpc = |ctx: &RpcContext,
+                         session: &Arc<Mutex<SessionState>>,
+                         msg_type: &'static str,
+                         body: Value| {
+            let (ctx, session) = (ctx.clone(), session.clone());
+            let out = Out::channel(1 << 20).out;
+            tokio::spawn(async move {
+                dispatch_admitted_inner(&ctx, &session, &out, msg_type, Some("r-gated"), &body)
+                    .await
+            })
+        };
+        let hold_workspace_flock = |home: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &home.join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        let hold_record_flock = |path: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(path),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+
+        // Workspace title aborted during the registry flock.
+        let held = hold_workspace_flock(home.path());
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "workspace.title.set.request",
+            json!({ "workspaceId": workspace.workspace_id, "title": "revoked" }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(ctx.core.list_workspaces(true).await[0].title, None);
+
+        // Agent metadata aborted during the record flock.
+        let held = hold_record_flock(&record_path);
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "agent.metadata.update.request",
+            json!({ "agentId": record.id, "metadata": { "k": "v" } }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(ctx
+            .core
+            .snapshot_async(&record.id)
+            .await
+            .unwrap()
+            .record
+            .metadata
+            .is_empty());
+
+        // Delete aborted during the record flock (pre-claim):
+        // the agent survives.
+        let held = hold_record_flock(&record_path);
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "agent.delete.request",
+            json!({ "agentId": record.id }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(ctx.core.snapshot_async(&record.id).await.is_some());
+
+        // Mode post-claim abort: the claim precedes the
+        // provider apply, the persist queues on the record
+        // flock, and the detached unit still persists.
+        let held = hold_record_flock(&record_path);
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "agent.mode.set.request",
+            json!({ "agentId": record.id, "modeId": "plan" }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        for _ in 0..200 {
+            if ctx
+                .core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref()
+                == Some("plan")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            ctx.core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("plan"),
+            "post-claim abort stranded the mode persist"
+        );
+
+        // Model post-claim abort: same detached persist.
+        let held = hold_record_flock(&record_path);
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "agent.model.set.request",
+            json!({ "agentId": record.id, "modelId": "mock-9" }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        for _ in 0..200 {
+            let snap = ctx.core.snapshot_async(&record.id).await.unwrap();
+            if snap.record.config.as_ref().and_then(|c| c.model.as_deref()) == Some("mock-9") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            ctx.core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .config
+                .as_ref()
+                .and_then(|c| c.model.as_deref()),
+            Some("mock-9"),
+            "post-claim abort stranded the model persist"
+        );
+
+        // Archive post-claim abort: the claim precedes
+        // teardown, the record save queues on the flock, and
+        // the detached teardown still archives.
+        let held = hold_record_flock(&record_path);
+        let handler = spawn_rpc(
+            &ctx,
+            &session,
+            "agent.archive.request",
+            json!({ "agentId": record.id }),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        for _ in 0..200 {
+            if ctx
+                .core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .archived_at
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            ctx.core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .archived_at
+                .is_some(),
+            "post-claim abort stranded the archive teardown"
+        );
+
+        // Positive controls: un-aborted title + delete commit.
+        let out = Out::channel(1 << 20).out;
+        dispatch_admitted_inner(
+            &ctx,
+            &session,
+            &out,
+            "workspace.title.set.request",
+            Some("r-title-ok"),
+            &json!({ "workspaceId": workspace.workspace_id, "title": "kept" }),
+        )
+        .await;
+        assert_eq!(
+            ctx.core.list_workspaces(true).await[0].title.as_deref(),
+            Some("kept")
+        );
+        dispatch_admitted_inner(
+            &ctx,
+            &session,
+            &out,
+            "agent.delete.request",
+            Some("r-delete-ok"),
+            &json!({ "agentId": record.id }),
+        )
+        .await;
+        assert!(ctx.core.snapshot_async(&record.id).await.is_none());
         let _ = ctx.core.stop().await;
     }
 
