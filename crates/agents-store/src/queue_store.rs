@@ -764,9 +764,14 @@ impl SqliteAgentMessageQueueStore {
     }
 
     /// Replace one recipient's rows with `inputs` in a single
-    /// transaction: a crash or a Conflict/Full input leaves the old
-    /// queue intact instead of the clear-then-enqueue window losing
-    /// admitted messages. `Ok(None)` means the replace committed.
+    /// transaction, diffing against the stored rows: retained
+    /// rows keep their `seq`, `enqueued_at`, and the columns the
+    /// core mirror does not own (`attachments`, `session_mode`,
+    /// `unarchive`, `clear_pending_permissions`), unchanged rows
+    /// are not rewritten at all, and only removed/changed/new
+    /// rows are deleted/updated/inserted. A crash or a
+    /// Conflict/Full input leaves the old queue intact.
+    /// `Ok(None)` means the replace committed.
     pub fn replace_recipient(
         &self,
         recipient_id: &str,
@@ -794,21 +799,402 @@ impl SqliteAgentMessageQueueStore {
     /// prompt-receipt claim — see
     /// `SqliteStore::claim_receipt_and_replace_queue`).
     /// `Ok(Some(..))` is Conflict/Full: the caller must roll back.
+    ///
+    /// Diff-sync, not delete-all + re-enqueue: the old shape
+    /// churned every `seq`, reset every `enqueued_at`, destroyed
+    /// columns the core mirror does not own, and rewrote the
+    /// whole queue (up to the 32 MiB admission cap) on every
+    /// mutation. Here retained rows are compared on light
+    /// columns only — fingerprint (which covers every core-owned
+    /// field, see `queue_fingerprint` in agents-core), held,
+    /// urgency, state — plus JSON-validity flags, so a corrupt
+    /// column reads as "changed" and is reset from the input
+    /// (healed) instead of freezing the sync or dispatching
+    /// wrong. Desired rows always land `state='queued'` with
+    /// `dispatch_attempted_at=NULL`: the in-memory queue is the
+    /// authority and a dispatching row it still lists is queued
+    /// work again.
     pub(crate) fn replace_recipient_in_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
         recipient_id: &str,
         inputs: &[EnqueueStoreInput],
     ) -> Result<Option<EnqueueStoreResult>, QueueStoreError> {
-        tx.execute(
-            "DELETE FROM agent_message_queue_items WHERE recipient_id = ?1",
-            params![recipient_id],
-        )?;
+        // Validate before any write: an input addressed to a
+        // different recipient must never land in (or clear) this
+        // recipient's queue.
         for input in inputs {
-            match self.enqueue_in_tx(tx, input)? {
-                EnqueueStoreResult::Inserted(_) | EnqueueStoreResult::Duplicate(_) => {}
-                other => return Ok(Some(other)),
+            if input.recipient_id != recipient_id {
+                return Err(QueueStoreError::Message(format!(
+                    "queue replace for recipient {recipient_id} carries input for recipient {}",
+                    input.recipient_id
+                )));
             }
+            if input.id.is_empty() || input.enqueued_at.is_empty() {
+                return Err(QueueStoreError::Message(
+                    "Queued message id and enqueuedAt must be non-empty".into(),
+                ));
+            }
+        }
+        // Dedupe desired ids: an identical-fingerprint repeat is
+        // an idempotent retry (first occurrence wins, position
+        // included); a differing fingerprint under one id is a
+        // Conflict and the caller rolls back.
+        let mut desired: Vec<&EnqueueStoreInput> = Vec::with_capacity(inputs.len());
+        let mut desired_pos: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(inputs.len());
+        for input in inputs {
+            match desired_pos.get(input.id.as_str()) {
+                Some(&pos) => {
+                    if desired[pos].fingerprint != input.fingerprint {
+                        return Ok(Some(EnqueueStoreResult::Conflict));
+                    }
+                }
+                None => {
+                    desired_pos.insert(input.id.as_str(), desired.len());
+                    desired.push(input);
+                }
+            }
+        }
+
+        // Existing rows, light columns only: never read the
+        // (potentially 32 MiB) text/attachments payloads to
+        // decide nothing changed. Validity flags use CASE so
+        // `json_type` never runs on malformed JSON (it raises).
+        struct LightRow {
+            id_json: String,
+            seq: i64,
+            held: i64,
+            urgency: Option<String>,
+            state: String,
+            attempted: bool,
+            fingerprint_json: Option<String>,
+            fingerprint_ok: bool,
+            text_ok: bool,
+            source_ok: bool,
+            provider_switch_ok: bool,
+            attachments_ok: bool,
+            session_mode_ok: bool,
+            unarchive: i64,
+            clear_pending_permissions: i64,
+        }
+        fn json_string_ok(column: &str) -> String {
+            format!(
+                "CASE WHEN typeof({column}) <> 'text' THEN 0 \
+                 WHEN json_valid({column}) = 0 THEN 0 \
+                 WHEN json_type({column}) = 'text' THEN 1 ELSE 0 END"
+            )
+        }
+        fn json_value_ok(column: &str) -> String {
+            format!(
+                "CASE WHEN typeof({column}) <> 'text' THEN 0 \
+                 WHEN json_valid({column}) = 1 THEN 1 ELSE 0 END"
+            )
+        }
+        fn opt_json_string_ok(column: &str) -> String {
+            format!(
+                "CASE WHEN {column} IS NULL THEN 1 ELSE {} END",
+                json_string_ok(column)
+            )
+        }
+        fn opt_json_value_ok(column: &str) -> String {
+            format!(
+                "CASE WHEN {column} IS NULL THEN 1 ELSE {} END",
+                json_value_ok(column)
+            )
+        }
+        let light_sql = format!(
+            "SELECT id_json, seq, \
+                    CASE WHEN typeof(held) = 'integer' THEN held ELSE -1 END, \
+                    CASE WHEN urgency IS NULL THEN NULL \
+                         WHEN typeof(urgency) = 'text' THEN urgency ELSE char(0) END, \
+                    CASE WHEN typeof(state) = 'text' THEN state ELSE char(0) END, \
+                    dispatch_attempted_at IS NOT NULL, \
+                    CASE WHEN typeof(fingerprint_json) = 'text' THEN fingerprint_json END, \
+                    {}, {}, {}, {}, {}, {}, \
+                    CASE WHEN typeof(unarchive) = 'integer' THEN unarchive ELSE -1 END, \
+                    CASE WHEN typeof(clear_pending_permissions) = 'integer' \
+                         THEN clear_pending_permissions ELSE -1 END \
+             FROM agent_message_queue_items WHERE recipient_id = ?1 ORDER BY seq ASC",
+            opt_json_string_ok("fingerprint_json"),
+            json_string_ok("text_json"),
+            opt_json_value_ok("source_json"),
+            opt_json_value_ok("provider_switch_json"),
+            json_value_ok("attachments_json"),
+            opt_json_string_ok("session_mode_json"),
+        );
+        let existing: Vec<LightRow> = {
+            let mut stmt = tx.prepare(&light_sql)?;
+            let rows = stmt.query_map(params![recipient_id], |row| {
+                Ok(LightRow {
+                    id_json: row.get(0)?,
+                    seq: row.get(1)?,
+                    held: row.get(2)?,
+                    urgency: row.get(3)?,
+                    state: row.get(4)?,
+                    attempted: row.get(5)?,
+                    fingerprint_json: row.get(6)?,
+                    fingerprint_ok: row.get::<_, i64>(7)? == 1,
+                    text_ok: row.get::<_, i64>(8)? == 1,
+                    source_ok: row.get::<_, i64>(9)? == 1,
+                    provider_switch_ok: row.get::<_, i64>(10)? == 1,
+                    attachments_ok: row.get::<_, i64>(11)? == 1,
+                    session_mode_ok: row.get::<_, i64>(12)? == 1,
+                    unarchive: row.get(13)?,
+                    clear_pending_permissions: row.get(14)?,
+                })
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+
+        // Capacity: refuse only growth past the cap. A queue
+        // already over it (restored/grandfathered) may sync at
+        // the same size or shrink; it may not grow.
+        if desired.len() as i64 > MAX_AGENT_QUEUE_DEPTH && desired.len() > existing.len() {
+            return Ok(Some(EnqueueStoreResult::Full {
+                limit: MAX_AGENT_QUEUE_DEPTH,
+            }));
+        }
+
+        let existing_by_id: std::collections::HashMap<&str, &LightRow> = existing
+            .iter()
+            .map(|row| (row.id_json.as_str(), row))
+            .collect();
+        let desired_id_json: Vec<String> =
+            desired.iter().map(|input| encode_text(&input.id)).collect();
+        let desired_set: std::collections::HashSet<&str> =
+            desired_id_json.iter().map(String::as_str).collect();
+        let retained: Vec<Option<&LightRow>> = desired_id_json
+            .iter()
+            .map(|id_json| existing_by_id.get(id_json.as_str()).copied())
+            .collect();
+
+        // Delete removed rows (including corrupt-id rows, which
+        // can never match a desired id). Chunked IN lists stay
+        // under SQLite's bound-parameter limit at any depth.
+        let removed: Vec<&str> = existing
+            .iter()
+            .map(|row| row.id_json.as_str())
+            .filter(|id_json| !desired_set.contains(id_json))
+            .collect();
+        for chunk in removed.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "DELETE FROM agent_message_queue_items \
+                 WHERE recipient_id = ?1 AND id_json IN ({placeholders})"
+            );
+            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&recipient_id];
+            for id_json in chunk {
+                values.push(id_json);
+            }
+            tx.execute(&sql, values.as_slice())?;
+        }
+
+        let exhausted = || {
+            QueueStoreError::Message(
+                "queue sequence exhausted (stored counter out of range); refusing to wrap"
+                    .to_string(),
+            )
+        };
+        let stored_next_seq: Option<i64> = tx
+            .query_row(
+                "SELECT next_seq FROM agent_message_queue_recipients WHERE recipient_id = ?1",
+                params![recipient_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let retained_max_seq = retained.iter().flatten().map(|row| row.seq).max();
+        // The counter must stay ahead of every retained seq or an
+        // append would reuse one. Heal a missing/lagging counter
+        // up to retained_max + 1 (monotonic, never a reuse);
+        // a counter ahead of the rows is left alone.
+        if let Some(max_seq) = retained_max_seq {
+            let floor = max_seq.checked_add(1).ok_or_else(exhausted)?;
+            if stored_next_seq.is_none_or(|next| next < floor) {
+                tx.execute(
+                    "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) \
+                     VALUES (?1, ?2) ON CONFLICT (recipient_id) DO UPDATE \
+                     SET next_seq = MAX(next_seq, excluded.next_seq)",
+                    params![recipient_id, floor],
+                )?;
+            }
+        }
+
+        // Retained reorder: if retained seqs are not already
+        // strictly increasing in desired order, renumber them
+        // above every seq/counter in play so the new order is
+        // exact and no UNIQUE step collides. In-order retained
+        // rows keep their seq untouched.
+        let retained_seqs: Vec<i64> = retained.iter().flatten().map(|row| row.seq).collect();
+        if retained_seqs.windows(2).any(|pair| pair[0] >= pair[1]) {
+            let base = stored_next_seq
+                .unwrap_or(1)
+                .max(retained_max_seq.unwrap_or(0));
+            let mut seq = base;
+            for (input, row) in desired.iter().zip(&retained) {
+                if row.is_some() {
+                    seq = seq.checked_add(1).ok_or_else(exhausted)?;
+                    tx.execute(
+                        "UPDATE agent_message_queue_items SET seq = ?1 \
+                         WHERE recipient_id = ?2 AND id_json = ?3",
+                        params![seq, recipient_id, encode_text(&input.id)],
+                    )?;
+                }
+            }
+            let next_seq = seq.checked_add(1).ok_or_else(exhausted)?;
+            tx.execute(
+                "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) \
+                 VALUES (?1, ?2) ON CONFLICT (recipient_id) DO UPDATE \
+                 SET next_seq = MAX(next_seq, excluded.next_seq)",
+                params![recipient_id, next_seq],
+            )?;
+        }
+
+        // Update changed retained rows: core-owned columns only,
+        // preserving seq/enqueued_at and valid unowned columns.
+        // Corrupt unowned columns reset from the input. A
+        // held-only difference batches into one UPDATE per
+        // target value (the Stop/reopen sync shape).
+        let mut held_flips: [Vec<&str>; 2] = [Vec::new(), Vec::new()];
+        for (index, (input, row)) in desired.iter().zip(&retained).enumerate() {
+            let Some(row) = row else { continue };
+            let existing_fingerprint = if row.fingerprint_ok {
+                row.fingerprint_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<String>(json).ok())
+            } else {
+                None
+            };
+            // No input fingerprint means the caller gave the
+            // diff nothing to compare: treat as changed rather
+            // than silently keeping stale core columns.
+            let core_changed = input.fingerprint.is_none()
+                || !row.fingerprint_ok
+                || existing_fingerprint != input.fingerprint
+                || row.urgency.as_deref() != input.urgency.map(|u| u.as_str())
+                || row.state != QueuedMessageState::Queued.as_str()
+                || row.attempted
+                || !row.text_ok
+                || !row.source_ok
+                || !row.provider_switch_ok;
+            let reset_attachments = !row.attachments_ok;
+            let reset_session_mode = !row.session_mode_ok;
+            let reset_unarchive = !matches!(row.unarchive, 0 | 1);
+            let reset_clear = !matches!(row.clear_pending_permissions, 0 | 1);
+            if !core_changed
+                && !reset_attachments
+                && !reset_session_mode
+                && !reset_unarchive
+                && !reset_clear
+            {
+                if row.held != i64::from(input.held) {
+                    held_flips[usize::from(input.held)].push(&desired_id_json[index]);
+                }
+                continue;
+            }
+            tx.execute(
+                "UPDATE agent_message_queue_items SET \
+                   text_json = ?1, source_json = ?2, provider_switch_json = ?3, \
+                   urgency = ?4, held = ?5, state = 'queued', \
+                   dispatch_attempted_at = NULL, fingerprint_json = ?6, \
+                   attachments_json = CASE WHEN ?7 = 1 THEN ?8 ELSE attachments_json END, \
+                   session_mode_json = CASE WHEN ?9 = 1 THEN ?10 ELSE session_mode_json END, \
+                   unarchive = CASE WHEN ?11 = 1 THEN ?12 ELSE unarchive END, \
+                   clear_pending_permissions = \
+                     CASE WHEN ?13 = 1 THEN ?14 ELSE clear_pending_permissions END \
+                 WHERE recipient_id = ?15 AND id_json = ?16",
+                params![
+                    encode_text(&input.text),
+                    input
+                        .source
+                        .as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into())),
+                    input
+                        .provider_switch
+                        .as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into())),
+                    input.urgency.map(|u| u.as_str()),
+                    i64::from(input.held),
+                    input.fingerprint.as_deref().map(encode_text),
+                    i64::from(reset_attachments),
+                    serde_json::to_string(&input.attachments).unwrap_or_else(|_| "null".into()),
+                    i64::from(reset_session_mode),
+                    input.session_mode.as_deref().map(encode_text),
+                    i64::from(reset_unarchive),
+                    i64::from(input.unarchive),
+                    i64::from(reset_clear),
+                    i64::from(input.clear_pending_permissions),
+                    recipient_id,
+                    desired_id_json[index],
+                ],
+            )?;
+        }
+        for (held, id_jsons) in held_flips.iter().enumerate() {
+            for chunk in id_jsons.chunks(500) {
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 3))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "UPDATE agent_message_queue_items SET held = ?1 \
+                     WHERE recipient_id = ?2 AND id_json IN ({placeholders})"
+                );
+                let held_value = held as i64;
+                let mut values: Vec<&dyn rusqlite::ToSql> = vec![&held_value, &recipient_id];
+                for id_json in chunk {
+                    values.push(id_json);
+                }
+                tx.execute(&sql, values.as_slice())?;
+            }
+        }
+
+        // Insert new rows at their desired position: before the
+        // next retained row when there is one (allocate_sequence
+        // shifts the tail), appended otherwise.
+        for (index, input) in desired.iter().enumerate() {
+            if retained[index].is_some() {
+                continue;
+            }
+            let insert_before = desired[index + 1..]
+                .iter()
+                .zip(&retained[index + 1..])
+                .find(|(_, row)| row.is_some())
+                .map(|(next, _)| next.id.as_str());
+            let (seq, next_seq) = allocate_sequence(tx, recipient_id, insert_before)?;
+            tx.execute(
+                "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) \
+                 VALUES (?1, ?2) ON CONFLICT (recipient_id) DO UPDATE \
+                 SET next_seq = MAX(next_seq, excluded.next_seq)",
+                params![recipient_id, next_seq],
+            )?;
+            insert_row(
+                tx,
+                &PersistedQueuedMessage {
+                    id: input.id.clone(),
+                    recipient_id: recipient_id.to_string(),
+                    seq,
+                    enqueued_at: input.enqueued_at.clone(),
+                    text: input.text.clone(),
+                    attachments: input.attachments.clone(),
+                    source: input.source.clone(),
+                    session_mode: input.session_mode.clone(),
+                    provider_switch: input.provider_switch.clone(),
+                    unarchive: input.unarchive,
+                    clear_pending_permissions: input.clear_pending_permissions,
+                    urgency: input.urgency,
+                    held: input.held,
+                    state: QueuedMessageState::Queued,
+                    dispatch_attempted_at: None,
+                    fingerprint: input.fingerprint.clone(),
+                },
+            )?;
         }
         Ok(None)
     }
@@ -1049,5 +1435,360 @@ mod corrupt_row_tests {
         let items = store.list_by_recipient("agent1").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].provider_switch.as_ref().unwrap()["provider"], "pi");
+    }
+}
+
+#[cfg(test)]
+mod diff_sync_tests {
+    use super::*;
+
+    /// Core-mirror-shaped input: attachments/session_mode empty,
+    /// as `queued_message_to_enqueue_input` produces. The stored
+    /// row's unowned columns are richer (see `seed_rich`) and a
+    /// diff-sync must not destroy them.
+    fn input(id: &str, text: &str) -> EnqueueStoreInput {
+        EnqueueStoreInput {
+            id: id.into(),
+            recipient_id: "agent1".into(),
+            enqueued_at: "2026-12-18T00:00:00Z".into(),
+            text: text.into(),
+            attachments: Value::Array(vec![]),
+            source: Some(serde_json::json!({"sender": "human"})),
+            session_mode: None,
+            provider_switch: None,
+            unarchive: false,
+            clear_pending_permissions: false,
+            urgency: None,
+            held: false,
+            fingerprint: Some(format!("fp-{id}-{text}")),
+            insert_before_id: None,
+        }
+    }
+
+    fn seed_rich(store: &SqliteAgentMessageQueueStore, id: &str, text: &str) {
+        let mut rich = input(id, text);
+        rich.enqueued_at = "2026-12-17T00:00:00Z".into();
+        rich.attachments = serde_json::json!([{"kind": "image", "ref": id}]);
+        rich.session_mode = Some("plan".into());
+        rich.unarchive = true;
+        rich.clear_pending_permissions = true;
+        store.enqueue(rich).unwrap();
+    }
+
+    fn assert_rich_preserved(item: &PersistedQueuedMessage) {
+        assert_eq!(item.enqueued_at, "2026-12-17T00:00:00Z", "{}", item.id);
+        assert_eq!(
+            item.attachments,
+            serde_json::json!([{"kind": "image", "ref": item.id}]),
+            "{}",
+            item.id
+        );
+        assert_eq!(item.session_mode.as_deref(), Some("plan"), "{}", item.id);
+        assert!(
+            item.unarchive && item.clear_pending_permissions,
+            "{}",
+            item.id
+        );
+    }
+
+    #[test]
+    fn append_withdraw_and_hold_preserve_retained_rows() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        seed_rich(&store, "m2", "two");
+        // Append m3: m1/m2 keep seq, enqueued_at, unowned columns.
+        let outcome = store
+            .replace_recipient(
+                "agent1",
+                &[input("m1", "one"), input("m2", "two"), input("m3", "three")],
+            )
+            .unwrap();
+        assert!(outcome.is_none());
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|m| (m.id.as_str(), m.seq))
+                .collect::<Vec<_>>(),
+            vec![("m1", 1), ("m2", 2), ("m3", 3)]
+        );
+        assert_rich_preserved(&items[0]);
+        assert_rich_preserved(&items[1]);
+        // Withdraw m2 by omission; hold the rest in one sync.
+        let mut held_m1 = input("m1", "one");
+        held_m1.held = true;
+        let mut held_m3 = input("m3", "three");
+        held_m3.held = true;
+        store
+            .replace_recipient("agent1", &[held_m1, held_m3])
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|m| (m.id.as_str(), m.seq))
+                .collect::<Vec<_>>(),
+            vec![("m1", 1), ("m3", 3)]
+        );
+        assert!(items.iter().all(|m| m.held));
+        assert_rich_preserved(&items[0]);
+        // Unhold flips back without touching anything else.
+        store
+            .replace_recipient("agent1", &[input("m1", "one"), input("m3", "three")])
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert!(items.iter().all(|m| !m.held));
+        assert_eq!(items[0].seq, 1);
+        assert_rich_preserved(&items[0]);
+    }
+
+    #[test]
+    fn middle_insert_and_reorder_land_in_desired_order() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        seed_rich(&store, "m3", "three");
+        store
+            .replace_recipient(
+                "agent1",
+                &[input("m1", "one"), input("m2", "two"), input("m3", "three")],
+            )
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(
+            items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m2", "m3"]
+        );
+        assert_eq!(items[0].seq, 1, "head retained row keeps its seq");
+        assert_rich_preserved(&items[0]);
+        assert_rich_preserved(&items[2]);
+        // Reorder retained rows: exact desired order, renumbered
+        // above the previous counter, unowned columns intact.
+        let max_before = items.iter().map(|m| m.seq).max().unwrap();
+        store
+            .replace_recipient(
+                "agent1",
+                &[input("m3", "three"), input("m1", "one"), input("m2", "two")],
+            )
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(
+            items.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m3", "m1", "m2"]
+        );
+        assert!(items.iter().all(|m| m.seq > max_before), "{items:?}");
+        assert_rich_preserved(&items[0]);
+        assert_rich_preserved(&items[1]);
+        // A new append after the renumber does not reuse a seq.
+        store
+            .replace_recipient(
+                "agent1",
+                &[
+                    input("m3", "three"),
+                    input("m1", "one"),
+                    input("m2", "two"),
+                    input("m4", "four"),
+                ],
+            )
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items.last().unwrap().id, "m4");
+        let mut seqs: Vec<i64> = items.iter().map(|m| m.seq).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), items.len());
+    }
+
+    #[test]
+    fn changed_retained_row_updates_core_columns_only() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        store
+            .mark_dispatching("agent1", &["m1".to_string()], "2026-12-18T01:00:00Z")
+            .unwrap();
+        // Same id, new text/fingerprint, urgency set: core
+        // columns update, state re-queues, unowned survive.
+        let mut changed = input("m1", "edited");
+        changed.urgency = Some(QueuedMessageUrgency::Steer);
+        store.replace_recipient("agent1", &[changed]).unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items[0].text, "edited");
+        assert_eq!(items[0].seq, 1);
+        assert_eq!(items[0].state, QueuedMessageState::Queued);
+        assert_eq!(items[0].dispatch_attempted_at, None);
+        assert_eq!(items[0].urgency, Some(QueuedMessageUrgency::Steer));
+        assert_rich_preserved(&items[0]);
+    }
+
+    #[test]
+    fn duplicate_desired_ids_dedupe_or_conflict() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        // Identical fingerprint repeat: tolerated, one row.
+        let outcome = store
+            .replace_recipient("agent1", &[input("m1", "one"), input("m1", "one")])
+            .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(store.list_by_recipient("agent1").unwrap().len(), 1);
+        // Differing fingerprint: Conflict, old queue intact.
+        let outcome = store
+            .replace_recipient("agent1", &[input("m1", "one"), input("m1", "other")])
+            .unwrap();
+        assert!(matches!(outcome, Some(EnqueueStoreResult::Conflict)));
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "one");
+    }
+
+    #[test]
+    fn recipient_mismatch_is_refused_without_writes() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        let mut foreign = input("m2", "two");
+        foreign.recipient_id = "agent2".into();
+        let err = store
+            .replace_recipient("agent1", &[input("m1", "one"), foreign])
+            .unwrap_err();
+        assert!(err.to_string().contains("agent2"), "{err}");
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "m1");
+        assert!(store.list_by_recipient("agent2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_columns_heal_from_input_instead_of_freezing() {
+        for (column, value) in [
+            ("text_json", "{bad"),
+            ("source_json", "{bad"),
+            ("provider_switch_json", "{bad"),
+            ("fingerprint_json", "{bad"),
+            ("attachments_json", "x"),
+            ("session_mode_json", "{bad"),
+        ] {
+            let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+            seed_rich(&store, "m1", "one");
+            store
+                .connection()
+                .execute(
+                    &format!("UPDATE agent_message_queue_items SET {column} = ?1"),
+                    params![value],
+                )
+                .unwrap();
+            assert!(store.list_by_recipient("agent1").is_err(), "{column}");
+            store
+                .replace_recipient("agent1", &[input("m1", "one")])
+                .unwrap();
+            let items = store.list_by_recipient("agent1").unwrap();
+            assert_eq!(items.len(), 1, "{column}");
+            assert_eq!(items[0].seq, 1, "{column}");
+            assert_eq!(items[0].text, "one", "{column}");
+            assert_eq!(items[0].enqueued_at, "2026-12-17T00:00:00Z", "{column}");
+            // The corrupt column reset from the input; valid
+            // unowned columns were preserved.
+            match column {
+                "attachments_json" => {
+                    assert_eq!(items[0].attachments, Value::Array(vec![]))
+                }
+                "session_mode_json" => assert_eq!(items[0].session_mode, None),
+                _ => assert_rich_preserved(&items[0]),
+            }
+        }
+        // Corrupt held/unarchive integers (CHECK bypassed) heal too.
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        seed_rich(&store, "m1", "one");
+        store
+            .connection()
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE agent_message_queue_items SET held = 7, unarchive = 9",
+                [],
+            )
+            .unwrap();
+        store
+            .replace_recipient("agent1", &[input("m1", "one")])
+            .unwrap();
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert!(!items[0].held);
+        assert!(
+            !items[0].unarchive,
+            "corrupt unowned flag resets from input"
+        );
+    }
+
+    #[test]
+    fn over_cap_queue_is_grandfathered_but_cannot_grow() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        // Seed 150 rows directly: replace from empty would
+        // (correctly) refuse growth past the cap.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO agent_message_queue_recipients VALUES ('agent1', 151)",
+                [],
+            )
+            .unwrap();
+        let tx =
+            Transaction::new_unchecked(store.connection(), TransactionBehavior::Immediate).unwrap();
+        for i in 0..150 {
+            let seeded = input(&format!("m{i}"), "x");
+            insert_row(
+                &tx,
+                &PersistedQueuedMessage {
+                    id: seeded.id.clone(),
+                    recipient_id: "agent1".into(),
+                    seq: i + 1,
+                    enqueued_at: "2026-12-17T00:00:00Z".into(),
+                    text: seeded.text.clone(),
+                    attachments: seeded.attachments.clone(),
+                    source: seeded.source.clone(),
+                    session_mode: None,
+                    provider_switch: None,
+                    unarchive: false,
+                    clear_pending_permissions: false,
+                    urgency: None,
+                    held: false,
+                    state: QueuedMessageState::Queued,
+                    dispatch_attempted_at: None,
+                    fingerprint: seeded.fingerprint.clone(),
+                },
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let desired: Vec<EnqueueStoreInput> =
+            (0..150).map(|i| input(&format!("m{i}"), "x")).collect();
+        // Same size sync (held flip) is grandfathered.
+        let held: Vec<EnqueueStoreInput> = desired
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                item.held = true;
+                item
+            })
+            .collect();
+        assert!(store.replace_recipient("agent1", &held).unwrap().is_none());
+        let items = store.list_by_recipient("agent1").unwrap();
+        assert_eq!(items.len(), 150);
+        assert!(items.iter().all(|m| m.held));
+        assert_eq!(items[0].seq, 1);
+        // Shrink is fine; growth past the existing count is Full
+        // and leaves the queue intact.
+        assert!(store
+            .replace_recipient("agent1", &desired[..149])
+            .unwrap()
+            .is_none());
+        assert_eq!(store.list_by_recipient("agent1").unwrap().len(), 149);
+        let mut grown = desired[..149].to_vec();
+        grown.push(input("extra-1", "x"));
+        grown.push(input("extra-2", "x"));
+        let outcome = store.replace_recipient("agent1", &grown).unwrap();
+        assert!(matches!(
+            outcome,
+            Some(EnqueueStoreResult::Full { limit: 100 })
+        ));
+        assert_eq!(store.list_by_recipient("agent1").unwrap().len(), 149);
     }
 }

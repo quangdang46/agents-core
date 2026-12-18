@@ -285,18 +285,37 @@ fn timeline_rows_to_items(rows: &[Value]) -> Result<Vec<TimelineItem>> {
     Ok(items)
 }
 
-/// Fingerprint for queue duplicate detection: the kernel compares
-/// fingerprints, so it must cover id + text + staged switch — the
-/// same rule as the in-memory queue (same id + same text + same
-/// switch is an idempotent retry, same id with a different text or
-/// switch conflicts).
+/// Fingerprint for queue duplicate detection: SHA-256 hex over
+/// (id, text, staged switch, sender, behavior, has_receipt) —
+/// every core-owned field the queue mirror persists, so the
+/// store-level diff-sync can treat fingerprint equality as
+/// "core-owned columns unchanged" and skip the row. Same id +
+/// same fingerprint is an idempotent retry; same id with a
+/// different text/switch/sender/behavior/receipt flag conflicts.
+/// The hash keeps the stored fingerprint 64 bytes however large
+/// the prompt text is (the previous form embedded the full text
+/// JSON, so every sync rewrote it). Rows written before this
+/// form carry a legacy fingerprint that never matches: the
+/// first diff-sync after upgrade treats each as changed and
+/// rewrites it once (seq/enqueued_at/unowned columns preserved);
+/// a direct re-enqueue against a legacy row conflicts instead of
+/// duplicating, which is the pre-existing fingerprint-mismatch
+/// rule.
 fn queue_fingerprint(message: &QueuedMessage) -> String {
-    serde_json::to_string(&(
-        message.message_id.clone(),
-        message.text.clone(),
-        message.provider_switch.clone(),
+    use sha2::{Digest, Sha256};
+    let payload = serde_json::to_vec(&(
+        &message.message_id,
+        &message.text,
+        &message.provider_switch,
+        message.sender.as_str(),
+        message.behavior.as_str(),
+        message.has_receipt,
     ))
-    .unwrap_or_else(|_| message.message_id.clone())
+    .unwrap_or_else(|_| message.message_id.as_bytes().to_vec());
+    Sha256::digest(&payload)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Convert an in-memory queued message to a kernel enqueue input.
@@ -1388,6 +1407,24 @@ mod tests {
         other.provider_switch = Some(ProviderSwitch::new("pi"));
         assert_ne!(queue_fingerprint(&message), queue_fingerprint(&other));
         assert_eq!(queue_fingerprint(&message), queue_fingerprint(&message));
+        // SHA-256 hex: fixed 64 chars however large the text, and
+        // sender/behavior/has_receipt are covered, not just
+        // id/text/switch.
+        let fingerprint = queue_fingerprint(&message);
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut large = message.clone();
+        large.text = "x".repeat(1_000_000);
+        assert_eq!(queue_fingerprint(&large).len(), 64);
+        let mut variant = message.clone();
+        variant.sender = MessageSenderKind::Human;
+        assert_ne!(fingerprint, queue_fingerprint(&variant));
+        variant = message.clone();
+        variant.behavior = ActiveTurnBehavior::Queue;
+        assert_ne!(fingerprint, queue_fingerprint(&variant));
+        variant = message.clone();
+        variant.has_receipt = true;
+        assert_ne!(fingerprint, queue_fingerprint(&variant));
 
         // Legacy bare-string persisted form still reads.
         let mut legacy = persisted.clone();

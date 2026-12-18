@@ -473,6 +473,67 @@ mod tests {
     }
 
     #[test]
+    fn claim_and_queue_full_rolls_back_receipt_and_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        let now = "2026-12-16T00:00:00Z";
+        // Fill the queue to the cap through the claim path.
+        let full: Vec<EnqueueStoreInput> = (0..100)
+            .map(|i| queue_input(&format!("m{i}"), &format!("fp{i}")))
+            .collect();
+        store
+            .claim_receipt_and_replace_queue(
+                "agent.prompt",
+                "agt-1",
+                "m0",
+                "hash",
+                None,
+                now,
+                "agt-1",
+                &full,
+            )
+            .unwrap();
+        // One more desired row is growth past the cap: Full, and
+        // the receipt claim rolls back with the queue replace so
+        // the key stays retryable and the queue is untouched.
+        let mut grown = full.clone();
+        grown.push(queue_input("m100", "fp100"));
+        let err = store
+            .claim_receipt_and_replace_queue(
+                "agent.prompt",
+                "agt-1",
+                "m100",
+                "hash",
+                None,
+                now,
+                "agt-1",
+                &grown,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClaimQueueError::Queue(ref outcome)
+                    if matches!(**outcome, EnqueueStoreResult::Full { limit: 100 })
+            ),
+            "{err}"
+        );
+        assert!(store
+            .receipts()
+            .get("agent.prompt", "agt-1", "m100")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .queue_store()
+                .list_by_recipient("agt-1")
+                .unwrap()
+                .len(),
+            100
+        );
+    }
+
+    #[test]
     fn preflight_refuses_newer_schema_without_partial_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agents-core.db");
