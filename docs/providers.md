@@ -74,8 +74,8 @@ Notes:
 - Catalog modes carry `isUnattended` only when the semantics are
   known: `true` for Claude `bypassPermissions` and Codex/OpenCode
   `full-access`, `false` for the other built-in Claude/Codex/
-  OpenCode/Pi/mock modes, and absent for ACP-advertised or
-  synthetic modes and the catalog-only Muse/MSP modes, whose
+  OpenCode/Pi/mock modes, and absent for ACP-advertised modes
+  and the catalog-only Muse/MSP modes, whose
   approval behaviour the core cannot prove. Absent means unknown,
   never attended; do not guess it from a mode's name.
 - Pi/Codex rewind+fork are wired (Pi fork-style cut, Codex
@@ -180,6 +180,30 @@ Notes:
   schedule `new-agent` target is not provider-checked at
   schedule creation, so an unsupported target fails each run's
   agent creation with the same error.
+- Modes (`modeId`): a present mode must be one the driver
+  actually runs. The core checks it against the provider catalog
+  at agent creation, `set_mode`, provider-switch admission and
+  dispatch, and schedule admission; each driver re-checks at
+  session create/resume and `set_mode` against its own spec —
+  the static mode list for Claude, Codex, OpenCode, Pi (only
+  `default`), the one-shot CLI fallback, Muse/MSP, and mock, and
+  the advertised `configOptions` values for ACP once known. An
+  unknown id is `invalid_request` (`unknown mode '<id>' for
+  provider '<provider>' (known: ...)`), never a silent landing
+  on the driver default (Claude no `--permission-mode`, Codex
+  `workspace-write`, OpenCode `build`, Pi ignoring the
+  selection) while runtime info stamps the requested typo; a
+  legacy record carrying a bad mode fails the same way at its
+  next session create/resume. Before the first ACP session
+  advertises its mode select, the catalog publishes `modes: []`
+  with no `defaultModeId` and `incomplete: true` — including
+  with configured models — so a real advertised mode is not
+  blocked pre-spawn and no synthetic `default` mode claims a
+  complete catalog; the requested mode is then validated
+  against the advertised values at session creation. Runtime
+  and current mode report only what the agent advertised
+  (absent when it advertised none). Custom providers inherit
+  their base driver's mode list through `extends`.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

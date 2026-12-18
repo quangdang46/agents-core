@@ -690,7 +690,11 @@ impl PiClient {
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
             models: spec.models.clone(),
-            modes: spec.modes.clone(),
+            modes: if spec.modes.is_empty() {
+                crate::cli::builtin_modes("pi")
+            } else {
+                spec.modes.clone()
+            },
             rpc_timeout: spec
                 .rpc_timeout_ms
                 .filter(|ms| *ms > 0)
@@ -714,7 +718,7 @@ impl PiClient {
             args,
             env: HashMap::new(),
             models: Vec::new(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("pi"),
             rpc_timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -735,6 +739,10 @@ impl PiClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        // Pi has only `default`: any other mode rejects here
+        // instead of being ignored at spawn while the record
+        // and runtime claim it (set_mode already refused).
+        crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -1549,11 +1557,6 @@ impl AgentSession for PiSession {
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        if self.modes.is_empty() {
-            // No declared modes on this spec: the synthetic
-            // default's unattended semantics are unknown.
-            return Ok(vec![crate::common::mode("default", "Default", None)]);
-        }
         Ok(self.modes.clone())
     }
 
@@ -1562,16 +1565,11 @@ impl AgentSession for PiSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
-        // Pi RPC has no mode switch; only the default mode this
-        // session actually runs in is accepted. Anything else is
-        // a typed refusal, not a silent no-op success.
-        if mode_id == "default" {
-            return Ok(());
-        }
-        Err(AgentsError::provider(
-            &self.provider_id,
-            format!("mode '{mode_id}' is not supported by Pi (only 'default')"),
-        ))
+        // Pi RPC has no mode switch; only the `default` mode
+        // this session actually runs in is accepted. Anything
+        // else is the shared unknown-mode refusal, not a
+        // silent no-op success.
+        crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
@@ -1920,10 +1918,15 @@ done
         assert!(err.to_string().contains("thinkingOptionId"), "{err}");
         assert!(err.to_string().contains("pi-ultra"), "{err}");
         // Session-level refusals name the custom id too.
+        // Mode refusal is the shared unknown-mode
+        // InvalidConfig (Pi knows only `default`).
         let err = session.set_mode("plan").await.unwrap_err();
         assert!(
-            err.to_string().starts_with("provider error (pi-ultra):"),
-            "{err}"
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'plan' for provider 'pi-ultra' (known: default)"),
+            "{err:?}"
         );
         let err = session.set_model(Some("bare")).await.unwrap_err();
         assert!(

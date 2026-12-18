@@ -567,7 +567,11 @@ impl CodexClient {
             env: spec.env.clone(),
             models: spec.models.clone(),
             models_configured: spec.models_configured,
-            modes: spec.modes.clone(),
+            modes: if spec.modes.is_empty() {
+                crate::cli::builtin_modes("codex")
+            } else {
+                spec.modes.clone()
+            },
         }
     }
 
@@ -582,7 +586,7 @@ impl CodexClient {
             env: HashMap::new(),
             models: Vec::new(),
             models_configured: false,
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("codex"),
         }
     }
 
@@ -657,6 +661,7 @@ impl CodexClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
         let (transport, mut incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
@@ -775,6 +780,7 @@ impl AgentClient for CodexClient {
             overrides.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        crate::common::validate_mode(&self.id, &self.modes, overrides.mode_id.as_deref())?;
         let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
         let resume_params = thread_resume_params_with_thinking(
             &handle.session_id,
@@ -1564,6 +1570,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
         let mut mode = self.mode.lock().unwrap();
         if mode.as_str() != mode_id {
             *mode = mode_id.to_string();
@@ -1918,7 +1925,7 @@ mod tests {
             provider_id: "codex".into(),
             label: "Codex".into(),
             env: HashMap::new(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("codex"),
             binary: PathBuf::from("/bin/cat"),
             args: Vec::new(),
             thread_id: Mutex::new("thread-1".into()),
@@ -2442,6 +2449,20 @@ done
             Some("plan")
         );
         session.run("plan it", &tx).await.unwrap();
+        // Unknown mode refuses, current mode unchanged (no
+        // silent workspace-write under a stamped typo).
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'codex'"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
         // And back out to full-access.
         session.set_mode("full-access").await.unwrap();
         session.run("go", &tx).await.unwrap();

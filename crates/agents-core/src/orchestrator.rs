@@ -684,9 +684,16 @@ fn validate_optional_setting(value: Option<&str>, field: &str) -> Result<()> {
 /// `set_mode`, provider-switch admission/dispatch, and
 /// schedule admission: a present mode must be one the
 /// provider catalog offers. An empty known list means the
-/// provider does not declare modes (or its catalog could
-/// not be fetched), so the mode passes through to the
-/// provider itself; a non-empty list rejects a typo as
+/// modes are not known yet (an ACP catalog before the
+/// first session advertises its mode select publishes
+/// `modes: []` with `incomplete: true`, never a synthetic
+/// `default` that would block the agent's real modes; a
+/// failed catalog fetch declares nothing either), so the
+/// mode passes through to the driver, which validates it
+/// against its own spec — static mode lists for
+/// Claude/Codex/OpenCode/Pi/CLI/MSP/mock, the advertised
+/// values for ACP — at session create/resume and
+/// `set_mode`. A non-empty list rejects a typo as
 /// [`AgentsError::InvalidConfig`] instead of letting the
 /// driver land on its default while the record claims the
 /// typo. Same message and taxonomy on every surface.

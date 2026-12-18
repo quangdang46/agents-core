@@ -732,6 +732,27 @@ impl AcpClient {
         }
     }
 
+    /// Mode check before spawn when a previous session
+    /// already advertised the mode select (the catalog
+    /// cache): a mode outside it rejects without spawning.
+    /// Pre-spawn with nothing advertised yet the mode
+    /// passes through and `apply_config` validates it
+    /// against the new session's advertised values.
+    fn validate_cached_mode(&self, mode_id: Option<&str>) -> Result<()> {
+        if let Some(mode_id) = mode_id {
+            if mode_id.trim().is_empty() {
+                return Err(AgentsError::InvalidConfig(
+                    "modeId must not be empty".into(),
+                ));
+            }
+            let cached = self.catalog_cache.lock().unwrap().clone();
+            if let Some(catalog) = cached.filter(|catalog| !catalog.modes.is_empty()) {
+                crate::common::validate_mode(&self.spec.id, &catalog.modes, Some(mode_id))?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_session(
         &self,
         session_id: String,
@@ -808,6 +829,7 @@ impl AgentClient for AcpClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.spec.models)),
         )?;
+        self.validate_cached_mode(config.mode_id.as_deref())?;
         let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
@@ -870,6 +892,7 @@ impl AgentClient for AcpClient {
             overrides.model.as_deref(),
             Some(&crate::common::models_catalog(&self.spec.models)),
         )?;
+        self.validate_cached_mode(overrides.mode_id.as_deref())?;
         // ACP `session/load` replays the previous session as
         // `session/update` notifications before responding; the
         // drain below discards that replay (the owned timeline
@@ -937,19 +960,28 @@ impl AgentClient for AcpClient {
         // Configured models replace runtime-discovered ones
         // (docs/custom-providers.md); modes still come from the
         // last session's advertised options when known.
+        // Before any session advertises them the modes are
+        // unknown: publish none (`modes: []`, no default)
+        // with `incomplete: true` — a synthetic `default`
+        // mode would block the agent's real modes at core
+        // catalog validation and claim a complete catalog
+        // (`incomplete: false`) the agent never confirmed.
+        // An empty mode list is the core's pass-through: the
+        // requested mode reaches this driver, which validates
+        // it against the advertised values after spawn.
         if !self.spec.models.is_empty() {
             let cached = self.catalog_cache.lock().unwrap().clone();
-            let (modes, default_mode_id) = match cached {
+            let (modes, default_mode_id, incomplete) = match cached {
                 Some(catalog) if !catalog.modes.is_empty() => {
-                    (catalog.modes, catalog.default_mode_id)
+                    (catalog.modes, catalog.default_mode_id, false)
                 }
-                _ => (vec![acp_default_mode()], Some("default".into())),
+                _ => (Vec::new(), None, true),
             };
             return Ok(ProviderCatalog {
                 models: self.spec.models.clone(),
                 modes,
                 default_mode_id,
-                incomplete: Some(false),
+                incomplete: Some(incomplete),
             });
         }
         // Real model/mode options once a session has advertised them;
@@ -976,8 +1008,10 @@ impl AgentClient for AcpClient {
                 default_thinking_option_id: None,
                 legacy: None,
             }],
-            modes: vec![acp_default_mode()],
-            default_mode_id: Some("default".into()),
+            // No synthetic mode either (see above): modes
+            // are unknown until a session advertises them.
+            modes: Vec::new(),
+            default_mode_id: None,
             incomplete: Some(true),
         })
     }
@@ -985,12 +1019,6 @@ impl AgentClient for AcpClient {
     async fn is_available(&self) -> bool {
         self.binary_path.is_some()
     }
-}
-
-/// Synthetic `default` mode before a session advertises
-/// real options: unattended semantics unknown (`None`).
-fn acp_default_mode() -> AgentMode {
-    crate::common::mode("default", "Default", None)
 }
 
 /// Synthetic catalog model id for an ACP provider with no
@@ -1181,6 +1209,49 @@ impl AcpSession {
         Ok(())
     }
 
+    /// Modes the agent advertised on this session's mode
+    /// select (empty when it advertised none: the mode set
+    /// is unknown, not a synthetic `default`).
+    fn advertised_modes(&self) -> Vec<AgentMode> {
+        let options = self.config_options.lock().unwrap();
+        find_option(&options, "mode")
+            .map(|option| {
+                option
+                    .values
+                    .iter()
+                    .map(|(value, label, description)| AgentMode {
+                        id: value.clone(),
+                        label: label.clone(),
+                        description: description.clone(),
+                        icon: None,
+                        color_tier: None,
+                        is_unattended: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Validate a requested mode against the advertised
+    /// values when the agent advertised any: an id outside
+    /// them rejects explicitly instead of being sent to an
+    /// agent that may ignore it while runtime info stamps
+    /// the request. Nothing advertised means the mode set
+    /// is unknown, so the id passes to the agent, whose
+    /// own rejection (if any) propagates. Blank never passes.
+    fn validate_advertised_mode(&self, mode_id: &str) -> Result<()> {
+        if mode_id.trim().is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "modeId must not be empty".into(),
+            ));
+        }
+        let advertised = self.advertised_modes();
+        if advertised.is_empty() {
+            return Ok(());
+        }
+        crate::common::validate_mode(&self.provider, &advertised, Some(mode_id))
+    }
+
     /// Apply requested model/mode/thinking from session config,
     /// skipping values the agent already reports as current.
     async fn apply_config(&self, config: &AgentSessionConfig) -> Result<()> {
@@ -1195,7 +1266,10 @@ impl AcpSession {
         }
         if let Some(mode) = config.mode_id.as_deref() {
             if self.current_value("mode").as_deref() != Some(mode) {
+                self.validate_advertised_mode(mode)?;
                 self.set_config_option("mode", mode).await?;
+            } else if mode.trim().is_empty() {
+                self.validate_advertised_mode(mode)?;
             }
         }
         self.apply_thinking_option(config.thinking_option_id.as_deref())
@@ -1646,36 +1720,35 @@ impl AgentSession for AcpSession {
             session_id: Some(self.session_id.clone()),
             model: self.current_value("model"),
             thinking_option_id: self.current_value("thought_level"),
-            mode_id: Some(
-                self.current_value("mode")
-                    .unwrap_or_else(|| "default".into()),
-            ),
+            // No advertised current mode is unknown (`None`),
+            // never a synthetic `default` the agent did not
+            // report.
+            mode_id: self.current_value("mode"),
             extra: None,
         })
     }
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
-        if let Some(catalog) =
-            catalog_from_options(&self.provider, &self.config_options.lock().unwrap())
-        {
-            if !catalog.modes.is_empty() {
-                return Ok(catalog.modes);
-            }
-        }
-        Ok(vec![acp_default_mode()])
+        // Advertised modes only; empty means unknown (the
+        // core then passes the mode to `set_mode`, which
+        // validates against the advertised values).
+        Ok(self.advertised_modes())
     }
 
     async fn get_current_mode(&self) -> Result<Option<String>> {
-        Ok(Some(
-            self.current_value("mode")
-                .unwrap_or_else(|| "default".into()),
-        ))
+        Ok(self.current_value("mode"))
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        if mode_id.trim().is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "modeId must not be empty".into(),
+            ));
+        }
         if self.current_value("mode").as_deref() == Some(mode_id) {
             return Ok(());
         }
+        self.validate_advertised_mode(mode_id)?;
         self.set_config_option("mode", mode_id).await
     }
 
@@ -2192,9 +2265,16 @@ done
             models: Vec::new(),
         };
         let client = AcpClient::with_binary(spec, script);
-        // Synthetic catalog before any session advertises options.
+        // Synthetic catalog before any session advertises
+        // options: synthetic model, but no synthetic mode —
+        // modes unknown (empty, no default, incomplete), so
+        // the real `plan` mode below is not blocked by core
+        // catalog validation before the first spawn.
         let catalog = client.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models[0].id, "opencode-acp-default");
+        assert!(catalog.modes.is_empty(), "{catalog:?}");
+        assert_eq!(catalog.default_mode_id, None);
+        assert_eq!(catalog.incomplete, Some(true));
         let config = AgentSessionConfig {
             provider: "opencode-acp".into(),
             cwd: "/tmp".into(),
@@ -2229,6 +2309,20 @@ done
         let runtime = session.get_runtime_info().await.unwrap();
         assert_eq!(runtime.model.as_deref(), Some("ultra/xxx"));
         assert_eq!(runtime.mode_id.as_deref(), Some("build"));
+        // Unknown mode refuses against the advertised
+        // values, current mode unchanged, nothing sent.
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains(
+                    "unknown mode 'paln' for provider 'opencode-acp' (known: build, plan)"
+                ),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("build")
+        );
 
         // Permission allow -> selected/once, id from the JSON-RPC id.
         for (approve, expected) in [(true, "once"), (false, "reject")] {
@@ -2560,6 +2654,133 @@ done
         let err = client.create_session(&config).await.err().unwrap();
         assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
         assert!(err.to_string().contains("thought_level"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn configured_models_prespawn_catalog_and_advertised_mode_validation() {
+        // Configured models do not make the pre-spawn catalog
+        // complete: modes are unknown until a session
+        // advertises them, so it publishes `modes: []`, no
+        // default, `incomplete: true` (never a synthetic
+        // `default` mode with `incomplete: false`). A legacy
+        // record carrying that synthetic `default` — or any
+        // mode outside the advertised values — fails
+        // explicitly at create/resume; a real advertised
+        // mode applies. Fake ACP agent: advertises
+        // modes build/plan (current build) on session/new
+        // and session/load, echoes set_config_option.
+        let dir = std::env::temp_dir().join(format!("agents-acp-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":[{\"id\":\"mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"build\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"},{\"value\":\"plan\",\"name\":\"Plan\"}]}]}}"
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"build\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"},{\"value\":\"plan\",\"name\":\"Plan\"}]}]}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"$val\",\"options\":[{\"value\":\"build\",\"name\":\"Build\"},{\"value\":\"plan\",\"name\":\"Plan\"}]}]}}"
+      ;;
+  esac
+done
+"#;
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: vec![crate::common::model(
+                "mock-acp",
+                "configured-1",
+                "Configured 1",
+            )],
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].id, "configured-1");
+        assert!(catalog.modes.is_empty(), "{catalog:?}");
+        assert_eq!(catalog.default_mode_id, None);
+        assert_eq!(catalog.incomplete, Some(true));
+
+        // Legacy synthetic `default` is not an advertised
+        // mode: explicit failure, no session on the agent's
+        // real default under a stamped fiction.
+        for mode in ["default", "paln"] {
+            let bad = AgentSessionConfig {
+                provider: "mock-acp".into(),
+                cwd: "/tmp".into(),
+                mode_id: Some(mode.into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&bad).await.err().unwrap();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains(&format!(
+                        "unknown mode '{mode}' for provider 'mock-acp' (known: build, plan)"
+                    )),
+                "{mode}: {err:?}"
+            );
+        }
+        // Real advertised mode applies; catalog then carries
+        // the advertised modes and is complete (configured
+        // models + known modes).
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            mode_id: Some("plan".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(
+            catalog
+                .modes
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["build", "plan"]
+        );
+        assert_eq!(catalog.incomplete, Some(false));
+        // Resume with a bad mode rejects against the known
+        // advertised modes before spawning; a good mode
+        // resumes through session/load and applies.
+        let handle = PersistenceHandle {
+            provider: "mock-acp".into(),
+            session_id: "acp-sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let bad = AgentSessionConfig {
+            mode_id: Some("paln".into()),
+            ..config.clone()
+        };
+        let err = client.resume_session(&handle, &bad).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("unknown mode 'paln'"),
+            "{err:?}"
+        );
+        let resumed = client.resume_session(&handle, &config).await.unwrap();
+        assert_eq!(
+            resumed.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

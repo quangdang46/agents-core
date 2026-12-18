@@ -227,6 +227,20 @@ pub fn builtin_specs() -> Vec<ProviderSpec> {
     ]
 }
 
+/// The built-in mode spec for one base id (empty for an
+/// unknown base). Drivers built without a spec (test
+/// constructors, `from_spec` with an empty mode list) fill
+/// their modes from here so mode validation and the catalog
+/// always run against the base driver's real mode set,
+/// never an empty list that would pass or reject blindly.
+pub(crate) fn builtin_modes(base_id: &str) -> Vec<AgentMode> {
+    builtin_specs()
+        .into_iter()
+        .find(|spec| spec.base_id == base_id)
+        .map(|spec| spec.modes)
+        .unwrap_or_default()
+}
+
 /// A CLI provider client built from a `ProviderSpec`.
 pub struct CliProviderClient {
     spec: ProviderSpec,
@@ -283,7 +297,10 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
 }
 
 impl CliProviderClient {
-    pub fn new(spec: ProviderSpec) -> Self {
+    pub fn new(mut spec: ProviderSpec) -> Self {
+        if spec.modes.is_empty() {
+            spec.modes = builtin_modes(spec.base_id);
+        }
         let binary_path = find_binary(&spec.binary);
         let capabilities = cli_capabilities(&spec);
         CliProviderClient {
@@ -371,6 +388,7 @@ impl AgentClient for CliProviderClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.spec.models)),
         )?;
+        crate::common::validate_mode(&self.spec.id, &self.spec.modes, config.mode_id.as_deref())?;
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -396,6 +414,11 @@ impl AgentClient for CliProviderClient {
             overrides.thinking_option_id.as_deref(),
             overrides.model.as_deref(),
             Some(&crate::common::models_catalog(&self.spec.models)),
+        )?;
+        crate::common::validate_mode(
+            &self.spec.id,
+            &self.spec.modes,
+            overrides.mode_id.as_deref(),
         )?;
         // One-shot CLIs have no interactive resume in v1; a resume degrades
         // to a fresh session carrying the same config (the durable provider
@@ -699,10 +722,17 @@ pub struct CliSession {
 
 impl CliSession {
     fn new(spec: ProviderSpec, binary: PathBuf, config: AgentSessionConfig) -> Self {
-        let mode = config
-            .mode_id
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
+        // Absent mode is the spec's default (first mode:
+        // Claude/Pi `default`, Codex `auto`, OpenCode
+        // `build`), never a hardcoded `default` the codex/
+        // opencode catalogs do not offer while the argv
+        // silently runs their real default.
+        let mode = config.mode_id.clone().unwrap_or_else(|| {
+            spec.modes
+                .first()
+                .map(|mode| mode.id.clone())
+                .unwrap_or_else(|| "default".to_string())
+        });
         let model = config.model.clone();
         let thinking_option_id = config.thinking_option_id.clone();
         let capabilities = cli_capabilities(&spec);
@@ -1150,6 +1180,7 @@ impl AgentSession for CliSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode(&self.spec.id, &self.spec.modes, Some(mode_id))?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         Ok(())
     }
@@ -1237,6 +1268,63 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_mode_rejected_create_resume_set_mode() {
+        // One-shot fallback validates against the spec modes
+        // (codex: auto/plan/full-access) before the binary
+        // check, so a typo never reaches argv mapping where
+        // it would fall through to the CLI default; the
+        // absent-mode default is the spec's first mode.
+        let mut spec = builtin_specs()
+            .into_iter()
+            .find(|spec| spec.base_id == "codex")
+            .unwrap();
+        spec.binary = std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz");
+        let client = CliProviderClient::new(spec.clone());
+        let bad = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            mode_id: Some("paln".into()),
+            ..Default::default()
+        };
+        let err = client.create_session(&bad).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'codex'"),
+            "{err:?}"
+        );
+        let handle = PersistenceHandle {
+            provider: "codex".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let err = client.resume_session(&handle, &bad).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        let session = CliSession::new(
+            spec,
+            PathBuf::from("/bin/true"),
+            AgentSessionConfig {
+                provider: "codex".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("auto"),
+            "absent mode is the spec default, not a hardcoded default"
+        );
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("auto")
+        );
     }
 
     #[tokio::test]

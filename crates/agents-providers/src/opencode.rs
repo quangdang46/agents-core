@@ -1507,7 +1507,7 @@ impl OpenCodeClient {
             id: std::borrow::Cow::Borrowed("opencode").to_string(),
             fixed_http: Some(http),
             models: Vec::new(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("opencode"),
             server: None,
         }
     }
@@ -1525,7 +1525,11 @@ impl OpenCodeClient {
             id: spec.id.to_string(),
             fixed_http: None,
             models: spec.models.clone(),
-            modes: spec.modes.clone(),
+            modes: if spec.modes.is_empty() {
+                crate::cli::builtin_modes("opencode")
+            } else {
+                spec.modes.clone()
+            },
             server: Some(std::sync::Arc::new(OpenCodeServer {
                 id: spec.id.to_string(),
                 binary: Mutex::new(crate::process::find_binary(&spec.binary)),
@@ -1655,6 +1659,7 @@ impl AgentClient for OpenCodeClient {
             config.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
         let http = self.ensure_http(&config.cwd).await?;
         // `title` option names the serve session at creation.
         let mut create_body = json!({});
@@ -1696,6 +1701,7 @@ impl AgentClient for OpenCodeClient {
             overrides.model.as_deref(),
             Some(&crate::common::models_catalog(&self.models)),
         )?;
+        crate::common::validate_mode(&self.id, &self.modes, overrides.mode_id.as_deref())?;
         let http = self.ensure_http(&overrides.cwd).await?;
         let (status, value, _parse_guard) = http
             .request(
@@ -2925,6 +2931,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         if mode_id == "full-access" {
             // Unblock a turn already waiting on surfaced
@@ -3020,7 +3027,7 @@ mod tests {
     async fn can_stop_vetoes_active_execution_and_pending_permission() {
         let session = OpenCodeSession {
             provider_id: "opencode".into(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("opencode"),
             session_id: Mutex::new("ses_1".into()),
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", 1)),
             server: None,
@@ -3087,7 +3094,7 @@ mod tests {
         });
         let session = OpenCodeSession {
             provider_id: "opencode".into(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("opencode"),
             session_id: Mutex::new("ses_1".into()),
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
             server: None,
@@ -3164,7 +3171,7 @@ mod tests {
     fn test_session(port: u16, mode: &str, active: bool) -> OpenCodeSession {
         OpenCodeSession {
             provider_id: "opencode".into(),
-            modes: Vec::new(),
+            modes: crate::cli::builtin_modes("opencode"),
             session_id: Mutex::new("ses_1".into()),
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
             server: None,
@@ -3242,6 +3249,21 @@ mod tests {
             other => panic!("build must surface the permission, got {other:?}"),
         }
         assert_eq!(log.lock().unwrap().len(), 2, "build sent a reply");
+
+        // Unknown mode refuses, current mode unchanged (no
+        // silent build agent under a stamped typo).
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'opencode'"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("build")
+        );
 
         // Switching to full-access answers the pending ask once.
         session.set_mode("full-access").await.unwrap();

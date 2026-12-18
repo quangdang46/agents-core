@@ -220,6 +220,29 @@ impl MockClient {
     }
 }
 
+/// The mock's catalog modes: the single source catalog
+/// publication and mode validation both read.
+fn mock_modes() -> Vec<AgentMode> {
+    vec![
+        AgentMode {
+            id: "default".into(),
+            label: "Default".into(),
+            description: None,
+            icon: None,
+            color_tier: None,
+            is_unattended: Some(false),
+        },
+        AgentMode {
+            id: "plan".into(),
+            label: "Plan".into(),
+            description: Some("Read-only planning mode".into()),
+            icon: None,
+            color_tier: None,
+            is_unattended: Some(false),
+        },
+    ]
+}
+
 #[async_trait]
 impl AgentClient for MockClient {
     fn provider(&self) -> &str {
@@ -234,6 +257,7 @@ impl AgentClient for MockClient {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
+        crate::common::validate_mode(&self.provider, &mock_modes(), config.mode_id.as_deref())?;
         self.recorder
             .created_configs
             .lock()
@@ -266,6 +290,7 @@ impl AgentClient for MockClient {
         self.validate_provider_options(overrides.provider_options.as_ref())?;
         self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         self.validate_mcp_servers(overrides.mcp_servers.as_ref())?;
+        crate::common::validate_mode(&self.provider, &mock_modes(), overrides.mode_id.as_deref())?;
         let mut config = overrides.clone();
         config.cwd = handle
             .metadata
@@ -296,24 +321,7 @@ impl AgentClient for MockClient {
                 default_thinking_option_id: None,
                 legacy: None,
             }],
-            modes: vec![
-                AgentMode {
-                    id: "default".into(),
-                    label: "Default".into(),
-                    description: None,
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-                AgentMode {
-                    id: "plan".into(),
-                    label: "Plan".into(),
-                    description: Some("Read-only planning mode".into()),
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: Some(false),
-                },
-            ],
+            modes: mock_modes(),
             default_mode_id: Some("default".into()),
             incomplete: None,
         })
@@ -593,6 +601,7 @@ impl AgentSession for MockSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
+        crate::common::validate_mode(&self.provider, &mock_modes(), Some(mode_id))?;
         *self.state.mode.lock().unwrap() = mode_id.to_string();
         self.recorder
             .modes_set
@@ -855,5 +864,33 @@ mod tests {
         let catalog = client.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.default_mode_id.as_deref(), Some("default"));
+        // Unknown mode rejects at create/resume/set_mode
+        // against the mock's own catalog modes.
+        let bad = AgentSessionConfig {
+            mode_id: Some("paln".into()),
+            ..config.clone()
+        };
+        let err = client.create_session(&bad).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("unknown mode 'paln' for provider 'mock'"),
+            "{err:?}"
+        );
+        let handle = PersistenceHandle {
+            provider: "mock".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let err = client.resume_session(&handle, &bad).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        let err = session.set_mode("paln").await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("default")
+        );
     }
 }
