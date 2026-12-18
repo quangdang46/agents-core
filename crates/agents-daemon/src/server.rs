@@ -23,6 +23,14 @@
 //! SIGINT in `main.rs`). Accepting stops, live sockets are closed, the
 //! local credential is removed, and the core is stopped. In-flight agent
 //! turns are interrupted by the core's `stop()` closing live sessions.
+//! Configured plugins start concurrently (bounded) alongside the accept
+//! loop — a slow git-source resolve blocks neither accepting nor
+//! shutdown — while connection dispatch waits for startup to settle
+//! (see `StartupGate`). Aborting or dropping the `serve` future instead
+//! of shutting down still cleans up via `ServeGuard`: spawned tasks
+//! abort, sessions evict, credential/discovery are removed, and
+//! plugins/host links shut down from a spawned task; only the core is
+//! left running for a possible re-serve.
 
 use crate::auth::{is_loopback_host, owner_permissions, AuthManager};
 use crate::protocol::{
@@ -50,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use uuid::Uuid;
@@ -545,6 +553,135 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Plugin-startup gate for connection dispatch. The accept loop
+/// (and the WebSocket handshake) run while configured plugins
+/// start, so a slow git resolve (300s per git command) blocks
+/// neither accepting nor shutdown; but a connection's RPC
+/// dispatch waits for `Open`, so `plugin.list` and every other
+/// plugin-dependent surface never transiently omit a configured
+/// plugin that is still starting — the same readiness the old
+/// start-before-accept order gave, without holding the listener
+/// hostage. `Closed` is shutdown (or the sender dropping with
+/// the serve future): gated connections return without
+/// registering a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupGate {
+    Starting,
+    Open,
+    Closed,
+}
+
+/// RAII cleanup for one `serve` run. Normal shutdown performs
+/// the full ordered teardown and disarms the guard; if the
+/// serve future is aborted or dropped instead (embedder
+/// cancellation, task abort, panic), dropping the guard still
+/// aborts the spawned fan-out/revalidation/plugin-startup
+/// tasks, evicts every registered session (ending its
+/// authority and aborting its long RPCs; connection tasks
+/// themselves abort with the serve future's `JoinSet`, and
+/// their writer tasks end once the drained registry and
+/// evicted channels drop the last outbound senders), removes
+/// the local credential and discovery record, and spawns the
+/// plugin/host-link shutdown that cannot run synchronously in
+/// `Drop`. The core is deliberately not stopped: it outlives
+/// one serve run and an embedder may serve again.
+struct ServeGuard {
+    auth: Arc<AuthManager>,
+    home: std::path::PathBuf,
+    registry: SessionRegistry,
+    plugins: Arc<agents_plugins::PluginManager>,
+    host_links: Arc<crate::host_link::HostLinkManager>,
+    tasks: Vec<tokio::task::AbortHandle>,
+    runtime: Option<tokio::runtime::Handle>,
+    armed: bool,
+}
+
+impl ServeGuard {
+    fn new(
+        auth: Arc<AuthManager>,
+        home: std::path::PathBuf,
+        registry: SessionRegistry,
+        plugins: Arc<agents_plugins::PluginManager>,
+        host_links: Arc<crate::host_link::HostLinkManager>,
+    ) -> Self {
+        ServeGuard {
+            auth,
+            home,
+            registry,
+            plugins,
+            host_links,
+            tasks: Vec::new(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, task: tokio::task::AbortHandle) {
+        self.tasks.push(task);
+    }
+
+    /// Normal shutdown already did the ordered teardown.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        // Evict what can be locked synchronously; anything
+        // contended (or a contended registry) is evicted by
+        // the spawned cleanup below.
+        let mut pending: Vec<Arc<Mutex<SessionState>>> = Vec::new();
+        if let Ok(mut conns) = self.registry.try_lock() {
+            for (_, handle) in conns.drain() {
+                crate::rpc::try_evict_session_state(&handle.session, &mut pending);
+            }
+        }
+        self.auth.remove_local_credential();
+        crate::discovery::remove_discovery_if_own(&self.home);
+        let Some(runtime) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            // No runtime to spawn the async remainder on:
+            // the synchronous cleanup above is all that can
+            // run. Plugins/host links keep their per-process
+            // kill-on-drop/EOF behavior.
+            return;
+        };
+        let plugins = self.plugins.clone();
+        let host_links = self.host_links.clone();
+        let registry = self.registry.clone();
+        runtime.spawn(async move {
+            // Drain again: a connection that registered
+            // between the synchronous drain above and the
+            // serve future finishing its drop (its task abort
+            // is only delivered once this runtime polls it,
+            // after which it cannot register) would otherwise
+            // leak its registry entry and writer task.
+            let sessions: Vec<_> = {
+                let mut conns = registry.lock().await;
+                conns.drain().map(|(_, handle)| handle.session).collect()
+            };
+            pending.extend(sessions);
+            for session in &pending {
+                let _ = crate::rpc::evict_session_state(session).await;
+            }
+            // Same per-phase deadlines as normal shutdown.
+            let _ = tokio::time::timeout(Duration::from_secs(15), plugins.shutdown_all()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(15), host_links.disconnect_all()).await;
+        });
+    }
+}
+
 /// The daemon: a `TcpListener` plus an `AgentsCore`, serving WebSocket
 /// clients until shutdown.
 pub struct Daemon {
@@ -791,7 +928,36 @@ impl Daemon {
             })),
             Some(self.core.home().clone()),
         ));
-        start_configured_plugins(&self.core, &plugins).await;
+        let hosts = Arc::new(agents_core::HostRegistry::new(self.core.home()));
+        let host_links = Arc::new(crate::host_link::HostLinkManager::new(
+            hosts.clone(),
+            self.server_id.clone(),
+        ));
+        // Armed from here: aborting/dropping the serve future
+        // at any later await (plugin startup, handshake-policy
+        // load, accept loop, shutdown teardown) still cleans
+        // up tasks, sessions, credential, and discovery.
+        let mut guard = ServeGuard::new(
+            self.auth.clone(),
+            self.core.home().clone(),
+            registry.clone(),
+            plugins.clone(),
+            host_links.clone(),
+        );
+        // Configured plugins start concurrently (bounded, see
+        // `start_configured_plugins`) in a tracked task, not
+        // inline: a git-source resolve can take 300s per git
+        // command per plugin, and that must block neither the
+        // accept loop nor shutdown. Connection dispatch waits
+        // on the gate (see `StartupGate`); the accept loop
+        // opens it when the startup task settles.
+        let (gate_tx, gate_rx) = watch::channel(StartupGate::Starting);
+        let startup_core = self.core.clone();
+        let startup_plugins = plugins.clone();
+        let mut startup = tokio::spawn(async move {
+            start_configured_plugins(startup_core, startup_plugins).await;
+        });
+        guard.track(startup.abort_handle());
         let skills = Arc::new(skills_controller(&self.core, &self.config));
         {
             let skills = skills.clone();
@@ -804,11 +970,6 @@ impl Daemon {
                 Err(e) => eprintln!("daemon: skills auto-update failed: {e}"),
             });
         }
-        let hosts = Arc::new(agents_core::HostRegistry::new(self.core.home()));
-        let host_links = Arc::new(crate::host_link::HostLinkManager::new(
-            hosts.clone(),
-            self.server_id.clone(),
-        ));
         let ctx = RpcContext {
             core: self.core.clone(),
             server_id: self.server_id.clone(),
@@ -841,6 +1002,7 @@ impl Daemon {
         let fanout = tokio::spawn(async move {
             fanout_loop(fanout_core, fanout_registry, fanout_plugins).await;
         });
+        guard.track(fanout.abort_handle());
         // External revocation (CLI) writes the auth store directly;
         // poll once a second and evict live sessions it revoked.
         let revalidate_ctx = ctx.clone();
@@ -852,13 +1014,27 @@ impl Daemon {
                 evict_revoked_sessions(&revalidate_ctx).await;
             }
         });
+        guard.track(revalidate.abort_handle());
 
         let handshake = Arc::new(self.handshake_policy().await);
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
         let mut conns = tokio::task::JoinSet::new();
+        let mut startup_settled = false;
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
+                // Plugin startup settled (or panicked: serve
+                // without the plugins that did not start,
+                // never wedge dispatch behind a dead task):
+                // open the dispatch gate for gated and future
+                // connections.
+                done = &mut startup, if !startup_settled => {
+                    startup_settled = true;
+                    if let Err(e) = done {
+                        eprintln!("daemon: plugin startup task failed: {e}");
+                    }
+                    let _ = gate_tx.send(StartupGate::Open);
+                }
                 Some(done) = conns.join_next(), if !conns.is_empty() => {
                     if let Err(e) = done {
                         eprintln!("daemon: connection task failed: {e}");
@@ -888,10 +1064,11 @@ impl Daemon {
                     let ctx = ctx.clone();
                     let registry = registry.clone();
                     let handshake = handshake.clone();
+                    let gate = gate_rx.clone();
                     conns.spawn(async move {
                         let _permit = permit;
                         if let Err(e) =
-                            serve_connection(stream, addr, ctx, registry, handshake).await
+                            serve_connection(stream, addr, ctx, registry, handshake, gate).await
                         {
                             eprintln!("daemon: connection {addr} ended with error: {e}");
                         }
@@ -902,7 +1079,11 @@ impl Daemon {
 
         // Shutdown: stop accepting, close every live socket, remove the
         // local credential, then stop the core. Connection tasks end when
-        // their senders drop.
+        // their senders drop. Closing the gate first means a
+        // connection still gated on plugin startup returns
+        // without registering, instead of racing the eviction
+        // below when startup settles mid-teardown.
+        let _ = gate_tx.send(StartupGate::Closed);
         {
             // Evict every session (channels are registry
             // entries too) so detached long RPCs abort instead
@@ -917,10 +1098,39 @@ impl Daemon {
         }
         conns.abort_all();
         while conns.join_next().await.is_some() {}
+        // A connection that registered after the eviction
+        // snapshot above (handshake/gate completing during
+        // teardown) was aborted with the rest, but its
+        // registry entry would leak its outbound sender and
+        // writer task; drain and evict whatever is left.
+        let late: Vec<_> = {
+            let mut conns = registry.lock().await;
+            conns.drain().map(|(_, handle)| handle.session).collect()
+        };
+        for session in &late {
+            let _ = crate::rpc::evict_session_state(session).await;
+        }
         fanout.abort();
         let _ = fanout.await;
         revalidate.abort();
         let _ = revalidate.await;
+        // Plugin startup may still be running (shutdown during
+        // a slow git resolve / initialize): abort it and wait
+        // for the abort to land before `shutdown_all`, so no
+        // start can race the plugin teardown. Aborting cancels
+        // the async start; a `spawn_blocking` git resolve
+        // already running cannot be killed and finishes
+        // detached (bounded by the 300s git timeout), but its
+        // plugin is never started afterwards.
+        if !startup_settled {
+            startup.abort();
+            if tokio::time::timeout(Duration::from_secs(15), &mut startup)
+                .await
+                .is_err()
+            {
+                eprintln!("daemon: plugin startup abort timed out during shutdown; abandoning");
+            }
+        }
         self.auth.remove_local_credential();
         crate::discovery::remove_discovery_if_own(self.core.home());
         // Per-phase shutdown deadlines: one wedged plugin/host
@@ -947,6 +1157,9 @@ impl Daemon {
         {
             eprintln!("daemon: core stop timed out during shutdown; abandoning");
         }
+        // Ordered teardown complete; the guard's drop cleanup
+        // is only for abort/drop/panic paths.
+        guard.disarm();
         Ok(())
     }
 }
@@ -1442,9 +1655,14 @@ impl HandshakePolicy {
 /// reader aborting it after its flush bound. Without this,
 /// frames queued behind a close frame or a stalled write
 /// (and the in-flight frame an abort interrupts) leaked
-/// their daemon-wide outbound-budget reservations.
+/// their daemon-wide outbound-budget reservations. Holds
+/// the budget state without a queue sender (see
+/// `Out::writer_state`): when the connection task is
+/// aborted and the registry drained, every real sender
+/// drops, the receiver closes, and the writer ends and
+/// closes the socket instead of leaking detached.
 struct WriterQueueGuard {
-    out: Out,
+    out: crate::rpc::OutState,
     rx: mpsc::UnboundedReceiver<Outbound>,
     /// Budget bytes of the frame currently being written,
     /// released by the writer after the attempt; nonzero on
@@ -1468,6 +1686,7 @@ async fn serve_connection(
     ctx: RpcContext,
     registry: SessionRegistry,
     handshake: Arc<HandshakePolicy>,
+    mut gate: watch::Receiver<StartupGate>,
 ) -> std::io::Result<()> {
     if !ctx.auth_required {
         // Defense in depth for the unsafe no-auth mode: owner
@@ -1561,6 +1780,19 @@ async fn serve_connection(
         std::io::Error::new(std::io::ErrorKind::TimedOut, "websocket handshake timeout")
     })?
     .map_err(|e| std::io::Error::other(e.to_string()))?;
+    // Dispatch gate: accepting and the handshake above run
+    // during plugin startup, but no session registers and no
+    // frame dispatches until startup settles (see
+    // `StartupGate`). The hello deadline below starts after
+    // the gate, so a client that connected during a long git
+    // resolve is not hello-timed-out for the daemon's own
+    // startup. Shutdown (`Closed`, or the gate sender
+    // dropping with an aborted serve future) returns without
+    // registering; dropping `ws` closes the socket.
+    match gate.wait_for(|state| *state != StartupGate::Starting).await {
+        Ok(state) if *state == StartupGate::Open => {}
+        _ => return Ok(()),
+    }
     let mut sink = ws.clone();
     let mut source = ws.clone();
     let limits = ws;
@@ -1569,7 +1801,7 @@ async fn serve_connection(
         Out::channel_with_global(MAX_OUTBOUND_QUEUED_BYTES, Some(ctx.global_outbound.clone()));
     let tx = channel.out;
     let rx = channel.rx;
-    let writer_out = tx.clone();
+    let writer_out = tx.writer_state();
     let mut overflow_rx = channel.overflow_rx;
     let mut writer_overflow = overflow_rx.clone();
     let conn_id = Uuid::new_v4();
@@ -2034,11 +2266,25 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
     }
 }
 
-/// Start configured plugins when `pluginsEnabled` is true. A plugin that
-/// fails to start is logged and recorded as a visible `failed` entry
-/// (`plugin.list`/`logs`/`restart` answer for it); it never blocks
-/// the daemon.
-async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugins::PluginManager>) {
+/// Concurrent configured-plugin starts at daemon startup.
+/// Each start can spend 300s per git command resolving a git
+/// source plus the initialize timeout, so sequential startup
+/// multiplied that by the plugin count; unbounded startup
+/// would let a large config spawn that many git clones and
+/// plugin processes at once. Four keeps total startup near
+/// the slowest plugin while bounding subprocess fan-out.
+const MAX_CONCURRENT_PLUGIN_STARTS: usize = 4;
+
+/// Start configured plugins when `pluginsEnabled` is true,
+/// at most [`MAX_CONCURRENT_PLUGIN_STARTS`] at a time. A
+/// plugin that fails to start is logged and recorded as a
+/// visible `failed` entry (`plugin.list`/`logs`/`restart`
+/// answer for it); it never blocks the daemon. Runs in the
+/// tracked startup task (see `serve`): aborting it aborts
+/// the per-plugin tasks with the `JoinSet`, though a
+/// `spawn_blocking` git resolve already running finishes
+/// detached and its plugin is then never started.
+async fn start_configured_plugins(core: AgentsCore, plugins: Arc<agents_plugins::PluginManager>) {
     let config = match core.load_daemon_config_async().await {
         Ok(config) => config,
         Err(e) => {
@@ -2052,93 +2298,121 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
         plugins.set_plugins_disabled(true);
         return;
     }
-    for (id, entry) in &config.plugins {
-        if !entry.enabled {
-            continue;
+    let mut pending: std::collections::VecDeque<_> = config
+        .plugins
+        .into_iter()
+        .filter(|(_, entry)| entry.enabled)
+        .collect();
+    let mut starts = tokio::task::JoinSet::new();
+    loop {
+        while starts.len() < MAX_CONCURRENT_PLUGIN_STARTS {
+            let Some((id, entry)) = pending.pop_front() else {
+                break;
+            };
+            let core = core.clone();
+            let plugins = plugins.clone();
+            starts.spawn(async move {
+                start_one_configured_plugin(&core, &plugins, &id, &entry).await;
+            });
         }
-        let typos = entry.typo_keys();
-        if !typos.is_empty() {
-            // Fail closed: a typo'd `permission`/`enable` would
-            // otherwise grant everything / stay enabled.
-            let detail = typos
-                .iter()
-                .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let error = format!("plugin config has unknown near-miss key(s): {detail}");
+        match starts.join_next().await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => eprintln!("daemon: plugin startup task failed: {e}"),
+            None => break,
+        }
+    }
+}
+
+/// Resolve and start one configured plugin, recording a
+/// visible `failed` entry on any failure.
+async fn start_one_configured_plugin(
+    core: &AgentsCore,
+    plugins: &Arc<agents_plugins::PluginManager>,
+    id: &str,
+    entry: &agents_core::PluginSourceConfig,
+) {
+    let typos = entry.typo_keys();
+    if !typos.is_empty() {
+        // Fail closed: a typo'd `permission`/`enable` would
+        // otherwise grant everything / stay enabled.
+        let detail = typos
+            .iter()
+            .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let error = format!("plugin config has unknown near-miss key(s): {detail}");
+        eprintln!(
+            "daemon: plugin '{}' refused: {}",
+            agents_text::log_sanitize::sanitize_log_field(id),
+            agents_text::log_sanitize::sanitize_log_field(&error)
+        );
+        plugins
+            .record_failed(
+                id,
+                &agents_plugins::plugin_source_directory(core.home(), id, entry),
+                &error,
+            )
+            .await;
+        return;
+    }
+    // Git clone/fetch is blocking subprocess + filesystem work;
+    // never run it on the daemon executor.
+    let resolve_home = core.home().clone();
+    let resolve_id = id.to_string();
+    let resolve_entry = entry.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        agents_plugins::resolve_plugin_source(&resolve_home, &resolve_id, &resolve_entry)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(agents_plugins::PluginError::Io {
+            plugin: id.to_string(),
+            message: format!("plugin source resolve task: {e}"),
+        })
+    });
+    let directory = match resolved {
+        Ok(directory) => directory,
+        Err(e) => {
             eprintln!(
-                "daemon: plugin '{}' refused: {}",
+                "daemon: plugin '{}' failed to resolve source: {}",
                 agents_text::log_sanitize::sanitize_log_field(id),
-                agents_text::log_sanitize::sanitize_log_field(&error)
+                agents_text::log_sanitize::sanitize_log_field(&e.to_string())
             );
             plugins
                 .record_failed(
                     id,
                     &agents_plugins::plugin_source_directory(core.home(), id, entry),
-                    &error,
+                    &e.to_string(),
                 )
                 .await;
-            continue;
+            return;
         }
-        // Git clone/fetch is blocking subprocess + filesystem work;
-        // never run it on the daemon executor.
-        let resolve_home = core.home().clone();
-        let resolve_id = id.clone();
-        let resolve_entry = entry.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
-            agents_plugins::resolve_plugin_source(&resolve_home, &resolve_id, &resolve_entry)
-        })
+    };
+    match plugins
+        .start_plugin_expected(
+            &directory,
+            Some(id),
+            entry.permissions.as_deref(),
+            entry.settings.clone(),
+        )
         .await
-        .unwrap_or_else(|e| {
-            Err(agents_plugins::PluginError::Io {
-                plugin: id.clone(),
-                message: format!("plugin source resolve task: {e}"),
-            })
-        });
-        let directory = match resolved {
-            Ok(directory) => directory,
-            Err(e) => {
-                eprintln!(
-                    "daemon: plugin '{}' failed to resolve source: {}",
-                    agents_text::log_sanitize::sanitize_log_field(id),
-                    agents_text::log_sanitize::sanitize_log_field(&e.to_string())
-                );
-                plugins
-                    .record_failed(
-                        id,
-                        &agents_plugins::plugin_source_directory(core.home(), id, entry),
-                        &e.to_string(),
-                    )
-                    .await;
-                continue;
-            }
-        };
-        match plugins
-            .start_plugin_expected(
-                &directory,
-                Some(id),
-                entry.permissions.as_deref(),
-                entry.settings.clone(),
-            )
-            .await
-        {
-            Ok(info) => eprintln!(
-                "daemon: plugin '{}' started ({} tools, {} hooks)",
-                info.id,
-                info.tools.len(),
-                info.hooks.len()
-            ),
-            Err(e) => {
-                eprintln!(
-                    "daemon: plugin '{}' failed to start: {}",
-                    agents_text::log_sanitize::sanitize_log_field(id),
-                    agents_text::log_sanitize::sanitize_log_field(&e.to_string())
-                );
-                // Manifest errors were never registered; spawn/
-                // initialize/settings failures already kept their
-                // entry, and record_failed never downgrades it.
-                plugins.record_failed(id, &directory, &e.to_string()).await;
-            }
+    {
+        Ok(info) => eprintln!(
+            "daemon: plugin '{}' started ({} tools, {} hooks)",
+            info.id,
+            info.tools.len(),
+            info.hooks.len()
+        ),
+        Err(e) => {
+            eprintln!(
+                "daemon: plugin '{}' failed to start: {}",
+                agents_text::log_sanitize::sanitize_log_field(id),
+                agents_text::log_sanitize::sanitize_log_field(&e.to_string())
+            );
+            // Manifest errors were never registered; spawn/
+            // initialize/settings failures already kept their
+            // entry, and record_failed never downgrades it.
+            plugins.record_failed(id, &directory, &e.to_string()).await;
         }
     }
 }
@@ -2367,6 +2641,162 @@ mod bind_policy_tests {
         ticker.abort();
         assert!(done.is_some(), "progressing write must complete");
         assert_eq!(WRITE_STALL_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn serve_guard_drop_aborts_tasks_evicts_sessions_and_removes_files() {
+        // Aborting/dropping the serve future must not leak
+        // the spawned fan-out/revalidation/startup tasks,
+        // leave sessions admitted with long RPCs running, or
+        // leave the local credential/discovery pointing at a
+        // dead listener. The guard is that cleanup; a
+        // disarmed guard (normal shutdown) does none of it.
+        use std::sync::atomic::AtomicBool;
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        async fn wait_flag(flag: &AtomicBool, what: &str) {
+            for _ in 0..200 {
+                if flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting for {what}");
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        auth.write_local_credential().unwrap();
+        crate::discovery::write_discovery(
+            home.path(),
+            "127.0.0.1:6767".parse().unwrap(),
+            "test-server",
+        )
+        .unwrap();
+        assert!(home.path().join("local-credential").exists());
+        assert!(home.path().join("daemon-listen.json").exists());
+
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let long_rpc_dropped = Arc::new(AtomicBool::new(false));
+        let long_rpc = {
+            let flag = DropFlag(long_rpc_dropped.clone());
+            tokio::spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            long_rpc_tasks: vec![long_rpc.abort_handle()],
+            ..Default::default()
+        }));
+        session
+            .lock()
+            .await
+            .permissions
+            .insert("daemon.read".to_string());
+        // A second session whose lock is held across the
+        // guard drop: synchronous eviction cannot take it,
+        // so the spawned cleanup must evict it afterwards.
+        let contended = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        {
+            let mut conns = registry.lock().await;
+            for session in [&session, &contended] {
+                conns.insert(
+                    Uuid::new_v4(),
+                    ConnHandle {
+                        tx: Out::channel(1024).out,
+                        session: session.clone(),
+                    },
+                );
+            }
+        }
+        let contended_lock = contended.lock().await;
+
+        let tracked_dropped = Arc::new(AtomicBool::new(false));
+        let tracked = {
+            let flag = DropFlag(tracked_dropped.clone());
+            tokio::spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+        };
+        let mut guard = ServeGuard::new(
+            auth.clone(),
+            home.path().to_path_buf(),
+            registry.clone(),
+            Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            Arc::new(crate::host_link::HostLinkManager::new(
+                Arc::new(agents_core::HostRegistry::new(home.path())),
+                "test-server".to_string(),
+            )),
+        );
+        guard.track(tracked.abort_handle());
+        drop(guard);
+
+        // Synchronous cleanup: files removed, registry
+        // drained, uncontended session evicted.
+        assert!(!home.path().join("local-credential").exists());
+        assert!(!home.path().join("daemon-listen.json").exists());
+        assert!(registry.lock().await.is_empty());
+        {
+            let state = session.lock().await;
+            assert!(state.closed && !state.authenticated && state.permissions.is_empty());
+        }
+        wait_flag(&tracked_dropped, "tracked task abort").await;
+        wait_flag(&long_rpc_dropped, "long RPC abort via eviction").await;
+        // Contended session evicts once its lock frees.
+        drop(contended_lock);
+        for _ in 0..200 {
+            if contended.lock().await.closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(contended.lock().await.closed);
+
+        // Disarmed (normal shutdown already tore down): the
+        // drop must not remove a later run's credential or
+        // abort tasks it tracked.
+        auth.write_local_credential().unwrap();
+        let survivor_dropped = Arc::new(AtomicBool::new(false));
+        let survivor = {
+            let flag = DropFlag(survivor_dropped.clone());
+            tokio::spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+        };
+        let mut guard = ServeGuard::new(
+            auth.clone(),
+            home.path().to_path_buf(),
+            registry.clone(),
+            Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            Arc::new(crate::host_link::HostLinkManager::new(
+                Arc::new(agents_core::HostRegistry::new(home.path())),
+                "test-server".to_string(),
+            )),
+        );
+        guard.track(survivor.abort_handle());
+        guard.disarm();
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(home.path().join("local-credential").exists());
+        assert!(!survivor_dropped.load(Ordering::SeqCst));
+        survivor.abort();
     }
 
     #[test]

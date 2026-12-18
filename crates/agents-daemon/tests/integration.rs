@@ -7302,3 +7302,298 @@ async fn loop51_plugins_disabled_forge_poll_cap_and_run_notify() {
     let _ = daemon.shutdown.send(());
     daemon.serve.await.expect("serve task");
 }
+
+/// Seed `count` directory plugins whose `initialize` sleeps
+/// `initialize_sleep_secs` (writing its pid first), and a
+/// config enabling all of them. Returns the plugin dirs.
+fn seed_slow_plugins(
+    home: &std::path::Path,
+    count: usize,
+    initialize_sleep_secs: u64,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let mut plugins = serde_json::Map::new();
+    for i in 0..count {
+        let id = format!("slow-{i}");
+        let dir = home.join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("paseo-plugin.json"),
+            json!({
+                "id": id,
+                "command": ["python3", "plugin.py"],
+                "permissions": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugin.py"),
+            format!(
+                r#"
+import json, os, sys, time
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "shutdown":
+        break
+    if msg.get("method") == "initialize":
+        with open("pid", "w") as f:
+            f.write(str(os.getpid()))
+        time.sleep({initialize_sleep_secs})
+        send({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":1,"capabilities":[],"tools":[],"hooks":[]}}}})
+"#
+            ),
+        )
+        .unwrap();
+        plugins.insert(
+            id,
+            json!({
+                "source": "directory",
+                "path": dir.display().to_string(),
+                "enabled": true,
+                "permissions": []
+            }),
+        );
+        dirs.push(dir);
+    }
+    std::fs::write(
+        home.join("config.json"),
+        json!({ "version": 1, "pluginsEnabled": true, "plugins": plugins }).to_string(),
+    )
+    .unwrap();
+    dirs
+}
+
+async fn wait_for_file(path: &std::path::Path, what: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_pid_dead(pid: u32, what: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Next raw frame must be a close/EOF/error within the
+/// timeout: the socket is gone, not merely quiet.
+async fn expect_socket_closed(client: &mut Client, what: &str) {
+    match tokio::time::timeout(Duration::from_secs(5), client.ws.next()).await {
+        Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
+        other => panic!("socket not closed ({what}): {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
+    // Three plugins each sleeping 3s in initialize:
+    // sequential startup would hold the daemon for 9s+,
+    // bounded-concurrent startup settles in ~3s. Accepting
+    // (TCP + WebSocket handshake) must not wait for startup
+    // at all, but dispatch must: the hello/plugin.list that
+    // follows sees every plugin running, never a transient
+    // missing/stopped entry.
+    let home = tempfile::tempdir().expect("temp home");
+    seed_slow_plugins(home.path(), 3, 3);
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let started = Instant::now();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut client = tokio::time::timeout(Duration::from_secs(2), Client::connect(&url))
+        .await
+        .expect("accept/handshake blocked behind plugin startup");
+    hello_local(&mut client, &home).await;
+    client
+        .send(json!({ "type": "plugin.list.request", "requestId": "p1" }))
+        .await;
+    let list = client.next_of_type("plugin.list.response").await;
+    let plugins = list["payload"]["plugins"].as_array().expect("plugins");
+    assert_eq!(plugins.len(), 3, "{list}");
+    assert!(
+        plugins.iter().all(|p| p["status"] == "running"),
+        "dispatch raced plugin startup: {list}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "plugin startup was sequential: {:?}",
+        started.elapsed()
+    );
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(TIMEOUT, serve)
+        .await
+        .expect("serve shutdown")
+        .expect("serve task");
+}
+
+#[tokio::test]
+async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
+    // A plugin wedged in initialize (30s sleep, 10s
+    // initialize timeout) must not delay shutdown: serve
+    // returns promptly, the gated connection closes without
+    // registering, credential/discovery are removed, and
+    // the plugin process is killed.
+    let home = tempfile::tempdir().expect("temp home");
+    let dirs = seed_slow_plugins(home.path(), 1, 30);
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let daemon = Daemon::new(
+        core,
+        DaemonConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            server_id: "test-server".to_string(),
+            ..Default::default()
+        },
+    );
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    // Startup really is in flight (initialize entered), and
+    // a client can connect and pipeline its hello meanwhile.
+    wait_for_file(&dirs[0].join("pid"), "plugin initialize").await;
+    let url = format!("ws://{addr}");
+    let mut client = Client::connect(&url).await;
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "test-client",
+            "clientType": "cli",
+            "protocolVersion": 1,
+            "auth": { "kind": "localCredential", "token": local_credential(&home) },
+        }))
+        .await;
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("shutdown blocked behind plugin startup")
+        .expect("serve task");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    expect_socket_closed(&mut client, "gated connection on shutdown").await;
+    assert!(!home.path().join("local-credential").exists());
+    assert!(!home.path().join("daemon-listen.json").exists());
+    #[cfg(unix)]
+    {
+        let pid: u32 = std::fs::read_to_string(dirs[0].join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_pid_dead(pid, "plugin killed on shutdown during startup").await;
+    }
+}
+
+#[tokio::test]
+async fn aborting_serve_cleans_up_and_allows_reserve() {
+    // Aborting the serve task (embedder cancellation) must
+    // not leak the fan-out/revalidation tasks, the admitted
+    // connection, the plugin process, or the local
+    // credential/discovery files — and the same core/home
+    // must serve again afterwards.
+    let home = tempfile::tempdir().expect("temp home");
+    let dirs = seed_slow_plugins(home.path(), 1, 0);
+    let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+    core.register_provider(Arc::new(MockClient::new())).await;
+    core.start().await.expect("core starts");
+    let config = DaemonConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        server_id: "test-server".to_string(),
+        ..Default::default()
+    };
+    let daemon = Daemon::new(core.clone(), config.clone());
+    let listener = daemon.bind().await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    client
+        .send(json!({ "type": "plugin.list.request", "requestId": "p1" }))
+        .await;
+    let list = client.next_of_type("plugin.list.response").await;
+    assert_eq!(list["payload"]["plugins"][0]["status"], "running", "{list}");
+    assert!(home.path().join("local-credential").exists());
+    assert!(home.path().join("daemon-listen.json").exists());
+    #[cfg(unix)]
+    let pid: u32 = std::fs::read_to_string(dirs[0].join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    serve.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("aborted serve task settles");
+    assert!(joined.is_err(), "serve task was aborted");
+    assert!(
+        !home.path().join("local-credential").exists(),
+        "local credential removed on abort"
+    );
+    assert!(
+        !home.path().join("daemon-listen.json").exists(),
+        "discovery removed on abort"
+    );
+    expect_socket_closed(&mut client, "admitted connection on abort").await;
+    #[cfg(unix)]
+    wait_pid_dead(pid, "plugin killed on abort").await;
+
+    // Re-serve the same core/home: fresh credential, plugin
+    // starts again, normal shutdown still works.
+    let daemon = Daemon::new(core, config);
+    let listener = daemon.bind().await.expect("rebind");
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        daemon.serve(listener, shutdown_rx).await.expect("serve");
+    });
+    let url = format!("ws://{addr}");
+    let mut client = Client::connect(&url).await;
+    hello_local(&mut client, &home).await;
+    client
+        .send(json!({ "type": "plugin.list.request", "requestId": "p2" }))
+        .await;
+    let list = client.next_of_type("plugin.list.response").await;
+    assert_eq!(list["payload"]["plugins"][0]["status"], "running", "{list}");
+    client.close().await;
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(TIMEOUT, serve)
+        .await
+        .expect("serve shutdown")
+        .expect("serve task");
+    assert!(!home.path().join("local-credential").exists());
+    assert!(!home.path().join("daemon-listen.json").exists());
+}

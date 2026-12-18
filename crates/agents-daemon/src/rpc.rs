@@ -251,7 +251,7 @@ struct OutBudget {
     /// write error/stall, abort): every later send refuses,
     /// Close included, so no reservation is charged into a
     /// queue nobody drains. Set under `lock` by
-    /// `Out::close_writer_queue`, which drains and releases
+    /// `OutState::close_writer_queue`, which drains and releases
     /// the frames still queued at exit in the same critical
     /// section — queued behind a close frame or a stalled
     /// write, they otherwise leaked their daemon-wide
@@ -325,18 +325,20 @@ pub struct Out {
 }
 
 /// Budget + overflow state of one outbound queue, without the
-/// queue sender: a channel forwarder holds this (not an `Out`
-/// clone) so its receiver still observes every real sender
-/// dropping.
+/// queue sender: a channel forwarder and the physical writer
+/// task hold this (not an `Out` clone) so their receivers
+/// still observe every real sender dropping — holding an
+/// `Out` would keep the queue open forever once the
+/// connection task is aborted and the registry drained.
 #[derive(Clone)]
-struct OutState {
+pub(crate) struct OutState {
     budget_state: Arc<OutBudget>,
     overflowed: Arc<AtomicBool>,
     overflow_tx: watch::Sender<bool>,
 }
 
 impl OutState {
-    fn release(&self, bytes: usize) {
+    pub(crate) fn release(&self, bytes: usize) {
         self.budget_state.release(bytes);
     }
 
@@ -347,6 +349,37 @@ impl OutState {
         let _guard = self.budget_state.lock.lock().unwrap();
         self.overflowed.store(true, Ordering::SeqCst);
         let _ = self.overflow_tx.send(true);
+    }
+
+    /// The physical writer task is exiting: mark the shared
+    /// budget dead and drain-release every frame still queued
+    /// on `rx`, atomically against racing sends (same lock
+    /// order as `send`). Frames queued behind a close frame
+    /// or a stalled write are never written; without this
+    /// their per-socket and daemon-wide reservations leaked.
+    /// Also flips this sender's overflow signal so the reader
+    /// loop stops instead of dispatching into a dead socket.
+    /// Virtual-channel queues sharing the budget are not
+    /// drained here: their forwarders release each frame via
+    /// `send_replacing`'s dead path or their own exit drain.
+    pub(crate) fn close_writer_queue(&self, rx: &mut mpsc::UnboundedReceiver<Outbound>) {
+        let _guard = self.budget_state.lock.lock().unwrap();
+        let _global_guard = self.budget_state.lock_global();
+        self.budget_state.dead.store(true, Ordering::SeqCst);
+        self.overflowed.store(true, Ordering::SeqCst);
+        let _ = self.overflow_tx.send(true);
+        let mut drained = 0usize;
+        while let Ok(frame) = rx.try_recv() {
+            drained = drained.saturating_add(frame.byte_len());
+        }
+        if drained > 0 {
+            let queued = self.budget_state.queued.load(Ordering::SeqCst);
+            let global_queued = self.budget_state.global_queued();
+            self.budget_state.set_queued(
+                queued.saturating_sub(drained),
+                global_queued.saturating_sub(drained),
+            );
+        }
     }
 }
 
@@ -546,35 +579,10 @@ impl Out {
         self.state.release(bytes);
     }
 
-    /// The physical writer task is exiting: mark the shared
-    /// budget dead and drain-release every frame still queued
-    /// on `rx`, atomically against racing sends (same lock
-    /// order as `send`). Frames queued behind a close frame
-    /// or a stalled write are never written; without this
-    /// their per-socket and daemon-wide reservations leaked.
-    /// Also flips this sender's overflow signal so the reader
-    /// loop stops instead of dispatching into a dead socket.
-    /// Virtual-channel queues sharing the budget are not
-    /// drained here: their forwarders release each frame via
-    /// `send_replacing`'s dead path or their own exit drain.
-    pub(crate) fn close_writer_queue(&self, rx: &mut mpsc::UnboundedReceiver<Outbound>) {
-        let _guard = self.state.budget_state.lock.lock().unwrap();
-        let _global_guard = self.state.budget_state.lock_global();
-        self.state.budget_state.dead.store(true, Ordering::SeqCst);
-        self.state.overflowed.store(true, Ordering::SeqCst);
-        let _ = self.state.overflow_tx.send(true);
-        let mut drained = 0usize;
-        while let Ok(frame) = rx.try_recv() {
-            drained = drained.saturating_add(frame.byte_len());
-        }
-        if drained > 0 {
-            let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
-            let global_queued = self.state.budget_state.global_queued();
-            self.state.budget_state.set_queued(
-                queued.saturating_sub(drained),
-                global_queued.saturating_sub(drained),
-            );
-        }
+    /// Budget/overflow state without the queue sender, for
+    /// the writer task (see [`OutState`]).
+    pub(crate) fn writer_state(&self) -> OutState {
+        self.state.clone()
     }
 
     /// Bytes currently queued against the shared budget.
@@ -1319,6 +1327,29 @@ pub(crate) async fn evict_session_state(session: &Arc<Mutex<SessionState>>) -> V
         ids.extend(nested);
     }
     ids
+}
+
+/// Synchronous best-effort [`evict_session_state`] for `Drop`
+/// paths (the serve guard), where awaiting a contended session
+/// lock is impossible: sessions that cannot be locked right now
+/// are collected into `pending` for the caller to evict from a
+/// spawned task. Evicting an already-evicted session is a
+/// no-op beyond another generation bump, so a session reached
+/// both as a registry entry and as a virtual channel is safe.
+pub(crate) fn try_evict_session_state(
+    session: &Arc<Mutex<SessionState>>,
+    pending: &mut Vec<Arc<Mutex<SessionState>>>,
+) {
+    match session.try_lock() {
+        Ok(mut state) => {
+            let channels = state.evict();
+            drop(state);
+            for channel in channels {
+                try_evict_session_state(&channel.session, pending);
+            }
+        }
+        Err(_) => pending.push(session.clone()),
+    }
 }
 
 fn req_str(body: &Value, field: &str) -> Option<String> {
@@ -10909,7 +10940,10 @@ mod bounds_tests {
             .expect("channel frame queues on the shared budget");
         assert_eq!(global.queued_bytes(), 1000 + MIN_OUTBOUND_FRAME_BYTES + 500);
 
-        physical.out.close_writer_queue(&mut physical.rx);
+        physical
+            .out
+            .writer_state()
+            .close_writer_queue(&mut physical.rx);
         // Physical queue drained and released; the channel
         // frame's reservation remains until its forwarder
         // runs (below).
