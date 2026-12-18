@@ -910,9 +910,12 @@ mod tests {
         // docs/providers.md capability matrix vs the actual
         // client constructors (pre-spawn snapshot): a flag
         // change without a matrix update (or vice versa)
-        // fails here. `unknown` is ACP fork (flag absent)
-        // and ACP persistence (unproven, reported false)
-        // before the first spawn teaches the client.
+        // fails here. `unknown` is ACP fork/http-MCP (flags
+        // absent) and ACP persistence/dynamic modes
+        // (unproven, reported false) before the first spawn
+        // teaches the client; every other driver's
+        // http-MCP flag is likewise absent (unknown, never
+        // unsupported — delivery rules are the MCP note).
         let docs = include_str!("../../../docs/providers.md");
         let section = docs
             .split("## Capability matrix")
@@ -932,7 +935,7 @@ mod tests {
                 .split('|')
                 .map(|cell| cell.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 10, "matrix row: {line}");
+            assert_eq!(cells.len(), 11, "matrix row: {line}");
             rows.insert(cells[0].clone(), cells[1..].to_vec());
         }
         let registry = builtin_registry();
@@ -949,7 +952,8 @@ mod tests {
         };
         let flag = |cell: &str| match cell {
             "yes" => true,
-            // Persistence unknown is reported false pre-spawn.
+            // Persistence/dynamic-modes unknown is reported
+            // false pre-spawn (bools have no unknown).
             "no" | "unknown" => false,
             other => panic!("matrix cell {other:?}"),
         };
@@ -988,6 +992,11 @@ mod tests {
                 caps.supports_provider_options,
                 opt(&row[8]),
                 "{id} provider options"
+            );
+            assert_eq!(
+                caps.supports_http_mcp_servers,
+                opt(&row[9]),
+                "{id} http mcp"
             );
         }
         // Acceptance spot-checks, spelled out.
@@ -1411,7 +1420,10 @@ mod tests {
         // Only proven wire shapes deliver mcpServers fields:
         // Claude carries sse/headers/alwaysLoad, Codex (stdio
         // + http url only) rejects all three key-specific,
-        // ACP rejects alwaysLoad, and no-MCP drivers
+        // ACP rejects alwaysLoad (http/sse pass this
+        // pre-spawn validate while mcpCapabilities is
+        // unknown; the learned gate at create/resume is
+        // covered in acp.rs), and no-MCP drivers
         // (opencode serve/pi/muse) reject any server. Mock
         // records the config, so it accepts. Rejection is an
         // explicit InvalidConfig at session create AND resume,
@@ -2171,7 +2183,11 @@ mod tests {
         // catalog, ACP capabilities), never the CLI one-shot client
         // whose copilot catalog has no models and plan mode.
         let copilot = registry.get("copilot").unwrap();
-        assert!(copilot.capabilities().supports_dynamic_modes);
+        // Pre-spawn ACP dynamic modes are unproven (the mode
+        // select is learned per session), reported false;
+        // the ACP catalog below is what proves the routing.
+        assert!(!copilot.capabilities().supports_dynamic_modes);
+        assert_eq!(copilot.capabilities().supports_http_mcp_servers, None);
         let catalog = copilot.fetch_catalog().await.unwrap();
         assert_eq!(catalog.models[0].id, "gpt-x");
         assert_eq!(catalog.models[0].provider, "copilot");

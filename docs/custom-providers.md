@@ -704,7 +704,14 @@ Core tools such as subagent creation come from the shared internal tool catalog.
 The core advertises `fs.readTextFile: false`, `fs.writeTextFile: false`,
 and `terminal: false` in `initialize`: it implements no `fs/*` or
 `terminal/*` callbacks, so ACP agents execute filesystem and terminal
-operations in their own environment. A `clientCapabilities` provider
+operations in their own environment. The agent's `initialize` result
+must report `protocolVersion` as exactly the integer `1`; a missing,
+wrong-typed, or unsupported version refuses the session. Per-session
+`mcpServers` over `http`/`sse` additionally require the agent to
+advertise `agentCapabilities.mcpCapabilities.http`/`.sse` there
+(stdio needs no advertisement); an unadvertised transport rejects at
+session creation/resume naming the server (see the capability matrix
+notes in [providers.md](providers.md)). A `clientCapabilities` provider
 option is accepted in config for compatibility but does not change
 what the core advertises:
 

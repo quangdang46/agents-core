@@ -83,6 +83,15 @@ pub struct AgentCapabilityFlags {
     /// [`AgentClient::validate_provider_options`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_provider_options: Option<bool>,
+    /// The driver delivers http-transport `mcpServers`.
+    /// ACP learns it from `initialize`
+    /// (`agentCapabilities.mcpCapabilities.http`): absent/
+    /// `None` pre-spawn (unknown, never unsupported),
+    /// `Some(bool)` on the session and the client's learned
+    /// snapshot after. Other built-in drivers do not
+    /// declare it; their http delivery/rejection is
+    /// governed by [`AgentClient::validate_mcp_servers`],
+    /// not this flag (docs/providers.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
     // Wire key stays `supportsNativePaseoTools` until the alias unit.
@@ -1583,7 +1592,9 @@ pub trait AgentClient: Send + Sync {
     /// Owned capability view for wire/catalog consumers.
     /// Defaults to [`AgentClient::capabilities`]; a client
     /// whose flags are learned at spawn (ACP `loadSession` /
-    /// fork, known only after `initialize`) overrides this to
+    /// fork / `mcpCapabilities.http` after `initialize`,
+    /// dynamic modes from the session's mode select)
+    /// overrides this to
     /// serve the learned cache once a session has spawned,
     /// and its pre-spawn view (fork unknown/`None`) before
     /// that. Catalog listings use this, never the borrowed
@@ -1725,7 +1736,10 @@ pub trait AgentClient: Send + Sync {
     /// override this with their proven format
     /// ([`validate_mcp_servers_for_format`]): Claude carries
     /// every field, Codex rejects `sse`/`headers`/`alwaysLoad`,
-    /// ACP rejects `alwaysLoad`. The core calls this at agent
+    /// ACP rejects `alwaysLoad` and, once learned at
+    /// `initialize`, http/sse transports the agent did not
+    /// advertise in `mcpCapabilities` (unknown pre-spawn
+    /// passes here; create/resume re-check post-initialize). The core calls this at agent
     /// creation before any record exists; each adapter also
     /// calls it at the top of `create_session`/`resume_session`
     /// so direct session callers, legacy records, and provider

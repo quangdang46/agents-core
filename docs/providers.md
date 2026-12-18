@@ -48,21 +48,21 @@ the constructors (`capability_matrix_matches_constructors` in
 `crates/agents-providers/src/registry.rs`): change a flag and this
 table in the same commit.
 
-| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt | Thinking option | Provider options |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `mock` | yes | yes | yes | yes | yes | no | no | yes | no |
-| `claude` | no | no | yes | yes | yes | yes | yes | yes | yes |
-| `codex` | yes | yes | yes | yes | yes | yes | no | yes | yes |
-| `opencode` | no | no | yes | no | yes | yes | yes | no | yes |
-| `pi` | yes | yes | no | no | yes | yes | no | yes | no |
-| `muse` | no | no | no | no | no | no | no | no | no |
-| `cursor` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `kimi` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `kiro` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `trae` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `copilot` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `antigravity` | no | unknown | yes | yes | unknown | yes | no | yes | no |
-| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt | Thinking option | Provider options | HTTP MCP |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mock` | yes | yes | yes | yes | yes | no | no | yes | no | unknown |
+| `claude` | no | no | yes | yes | yes | yes | yes | yes | yes | unknown |
+| `codex` | yes | yes | yes | yes | yes | yes | no | yes | yes | unknown |
+| `opencode` | no | no | yes | no | yes | yes | yes | no | yes | unknown |
+| `pi` | yes | yes | no | no | yes | yes | no | yes | no | unknown |
+| `muse` | no | no | no | no | no | no | no | no | no | unknown |
+| `cursor` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `kimi` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `kiro` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `trae` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `copilot` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `antigravity` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
+| `opencode-acp` | no | unknown | unknown | yes | unknown | yes | no | yes | no | unknown |
 
 Notes:
 
@@ -91,13 +91,28 @@ Notes:
 - Pi/Codex rewind+fork are wired (Pi fork-style cut, Codex
   `thread/fork`); Claude/OpenCode/ACP have no wired conversation
   rewind. ACP `session/fork` clones at the current position only.
-- ACP fork/persistence are learned from `initialize`
-  (`sessionCapabilities.fork` / `agentCapabilities.loadSession`):
-  before the first spawn fork is unknown (flag absent) and
-  persistence is unproven (reported `false`, never claimed); after
-  any session spawns, the client caches the learned flags and
-  `provider.list` reports them. A custom `extends: "acp"` provider
-  follows the same rule.
+- ACP fork/persistence/http-MCP are learned from `initialize`
+  (`sessionCapabilities.fork` / `agentCapabilities.loadSession` /
+  `agentCapabilities.mcpCapabilities.http`), and dynamic modes
+  from the session's advertised mode `configOptions` select:
+  before the first spawn fork and http-MCP are unknown (flags
+  absent) and persistence and dynamic modes are unproven
+  (reported `false`, never claimed — the bools have no unknown
+  spelling); after a session spawns, the client caches the
+  learned flags and `provider.list` reports them, and the
+  session itself reports `supportsDynamicModes` only while it
+  advertises a mode select (a `config_option_update` adding or
+  removing the select flips it) and `supportsHttpMcpServers`
+  as the learned http answer. Every other driver's
+  `supportsHttpMcpServers` flag is absent (unknown, never
+  unsupported); whether an http server is delivered or
+  rejected is the MCP note below, not that flag. A custom
+  `extends: "acp"` provider follows the same rule. The ACP
+  `initialize` result must report `protocolVersion` as exactly
+  the integer `1` this client sends: missing, wrong-typed
+  (string/float/null/bool), and unsupported integers all refuse
+  session creation/resume before `session/new`/`session/load`,
+  with distinct errors.
 - System prompt (`supportsSystemPrompt`): only the Claude driver
   (`--append-system-prompt` on every spawn/respawn) and the OpenCode
   serve driver (prompt body `system` on every turn) deliver the
@@ -156,7 +171,16 @@ Notes:
   and http `url` only: nothing in-tree proves a Codex header key, an
   `sse` transport, or `alwaysLoad`, so all three reject. ACP
   `mcpServers` carries stdio/http/sse with `headers` but has no
-  `alwaysLoad` field, so `alwaysLoad: true` rejects. OpenCode
+  `alwaysLoad` field, so `alwaysLoad: true` rejects; http/sse
+  additionally require the agent's
+  `agentCapabilities.mcpCapabilities.http`/`.sse` advertisement
+  in `initialize` (omitted means unsupported, stdio is the
+  baseline): pre-spawn, while that is unknown, agent creation
+  passes them, and session creation/resume reject an
+  unadvertised transport key-specific
+  (`mcpServers["<name>"].type`) after `initialize` and before
+  `session/new`/`session/load` — once learned, agent creation
+  rejects it pre-spawn too. OpenCode
   serve, Pi, Muse, and the non-Claude one-shot fallback have no
   per-session MCP surface wired and reject any configured server
   (`supportsMcpServers: false`); the mock records the config and
@@ -407,7 +431,9 @@ Rules that hold for every adapter:
   permissions/wakeups may also veto).
 - **Client and session capabilities come from one constructor.**
   The two must not drift; where a flag is learned at spawn (ACP
-  `loadSession`/fork), the session advertises the learned value.
+  `loadSession`/fork/`mcpCapabilities.http`, and dynamic modes
+  from the session's mode select), the session advertises the
+  learned value and the client caches it for `provider.list`.
 - **Errors name the provider.** A spawn failure, a missing binary, and
   an auth failure are different errors with different fixes. Keep them
   distinct all the way to the caller.
