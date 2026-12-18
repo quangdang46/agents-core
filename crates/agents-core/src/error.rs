@@ -51,6 +51,25 @@ pub enum AgentsError {
     #[error("project not found: {0}")]
     ProjectNotFound(String),
 
+    /// Native worktree creation named a base/existing branch
+    /// (or ref) the repository does not have. Wire code
+    /// `unknown_branch`; a not-found outcome, so CLI exit 3
+    /// like every other `*_not_found`, on local, daemon-RPC,
+    /// and MCP surfaces alike. Previously a pseudo-code
+    /// prefix inside `Other`, which each surface flattened
+    /// differently (generic `error`/fallback code, exit 1).
+    #[error("unknown branch '{0}'")]
+    UnknownBranch(String),
+
+    /// Native worktree creation tried to check out a branch
+    /// another worktree already has checked out (or that
+    /// already exists, per git's refusal in `message`). Wire
+    /// code `branch_already_checked_out`; a conflict, so CLI
+    /// exit 1 like `agent_already_exists` /
+    /// `message_id_conflict`, not a usage error.
+    #[error("branch '{branch}' is already checked out: {message}")]
+    BranchAlreadyCheckedOut { branch: String, message: String },
+
     /// No catalog label with this (normalized, case-insensitive)
     /// name. Wire code `workspace_label_not_found`.
     #[error("workspace label not found: {0}")]
@@ -277,6 +296,8 @@ impl AgentsError {
             AgentsError::AgentRecordCorrupt { .. } => "agent_record_corrupt",
             AgentsError::WorkspaceNotFound(_) => "workspace_not_found",
             AgentsError::ProjectNotFound(_) => "project_not_found",
+            AgentsError::UnknownBranch(_) => "unknown_branch",
+            AgentsError::BranchAlreadyCheckedOut { .. } => "branch_already_checked_out",
             AgentsError::WorkspaceLabelNotFound(_) => "workspace_label_not_found",
             AgentsError::WorkspaceLabelAlreadyExists(_) => "workspace_label_already_exists",
             AgentsError::WorkspaceLabelInvalid(_) => "workspace_label_invalid",
@@ -350,6 +371,7 @@ impl AgentsError {
             AgentsError::AgentNotFound(_)
             | AgentsError::WorkspaceNotFound(_)
             | AgentsError::ProjectNotFound(_)
+            | AgentsError::UnknownBranch(_)
             | AgentsError::WorkspaceLabelNotFound(_)
             | AgentsError::ScheduleNotFound(_)
             | AgentsError::HostNotFound(_)
@@ -366,6 +388,7 @@ impl AgentsError {
             | AgentsError::AlreadyStarted
             | AgentsError::ReadOnly(_)
             | AgentsError::AgentArchived(_)
+            | AgentsError::BranchAlreadyCheckedOut { .. }
             | AgentsError::AgentAlreadyExists(_)
             | AgentsError::AgentRecordCorrupt { .. }
             | AgentsError::WorkspaceLabelAlreadyExists(_)
@@ -410,6 +433,8 @@ impl AgentsError {
             "agent_record_corrupt" => ("agent_record_corrupt", 1),
             "workspace_not_found" => ("workspace_not_found", 3),
             "project_not_found" => ("project_not_found", 3),
+            "unknown_branch" => ("unknown_branch", 3),
+            "branch_already_checked_out" => ("branch_already_checked_out", 1),
             "workspace_label_not_found" => ("workspace_label_not_found", 3),
             "workspace_label_already_exists" => ("workspace_label_already_exists", 1),
             "workspace_label_invalid" => ("workspace_label_invalid", 2),
@@ -473,6 +498,11 @@ mod wire_code_tests {
             },
             E::WorkspaceNotFound("w".into()),
             E::ProjectNotFound("p".into()),
+            E::UnknownBranch("feat".into()),
+            E::BranchAlreadyCheckedOut {
+                branch: "main".into(),
+                message: "already checked out".into(),
+            },
             E::WorkspaceLabelNotFound("l".into()),
             E::WorkspaceLabelAlreadyExists("l".into()),
             E::WorkspaceLabelInvalid("l".into()),
@@ -584,5 +614,25 @@ mod wire_code_tests {
             E::WorkspaceLabelInvalid("l".into()).wire_code_or("workspace_create_failed"),
             "workspace_label_invalid"
         );
+        // Native-worktree branch failures are typed, never
+        // the per-operation fallback: not-found exit for an
+        // unknown branch, conflict exit for a checked-out one.
+        let unknown = E::UnknownBranch("feat".into());
+        assert_eq!(
+            unknown.wire_code_or("workspace_create_failed"),
+            "unknown_branch"
+        );
+        assert_eq!(unknown.cli_code(), "unknown_branch");
+        assert_eq!(unknown.cli_exit_code(), 3);
+        let checked_out = E::BranchAlreadyCheckedOut {
+            branch: "main".into(),
+            message: "already checked out".into(),
+        };
+        assert_eq!(
+            checked_out.wire_code_or("workspace_create_failed"),
+            "branch_already_checked_out"
+        );
+        assert_eq!(checked_out.cli_code(), "branch_already_checked_out");
+        assert_eq!(checked_out.cli_exit_code(), 1);
     }
 }

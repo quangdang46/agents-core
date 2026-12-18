@@ -15552,7 +15552,7 @@ fn native_worktree_add(
             &main_root,
             &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
         )
-        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{base_ref}'")))?;
+        .map_err(|_| AgentsError::UnknownBranch(base_ref.to_string()))?;
         git_text(
             &main_root,
             &["worktree", "add", "-b", slug, &path_str, base_ref],
@@ -15565,7 +15565,7 @@ fn native_worktree_add(
             &main_root,
             &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
         )
-        .map_err(|_| AgentsError::Other(format!("unknown_branch: '{branch}'")))?;
+        .map_err(|_| AgentsError::UnknownBranch(branch.to_string()))?;
         git_text(&main_root, &["worktree", "add", &path_str, branch])
             .map_err(|e| map_worktree_error(e, branch))?;
         (branch.to_string(), None)
@@ -15579,7 +15579,10 @@ fn map_worktree_error(e: AgentsError, branch: &str) -> AgentsError {
         || msg.contains("already exists")
         || msg.contains("already used by worktree")
     {
-        AgentsError::Other(format!("branch_already_checked_out: '{branch}': {msg}"))
+        AgentsError::BranchAlreadyCheckedOut {
+            branch: branch.to_string(),
+            message: msg,
+        }
     } else {
         e
     }
@@ -26506,6 +26509,52 @@ mod queue_track_tests {
             err.to_string().contains("stdout truncated"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn native_worktree_branch_failures_are_typed() {
+        // Code, not message substring: unknown branch/base is
+        // the typed not-found, a checked-out branch is the
+        // typed conflict, on every surface that consumes
+        // `wire_code`/`cli_exit_code`.
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = git_repo(&dir.path().join("repo"));
+        let root = dir.path().join("worktrees");
+        let err = native_worktree_add(
+            &cwd,
+            &root,
+            "feat-x",
+            Some("no-such-branch"),
+            "checkout",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::UnknownBranch(ref b) if b == "no-such-branch"),
+            "{err:?}"
+        );
+        assert_eq!(err.wire_code(), "unknown_branch");
+        assert_eq!(err.cli_exit_code(), 3);
+        let err = native_worktree_add(
+            &cwd,
+            &root,
+            "feat-x",
+            Some("no-such-base"),
+            "branch-off",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.wire_code(), "unknown_branch");
+        assert_eq!(err.cli_exit_code(), 3);
+        // `main` is checked out in the main repo.
+        let err = native_worktree_add(&cwd, &root, "feat-y", Some("main"), "checkout", false)
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::BranchAlreadyCheckedOut { ref branch, .. } if branch == "main"),
+            "{err:?}"
+        );
+        assert_eq!(err.wire_code(), "branch_already_checked_out");
+        assert_eq!(err.cli_exit_code(), 1);
     }
 
     #[tokio::test]

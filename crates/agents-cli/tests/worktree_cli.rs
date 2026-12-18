@@ -83,6 +83,40 @@ fn native_worktree_branch_off_and_checkout_conflict() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("branch_already_checked_out"));
+    // Typed code in the `code` field (not only message text),
+    // conflict exit 1.
+    assert_eq!(out.status.code(), Some(1));
+    let err: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["code"], "branch_already_checked_out");
+
+    // Unknown checkout branch: typed not-found code, exit 3.
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args([
+            "workspace",
+            "create",
+            repo.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--slug",
+            "feat-z",
+            "--action",
+            "checkout",
+            "--ref-name",
+            "no-such-branch",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["code"], "unknown_branch");
 
     // Invalid slug creates nothing.
     let out = Command::new(env!("CARGO_BIN_EXE_agents"))
