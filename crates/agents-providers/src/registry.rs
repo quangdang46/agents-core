@@ -642,6 +642,7 @@ fn registry_with_discovered_claude_models(
         spec.extra_args = over.command.as_ref().map(|c| c.args()).unwrap_or_default();
         spec.extra_args.extend(over.args.clone());
         spec.env.extend(resolved_env(over));
+        spec.env_pass_through = over.env_pass_through.clone();
         // options.rpcTimeoutMs (Pi/OMP control-plane deadline,
         // docs/custom-providers.md); non-positive/non-numeric
         // values keep the driver default.

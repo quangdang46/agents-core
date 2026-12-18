@@ -52,13 +52,15 @@ async fn main() {
         }
     };
     let core = AgentsCore::new(CoreConfig::new(home));
-    // Startup exit codes match the CLI matrix (docs/cli.md):
-    // invalid config is 2, generic startup failure is 1.
+    // Startup exit codes match the CLI matrix (docs/cli.md)
+    // via the typed taxonomy, not a blanket 2: invalid config
+    // is 2, a corrupt-JSON (serialization) or IO config load
+    // is 1 — the same exit the CLI gives that error.
     let config = match core.load_daemon_config() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("agents-mcp: config load failed, refusing to serve tools: {e}");
-            std::process::exit(2);
+            std::process::exit(e.cli_exit_code());
         }
     };
     // Startup identity validation (exit 2, the invalid-config

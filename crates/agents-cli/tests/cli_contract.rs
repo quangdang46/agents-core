@@ -1850,7 +1850,11 @@ fn provider_doctor_broken_custom_mock_not_ok() {
         assert_eq!(doc[0]["status"], "broken-config", "{id}: {doc}");
         assert!(doc[0]["error"].is_string(), "{id}: {doc}");
         // Catalog human output: unavailable, no binary claim.
+        // Single-id catalog of a broken entry exits 1 like
+        // doctor (one report, no second error document).
         let out = agents(home.path(), &["provider", "catalog", id]);
+        assert_eq!(out.status.code(), Some(1), "{id} catalog");
+        assert!(out.stderr.is_empty(), "{id} catalog stderr");
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(
             !stdout.contains("binary not installed"),
@@ -1883,7 +1887,8 @@ fn provider_doctor_broken_custom_mock_not_ok() {
 /// A broken entry for a built-in id unregisters the built-in:
 /// `ls --json` / `catalog --json` list it `available: false`,
 /// `runnable: false` with its error (never available + error),
-/// and doctor reports `broken-config`. Catalog-only muse and a
+/// catalog exits 1 for the broken entry, and doctor reports
+/// `broken-config`. Catalog-only muse and a
 /// custom extending it list `runnable: false` in both JSON
 /// shapes whatever the binary's presence makes `available`.
 #[test]
@@ -1930,12 +1935,17 @@ fn provider_broken_builtin_and_muse_runnable_json() {
     assert_eq!(row("mock")["runnable"], true);
     for id in ["claude", "muse", "musey"] {
         let out = agents(home.path(), &["--json", "provider", "catalog", id]);
+        // Broken single-id catalog (claude, error set) exits 1
+        // like `provider doctor claude`; catalog-only muse /
+        // musey carry no error and stay exit 0. The report is
+        // the one JSON document either way.
         assert_eq!(
             out.status.code(),
-            Some(0),
+            Some(if id == "claude" { 1 } else { 0 }),
             "{id}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(out.stderr.is_empty(), "{id} catalog stderr");
         let entry: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(entry["provider"], id, "{entry}");
         assert_eq!(entry["runnable"], false, "{id}: {entry}");

@@ -22,24 +22,17 @@
 //! ```text
 //! cargo run -p agents-core --example embedded -- /path/to/home
 //! ```
+//!
+//! At most one argument is accepted; more is a usage error
+//! (exit 2). On every path after the core is built — success,
+//! config/start/create/run failure — the core is stopped and a
+//! throwaway home is removed, so an error never leaks a running
+//! core or the temp home.
 
 use agents_core::{AgentSessionConfig, AgentsCore, CoreConfig};
 use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() -> agents_core::Result<()> {
-    let (home, throwaway) = match std::env::args().nth(1) {
-        Some(home) => (PathBuf::from(home), false),
-        None => (
-            std::env::temp_dir().join(format!(
-                "agents-core-embedded-example-{}",
-                std::process::id()
-            )),
-            true,
-        ),
-    };
-
-    let core = AgentsCore::new(CoreConfig::new(home.clone()));
+async fn run_example(core: &AgentsCore) -> agents_core::Result<()> {
     // The core starts with an empty provider registry. Register the
     // whole registry built from `agents.providers` in the home's
     // `config.json` (built-ins plus custom providers, display
@@ -65,10 +58,37 @@ async fn main() -> agents_core::Result<()> {
         .await?;
     let result = core.run_agent(&agent.id, "Say hello").await?;
     println!("{}", result.final_text);
-    core.stop().await?;
+    Ok(())
+}
 
+#[tokio::main]
+async fn main() -> agents_core::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (home, throwaway) = match args.as_slice() {
+        [] => (
+            std::env::temp_dir().join(format!(
+                "agents-core-embedded-example-{}",
+                std::process::id()
+            )),
+            true,
+        ),
+        [home] => (PathBuf::from(home), false),
+        _ => {
+            eprintln!("usage: embedded [home]");
+            std::process::exit(2);
+        }
+    };
+
+    let core = AgentsCore::new(CoreConfig::new(home.clone()));
+    let result = run_example(&core).await;
+    // Cleanup on error paths too: `stop` is a no-op when the
+    // core never started, and the throwaway home is removed
+    // even when config load / start / run failed. The original
+    // error wins over a stop error.
+    let stop_result = core.stop().await;
     if throwaway {
         let _ = std::fs::remove_dir_all(&home);
     }
-    Ok(())
+    result?;
+    stop_result
 }

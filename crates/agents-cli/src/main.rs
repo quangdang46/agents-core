@@ -799,6 +799,10 @@ enum ProviderCommands {
     /// List providers and their availability.
     Ls,
     /// Show one provider's catalog: models, modes, availability.
+    /// A catalog entry carrying an `error` (broken config,
+    /// failed/timed-out refresh) prints its one report and
+    /// exits 1, like `provider doctor <id>`; catalog-only or
+    /// incomplete-without-error entries exit 0.
     Catalog {
         /// Provider id (e.g. mock, claude, codex).
         id: String,
@@ -1177,14 +1181,37 @@ async fn routed(
     if !daemon_holds_home(home) {
         return Ok(None);
     }
-    daemon_client::call_daemon_gated(home, daemon_url, rpc, params, "cliAgentRouting", timeout_secs)
-        .await
-        .map(Some)
-        .map_err(|e| {
-            agents_core::AgentsError::Other(format!(
-                "daemon holds this home but routing {rpc} failed ({e});                  check --daemon-url ({daemon_url}) — refusing secondary fallback"
-            ))
-        })
+    daemon_client::call_daemon_gated(
+        home,
+        daemon_url,
+        rpc,
+        params,
+        "cliAgentRouting",
+        timeout_secs,
+    )
+    .await
+    .map(Some)
+    .map_err(|e| match e {
+        // A routed timeout keeps its typed taxonomy
+        // (code `timeout`, exit 124): rewrapping it in
+        // `Other` flattened it to exit 1 / code `error`,
+        // unlike `wait --timeout-secs`. Context is added
+        // to the operation, the variant is preserved.
+        agents_core::AgentsError::Timeout {
+            operation,
+            waited_ms,
+        } => agents_core::AgentsError::Timeout {
+            operation: format!(
+                "routing {rpc} ({operation}); check --daemon-url ({daemon_url}) \
+                     — refusing secondary fallback"
+            ),
+            waited_ms,
+        },
+        other => agents_core::AgentsError::Other(format!(
+            "daemon holds this home but routing {rpc} failed ({other}); \
+                 check --daemon-url ({daemon_url}) — refusing secondary fallback"
+        )),
+    })
 }
 
 /// `routed` for callers that already observed the daemon
@@ -4619,6 +4646,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     );
                 }
             }
+            if entry.error.is_some() {
+                // Single-id catalog is an explicit probe of one
+                // provider, like `provider doctor <id>`: a broken
+                // entry (diagnostic config, failed/timed-out
+                // refresh) exits 1 after its one report document,
+                // with no second error document. Catalog-only
+                // (muse) and incomplete-without-error entries are
+                // not failures and stay exit 0.
+                std::process::exit(1);
+            }
             Ok(())
         }
         Commands::Provider(ProviderCommands::Doctor { id }) => {
@@ -6066,6 +6103,63 @@ mod cli_taxonomy_tests {
         }
         let long = format!("{}_failed: boom", "a".repeat(64));
         assert_eq!(error_code_exit(&E::Other(long)), ("error".to_string(), 1));
+    }
+
+    /// A routed call whose daemon never answers within the
+    /// response deadline is the typed timeout taxonomy
+    /// (`timeout` / exit 124, like `wait --timeout-secs`), not
+    /// exit 1 / `error` — and the message says the daemon may
+    /// still complete the request, so the outcome is unknown.
+    #[tokio::test]
+    async fn routed_daemon_delay_is_timeout_124_outcome_unknown() {
+        use futures_util::{SinkExt, StreamExt};
+        let home =
+            std::env::temp_dir().join(format!("agents-cli-routed-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("local-credential"), "test-token").unwrap();
+        // Hold the home flock so `routed` takes the daemon path.
+        let _lock = agents_fs::file_lock::FileLock::try_acquire(&home.join("paseo.pid"))
+            .unwrap()
+            .expect("lock free");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        // Fake daemon: hello -> server_info, then swallow the
+        // request and never answer it.
+        let fake = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = ws.next().await;
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "type": "session",
+                    "message": { "payload": {
+                        "status": "server_info",
+                        "features": { "cliAgentRouting": true },
+                    }},
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _request = ws.next().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let error = routed(&home, &url, "agent.create", serde_json::json!({}), 1)
+            .await
+            .expect_err("delayed daemon must time out");
+        fake.abort();
+        assert!(
+            matches!(error, agents_core::AgentsError::Timeout { .. }),
+            "{error:?}"
+        );
+        assert_eq!(error_code_exit(&error), ("timeout".to_string(), 124));
+        let message = error.to_string();
+        assert!(message.contains("may still complete"), "{message}");
+        assert!(message.contains("outcome unknown"), "{message}");
+        drop(_lock);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
