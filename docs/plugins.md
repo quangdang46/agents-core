@@ -314,8 +314,11 @@ calling session and the plugin grant must both hold the source's
 (`daemon.read`, one `usage.list_reports.update` per settled report
 across all plugins, then a terminal response; a failing
 source yields an error entry and does not stop the others).
-Listing respawns a crashed/failed plugin for its last-known
-sources — authorization against those declarations runs first,
+Listing checks sources with bounded concurrency (8 at a
+time) under one 60s total deadline; a source still
+unfinished at the deadline yields a deadline error entry
+in its ordered slot. Listing respawns a crashed/failed
+plugin for its last-known sources — authorization against those declarations runs first,
 so an unauthorized caller triggers no spawn — and skips a
 stopped plugin instead of resurrecting it.
 
@@ -337,7 +340,7 @@ Closing sends `plugin.tunnel.close` with
 stamps `pluginId`/`providerId` (and `exposureId` on open/close).
 At most 64 exposures may be open across all plugins; an opening
 exposure reserves its slot before the plugin is asked and
-releases it if the open fails. Stopping, restarting, or
+releases it if the open fails or the caller cancels it. Stopping, restarting, or
 reloading a plugin (and daemon shutdown) forgets its
 exposures: ids from the previous generation are no longer
 closable.
