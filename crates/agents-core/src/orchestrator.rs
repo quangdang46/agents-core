@@ -4605,6 +4605,12 @@ impl AgentsCore {
             config.model.as_deref(),
             catalog.as_ref(),
         )?;
+        // MCP fields the driver's wire format cannot carry
+        // (Codex sse/headers/alwaysLoad, ACP alwaysLoad, any
+        // server on a no-MCP driver) reject before a record
+        // persists them as if delivered; session creation
+        // re-validates for legacy records and switches.
+        client.validate_mcp_servers(config.mcp_servers.as_ref())?;
         // cwd must exist as a directory at create time: a typo'd
         // path previously created the agent happily and only
         // failed obscurely at first turn spawn (real dogfood).
@@ -21553,6 +21559,70 @@ mod provider_options_tests {
             Some("be terse\n\ndaemon append"),
             "supported driver receives the composed prompt"
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_servers_rejected_at_creation_without_support() {
+        // A driver with no per-session MCP surface rejects
+        // configured mcpServers at agent creation (before any
+        // record persists them as if delivered); a supporting
+        // driver accepts the same creation. Format-specific
+        // fields (Codex headers/sse, ACP alwaysLoad) are the
+        // adapter overrides' half, covered in agents-providers.
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        for (id, supports_mcp_servers) in [("no-mcp", false), ("yes-mcp", true)] {
+            core.register_provider(Arc::new(StrictClient {
+                id: id.to_string(),
+                seen: seen.clone(),
+                flags: AgentCapabilityFlags {
+                    supports_mcp_servers,
+                    ..Default::default()
+                },
+                catalog: Default::default(),
+            }))
+            .await;
+        }
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let servers = HashMap::from([(
+            "docs".to_string(),
+            McpServerConfig::Stdio {
+                command: "docs-mcp".into(),
+                args: None,
+                env: None,
+                always_load: None,
+            },
+        )]);
+        let err = core
+            .create_agent(AgentSessionConfig {
+                provider: "no-mcp".into(),
+                cwd: cwd.clone(),
+                mcp_servers: Some(servers.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("mcpServers[\"docs\"]")
+                && err.to_string().contains("'no-mcp'"),
+            "{err:?}"
+        );
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "rejected creation persists no record"
+        );
+        core.create_agent(AgentSessionConfig {
+            provider: "yes-mcp".into(),
+            cwd,
+            mcp_servers: Some(servers),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         core.stop().await.unwrap();
     }
 

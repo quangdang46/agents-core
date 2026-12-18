@@ -137,6 +137,28 @@ Notes:
   `extends`. A schedule `new-agent` target is not
   provider-checked at schedule creation, so an unsupported
   target fails each run's agent creation with the same error.
+- MCP servers (`mcpServers`): each driver delivers only the fields
+  its proven wire format carries, and the rest reject at agent
+  creation and again at session creation/resume with a key-specific
+  error (`mcpServers["<name>"].<field>`), never a silent drop.
+  Claude (`--mcp-config` JSON) carries stdio/http/sse, `headers`,
+  and `alwaysLoad`. Codex thread `config.mcp_servers` carries stdio
+  and http `url` only: nothing in-tree proves a Codex header key, an
+  `sse` transport, or `alwaysLoad`, so all three reject. ACP
+  `mcpServers` carries stdio/http/sse with `headers` but has no
+  `alwaysLoad` field, so `alwaysLoad: true` rejects. OpenCode
+  serve, Pi, Muse, and the non-Claude one-shot fallback have no
+  per-session MCP surface wired and reject any configured server
+  (`supportsMcpServers: false`); the mock records the config and
+  accepts. `alwaysLoad: false` and empty `headers: {}` are the
+  delivered default everywhere and pass. Custom providers inherit
+  their base driver's format through `extends`. A schedule
+  `new-agent` target is not provider-checked at schedule creation,
+  so an undeliverable target fails each run's agent creation with
+  the same error. The injected core-tools server is stdio with no
+  `alwaysLoad`, so injection is unaffected; the operator
+  `options.supportsMcpServers: false` opt-out still governs only
+  that injection, not operator-configured servers.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

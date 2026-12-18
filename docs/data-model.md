@@ -150,7 +150,7 @@ orphaned rows, never a record whose history was deleted under it.
 | `featureValues`    | `Record<string, unknown>?` | Feature preference overrides |
 | `extra`            | `Record<string, any>?`     | Provider-specific config     |
 | `systemPrompt`     | `string?`                  | Custom system prompt; delivered only by drivers with `supportsSystemPrompt` (Claude, OpenCode serve), rejected at creation otherwise — see [providers.md](providers.md) |
-| `mcpServers`       | `Record<string, any>?`     | MCP server configurations    |
+| `mcpServers`       | `Record<string, any>?`     | MCP server configurations; only fields the driver's wire format carries are accepted (Claude: all incl. `alwaysLoad`; Codex: stdio/http-url, no `sse`/`headers`/`alwaysLoad`; ACP: no `alwaysLoad`; no-MCP drivers reject any), rejected key-specific at creation otherwise — see [providers.md](providers.md) |
 
 ### Nested: RuntimeInfo
 
@@ -503,8 +503,9 @@ that cannot consume per-session MCP servers, the `mock` provider, an
 agent record that already carries an `agents-core` (or legacy
 `paseo`) MCP server, a missing `agents-mcp` binary, or a config that
 fails to load. Operator-configured `mcpServers` on the agent record
-are passed through regardless of this policy; the policy governs only
-the injected core catalog.
+are passed through regardless of this policy (subject to the
+driver-format validation in [providers.md](providers.md)); the
+policy governs only the injected core catalog.
 
 The policy is resolved at two different times, and then kept live.
 When a session is created, resumed, imported, or reloaded, the core

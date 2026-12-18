@@ -1282,6 +1282,7 @@ impl ClaudeClient {
             config.provider_options.as_ref(),
         )?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
+        self.validate_mcp_servers(config.mcp_servers.as_ref())?;
         self.validate_thinking_option(
             config.thinking_option_id.as_deref(),
             config.model.as_deref(),
@@ -1353,6 +1354,18 @@ impl AgentClient for ClaudeClient {
         options: Option<&HashMap<String, serde_json::Value>>,
     ) -> Result<()> {
         crate::common::validate_provider_options("claude", &self.id, options)
+    }
+    fn validate_mcp_servers(
+        &self,
+        servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
+    ) -> Result<()> {
+        // `--mcp-config` JSON carries every field, alwaysLoad
+        // included (mcp_servers_claude_json).
+        agents_core::provider::validate_mcp_servers_for_format(
+            &self.id,
+            agents_core::provider::McpServerFormat::Claude,
+            servers,
+        )
     }
     fn validate_thinking_option(
         &self,

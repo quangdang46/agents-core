@@ -1196,6 +1196,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_server_fields_validated_per_driver_format() {
+        // Only proven wire shapes deliver mcpServers fields:
+        // Claude carries sse/headers/alwaysLoad, Codex (stdio
+        // + http url only) rejects all three key-specific,
+        // ACP rejects alwaysLoad, and no-MCP drivers
+        // (opencode serve/pi/muse) reject any server. Mock
+        // records the config, so it accepts. Rejection is an
+        // explicit InvalidConfig at session create AND resume,
+        // before any spawn; `extends` inherits the base
+        // driver's format.
+        use agents_core::provider::McpServerConfig;
+        let stdio = |always_load| {
+            HashMap::from([(
+                "docs".to_string(),
+                McpServerConfig::Stdio {
+                    command: "docs-mcp".into(),
+                    args: None,
+                    env: None,
+                    always_load,
+                },
+            )])
+        };
+        let http_headers = HashMap::from([(
+            "docs".to_string(),
+            McpServerConfig::Http {
+                url: "https://example.invalid/mcp".into(),
+                headers: Some(HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer secret".to_string(),
+                )])),
+                always_load: None,
+            },
+        )]);
+        let sse = HashMap::from([(
+            "docs".to_string(),
+            McpServerConfig::Sse {
+                url: "https://example.invalid/sse".into(),
+                headers: None,
+                always_load: None,
+            },
+        )]);
+        let registry = builtin_registry();
+        // (provider, servers, accepted, error key fragment)
+        let cases: Vec<(&str, HashMap<String, McpServerConfig>, bool, &str)> = vec![
+            ("claude", stdio(Some(true)), true, ""),
+            ("claude", http_headers.clone(), true, ""),
+            ("claude", sse.clone(), true, ""),
+            ("mock", stdio(Some(true)), true, ""),
+            ("codex", stdio(None), true, ""),
+            ("codex", stdio(Some(true)), false, ".alwaysLoad"),
+            ("codex", http_headers.clone(), false, ".headers"),
+            ("codex", sse.clone(), false, ".type"),
+            ("cursor", http_headers.clone(), true, ""),
+            ("cursor", sse.clone(), true, ""),
+            ("cursor", stdio(Some(true)), false, ".alwaysLoad"),
+            ("opencode-acp", stdio(Some(true)), false, ".alwaysLoad"),
+            ("opencode", stdio(None), false, "mcpServers"),
+            ("pi", stdio(None), false, "mcpServers"),
+            ("muse", stdio(None), false, "mcpServers"),
+        ];
+        for (id, servers, accepted, fragment) in &cases {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            let result = client.validate_mcp_servers(Some(servers));
+            assert_eq!(result.is_ok(), *accepted, "{id}: {result:?}");
+            if !accepted {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                        && err.to_string().contains(fragment)
+                        && err.to_string().contains(&format!("'{id}'"))
+                        && !err.to_string().contains("secret"),
+                    "{id}: {err}"
+                );
+                // Session create/resume reject the same way,
+                // before any spawn/server contact.
+                let config = agents_core::AgentSessionConfig {
+                    provider: id.to_string(),
+                    cwd: "/tmp".into(),
+                    mcp_servers: Some(servers.clone()),
+                    ..Default::default()
+                };
+                let err = client.create_session(&config).await.err().unwrap();
+                assert!(
+                    matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                        && err.to_string().contains(fragment),
+                    "{id} create: {err:?}"
+                );
+                let handle = agents_core::PersistenceHandle {
+                    provider: id.to_string(),
+                    session_id: "sess-1".into(),
+                    native_handle: None,
+                    metadata: None,
+                };
+                let err = client.resume_session(&handle, &config).await.err().unwrap();
+                assert!(
+                    matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                        && err.to_string().contains(fragment),
+                    "{id} resume: {err:?}"
+                );
+            }
+        }
+        // Custom profiles inherit the base driver's format.
+        let mut overrides = HashMap::new();
+        for (id, extends) in [
+            ("my-claude", "claude"),
+            ("my-codex", "codex"),
+            ("my-cursor", "cursor"),
+            ("my-pi", "pi"),
+            ("my-muse", "muse"),
+        ] {
+            overrides.insert(
+                id.to_string(),
+                ProviderOverride {
+                    extends: Some(extends.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let registry = registry_with_overrides(&overrides);
+        for (id, servers, accepted) in [
+            ("my-claude", stdio(Some(true)), true),
+            ("my-codex", http_headers.clone(), false),
+            ("my-codex", stdio(None), true),
+            ("my-cursor", stdio(Some(true)), false),
+            ("my-pi", stdio(None), false),
+            ("my-muse", stdio(None), false),
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert_eq!(
+                client.validate_mcp_servers(Some(&servers)).is_ok(),
+                accepted,
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn custom_provider_first_model_is_catalog_default() {
         // A custom provider's first configured model is the
         // session default; without it the CLI's own default
