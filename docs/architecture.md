@@ -86,7 +86,8 @@ the same state and runs explicit operations, but does none of the primary
 recovery above. Read-only additionally creates and migrates nothing — a
 missing home reads as empty, `agents-core.db` opens read-only — and refuses
 every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
-`wait`, `status`, `provider ls|catalog`, `workspace ls|inspect`,
+`wait`, `status`, `provider ls|catalog|doctor`,
+`workspace ls|inspect|status`, `workspace labels ls`,
 `schedule ls`) to read-only and mutating commands to secondary; `wait`
 reloads state per poll. The injected MCP server starts secondary.
 Exception: when a daemon holds the home flock, CLI live-agent and

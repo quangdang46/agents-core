@@ -221,7 +221,7 @@ the core first uses an explicitly configured server, then a healthy locally regi
 
 A configured URL takes precedence even when unreachable; the core reports the connection error. The local service registration supplies its own authentication. For a discovered local service, the core installs its bridge package in OpenCode's watched global plugin directory without changing the existing configuration. Refresh reads the existing service's catalogs without starting another server.
 
-An explicitly configured server needs the bridge installed separately. Connect once and start a session: the setup error gives the local package directory. Copy that directory to the server's OpenCode global `plugins` directory, then retry. For a server on another machine, set `AGENTS_CORE_OPENCODE_BRIDGE_PORT` in the the core OpenCode provider environment before starting the core, and set `AGENTS_CORE_OPENCODE_BRIDGE_URL` to the URL the OpenCode server can use to reach that port. For example, an SSH reverse tunnel can expose the the core loopback port on the OpenCode host. The bridge token is exchanged through the OpenCode connection and is not written into the plugin package.
+An explicitly configured server needs the bridge installed separately. Connect once and start a session: the setup error gives the local package directory. Copy that directory to the server's OpenCode global `plugins` directory, then retry. For a server on another machine, set `AGENTS_CORE_OPENCODE_BRIDGE_PORT` in the core OpenCode provider environment before starting the core, and set `AGENTS_CORE_OPENCODE_BRIDGE_URL` to the URL the OpenCode server can use to reach that port. For example, an SSH reverse tunnel can expose the core loopback port on the OpenCode host. The bridge token is exchanged through the OpenCode connection and is not written into the plugin package.
 
 Agent MCP servers and per-agent environment work on a reused server with OpenCode 2.0.29 or newer. the core connects each agent's MCP servers itself and shows their tools only to that agent and its subagents. Other agents in the same directory and your own OpenCode sessions do not see them. The agent's environment applies to its shell commands, its subagents, and its stdio MCP servers.
 
@@ -844,13 +844,13 @@ Every entry under `agents.providers` accepts these fields:
 | `description`      | `string`                  | No                | Short description shown in the UI                                  |
 | `command`          | `string[]` or `string`    | Yes (ACP only)    | Command to spawn the agent process                                 |
 | `args`             | `string[]`                | No                | Extra args appended to the provider command                        |
-| `agentsTools`       | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`)    |
+| `agentsTools`      | `object`                  | No                | Core-tool policy for this provider (`enabled`, `disabledTools`); legacy alias `paseoTools` is accepted on read and written back as `agentsTools` |
 | `env`              | `Record<string, string>`  | No                | Environment variables to set for the agent process                 |
 | `envPassThrough`   | `string[]`                | No                | Daemon-environment variable names passed to this provider's child only (see below) |
 | `options`          | `Record<string, unknown>` | No                | Provider-specific options such as `supportsMcpServers: false`      |
 | `models`           | `ProviderProfileModel[]`  | No                | Static model list (overrides runtime discovery)                    |
 | `additionalModels` | `ProviderProfileModel[]`  | No                | Static model additions (merged with runtime discovery or `models`) |
-| `disallowedTools`  | `string[]`                | No                | Tool names to disable for this provider (e.g. `["WebSearch"]`)     |
+| `disallowedTools`  | `string[]`                | No                | Claude-only: tool names to disable (e.g. `["WebSearch"]`), folded into `options.disallowedTools` (an explicit `options.disallowedTools` wins). A Codex/OpenCode profile carrying it fails provider-option validation as an unknown key; other providers ignore it |
 | `enabled`          | `boolean`                 | No                | Set to `false` to hide the provider (default: `true`)              |
 | `order`            | `number`                  | No                | Sort order in the provider list                                    |
 
@@ -861,7 +861,7 @@ Each entry in the `models` array:
 | Field             | Type               | Required | Description                           |
 | ----------------- | ------------------ | -------- | ------------------------------------- |
 | `id`              | `string`           | Yes      | Model identifier sent to the provider |
-| `label`           | `string`           | Yes      | Display name in the UI                |
+| `label`           | `string`           | No       | Display name in the UI (falls back to `id`) |
 | `description`     | `string`           | No       | Short description                     |
 | `isDefault`       | `boolean`          | No       | Mark as the default model selection   |
 | `thinkingOptions` | `ThinkingOption[]` | No       | Available thinking/reasoning levels   |
@@ -871,7 +871,7 @@ Each entry in the `models` array:
 | Field         | Type      | Required | Description                         |
 | ------------- | --------- | -------- | ----------------------------------- |
 | `id`          | `string`  | Yes      | Thinking option identifier          |
-| `label`       | `string`  | Yes      | Display name                        |
+| `label`       | `string`  | No       | Display name (falls back to `id`)   |
 | `description` | `string`  | No       | Short description                   |
 | `isDefault`   | `boolean` | No       | Mark as the default thinking option |
 
@@ -912,7 +912,7 @@ Built-in providers: `claude`, `codex`, `copilot`, `antigravity`, `opencode`, `pi
 
 Special value: `acp` — creates a generic ACP provider (requires `command`)
 
-`omp` is not a valid `extends` value in this build yet (see above): it produces a listing `error`, as do an invalid provider id, an unknown `extends`, `extends: "acp"` without a `command`, and an empty `command` (`""`, `[]`, `[""]`). An empty-`command` override on a built-in keeps the built-in registered and carries the error on its listing entry.
+`omp` is not a valid `extends` value in this build yet (see above): it produces a listing `error`, as do an invalid provider id, an unknown `extends`, `extends: "acp"` without a `command`, and an empty `command` (`""`, `[]`, `[""]`). An empty-`command` override on a built-in unregisters the built-in: the listing entry carries the error with `available: false` / `runnable: false`, `provider doctor <id>` reports `broken-config`, and `create`/`run` for that id refuse instead of running the default binary behind the error.
 
 ### Full example
 

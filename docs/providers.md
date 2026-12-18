@@ -16,7 +16,7 @@ changing an adapter in code.
 | Adapter | Transport | Providers |
 | --- | --- | --- |
 | `mock.rs` | In-process fake | `mock` (tests, demos) |
-| `cli.rs` | One-shot provider CLI subprocess specs | Copilot, Antigravity, Muse Code (catalog/library) |
+| `cli.rs` | Launch specs (binary/modes/models) for the CLI providers, plus the one-shot fallback client | Specs: Claude Code, Codex, OpenCode, Pi, Copilot, Antigravity, Muse Code — but the registered drivers are `claude.rs`/`codex.rs`/`opencode.rs`/`pi.rs` for the first four and ACP for Copilot/Antigravity; only Muse Code runs on the `cli.rs` client, catalog-only |
 | `claude.rs` | Claude Code interactive stream-json driver | Claude Code |
 | `acp.rs` | ACP over stdio JSON-RPC | Cursor, Kimi, Kiro, Trae, Copilot, Antigravity (`agy acp`), OpenCode (`opencode-acp`, opt-in) |
 | `codex.rs` | Codex AppServer over stdio JSON-RPC | Codex (interactive) |
@@ -27,9 +27,13 @@ changing an adapter in code.
 
 `registry.rs` builds the built-in registry (`builtin_registry()`):
 mock, the proven interactive drivers (Claude Code, Codex, OpenCode,
-Pi), the CLI one-shot specs, and the ACP specs (registered last, so
-an ACP spec wins over a one-shot spec for the same id — Copilot and
-Antigravity run over ACP, their one-shot forms unavailable). Muse
+Pi), the CLI launch specs, and the ACP specs (registered last, so
+an ACP spec wins over a CLI spec for the same id — Copilot and
+Antigravity run over ACP, their one-shot forms unavailable). The
+unproven ACP specs (Cursor, Kimi, Kiro, Trae, Copilot, Antigravity)
+are registered anyway, configured from vendor docs; only
+`opencode-acp` is proven live in this repo, so those ids list and
+attempt to run, but no live proof backs them yet. Muse
 Code stays catalog/library only until its live proof unblocks.
 
 ## Capability matrix
@@ -193,8 +197,12 @@ Rules that hold for every adapter:
 2. Implement `AgentClient` and `AgentSession` for the adapter. Reuse
    `jsonrpc.rs` for stdio JSON-RPC and `process.rs` for spawning and
    binary resolution instead of hand-rolling either.
-3. Register the adapter in `registry.rs` — in `builtin_registry()` only
-   once it is proven against the real CLI (see Testing).
+3. Register the adapter in `registry.rs`. A new driver lands in
+   `builtin_registry()` once it is proven against the real CLI
+   (see Testing); the standing exception is a spec-only ACP entry
+   in `builtin_acp_specs()`, which registers unproven (Cursor,
+   Kimi, Kiro, Trae, Copilot, Antigravity today) and must be
+   called out as unproven above until dogfooded.
 4. Add the provider to the supported-agents list wherever the repo
    enumerates it, and document any user-facing configuration in
    [custom-providers.md](custom-providers.md).
