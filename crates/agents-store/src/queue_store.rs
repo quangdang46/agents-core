@@ -143,6 +143,25 @@ pub struct PersistedQueuedMessage {
     pub fingerprint: Option<String>,
 }
 
+/// Light per-recipient summary for startup restore: who has
+/// persisted rows, how many, and the sequence counter state —
+/// no row payloads, so enumerating recipients never loads
+/// every queue's text into memory. `max_seq`/`next_seq` are
+/// `None` when the stored value is missing or not an integer
+/// (a foreign/corrupt writer): the caller treats that
+/// recipient's mirror as dirty and re-syncs it (which heals
+/// the counter) instead of failing the whole enumeration.
+/// A non-text `recipient_id` still errors the enumeration:
+/// it cannot be attributed to any agent, so no per-recipient
+/// isolation is possible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueRecipientSummary {
+    pub recipient_id: String,
+    pub row_count: i64,
+    pub max_seq: Option<i64>,
+    pub next_seq: Option<i64>,
+}
+
 /// TS `EnqueueStoreInput` = `Omit<PersistedQueuedMessage, "seq" | "state" |
 /// "dispatchAttemptedAt">` plus optional `insertBeforeId`.
 /// `text` is shared (`Arc<str>`): a whole-queue diff-sync builds
@@ -452,6 +471,42 @@ impl SqliteAgentMessageQueueStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row_to_message(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Every recipient with persisted rows, light columns only
+    /// (see [`QueueRecipientSummary`]), ordered by recipient.
+    /// Startup restore enumerates this first, then loads and
+    /// processes one recipient at a time, so peak restore
+    /// memory is the largest single queue — which stays in
+    /// memory anyway — instead of every queue at once.
+    /// Recipients whose counter row exists but holds no items
+    /// are omitted: there is nothing to restore or clear.
+    pub fn list_recipients(&self) -> Result<Vec<QueueRecipientSummary>, QueueStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT items.recipient_id, COUNT(*), \
+                    CASE WHEN typeof(MAX(items.seq)) = 'integer' \
+                         THEN MAX(items.seq) END, \
+                    CASE WHEN typeof(recipients.next_seq) = 'integer' \
+                         THEN recipients.next_seq END \
+             FROM agent_message_queue_items items \
+             LEFT JOIN agent_message_queue_recipients recipients \
+               ON recipients.recipient_id = items.recipient_id \
+             GROUP BY items.recipient_id \
+             ORDER BY items.recipient_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(QueueRecipientSummary {
+                recipient_id: row.get(0)?,
+                row_count: row.get(1)?,
+                max_seq: row.get(2)?,
+                next_seq: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -1431,6 +1486,52 @@ mod corrupt_row_tests {
             assert!(store.withdraw("agent1", "m1").is_err(), "{column}");
             assert!(store.enqueue(input("m1")).is_err(), "{column}");
         }
+    }
+
+    #[test]
+    fn list_recipients_is_light_sorted_and_tolerates_corrupt_counter() {
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        let mut b = input("m1");
+        b.recipient_id = "agent-b".into();
+        store.enqueue(b).unwrap();
+        store.enqueue(input("m1")).unwrap();
+        store.enqueue(input("m2")).unwrap();
+        // A counter row with no items restores nothing and is
+        // omitted; a corrupt (non-integer) counter reads as
+        // `None` for its recipient instead of failing the list.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO agent_message_queue_recipients VALUES ('agent-empty', 7)",
+                [],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE agent_message_queue_recipients SET next_seq = 'bogus' \
+                 WHERE recipient_id = 'agent-b'",
+                [],
+            )
+            .unwrap();
+        let summaries = store.list_recipients().unwrap();
+        assert_eq!(
+            summaries,
+            vec![
+                QueueRecipientSummary {
+                    recipient_id: "agent-b".into(),
+                    row_count: 1,
+                    max_seq: Some(1),
+                    next_seq: None,
+                },
+                QueueRecipientSummary {
+                    recipient_id: "agent1".into(),
+                    row_count: 2,
+                    max_seq: Some(2),
+                    next_seq: Some(3),
+                },
+            ]
+        );
     }
 
     #[test]

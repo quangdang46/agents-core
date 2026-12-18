@@ -425,6 +425,34 @@ pub struct RewindCutInfo {
     pub removed: usize,
 }
 
+/// Light stamp of one persisted queue row, retained beside
+/// the loaded items so startup restore can verify the durable
+/// mirror already matches the restored queue (fingerprint,
+/// held, urgency, queued state, no dispatch attempt) without
+/// re-reading the store or holding the row payloads twice.
+/// A group that verifies clean skips its restore re-sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueRowStamp {
+    pub(crate) message_id: String,
+    pub(crate) fingerprint: Option<String>,
+    pub(crate) held: bool,
+    pub(crate) urgency: Option<&'static str>,
+    pub(crate) dispatching: bool,
+    pub(crate) dispatch_attempted: bool,
+}
+
+/// One recipient's persisted queue as loaded for restore:
+/// items in dispatch order (dispatching rows read as queued,
+/// see [`SqliteTimeline::load_queue`]), the group held flag
+/// (any row held), and the per-row light stamps in the same
+/// order as `items`.
+#[derive(Debug)]
+pub(crate) struct LoadedQueue {
+    pub(crate) items: Vec<QueuedMessage>,
+    pub(crate) held: bool,
+    pub(crate) stamps: Vec<QueueRowStamp>,
+}
+
 /// `TimelineItem`-typed adapter over a `SqliteStore`: the orchestrator's
 /// durable write path (issue #7). Append-only writes of raw stream
 /// entries — the kernel folds assistant continuations and tool-call
@@ -869,14 +897,71 @@ impl SqliteTimeline {
         }
     }
 
-    /// All persisted queues, grouped by recipient:
-    /// `(recipient_id, items in dispatch order, held)`.
+    /// Light recipient list for startup restore (see
+    /// `agents_store::QueueRecipientSummary`): enumerating who
+    /// has persisted rows loads no row payloads, so restore
+    /// can stream one recipient at a time via
+    /// [`Self::load_queue`] instead of holding every queue in
+    /// memory at once.
+    pub fn queue_recipients(&self) -> Result<Vec<agents_store::QueueRecipientSummary>> {
+        self.store
+            .queue_store()
+            .list_recipients()
+            .map_err(|e| store_error(e.into()))
+    }
+
+    /// One recipient's persisted queue for restore. A corrupt
+    /// row errors only this recipient's load, so the caller
+    /// can freeze that agent alone and restore the rest.
     /// Dispatching rows are restored as queued: their turn did
     /// not settle before the restart, and the prompt receipt
     /// journal (not the queue) decides outcome-unknown for
     /// receipted ids, so a restored dispatching item whose
     /// receipt is `dispatching` from a previous process must
-    /// not be resubmitted by the caller.
+    /// not be resubmitted by the caller. The stamps keep the
+    /// stored state, so a dispatching/attempted row reads as
+    /// a dirty mirror the restore re-sync must rewrite.
+    pub(crate) fn load_queue(&self, recipient_id: &str) -> Result<LoadedQueue> {
+        let rows = self
+            .store
+            .queue_store()
+            .list_by_recipient(recipient_id)
+            .map_err(|e| store_error(e.into()))?;
+        let mut items = Vec::with_capacity(rows.len());
+        let mut stamps = Vec::with_capacity(rows.len());
+        let mut held = false;
+        for row in &rows {
+            held = held || row.held;
+            stamps.push(QueueRowStamp {
+                message_id: row.id.clone(),
+                fingerprint: row.fingerprint.clone(),
+                held: row.held,
+                urgency: row.urgency.map(|urgency| match urgency {
+                    QueuedMessageUrgency::Steer => "steer",
+                    QueuedMessageUrgency::Interrupt => "interrupt",
+                }),
+                dispatching: row.state == QueuedMessageState::Dispatching,
+                dispatch_attempted: row.dispatch_attempted_at.is_some(),
+            });
+            let mut item = persisted_to_queued(row)?;
+            item.dispatching = false;
+            items.push(item);
+        }
+        Ok(LoadedQueue {
+            items,
+            held,
+            stamps,
+        })
+    }
+
+    /// All persisted queues, grouped by recipient:
+    /// `(recipient_id, items in dispatch order, held)`.
+    /// Startup restore does not use this — it streams via
+    /// [`Self::queue_recipients`] + [`Self::load_queue`] so
+    /// one corrupt recipient cannot fail every queue — but
+    /// the grouped read remains for callers that genuinely
+    /// want every queue at once. Dispatching rows read as
+    /// queued, as in [`Self::load_queue`].
     pub fn load_queues(&self) -> Result<Vec<(String, Vec<QueuedMessage>, bool)>> {
         let rows = self
             .store
@@ -1643,6 +1728,59 @@ mod tests {
                 ("agent-b", vec!["b1", "b2"], false),
                 ("agent-c", vec!["c1"], false),
             ]
+        );
+    }
+
+    #[test]
+    fn load_queue_stamps_and_corrupt_recipient_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let queued = |id: &str| QueuedMessage {
+            message_id: id.into(),
+            text: format!("text {id}").into(),
+            sender: MessageSenderKind::Human,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 0,
+            provider_switch: None,
+            dispatching: false,
+            has_receipt: false,
+        };
+        timeline
+            .sync_queue("agent-a", &[queued("a1")], true)
+            .unwrap();
+        timeline
+            .sync_queue("agent-b", &[queued("b1")], false)
+            .unwrap();
+        // Corrupt only agent-b's row past deserialization.
+        timeline
+            .store
+            .queue_store()
+            .connection()
+            .execute(
+                "UPDATE agent_message_queue_items SET provider_switch_json = '123' \
+                 WHERE recipient_id = 'agent-b'",
+                [],
+            )
+            .unwrap();
+        let recipients = timeline.queue_recipients().unwrap();
+        assert_eq!(
+            recipients
+                .iter()
+                .map(|r| (r.recipient_id.as_str(), r.row_count))
+                .collect::<Vec<_>>(),
+            vec![("agent-a", 1), ("agent-b", 1)],
+            "light list enumerates both without loading payloads"
+        );
+        let loaded = timeline.load_queue("agent-a").unwrap();
+        assert!(loaded.held);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.stamps.len(), 1);
+        assert!(loaded.stamps[0].held);
+        assert!(!loaded.stamps[0].dispatching);
+        assert!(loaded.stamps[0].fingerprint.is_some());
+        assert!(
+            timeline.load_queue("agent-b").is_err(),
+            "corrupt row errors only its own recipient's load"
         );
     }
 
