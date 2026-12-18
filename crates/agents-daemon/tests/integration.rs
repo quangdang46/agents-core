@@ -17,7 +17,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-const TIMEOUT: Duration = Duration::from_secs(15);
+/// Positive-wait bound for every frame/file/process wait in
+/// this suite. Generous on purpose: under CI's parallel
+/// workspace load a healthy daemon can be starved well past
+/// a short bound, and a wait that expires only reports the
+/// load, not a defect. Negative/promptness assertions keep
+/// their own tighter bounds where the bound itself is the
+/// proof (plugin gate windows, backoff).
+const TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Client {
     ws: tokio_tungstenite::WebSocketStream<
@@ -83,20 +90,32 @@ impl Client {
     }
 
     /// Next frame as JSON; close frames become
-    /// `{"type":"__close","code":N}`.
+    /// `{"type":"__close","code":N}`. WebSocket Ping/Pong
+    /// control frames are skipped (the daemon pings idle
+    /// sockets; tungstenite answers automatically): they are
+    /// transport liveness, never a test-visible frame, and
+    /// surfacing one here made any wait that crossed a ping
+    /// interval panic on a healthy connection. The TIMEOUT
+    /// bound covers the whole wait, pings included.
     async fn next(&mut self) -> Value {
-        let msg = tokio::time::timeout(TIMEOUT, self.ws.next())
-            .await
-            .expect("timed out waiting for a frame")
-            .expect("stream ended")
-            .expect("frame error");
-        match msg {
-            Message::Text(text) => serde_json::from_str(&text).expect("valid JSON frame"),
-            Message::Close(Some(frame)) => {
-                json!({ "type": "__close", "code": u16::from(frame.code) })
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
+                .expect("timed out waiting for a frame")
+                .expect("stream ended")
+                .expect("frame error");
+            match msg {
+                Message::Text(text) => {
+                    return serde_json::from_str(&text).expect("valid JSON frame")
+                }
+                Message::Close(Some(frame)) => {
+                    return json!({ "type": "__close", "code": u16::from(frame.code) })
+                }
+                Message::Close(None) => return json!({ "type": "__close", "code": Value::Null }),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("expected text/close frame, got {other:?}"),
             }
-            Message::Close(None) => json!({ "type": "__close", "code": Value::Null }),
-            other => panic!("expected text/close frame, got {other:?}"),
         }
     }
 
@@ -332,7 +351,7 @@ async fn pre_auth_declared_huge_frame_is_rejected_at_framing_layer() {
     let mut response = Vec::new();
     let mut byte = [0u8; 1];
     while !response.ends_with(b"\r\n\r\n") {
-        let n = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut byte))
+        let n = tokio::time::timeout(TIMEOUT, raw.read(&mut byte))
             .await
             .expect("handshake response within timeout")
             .unwrap();
@@ -353,7 +372,7 @@ async fn pre_auth_declared_huge_frame_is_rejected_at_framing_layer() {
     header.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]); // masking key
     raw.write_all(&header).await.unwrap();
     let mut buf = [0u8; 64];
-    let read = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await;
+    let read = tokio::time::timeout(TIMEOUT, raw.read(&mut buf)).await;
     match read {
         Ok(Ok(0)) => {} // EOF: closed
         Ok(Ok(n)) => {
@@ -2082,10 +2101,18 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn slow_plugin_hook_does_not_delay_client_fanout() {
-    // Plugin declares agent.state and sleeps 5s inside the hook.
-    // Client event fan-out must not await it: the agent.update /
-    // stream frames for a run arrive promptly while the hook is
-    // still sleeping on the bounded hook worker.
+    // Plugin declares agent.state and blocks inside the hook
+    // on a gate file. Client event fan-out must not await
+    // it: the agent.update / stream frames for a run arrive
+    // while the hook is provably still blocked on the
+    // bounded hook worker (started marker present, finished
+    // marker absent, release file not yet created). A fixed
+    // hook sleep raced CI load both ways: fan-out slower
+    // than the assertion bound on a healthy daemon, or the
+    // hook finishing before the frames were read. The gate
+    // auto-releases after 25s, below the 30s plugin request
+    // timeout, so a fan-out that did await the hook still
+    // cannot produce a frame before the finished marker.
     let home = tempfile::tempdir().expect("temp home");
     let plugin_dir = home.path().join("slow-hook-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -2102,7 +2129,7 @@ async fn slow_plugin_hook_does_not_delay_client_fanout() {
     std::fs::write(
         plugin_dir.join("plugin.py"),
         r#"
-import json, sys, time
+import json, os, sys, time
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
@@ -2113,7 +2140,10 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1,"capabilities":["hooks"],"tools":[],"hooks":["agent.state"]}})
     elif msg.get("method") == "plugin.hook.invoke":
         open("hook-started", "w").write("1")
-        time.sleep(5)
+        deadline = time.time() + 25
+        while not os.path.exists("hook-release") and time.time() < deadline:
+            time.sleep(0.025)
+        open("hook-finished", "w").write("1")
         send({"jsonrpc":"2.0","id":msg["id"],"result":{}})
 "#,
     )
@@ -2181,7 +2211,13 @@ for line in sys.stdin:
         .await;
     client.next_of_type("agent.subscribe.response").await;
 
-    let started = Instant::now();
+    // The create's agent.state hook is in flight and
+    // gate-blocked before the run is even sent.
+    wait_for_file(&plugin_dir.join("hook-started"), "plugin hook invoked").await;
+    assert!(
+        !plugin_dir.join("hook-finished").exists(),
+        "hook finished before the run; gate did not hold"
+    );
     client
         .send(json!({
             "type": "agent.run.request",
@@ -2190,8 +2226,8 @@ for line in sys.stdin:
             "prompt": "hello",
         }))
         .await;
-    // First fan-out frame for the run must arrive well before the
-    // 5s hook finishes.
+    // First fan-out frame for the run arrives while the
+    // hook is still gate-blocked: fan-out did not await it.
     loop {
         let v = client.next().await;
         match v.get("type").and_then(|t| t.as_str()) {
@@ -2200,16 +2236,13 @@ for line in sys.stdin:
         }
     }
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "client fan-out awaited the slow hook: {:?}",
-        started.elapsed()
+        !plugin_dir.join("hook-finished").exists(),
+        "client fan-out awaited the gate-held hook"
     );
-    // And the hook really was invoked (not skipped).
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !plugin_dir.join("hook-started").exists() {
-        assert!(Instant::now() < deadline, "hook never invoked");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // Release the gate: the hook completes, proving it was
+    // the gate (not a skipped/dead hook) holding it.
+    std::fs::write(plugin_dir.join("hook-release"), "1").unwrap();
+    wait_for_file(&plugin_dir.join("hook-finished"), "plugin hook released").await;
     client.close().await;
     let _ = shutdown_tx.send(());
     serve.await.expect("serve task");
@@ -3956,7 +3989,7 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     // a steer admitted in that window still reads the agent as
     // idle and dispatches instead of queueing/steering. Wait
     // until the provider turn is claimed and gate-held.
-    tokio::time::timeout(Duration::from_secs(30), gate.wait_entered())
+    tokio::time::timeout(TIMEOUT, gate.wait_entered())
         .await
         .expect("mock turn reaches the gate");
     let old_steer = prompt_frame(
@@ -4962,14 +4995,7 @@ async fn timeline_rewind_rpc_mock_retires_and_gates() {
 async fn start_daemon_in_home(
     home: &tempfile::TempDir,
 ) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
-    start_daemon_in_home_delayed(home, Duration::ZERO).await
-}
-
-async fn start_daemon_in_home_delayed(
-    home: &tempfile::TempDir,
-    run_delay: Duration,
-) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
-    start_daemon_in_home_mock(home, MockClient::new().with_run_delay(run_delay)).await
+    start_daemon_in_home_mock(home, MockClient::new()).await
 }
 
 async fn start_daemon_in_home_mock(
@@ -5040,8 +5066,8 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
 }
 
 /// Poll until the agent has at least `count` user rows, is not
-/// running, and its queue is empty. The deadline is generous
-/// (120s): under CI's parallel workspace load the drain task
+/// running, and its queue is empty. The deadline is TIMEOUT:
+/// under CI's parallel workspace load the drain task
 /// can be starved well past a short poll, failing
 /// `queued_prompt_survives_restart_and_dispatches` repeatedly
 /// with the exact-count assertion never actually violated.
@@ -5051,7 +5077,7 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
 /// deadline instead of returning the rows for the caller's
 /// exact assertion to judge.
 async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<(String, String)> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
         let rows = user_rows(core, agent_id).await;
         let running = core
@@ -5414,11 +5440,15 @@ async fn agent_prompt_no_id_unchanged_and_rejection_retry_succeeds() {
 
 #[tokio::test]
 async fn agent_prompt_receipt_running_turn_behaviors() {
-    // A slow mock turn keeps the agent running while duplicate,
-    // steer, queue, and interrupt prompts are admitted.
+    // A gate-held mock turn keeps the agent running while
+    // duplicate, steer, queue, and interrupt prompts are
+    // admitted. A fixed run delay raced CI load: the turn
+    // settled before the mid-turn prompts were admitted and
+    // a queued prompt dispatched instead of queueing.
     let home = tempfile::tempdir().expect("temp home");
+    let gate = Arc::new(MockRunGate::new());
     let (url, shutdown, serve, core) =
-        start_daemon_in_home_delayed(&home, Duration::from_millis(600)).await;
+        start_daemon_in_home_mock(&home, MockClient::new().with_run_gate(gate.clone())).await;
     let mut client = Client::connect(&url).await;
     hello_local(&mut client, &home).await;
     let agent_id = create_mock_agent(&mut client, &home).await;
@@ -5439,6 +5469,13 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
 
     let first = prompt_frame(&mut client, send("run-1", "slow turn", "slow-1", "queue")).await;
     assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    // Admission returns before the drain task opens the
+    // turn: wait until the provider turn is claimed and
+    // gate-held, so the prompts below are admitted against
+    // a running turn, not an idle agent.
+    tokio::time::timeout(TIMEOUT, gate.wait_entered())
+        .await
+        .expect("mock turn reaches the gate");
     // Duplicate while dispatching in this process: acknowledged,
     // not outcome-unknown and not resubmitted.
     let duplicate = prompt_frame(&mut client, send("run-2", "slow turn", "slow-1", "queue")).await;
@@ -5502,6 +5539,10 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     )
     .await;
     assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+
+    // Every mid-turn admission is in: let the held turn
+    // settle (canceled by the interrupt) and the queue drain.
+    gate.release();
 
     // Each dispatched/queued prompt lands exactly once under its
     // messageId; the steered prompt records no user row.
@@ -5680,11 +5721,16 @@ async fn native_workspace_idempotency_key_retry_and_conflicts() {
 #[tokio::test]
 async fn queued_prompt_survives_restart_and_dispatches() {
     let home = tempfile::tempdir().expect("temp home");
-    // Slow first turn; Stop holds the queue so the second prompt
-    // stays queued across the restart (held queues are never
-    // dropped, docs/agent-lifecycle.md).
+    // Gate-held first turn; Stop holds the queue so the
+    // second prompt stays queued across the restart (held
+    // queues are never dropped, docs/agent-lifecycle.md). A
+    // fixed run delay raced CI load in both directions: the
+    // turn could settle before Stop/queue admission, or
+    // still be alive in this process at restart and race
+    // the restarted core with its late settle.
+    let gate = Arc::new(MockRunGate::new());
     let (url, shutdown, serve, core) =
-        start_daemon_in_home_delayed(&home, Duration::from_millis(1500)).await;
+        start_daemon_in_home_mock(&home, MockClient::new().with_run_gate(gate.clone())).await;
     let mut client = Client::connect(&url).await;
     hello_local(&mut client, &home).await;
     let agent_id = create_mock_agent(&mut client, &home).await;
@@ -5700,6 +5746,11 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     )
     .await;
     assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    // The turn is claimed and gate-held before Stop, so the
+    // interrupt lands on a running turn deterministically.
+    tokio::time::timeout(TIMEOUT, gate.wait_entered())
+        .await
+        .expect("mock turn reaches the gate");
     core.interrupt_agent(&agent_id)
         .await
         .expect("stop holds queue");
@@ -5717,17 +5768,16 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     .await;
     assert_eq!(second["payload"]["status"], "queued", "{second}");
     assert_eq!(core.queued_messages(&agent_id).await.len(), 1);
-    // Wait for the interrupted slow turn to actually settle
-    // before the restart, instead of a fixed sleep: under CI
-    // load the 1.6s sleep expired with the old core's turn task
-    // still alive in this process, and its late settle (status
-    // and queue persistence into the shared home) raced the
-    // restarted core. A canceled turn settles to `error`; a
-    // turn that finished before the interrupt landed settles
-    // to `idle` with an assistant row. The held queue must not
-    // dispatch either way.
+    // Release the gate and wait for the interrupted turn to
+    // actually settle before the restart: a turn task still
+    // alive in this process would race the restarted core
+    // with its late settle (status and queue persistence
+    // into the shared home). The gate-held turn was
+    // interrupted before it could reply, so it settles
+    // canceled (`error`); the held queue must not dispatch.
+    gate.release();
     let mut settled = false;
-    let settle_deadline = Instant::now() + Duration::from_secs(120);
+    let settle_deadline = Instant::now() + TIMEOUT;
     while Instant::now() < settle_deadline {
         let status = core
             .snapshot(&agent_id)
@@ -5869,43 +5919,93 @@ async fn attachments_rejected_without_burning_receipt_or_creating_agent() {
 fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
     use agents_core::registry::AgentRegistry;
     use agents_core::{AgentRecord, AgentStatus};
-    use std::io::Read;
+    use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
 
-    struct Guard(Child);
+    /// Daemon child plus a thread draining its stderr into a
+    /// shared buffer. The drain matters twice: an unread pipe
+    /// can block the daemon once it fills, and the
+    /// `listening` line in the drained stderr is the only
+    /// signal that Primary recovery has finished (the pid
+    /// record and local credential both land before it).
+    struct Guard {
+        child: Child,
+        stderr: Arc<Mutex<String>>,
+        drain: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Guard {
+        fn stderr_text(&self) -> String {
+            self.stderr.lock().unwrap().clone()
+        }
+        fn listening(&self) -> bool {
+            self.stderr_text().contains("listening on ws://")
+        }
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            // Detach the drain: it ends on pipe EOF once the
+            // child is dead, and joining here could block on
+            // a grandchild still holding the pipe.
         }
     }
 
     fn spawn_daemon(home: &std::path::Path) -> Guard {
-        Guard(
-            Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
-                .args(["--home"])
-                .arg(home)
-                .args(["--host", "127.0.0.1", "--port", "0"])
-                .env_remove("PASEO_PASSWORD")
-                .env_remove("AGENTS_DAEMON_PASSWORD")
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn agents-daemon"),
-        )
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agents-daemon"))
+            .args(["--home"])
+            .arg(home)
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            // Every password-env spelling: an ambient
+            // AGENTS_CORE_PASSWORD (the canonical one, and
+            // the one this spawn previously forgot) would
+            // make the daemons env-managed and change what
+            // the credential assertions below observe.
+            .env_remove("AGENTS_CORE_PASSWORD")
+            .env_remove("PASEO_PASSWORD")
+            .env_remove("AGENTS_DAEMON_PASSWORD")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn agents-daemon");
+        let pipe = child.stderr.take().expect("daemon stderr pipe");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let drained = stderr.clone();
+        let drain = std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                let Ok(line) = line else { break };
+                let mut buffer = drained.lock().unwrap();
+                buffer.push_str(&line);
+                buffer.push('\n');
+            }
+        });
+        Guard {
+            child,
+            stderr,
+            drain: Some(drain),
+        }
     }
 
-    fn wait_for(daemon: &mut Guard, what: &str, mut ready: impl FnMut() -> bool) {
+    fn wait_for(daemon: &mut Guard, what: &str, mut ready: impl FnMut(&Guard) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
-        while !ready() {
-            if let Some(status) = daemon.0.try_wait().expect("poll daemon") {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = daemon.0.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
+        while !ready(daemon) {
+            if let Some(status) = daemon.child.try_wait().expect("poll daemon") {
+                // The drain ends on EOF; join it so the
+                // panic carries the daemon's full stderr.
+                if let Some(drain) = daemon.drain.take() {
+                    let _ = drain.join();
                 }
-                panic!("daemon exited ({status}) waiting for {what}: {stderr}");
+                panic!(
+                    "daemon exited ({status}) waiting for {what}: {}",
+                    daemon.stderr_text()
+                );
             }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {}",
+                daemon.stderr_text()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -5914,12 +6014,20 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
     let mut first = spawn_daemon(home.path());
     let pid_path = home.path().join("paseo.pid");
     let credential_path = home.path().join("local-credential");
-    wait_for(&mut first, "pid record and local credential", || {
-        pid_path.exists() && credential_path.exists()
+    // Wait for `listening`, not just the pid record +
+    // credential: both land before Primary recovery, so
+    // seeding the `running` record on those alone raced the
+    // FIRST daemon's recovery repairing it, and the
+    // unchanged-bytes assertion below then blamed the
+    // second daemon for the first one's repair. `listening`
+    // prints after recovery, so from here only a
+    // wrongly-started second primary could touch the seed.
+    wait_for(&mut first, "first daemon listening", |daemon| {
+        daemon.listening() && pid_path.exists() && credential_path.exists()
     });
     let pid_record = std::fs::read(&pid_path).unwrap();
     let record: Value = serde_json::from_slice(&pid_record).unwrap();
-    assert_eq!(record["pid"].as_u64(), Some(first.0.id() as u64));
+    assert_eq!(record["pid"].as_u64(), Some(first.child.id() as u64));
     assert!(record["startedAt"]
         .as_str()
         .is_some_and(|at| !at.is_empty()));
@@ -5942,7 +6050,7 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
     let mut second = spawn_daemon(home.path());
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
-        if let Some(status) = second.0.try_wait().expect("poll second daemon") {
+        if let Some(status) = second.child.try_wait().expect("poll second daemon") {
             break status;
         }
         assert!(
@@ -5952,17 +6060,15 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!status.success(), "second daemon exited {status}");
-    let mut stderr = String::new();
-    second
-        .0
-        .stderr
-        .take()
-        .expect("second daemon stderr")
-        .read_to_string(&mut stderr)
-        .unwrap();
+    // Exited before spawning anything, so its stderr pipe is
+    // at EOF: join the drain and read the complete stderr.
+    if let Some(drain) = second.drain.take() {
+        drain.join().expect("second daemon stderr drain");
+    }
+    let stderr = second.stderr_text();
     assert!(stderr.contains("already owns home"), "{stderr}");
     assert!(
-        stderr.contains(&format!("pid {}", first.0.id())),
+        stderr.contains(&format!("pid {}", first.child.id())),
         "{stderr}"
     );
     // Nothing was recovered or rotated.
@@ -5972,15 +6078,19 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
 
     // First daemon dies: the stale pid record must not block a
     // restart (the flock, not the record, is the authority).
-    first.0.kill().unwrap();
-    first.0.wait().unwrap();
+    // Wait for `listening` again: pid record + credential
+    // rotation land before recovery, so they alone do not
+    // prove the restart actually serves.
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
     let mut third = spawn_daemon(home.path());
-    let third_pid = third.0.id() as u64;
-    wait_for(&mut third, "restart over stale pid record", || {
-        std::fs::read(&pid_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|record| record["pid"].as_u64() == Some(third_pid))
+    let third_pid = third.child.id() as u64;
+    wait_for(&mut third, "restart over stale pid record", |daemon| {
+        daemon.listening()
+            && std::fs::read(&pid_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|record| record["pid"].as_u64() == Some(third_pid))
             && std::fs::read(&credential_path).is_ok_and(|bytes| bytes != credential)
     });
 }
@@ -7434,13 +7544,21 @@ async fn loop51_plugins_disabled_forge_poll_cap_and_run_notify() {
     daemon.serve.await.expect("serve task");
 }
 
-/// Seed `count` directory plugins whose `initialize` sleeps
-/// `initialize_sleep_secs` (writing its pid first), and a
-/// config enabling all of them. Returns the plugin dirs.
-fn seed_slow_plugins(
+/// Seed `count` directory plugins (plus a config enabling
+/// all of them; returns the plugin dirs) whose `initialize`
+/// writes `pid` +
+/// `started`, blocks on a `release` gate file in its own
+/// directory (auto-releasing after `auto_release_secs`),
+/// writes `finished`, then replies. Gate files make the
+/// startup tests deterministic: a fixed initialize sleep
+/// raced CI load against the elapsed assertions, while a
+/// gate-held initialize cannot complete until the test
+/// releases it (or the auto-release, kept below the 10s
+/// initialize timeout, fires).
+fn seed_gated_plugins(
     home: &std::path::Path,
     count: usize,
-    initialize_sleep_secs: u64,
+    auto_release_secs: u64,
 ) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     let mut plugins = serde_json::Map::new();
@@ -7472,7 +7590,11 @@ for line in sys.stdin:
     if msg.get("method") == "initialize":
         with open("pid", "w") as f:
             f.write(str(os.getpid()))
-        time.sleep({initialize_sleep_secs})
+        open("started", "w").write("1")
+        deadline = time.time() + {auto_release_secs}
+        while not os.path.exists("release") and time.time() < deadline:
+            time.sleep(0.025)
+        open("finished", "w").write("1")
         send({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":1,"capabilities":[],"tools":[],"hooks":[]}}}})
 "#
             ),
@@ -7517,23 +7639,34 @@ async fn wait_pid_dead(pid: u32, what: &str) {
 /// Next raw frame must be a close/EOF/error within the
 /// timeout: the socket is gone, not merely quiet.
 async fn expect_socket_closed(client: &mut Client, what: &str) {
-    match tokio::time::timeout(Duration::from_secs(5), client.ws.next()).await {
-        Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => {}
-        other => panic!("socket not closed ({what}): {other:?}"),
+    // Ping/Pong are transport liveness, not closure: skip
+    // them inside the same TIMEOUT bound (see Client::next).
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, client.ws.next()).await {
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => return,
+            Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => continue,
+            other => panic!("socket not closed ({what}): {other:?}"),
+        }
     }
 }
 
 #[tokio::test]
 async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
-    // Three plugins each sleeping 3s in initialize:
-    // sequential startup would hold the daemon for 9s+,
-    // bounded-concurrent startup settles in ~3s. Accepting
-    // (TCP + WebSocket handshake) must not wait for startup
-    // at all, but dispatch must: the hello/plugin.list that
-    // follows sees every plugin running, never a transient
-    // missing/stopped entry.
+    // Three plugins gate-held in initialize (auto-release
+    // at 8s, below the 10s initialize timeout). All three
+    // `started` markers appearing while none is released
+    // proves bounded-concurrent startup: sequential
+    // startup cannot start the second plugin until the
+    // first replies, which the gate prevents for 8s.
+    // Accepting (TCP + WebSocket handshake) must not wait
+    // for startup at all, but dispatch must: the
+    // hello/plugin.list that follows the release sees every
+    // plugin running, never a transient missing/stopped
+    // entry. Fixed initialize sleeps raced CI load against
+    // the elapsed assertions this replaces.
     let home = tempfile::tempdir().expect("temp home");
-    seed_slow_plugins(home.path(), 3, 3);
+    let dirs = seed_gated_plugins(home.path(), 3, 8);
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -7554,10 +7687,45 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
         daemon.serve(listener, shutdown_rx).await.expect("serve");
     });
     let url = format!("ws://{addr}");
-    let mut client = tokio::time::timeout(Duration::from_secs(2), Client::connect(&url))
+    // Every plugin entered initialize while the gate holds
+    // all of them. The 7s bound is the concurrency proof,
+    // not a load allowance: a sequential startup's second
+    // plugin cannot start before the first auto-releases
+    // at 8s (or times out at 10s).
+    while !dirs.iter().all(|dir| dir.join("started").exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "plugin startup was sequential: {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Accept/handshake completes while startup is still
+    // gate-held: no plugin has finished initialize.
+    let mut client = tokio::time::timeout(TIMEOUT, Client::connect(&url))
         .await
         .expect("accept/handshake blocked behind plugin startup");
-    hello_local(&mut client, &home).await;
+    assert!(
+        dirs.iter().all(|dir| !dir.join("finished").exists()),
+        "accept/handshake waited for plugin startup to settle"
+    );
+    // Pipeline the hello (dispatch waits on the startup
+    // gate), then release every plugin.
+    client
+        .send(json!({
+            "type": "hello",
+            "clientId": "test-client",
+            "clientType": "cli",
+            "protocolVersion": 1,
+            "auth": { "kind": "localCredential", "token": local_credential(&home) },
+        }))
+        .await;
+    for dir in &dirs {
+        std::fs::write(dir.join("release"), "1").unwrap();
+    }
+    let greeted = client.next().await;
+    assert_eq!(greeted["type"], "session", "hello response: {greeted}");
+    assert_eq!(greeted["message"]["payload"]["status"], "server_info");
     client
         .send(json!({ "type": "plugin.list.request", "requestId": "p1" }))
         .await;
@@ -7567,11 +7735,6 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
     assert!(
         plugins.iter().all(|p| p["status"] == "running"),
         "dispatch raced plugin startup: {list}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "plugin startup was sequential: {:?}",
-        started.elapsed()
     );
     client.close().await;
     let _ = shutdown_tx.send(());
@@ -7583,13 +7746,14 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
 
 #[tokio::test]
 async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
-    // A plugin wedged in initialize (30s sleep, 10s
-    // initialize timeout) must not delay shutdown: serve
-    // returns promptly, the gated connection closes without
+    // A plugin wedged in initialize (gate never released,
+    // 10s initialize timeout) must not delay shutdown:
+    // serve returns before that timeout could settle
+    // startup, the gated connection closes without
     // registering, credential/discovery are removed, and
     // the plugin process is killed.
     let home = tempfile::tempdir().expect("temp home");
-    let dirs = seed_slow_plugins(home.path(), 1, 30);
+    let dirs = seed_gated_plugins(home.path(), 1, 3600);
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -7624,11 +7788,19 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
         .await;
     let started = Instant::now();
     let _ = shutdown_tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), serve)
+    tokio::time::timeout(TIMEOUT, serve)
         .await
         .expect("shutdown blocked behind plugin startup")
         .expect("serve task");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // Below the 10s initialize timeout: shutdown did not
+    // wait for startup to settle on its own. (The gate is
+    // never released, so waiting for initialize itself
+    // could only end via that timeout.)
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "shutdown waited out plugin startup: {:?}",
+        started.elapsed()
+    );
     expect_socket_closed(&mut client, "gated connection on shutdown").await;
     assert!(!home.path().join("local-credential").exists());
     assert!(!home.path().join("daemon-listen.json").exists());
@@ -7651,7 +7823,7 @@ async fn aborting_serve_cleans_up_and_allows_reserve() {
     // credential/discovery files — and the same core/home
     // must serve again afterwards.
     let home = tempfile::tempdir().expect("temp home");
-    let dirs = seed_slow_plugins(home.path(), 1, 0);
+    let dirs = seed_gated_plugins(home.path(), 1, 0);
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -7686,7 +7858,7 @@ async fn aborting_serve_cleans_up_and_allows_reserve() {
         .unwrap();
 
     serve.abort();
-    let joined = tokio::time::timeout(Duration::from_secs(5), serve)
+    let joined = tokio::time::timeout(TIMEOUT, serve)
         .await
         .expect("aborted serve task settles");
     assert!(joined.is_err(), "serve task was aborted");
