@@ -253,6 +253,10 @@ Notes on individual tools:
   schedule, …) get no defaulted `notifyAgentId` and route
   normally from an agent-scoped server; passing one explicitly
   there is still refused.
+- `create_workspace` `action` accepts `branch-off`,
+  `checkout`, and the `checkout-branch` alias (executor/RPC/
+  CLI parity); `checkout`/`checkout-branch` require
+  `refName`.
 - `create_workspace` with `kind: "worktree"` and no
   `worktreeSlug` records an existing worktree at `cwd` (the
   daemon `workspace.create` record path); with a slug it cuts
@@ -287,7 +291,10 @@ Notes on individual tools:
   legacy Codex approvals). A field the driver cannot
   deliver refuses with the request still pending — it is
   never acked and silently dropped, and no resolved event
-  is published for a refused response.
+  is published for a refused response. `updatedInput` /
+  `interrupt` are not tool arguments: they exist only on
+  the daemon RPC response payload, and the core refuses
+  meaningful values there too (see agent-lifecycle.md).
 - `images` / `attachments` arguments exist in some schemas for
   compatibility but non-empty values are rejected as unsupported.
   On `schedule_create` / `schedule_update` the check is recursive:
