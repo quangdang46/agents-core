@@ -641,6 +641,22 @@ fn resolve_fork_entry(messages: &[(String, String)], target: &RewindTarget) -> R
     }
 }
 
+/// Synthetic catalog model id served when no models are
+/// configured: selectable in listings (it means "Pi's own
+/// default"), but never sent to Pi — create/resume and
+/// `set_model` normalize it to no model override. With
+/// configured models the catalog is those models and this
+/// id is not synthetic (an explicit user model of the same
+/// name passes through).
+pub const PI_SYNTHETIC_MODEL: &str = "pi-default";
+
+fn normalize_pi_model(model: Option<String>, synthetic: bool) -> Option<String> {
+    match model {
+        Some(id) if synthetic && id == PI_SYNTHETIC_MODEL => None,
+        other => other,
+    }
+}
+
 /// A Pi client.
 pub struct PiClient {
     id: String,
@@ -728,9 +744,7 @@ impl PiClient {
         // (registry); it must reach the launch argv, not just
         // the session's reported model — otherwise Pi falls
         // back to its own default model on a custom endpoint.
-        let effective_model = config
-            .model
-            .clone()
+        let effective_model = normalize_pi_model(config.model.clone(), self.models.is_empty())
             .or_else(|| crate::common::default_model(&self.models));
         let mut args = self.args.clone();
         args.extend(pi_launch_args(
@@ -762,6 +776,7 @@ impl PiClient {
             dead: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(effective_model),
+            synthetic_model: self.models.is_empty(),
             modes: self.modes.clone(),
             session_id: Mutex::new(session_id),
             persistence: Mutex::new(captured),
@@ -831,11 +846,15 @@ impl AgentClient for PiClient {
         let models = if self.models.is_empty() {
             vec![AgentModelDefinition {
                 provider: self.id.clone(),
-                id: "pi-default".to_string(),
+                id: PI_SYNTHETIC_MODEL.to_string(),
                 aliases: None,
                 is_selectable: Some(true),
                 label: "Pi (default model)".to_string(),
-                description: None,
+                description: Some(
+                    "Synthetic entry: selecting it keeps Pi's own default model; \
+                     it is never sent to Pi."
+                        .to_string(),
+                ),
                 is_default: Some(true),
                 context_window_max_tokens: None,
                 thinking_options: None,
@@ -872,6 +891,11 @@ pub struct PiSession {
     dead: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Catalog was the synthetic `pi-default` entry (no
+    /// configured models): `set_model` normalizes it to
+    /// no override instead of forwarding a bare id Pi
+    /// would reject.
+    synthetic_model: bool,
     modes: Vec<AgentMode>,
     /// Native session id; a fork replaces it, hence the lock.
     session_id: Mutex<Option<String>>,
@@ -1532,6 +1556,12 @@ impl AgentSession for PiSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        // Synthetic catalog id = Pi's own default: normalize
+        // to no override (no RPC), never forward it.
+        let model_id = match model_id {
+            Some(id) if self.synthetic_model && id == PI_SYNTHETIC_MODEL => None,
+            other => other,
+        };
         // Pi set_model wants provider + modelId separately. A bare
         // model id cannot be resolved unambiguously, so refuse it
         // typed instead of reporting success while Pi keeps the
@@ -2539,6 +2569,47 @@ done
             session.get_runtime_info().await.unwrap().model.as_deref(),
             Some("xxx")
         );
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn synthetic_catalog_model_not_sent_on_create_or_set_model() {
+        // Choosing the catalog's synthetic `pi-default` means
+        // Pi's own default: no --model argv, no set_model RPC,
+        // no local model override. The mock logs every line
+        // and answers set_model so a regression fails fast on
+        // the log instead of hanging.
+        let dir = std::env::temp_dir().join(format!("agents-pi-synth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_file = dir.join("argv.txt");
+        let log_file = dir.join("lines.log");
+        let script_text = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;\n    *) printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{}}}}\" ;;\n  esac\ndone\n",
+            argv_file.display(),
+            log_file.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_text);
+        let client = PiClient::with_command(script, vec![]);
+        let catalog = client.fetch_catalog().await.unwrap();
+        assert_eq!(catalog.models[0].id, "pi-default");
+        assert_eq!(catalog.incomplete, Some(true));
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            model: Some(catalog.models[0].id.clone()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let argv = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(!argv.contains("--model"), "argv: {argv}");
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        session.set_model(Some("pi-default")).await.unwrap();
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        let lines = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!lines.contains("set_model"), "lines: {lines}");
+        assert!(!lines.contains("pi-default"), "lines: {lines}");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

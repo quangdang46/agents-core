@@ -3723,6 +3723,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             env: HashMap::new(),
             env_pass_through: Vec::new(),
             rpc_timeout_ms: None,
+            models_configured: false,
         });
         let config = AgentSessionConfig {
             provider: "opencode-ultra".into(),

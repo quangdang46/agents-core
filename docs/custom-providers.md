@@ -757,7 +757,13 @@ Models and modes come from the `configOptions` the agent advertises on
 requested model/mode and later `set_model`/`set_mode` apply through
 `session/set_config_option`, and a rejection surfaces as an error.
 Before any session has advertised options, the catalog is a synthetic
-single default model/mode. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
+single default model/mode (`<provider>-default`, `incomplete: true`).
+That entry is selectable and means "the agent's own default model":
+choosing it at create or via `set_model` is normalized to no model
+override and is never sent to the agent (which would reject the
+unknown value). Pi's synthetic `pi-default` entry (no configured
+models) behaves the same way. With configured `models` the catalog
+is exactly those models and no synthetic entry exists. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:
 
 ```json
 {
@@ -867,7 +873,7 @@ Each entry in the `models` array:
 
 The built-in `claude` provider appends concrete model IDs from `~/.claude/settings.json` to its first-party Claude model list. the core reads the top-level `model` field and these `env` keys: `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_FABLE_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, and `ANTHROPIC_DEFAULT_HAIKU_MODEL`.
 
-This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in the core. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top.
+This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in the core. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top. Catalog completeness follows the same rule for Claude and Codex: the static first-party list (plus settings discovery, for Claude) reports `incomplete: true`; only explicit `models` reports `incomplete: false`, and `additionalModels` over the static base stays incomplete.
 
 the core's effort selector does not inherit `effortLevel` from Claude's settings.json. Select an effort in the core to choose a specific value. A missing, malformed, or oversized (over 1 MiB) settings file contributes no entries, and discovery applies to the built-in `claude` provider only — a custom provider extending `claude` does not inherit it.
 

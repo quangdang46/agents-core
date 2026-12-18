@@ -431,6 +431,7 @@ pub struct CodexClient {
     args: Vec<String>,
     env: HashMap<String, String>,
     models: Vec<agents_core::provider::AgentModelDefinition>,
+    models_configured: bool,
     modes: Vec<AgentMode>,
 }
 
@@ -490,6 +491,7 @@ impl CodexClient {
             args,
             env: spec.env.clone(),
             models: spec.models.clone(),
+            models_configured: spec.models_configured,
             modes: spec.modes.clone(),
         }
     }
@@ -504,6 +506,7 @@ impl CodexClient {
             args,
             env: HashMap::new(),
             models: Vec::new(),
+            models_configured: false,
             modes: Vec::new(),
         }
     }
@@ -710,7 +713,9 @@ impl AgentClient for CodexClient {
             models: self.models.clone(),
             modes: self.modes.clone(),
             default_mode_id: Some("auto".into()),
-            incomplete: Some(false),
+            // The static list (gpt-5) is not provider-confirmed
+            // complete; only explicit user-configured models are.
+            incomplete: Some(!self.models_configured),
         })
     }
 
