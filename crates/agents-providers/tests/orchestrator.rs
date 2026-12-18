@@ -948,7 +948,7 @@ async fn provider_switch_direct_inserts_behind_current_provider_items() {
         .queued_messages(&agent.id)
         .await
         .iter()
-        .map(|m| m.text.clone())
+        .map(|m| m.text.to_string())
         .collect();
     assert_eq!(
         order,

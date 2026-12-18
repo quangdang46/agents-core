@@ -28,6 +28,8 @@ use crate::schedule::{
 };
 use crate::session::{IdleCollectionPolicy, ManagedAgent};
 use crate::stream_coalescer::StreamCoalescerHost;
+#[cfg(all(test, feature = "sqlite"))]
+use crate::tasks::QueuedPersistRow;
 use crate::tasks::{
     ActiveTurnBehavior, MessageQueue, MessageSenderKind, ProviderSwitch, ProviderSwitchBehavior,
     ProviderSwitchSettings, QueuedMessage,
@@ -782,37 +784,17 @@ pub(crate) fn canonical_map_json(map: &HashMap<String, serde_json::Value>) -> St
     out
 }
 
-/// Fingerprint of a queue snapshot + held flag for the
-/// persist-skip check (`Inner::queue_persisted_fingerprints`).
-/// Covers every field the durable sync mirrors, in dispatch
-/// order. Process-local only (never persisted), so the std
-/// hasher's fixed keys are fine.
-#[cfg(feature = "sqlite")]
+/// Persist-skip fingerprint of a message snapshot + held flag,
+/// for tests asserting the recorded fingerprint tracks the
+/// durable queue. Production persist paths fingerprint the
+/// queue's cached descriptors directly
+/// (`MessageQueue::persist_fingerprint`, O(rows) over text
+/// digests, `seq`/`dispatching` excluded); this wrapper rebuilds
+/// light rows from messages and must agree with it.
+#[cfg(all(test, feature = "sqlite"))]
 fn queue_persist_fingerprint(items: &[QueuedMessage], held: bool) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    held.hash(&mut hasher);
-    items.len().hash(&mut hasher);
-    for item in items {
-        item.message_id.hash(&mut hasher);
-        item.text.hash(&mut hasher);
-        item.sender.as_str().hash(&mut hasher);
-        item.behavior.as_str().hash(&mut hasher);
-        item.seq.hash(&mut hasher);
-        match &item.provider_switch {
-            None => false.hash(&mut hasher),
-            Some(switch) => {
-                true.hash(&mut hasher);
-                switch.target_provider.hash(&mut hasher);
-                switch.model.hash(&mut hasher);
-                switch.mode_id.hash(&mut hasher);
-                switch.thinking_option_id.hash(&mut hasher);
-            }
-        }
-        item.dispatching.hash(&mut hasher);
-        item.has_receipt.hash(&mut hasher);
-    }
-    hasher.finish()
+    let rows: Vec<QueuedPersistRow> = items.iter().map(QueuedPersistRow::from_message).collect();
+    crate::tasks::queue_persist_fingerprint(&rows, held)
 }
 
 /// Tri-state field encoding for creation hashes: absent,
@@ -5519,7 +5501,7 @@ impl AgentsCore {
         }
         let joined = batch
             .iter()
-            .map(|m| m.text.as_str())
+            .map(|m| &*m.text)
             .collect::<Vec<_>>()
             .join("\n");
         // Receipts move to `dispatching` before the provider can
@@ -5844,31 +5826,45 @@ impl AgentsCore {
                     "{error}; queued message not acknowledged as durable"
                 )));
             }
-            let (items, held) = {
+            // Fingerprint from cached descriptors first, under
+            // the queues lock, and build the light snapshot only
+            // when it changed: an unchanged persist clones and
+            // hashes no text at all. The fingerprint map (std
+            // mutex, held briefly, never across an await) is
+            // checked under the same lock acquisition so the
+            // recorded fingerprint always matches the snapshot
+            // synced below; lock order queues -> fingerprints.
+            let (items, held, fingerprint) = {
                 let queues = self.inner.queues.lock().await;
-                match queues.get(id) {
-                    Some(q) => (
-                        q.peek_all().into_iter().cloned().collect::<Vec<_>>(),
-                        held_override.unwrap_or_else(|| q.is_held()),
-                    ),
-                    None => (Vec::new(), held_override.unwrap_or(false)),
+                let (held, fingerprint) = match queues.get(id) {
+                    Some(q) => {
+                        let held = held_override.unwrap_or_else(|| q.is_held());
+                        (held, q.persist_fingerprint(held))
+                    }
+                    None => {
+                        let held = held_override.unwrap_or(false);
+                        (held, crate::tasks::queue_persist_fingerprint(&[], held))
+                    }
+                };
+                // Unchanged since the last successful sync (the
+                // store-error freeze above still fails closed
+                // first): the durable rows already mirror this
+                // queue+held, so skip the whole-queue replace.
+                // `seq` renumbers and `dispatching` flips alone
+                // also skip: neither is mirrored durably.
+                if self
+                    .inner
+                    .queue_persisted_fingerprints
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    == Some(&fingerprint)
+                {
+                    return Ok(());
                 }
+                let items = queues.get(id).map(|q| q.persist_rows()).unwrap_or_default();
+                (items, held, fingerprint)
             };
-            // Unchanged since the last successful sync (the
-            // store-error freeze above still fails closed
-            // first): the durable rows already mirror this
-            // queue+held, so skip the whole-queue replace.
-            let fingerprint = queue_persist_fingerprint(&items, held);
-            if self
-                .inner
-                .queue_persisted_fingerprints
-                .lock()
-                .unwrap()
-                .get(id)
-                == Some(&fingerprint)
-            {
-                return Ok(());
-            }
             let id_owned = id.to_string();
             let fingerprints = self.inner.queue_persisted_fingerprints.clone();
             let test_gate = self.queue_persist_test_gate();
@@ -5881,7 +5877,7 @@ impl AgentsCore {
                     if let Some(gate) = &test_gate {
                         gate.block_once();
                     }
-                    let result = sqlite.sync_queue(&id_owned, &items, held);
+                    let result = sqlite.sync_queue_rows(&id_owned, &items, held);
                     if result.is_ok() {
                         // Record inside the closure, on success
                         // only: aborting the await after the
@@ -6498,7 +6494,7 @@ impl AgentsCore {
         let message_id = format!("switch-{id}-{}", uuid::Uuid::new_v4().simple());
         let message = QueuedMessage {
             message_id: message_id.clone(),
-            text: prompt.to_string(),
+            text: prompt.into(),
             sender: MessageSenderKind::Human,
             behavior: ActiveTurnBehavior::Queue,
             seq: 0,
@@ -7772,7 +7768,7 @@ impl AgentsCore {
                         .or_insert_with(MessageQueue::new);
                     queue.admit(QueuedMessage {
                         message_id: finish_notice_message_id(&child_id),
-                        text,
+                        text: text.into(),
                         sender: MessageSenderKind::Agent,
                         behavior: ActiveTurnBehavior::Queue,
                         seq: 0,
@@ -8912,14 +8908,23 @@ impl AgentsCore {
                 .acquire_owned()
                 .await
                 .expect("queue sync gate closed");
-            let (items, held) = {
+            // Light snapshot + descriptor fingerprint under one
+            // lock acquisition (see `persist_queue_locked_with_permit`).
+            let (items, held, fingerprint) = {
                 let queues = self.inner.queues.lock().await;
                 match queues.get(agent_id) {
-                    Some(q) => (
-                        q.peek_all().into_iter().cloned().collect::<Vec<_>>(),
-                        held_override.unwrap_or_else(|| q.is_held()),
-                    ),
-                    None => (Vec::new(), held_override.unwrap_or(false)),
+                    Some(q) => {
+                        let held = held_override.unwrap_or_else(|| q.is_held());
+                        (q.persist_rows(), held, q.persist_fingerprint(held))
+                    }
+                    None => {
+                        let held = held_override.unwrap_or(false);
+                        (
+                            Vec::new(),
+                            held,
+                            crate::tasks::queue_persist_fingerprint(&[], held),
+                        )
+                    }
                 }
             };
             // This path syncs the queue inside the claim
@@ -8927,7 +8932,6 @@ impl AgentsCore {
             // record the same fingerprint on success, or a
             // later revert to the previously persisted queue
             // would wrongly skip against these newer rows.
-            let fingerprint = queue_persist_fingerprint(&items, held);
             let hash = prompt_request_hash(agent_id, text, sender, behavior);
             let result_json = Self::receipt_result_json(
                 agent_id,
@@ -8947,7 +8951,7 @@ impl AgentsCore {
                     if let Some(gate) = &test_gate {
                         gate.block_once();
                     }
-                    let claim = sqlite.claim_receipt_and_sync_queue(
+                    let claim = sqlite.claim_receipt_and_sync_queue_rows(
                         PROMPT_RECEIPT_NAMESPACE,
                         &agent_owned,
                         &message_owned,
@@ -9330,7 +9334,7 @@ impl AgentsCore {
             .unwrap_or_else(|| format!("msg-{id}-{}", uuid::Uuid::new_v4().simple()));
         let message = QueuedMessage {
             message_id: effective_id.clone(),
-            text: text.to_string(),
+            text: text.into(),
             sender,
             behavior,
             seq: 0,
@@ -17169,7 +17173,7 @@ mod start_mode_tests {
     fn seed_queued(id: &str, has_receipt: bool) -> QueuedMessage {
         QueuedMessage {
             message_id: id.into(),
-            text: format!("text {id}"),
+            text: format!("text {id}").into(),
             sender: MessageSenderKind::Human,
             behavior: ActiveTurnBehavior::Queue,
             seq: 0,
@@ -18496,6 +18500,30 @@ mod start_mode_tests {
             2,
             "unchanged queue+held persist must skip the sync"
         );
+
+        // A dispatching flip alone also skips: the durable
+        // mirror lands desired rows queued either way, so the
+        // external row still survives the persist.
+        core.inner
+            .queues
+            .lock()
+            .await
+            .get_mut(&agent_id)
+            .unwrap()
+            .set_dispatching("q1", true);
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(
+            persisted_queue_len(home.path(), &agent_id),
+            2,
+            "dispatching-only persist must skip the sync"
+        );
+        core.inner
+            .queues
+            .lock()
+            .await
+            .get_mut(&agent_id)
+            .unwrap()
+            .set_dispatching("q1", false);
 
         // Held flip (Stop, then reopen) is a change: both sync.
         core.inner
@@ -21691,7 +21719,7 @@ mod queue_track_tests {
         // and resubmits nothing.
         let mut events = f.core.subscribe();
         let withdrawn = f.core.withdraw_queued(&f.agent_id, "q1").await.unwrap();
-        assert_eq!(withdrawn.text, "later one");
+        assert_eq!(&*withdrawn.text, "later one");
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
             .await
             .unwrap()

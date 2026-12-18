@@ -39,7 +39,11 @@ use agents_store::{
 use serde_json::{json, Value};
 
 use crate::error::{AgentsError, Result};
-use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, ProviderSwitch, QueuedMessage};
+#[cfg(test)]
+use crate::tasks::{queue_store_fingerprint, queue_text_digest};
+use crate::tasks::{
+    ActiveTurnBehavior, MessageSenderKind, ProviderSwitch, QueuedMessage, QueuedPersistRow,
+};
 use crate::timeline::{
     is_known_timeline_item_type, TimelineItem, TimelineKind, KNOWN_TIMELINE_ITEM_TYPES,
 };
@@ -285,37 +289,23 @@ fn timeline_rows_to_items(rows: &[Value]) -> Result<Vec<TimelineItem>> {
     Ok(items)
 }
 
-/// Fingerprint for queue duplicate detection: SHA-256 hex over
-/// (id, text, staged switch, sender, behavior, has_receipt) —
-/// every core-owned field the queue mirror persists, so the
-/// store-level diff-sync can treat fingerprint equality as
-/// "core-owned columns unchanged" and skip the row. Same id +
-/// same fingerprint is an idempotent retry; same id with a
-/// different text/switch/sender/behavior/receipt flag conflicts.
-/// The hash keeps the stored fingerprint 64 bytes however large
-/// the prompt text is (the previous form embedded the full text
-/// JSON, so every sync rewrote it). Rows written before this
-/// form carry a legacy fingerprint that never matches: the
-/// first diff-sync after upgrade treats each as changed and
-/// rewrites it once (seq/enqueued_at/unowned columns preserved);
-/// a direct re-enqueue against a legacy row conflicts instead of
-/// duplicating, which is the pre-existing fingerprint-mismatch
-/// rule.
+/// Fingerprint for queue duplicate detection, for a message
+/// without a cached descriptor: digest the text once here, then
+/// derive in O(1) (see `queue_store_fingerprint` in tasks.rs for
+/// the field coverage and the legacy-row rewrite-once rule).
+/// Queued rows carry the derived fingerprint in their entry
+/// descriptor, so the persist path never calls this per row;
+/// it remains as the equivalence oracle for descriptor tests.
+#[cfg(test)]
 fn queue_fingerprint(message: &QueuedMessage) -> String {
-    use sha2::{Digest, Sha256};
-    let payload = serde_json::to_vec(&(
+    queue_store_fingerprint(
         &message.message_id,
-        &message.text,
-        &message.provider_switch,
-        message.sender.as_str(),
-        message.behavior.as_str(),
+        &queue_text_digest(&message.text),
+        message.provider_switch.as_ref(),
+        message.sender,
+        message.behavior,
         message.has_receipt,
-    ))
-    .unwrap_or_else(|_| message.message_id.as_bytes().to_vec());
-    Sha256::digest(&payload)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    )
 }
 
 /// Convert an in-memory queued message to a kernel enqueue input.
@@ -326,34 +316,53 @@ pub fn queued_message_to_enqueue_input(
     recipient_id: &str,
     enqueued_at: &str,
 ) -> EnqueueStoreInput {
-    let urgency = match message.behavior {
+    queued_persist_row_to_enqueue_input(
+        &QueuedPersistRow::from_message(message),
+        recipient_id,
+        enqueued_at,
+        false,
+    )
+}
+
+/// Convert one light persist row to a kernel enqueue input: the
+/// text is the row's shared `Arc<str>` (no byte copy), the
+/// fingerprint is the descriptor's cached derivation, and the
+/// remaining fields are small. The store encodes the text only
+/// for rows its diff-sync finds new or changed.
+pub(crate) fn queued_persist_row_to_enqueue_input(
+    row: &QueuedPersistRow,
+    recipient_id: &str,
+    enqueued_at: &str,
+    held: bool,
+) -> EnqueueStoreInput {
+    let urgency = match row.behavior {
         ActiveTurnBehavior::Steer => Some(QueuedMessageUrgency::Steer),
         ActiveTurnBehavior::Interrupt => Some(QueuedMessageUrgency::Interrupt),
         ActiveTurnBehavior::Queue => None,
     };
     EnqueueStoreInput {
-        id: message.message_id.clone(),
+        id: row.message_id.clone(),
         recipient_id: recipient_id.to_string(),
         enqueued_at: enqueued_at.to_string(),
-        text: message.text.clone(),
+        text: row.text.clone(),
         attachments: json!([]),
         source: Some(json!({
-            "sender": serde_json::to_value(message.sender).unwrap_or(Value::Null),
-            "behavior": serde_json::to_value(message.behavior).unwrap_or(Value::Null),
-            "hasReceipt": message.has_receipt,
+            "sender": serde_json::to_value(row.sender).unwrap_or(Value::Null),
+            "behavior": serde_json::to_value(row.behavior).unwrap_or(Value::Null),
+            "hasReceipt": row.has_receipt,
         })),
         session_mode: None,
         // Persisted as an object (`targetProvider` + settings); the
         // reader accepts the legacy bare-string form.
-        provider_switch: message
+        provider_switch: row
             .provider_switch
             .as_ref()
             .and_then(|switch| serde_json::to_value(switch).ok()),
         unarchive: false,
         clear_pending_permissions: false,
         urgency,
-        held: false,
-        fingerprint: Some(queue_fingerprint(message)),
+        held,
+        fingerprint: Some(row.store_fingerprint.clone()),
         insert_before_id: None,
     }
 }
@@ -389,7 +398,7 @@ pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMes
     };
     Ok(QueuedMessage {
         message_id: message.id.clone(),
-        text: message.text.clone(),
+        text: message.text.clone().into(),
         sender,
         behavior,
         seq: u64::try_from(message.seq).unwrap_or(0),
@@ -820,15 +829,26 @@ impl SqliteTimeline {
         items: &[QueuedMessage],
         held: bool,
     ) -> Result<()> {
+        let rows: Vec<QueuedPersistRow> =
+            items.iter().map(QueuedPersistRow::from_message).collect();
+        self.sync_queue_rows(recipient_id, &rows, held)
+    }
+
+    /// [`Self::sync_queue`] from light persist rows (the
+    /// orchestrator's snapshot shape): no text bytes are copied
+    /// building the store inputs, and unchanged rows are skipped
+    /// by the store diff-sync on fingerprint equality.
+    pub(crate) fn sync_queue_rows(
+        &self,
+        recipient_id: &str,
+        rows: &[QueuedPersistRow],
+        held: bool,
+    ) -> Result<()> {
         let store = self.store.queue_store();
         let now = chrono::Utc::now().to_rfc3339();
-        let inputs: Vec<_> = items
+        let inputs: Vec<_> = rows
             .iter()
-            .map(|item| {
-                let mut input = queued_message_to_enqueue_input(item, recipient_id, &now);
-                input.held = held;
-                input
-            })
+            .map(|row| queued_persist_row_to_enqueue_input(row, recipient_id, &now, held))
             .collect();
         // One transaction: clear+enqueue used to lose the whole
         // admitted queue if the process died between the two.
@@ -965,13 +985,39 @@ impl SqliteTimeline {
         items: &[QueuedMessage],
         held: bool,
     ) -> Result<ReceiptClaim> {
-        let inputs: Vec<_> = items
+        let rows: Vec<QueuedPersistRow> =
+            items.iter().map(QueuedPersistRow::from_message).collect();
+        self.claim_receipt_and_sync_queue_rows(
+            namespace,
+            scope_id,
+            key,
+            request_hash,
+            result_json,
+            now,
+            recipient_id,
+            &rows,
+            held,
+        )
+    }
+
+    /// [`Self::claim_receipt_and_sync_queue`] from light persist
+    /// rows (see [`Self::sync_queue_rows`]).
+    #[allow(clippy::too_many_arguments)] // receipt claim fields + queue mirror
+    pub(crate) fn claim_receipt_and_sync_queue_rows(
+        &self,
+        namespace: &str,
+        scope_id: &str,
+        key: &str,
+        request_hash: &str,
+        result_json: Option<&str>,
+        now: &str,
+        recipient_id: &str,
+        rows: &[QueuedPersistRow],
+        held: bool,
+    ) -> Result<ReceiptClaim> {
+        let inputs: Vec<_> = rows
             .iter()
-            .map(|item| {
-                let mut input = queued_message_to_enqueue_input(item, recipient_id, now);
-                input.held = held;
-                input
-            })
+            .map(|row| queued_persist_row_to_enqueue_input(row, recipient_id, now, held))
             .collect();
         match self.store.claim_receipt_and_replace_queue(
             namespace,
@@ -1409,7 +1455,7 @@ mod tests {
         assert_eq!(persisted.seq, 1);
         let back = persisted_to_queued(&persisted).unwrap();
         assert_eq!(back.message_id, "qm1");
-        assert_eq!(back.text, "steer me");
+        assert_eq!(&*back.text, "steer me");
         assert_eq!(back.sender, MessageSenderKind::Agent);
         assert_eq!(back.behavior, ActiveTurnBehavior::Steer);
         assert_eq!(back.provider_switch, Some(switch));
@@ -1430,7 +1476,7 @@ mod tests {
         assert_eq!(fingerprint.len(), 64);
         assert!(fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
         let mut large = message.clone();
-        large.text = "x".repeat(1_000_000);
+        large.text = "x".repeat(1_000_000).into();
         assert_eq!(queue_fingerprint(&large).len(), 64);
         let mut variant = message.clone();
         variant.sender = MessageSenderKind::Human;
@@ -1452,12 +1498,114 @@ mod tests {
     }
 
     #[test]
+    fn sync_queue_rows_unchanged_skips_and_legacy_fingerprint_rewrites_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let mut message = QueuedMessage {
+            message_id: "m1".into(),
+            text: "x".repeat(100_000).into(),
+            sender: MessageSenderKind::Human,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 42,
+            provider_switch: None,
+            dispatching: true,
+            has_receipt: false,
+        };
+        let row = QueuedPersistRow::from_message(&message);
+        // Descriptor derivation agrees with the from-scratch
+        // fingerprint, and seq/dispatching do not affect it.
+        assert_eq!(row.store_fingerprint, queue_fingerprint(&message));
+        message.seq = 1;
+        message.dispatching = false;
+        assert_eq!(row.store_fingerprint, queue_fingerprint(&message));
+        // The enqueue input shares the text allocation.
+        let input = queued_persist_row_to_enqueue_input(&row, "agent-1", "now", false);
+        assert!(std::sync::Arc::ptr_eq(&input.text, &row.text));
+
+        timeline
+            .sync_queue_rows("agent-1", std::slice::from_ref(&row), false)
+            .unwrap();
+        let persisted = timeline
+            .store
+            .queue_store()
+            .list_by_recipient("agent-1")
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(
+            persisted[0].fingerprint.as_deref(),
+            Some(row.store_fingerprint.as_str())
+        );
+        let (seq, enqueued_at) = (persisted[0].seq, persisted[0].enqueued_at.clone());
+
+        // Count row UPDATEs from here: an unchanged sync must
+        // write nothing, a legacy fingerprint must rewrite the
+        // row exactly once, and the next sync must skip again.
+        timeline
+            .store
+            .queue_store()
+            .connection()
+            .execute_batch(
+                "CREATE TABLE queue_update_counter (n INTEGER NOT NULL); \
+                 INSERT INTO queue_update_counter VALUES (0); \
+                 CREATE TRIGGER count_queue_updates AFTER UPDATE \
+                 ON agent_message_queue_items BEGIN \
+                   UPDATE queue_update_counter SET n = n + 1; \
+                 END;",
+            )
+            .unwrap();
+        let updates = |timeline: &SqliteTimeline| -> i64 {
+            timeline
+                .store
+                .queue_store()
+                .connection()
+                .query_row("SELECT n FROM queue_update_counter", [], |row| row.get(0))
+                .unwrap()
+        };
+        timeline
+            .sync_queue_rows("agent-1", std::slice::from_ref(&row), false)
+            .unwrap();
+        assert_eq!(updates(&timeline), 0, "unchanged row must be skipped");
+
+        timeline
+            .store
+            .queue_store()
+            .connection()
+            .execute(
+                "UPDATE agent_message_queue_items SET fingerprint_json = '\"legacy\"'",
+                [],
+            )
+            .unwrap();
+        // The manual legacy stamp itself fired the trigger.
+        let baseline = updates(&timeline);
+        timeline
+            .sync_queue_rows("agent-1", std::slice::from_ref(&row), false)
+            .unwrap();
+        assert_eq!(updates(&timeline), baseline + 1, "legacy row rewrites once");
+        timeline
+            .sync_queue_rows("agent-1", std::slice::from_ref(&row), false)
+            .unwrap();
+        assert_eq!(updates(&timeline), baseline + 1, "rewritten row then skips");
+        let persisted = timeline
+            .store
+            .queue_store()
+            .list_by_recipient("agent-1")
+            .unwrap();
+        assert_eq!(persisted[0].seq, seq);
+        assert_eq!(persisted[0].enqueued_at, enqueued_at);
+        assert_eq!(
+            persisted[0].fingerprint.as_deref(),
+            Some(row.store_fingerprint.as_str())
+        );
+        assert_eq!(persisted[0].text.len(), 100_000);
+    }
+
+    #[test]
     fn load_queues_groups_sorted_rows_preserving_order_and_held() {
         let dir = tempfile::tempdir().unwrap();
         let timeline = SqliteTimeline::open(dir.path()).unwrap();
         let queued = |id: &str| QueuedMessage {
             message_id: id.into(),
-            text: format!("text {id}"),
+            text: format!("text {id}").into(),
             sender: MessageSenderKind::Human,
             behavior: ActiveTurnBehavior::Queue,
             seq: 0,

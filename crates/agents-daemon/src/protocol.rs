@@ -508,7 +508,7 @@ pub fn plugin_hook_payload(
 pub fn queued_message_json(message: &agents_core::QueuedMessage) -> Value {
     let mut row = json!({
         "messageId": message.message_id,
-        "text": message.text,
+        "text": &*message.text,
         "sender": message.sender.as_str(),
         "behavior": message.behavior.as_str(),
         "seq": message.seq,
@@ -732,7 +732,7 @@ mod tests {
     fn oversize_queue_snapshot_becomes_invalidation() {
         let row = |text: String| agents_core::QueuedMessage {
             message_id: "m1".into(),
-            text,
+            text: text.into(),
             sender: agents_core::tasks::MessageSenderKind::Human,
             behavior: agents_core::tasks::ActiveTurnBehavior::Queue,
             seq: 1,

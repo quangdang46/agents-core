@@ -1518,7 +1518,7 @@ fn promote_behavior(args: &Value) -> Result<agents_core::ActiveTurnBehavior, Too
 fn queued_message_json(message: &agents_core::QueuedMessage) -> Value {
     let mut row = json!({
         "messageId": message.message_id,
-        "text": message.text,
+        "text": &*message.text,
         "sender": message.sender.as_str(),
         "behavior": message.behavior.as_str(),
         "seq": message.seq,

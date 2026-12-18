@@ -24,7 +24,7 @@ fn input(id: &str, recipient: &str) -> EnqueueStoreInput {
         id: id.to_string(),
         recipient_id: recipient.to_string(),
         enqueued_at: "2026-01-01T00:00:00.000Z".to_string(),
-        text: format!("hello {id}"),
+        text: format!("hello {id}").into(),
         attachments: json!([]),
         source: None,
         session_mode: None,
@@ -267,7 +267,7 @@ fn json_text_roundtrip_preserves_nul_and_unicode() {
     // TEXT truncation; Rust mirrors the encoding.
     let s = store();
     let mut m = input("m\u{0}1", "agent-a");
-    m.text = "a\u{0}b\u{2028}c".to_string();
+    m.text = "a\u{0}b\u{2028}c".into();
     m.fingerprint = Some("fp\u{0}x".to_string());
     s.enqueue(m).expect("enqueue nul");
     let list = s.list_by_recipient("agent-a").expect("list");
