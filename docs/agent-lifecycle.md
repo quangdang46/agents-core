@@ -177,9 +177,11 @@ One provider prompt has one session mode. A batch released by a steer, an interr
 
 **Provider switch wire:** gate on `server_info.features.providerSwitch`. The request is
 `agent.provider.switch.request` with top-level `agentId`, `provider`, a required non-empty
-`prompt` (or `message`; there is no default continuation prompt), and optional `model`, `modeId`,
+`prompt` (or its `message` alias — exactly one of the two, a supplied blank alias never falls
+back, and `agent.prompt.request` applies the same rule; there is no default continuation
+prompt), and optional `model`, `modeId`,
 and `thinkingOptionId` (a present-but-blank setting is `invalid_request`, never silently dropped;
-the same blank rejection applies to `agent.create` `model`/`thinkingOptionId`). It needs `workspace.write|hub.execute`. `activeTurnBehavior` absent or
+the same blank rejection applies to `agent.create` `model`/`thinkingOptionId`). It needs `workspace.write|hub.execute`. `activeTurnBehavior` absent/`null` or
 `"direct"` inserts the switch behind items queued for the current provider, `"queue"` appends
 behind everything already queued, and `"interrupt"` admits direct then promotes the switch
 (preflight, interrupt the running turn, dispatch in queue order); `"steer"` and any other value

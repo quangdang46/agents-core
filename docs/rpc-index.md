@@ -166,6 +166,22 @@ calls of the same kind are serialized where the handler locks
 in spawn order, not wire order — await when their relative
 order matters.
 
+Alias precedence is strict, never a silent drop:
+`agent.prompt.request` and `agent.provider.switch.request`
+take exactly one of `prompt`/`message` (both non-null is
+`invalid_request` even when equal; a supplied blank alias
+never falls back to the other; `null` is absent), matching
+the MCP `switch_provider` validator. Switch
+`activeTurnBehavior: null` is absent (`direct`), like
+prompt/promote. No `forge.*` RPC consumes a `state` field
+(there is no forge list operation on this surface), so a
+non-null `state` is `invalid_request`, not validated-then-
+dropped. Plugin-managed `workspace.create` refuses a
+top-level `cwd`/`worktreeSlug`/`refName` that conflicts with
+the nested `worktreeRequest` value (equal duplicates pass)
+and a blank slug/ref in either place, before the manager
+runs.
+
 `agent.permission.respond.request` is the only surface whose
 response payload carries `updatedInput` (allow) / `interrupt`
 (deny); the CLI and MCP permission-respond surfaces do not

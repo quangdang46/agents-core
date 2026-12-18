@@ -1446,6 +1446,43 @@ fn opt_str_or_err(
     }
 }
 
+/// The `prompt`/`message` alias pair (`agent.prompt`,
+/// `agent.provider.switch`): exactly one non-null, non-blank
+/// value, matching the MCP `switch_provider` validator. Both
+/// present is ambiguous even when equal (one was silently
+/// dropped), and a supplied blank alias never falls back to
+/// the other field. `None` return = error already sent.
+fn prompt_alias_or_err(
+    body: &Value,
+    op: &str,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<String> {
+    let prompt_field = opt_str_or_err(body, "prompt", out, request_id)?;
+    let message_field = opt_str_or_err(body, "message", out, request_id)?;
+    match (prompt_field, message_field) {
+        (Some(_), Some(_)) => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("{op} 'prompt' and 'message' are mutually exclusive; provide exactly one"),
+            );
+            None
+        }
+        (Some(prompt), None) | (None, Some(prompt)) if !prompt.trim().is_empty() => Some(prompt),
+        _ => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("{op} requires a non-empty 'prompt' (or 'message')"),
+            );
+            None
+        }
+    }
+}
+
 fn opt_bool_or_err(
     body: &Value,
     field: &str,
@@ -4973,6 +5010,14 @@ async fn dispatch_admitted_inner(
         .and_then(|rest| rest.split('.').next())
     {
         let gate = (|| -> Result<(), String> {
+            // No forge RPC consumes `state` (there is no list
+            // operation on this surface; the CLI list filter is
+            // in-process): a supplied value was validated then
+            // silently dropped, so refuse it instead. Null is
+            // absent, as everywhere else.
+            if body.get("state").is_some_and(|v| !v.is_null()) {
+                return Err("forge 'state' is not consumed by any forge RPC; omit it".to_string());
+            }
             for field in [
                 "repo", "host", "method", "state", "title", "body", "comment",
             ] {
@@ -5790,22 +5835,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let Some(prompt_field) = opt_str_or_err(body, "prompt", out, request_id) else {
-                return;
-            };
-            let Some(message_field) = opt_str_or_err(body, "message", out, request_id) else {
-                return;
-            };
-            let Some(prompt) = prompt_field
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| message_field.filter(|v| !v.trim().is_empty()))
-            else {
-                err(
-                    out,
-                    request_id,
-                    "invalid_request",
-                    "agent.prompt requires a non-empty 'prompt'",
-                );
+            let Some(prompt) = prompt_alias_or_err(body, "agent.prompt", out, request_id) else {
                 return;
             };
             let message_id = match body.get("messageId") {
@@ -6033,26 +6063,15 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let Some(prompt_field) = opt_str_or_err(body, "prompt", out, request_id) else {
-                return;
-            };
-            let Some(message_field) = opt_str_or_err(body, "message", out, request_id) else {
-                return;
-            };
-            let Some(prompt) = prompt_field
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| message_field.filter(|v| !v.trim().is_empty()))
+            let Some(prompt) = prompt_alias_or_err(body, "agent.provider.switch", out, request_id)
             else {
-                err(
-                    out,
-                    request_id,
-                    "invalid_request",
-                    "agent.provider.switch requires a non-empty 'prompt' (or 'message')",
-                );
                 return;
             };
             let behavior = match body.get("activeTurnBehavior") {
-                None => Some((agents_core::ProviderSwitchBehavior::Direct, false)),
+                // Null is absent, like agent.prompt/promote/MCP.
+                None | Some(Value::Null) => {
+                    Some((agents_core::ProviderSwitchBehavior::Direct, false))
+                }
                 Some(Value::String(v)) => match v.as_str() {
                     "direct" => Some((agents_core::ProviderSwitchBehavior::Direct, false)),
                     "queue" => Some((agents_core::ProviderSwitchBehavior::Queue, false)),
@@ -7738,6 +7757,51 @@ async fn dispatch_admitted_inner(
                             "worktreeRequest must be an object of at most 64 KiB",
                         );
                         return;
+                    }
+                }
+                // Top-level fields the plugin request also
+                // carries (cwd/worktreeSlug/refName are merged
+                // into it below): a conflicting duplicate was
+                // silently resolved nested-wins, and a blank
+                // slug/ref was forwarded to the manager.
+                // Refuse both before any side effect; an equal
+                // duplicate is the same request spelled twice.
+                let request = body.get("worktreeRequest").filter(|v| v.is_object());
+                for (field, top) in [
+                    ("cwd", Some(cwd.as_str())),
+                    ("worktreeSlug", slug_field.as_deref()),
+                    ("refName", ref_name_field.as_deref()),
+                ] {
+                    let nested = request.and_then(|r| r.get(field)).filter(|v| !v.is_null());
+                    if matches!(field, "worktreeSlug" | "refName") {
+                        let blank = top.is_some_and(|v| v.trim().is_empty())
+                            || nested
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|v| v.trim().is_empty());
+                        if blank {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                &format!(
+                                    "workspace.create '{field}' must be non-empty (top-level and worktreeRequest alike)"
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                    if let (Some(top), Some(nested)) = (top, nested) {
+                        if nested.as_str() != Some(top) {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                &format!(
+                                    "workspace.create '{field}' conflicts with 'worktreeRequest.{field}'; provide it in exactly one place"
+                                ),
+                            );
+                            return;
+                        }
                     }
                 }
                 let _ = plugin_id;
