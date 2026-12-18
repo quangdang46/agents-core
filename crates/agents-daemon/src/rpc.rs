@@ -3427,12 +3427,20 @@ async fn handle_credential_revoke(
         )
     };
     if is_service {
+        // Fail closed: a lookup error (corrupt/unreadable
+        // store) must not read as "not a service credential"
+        // and wave the revoke through — the guard could not
+        // prove the target is revocable by this caller.
         let credential_owner = {
             let credential_id = credential_id.clone();
-            auth_store_blocking(ctx, move |auth| Ok(auth.credential_owner(&credential_id)))
-                .await
-                .ok()
-                .flatten()
+            match auth_store_blocking(ctx, move |auth| auth.credential_owner(&credential_id)).await
+            {
+                Ok(owner) => owner,
+                Err(e) => {
+                    err(out, request_id, e.code(), &e.to_string());
+                    return;
+                }
+            }
         };
         if let Some((owner, kind)) = credential_owner {
             if kind == PrincipalKind::Service || Some(&owner) == caller_principal.as_ref() {
@@ -3504,19 +3512,29 @@ async fn handle_principal_revoke(
     };
     // Service principals cannot revoke themselves even with
     // access.manage (docs/hub.md); revoking linked device principals
-    // stays allowed.
-    {
+    // stays allowed. Copy the caller's kind/principal and
+    // drop the session lock before the store lookup: holding
+    // it across the blocking await stalls every other frame
+    // on this session behind a flock wait. Fail closed on a
+    // lookup error, as in credential revoke.
+    let (caller_kind, caller_principal) = {
         let s = session.lock().await;
-        let target_is_service = s.principal_kind == Some(PrincipalKind::Service)
-            && auth_store_blocking(ctx, {
-                let principal_id = principal_id.clone();
-                move |auth| Ok(auth.principal_kind_of(&principal_id))
-            })
-            .await
-            .ok()
-            .flatten()
-                == Some(PrincipalKind::Service);
-        if target_is_service {
+        (s.principal_kind, s.principal_id.clone())
+    };
+    if caller_kind == Some(PrincipalKind::Service) {
+        let target_kind = match auth_store_blocking(ctx, {
+            let principal_id = principal_id.clone();
+            move |auth| auth.principal_kind_of(&principal_id)
+        })
+        .await
+        {
+            Ok(kind) => kind,
+            Err(e) => {
+                err(out, request_id, e.code(), &e.to_string());
+                return;
+            }
+        };
+        if target_kind == Some(PrincipalKind::Service) {
             err(
                 out,
                 request_id,
@@ -3526,7 +3544,6 @@ async fn handle_principal_revoke(
             return;
         }
     }
-    let caller_principal = session.lock().await.principal_id.clone();
     let Some(authority) = capture_commit_authority(
         session,
         out,
@@ -11314,6 +11331,153 @@ mod hostlink_daemon_tests {
             reply["error"]["code"], "permission_denied",
             "direct session must pass the second-hop gate: {reply}"
         );
+    }
+
+    #[tokio::test]
+    async fn service_revoke_guards_fail_closed_on_store_error() {
+        // The service-principal revoke guards looked the
+        // target up with `.ok().flatten()`: a store load error
+        // read as "not a service principal/credential" and
+        // waved the revoke through to the mutation. Lookup
+        // errors must refuse; only a genuinely absent row
+        // (`Ok(None)`) proceeds.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        let owner = owner_permissions();
+        let mint = |kind: PrincipalKind| {
+            let created = auth
+                .create_invitation_typed(
+                    &owner,
+                    Some(vec![PERM_ACCESS_MANAGE.to_string()]),
+                    600,
+                    None,
+                    kind,
+                    None,
+                )
+                .unwrap();
+            auth.redeem_invitation(&created.code).unwrap()
+        };
+        let caller = mint(PrincipalKind::Service);
+        let target = mint(PrincipalKind::Service);
+        let device = mint(PrincipalKind::Device);
+        assert_eq!(auth.principal_kind_of("no-such-principal").unwrap(), None);
+        assert_eq!(auth.credential_owner("no-such-credential").unwrap(), None);
+
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: auth.clone(),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            auth_kind: Some("credential".to_string()),
+            principal_id: Some(caller.principal_id.clone()),
+            credential_id: Some(caller.credential_id.clone()),
+            principal_kind: Some(PrincipalKind::Service),
+            permissions: [PERM_ACCESS_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        async fn dispatch(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            msg_type: &str,
+            body: Value,
+        ) -> Value {
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), &body).await;
+            match channel.rx.try_recv() {
+                Ok(Outbound::Text(text)) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected text frame for {msg_type}, got {other:?}"),
+            }
+        }
+
+        // Healthy store: service targets are refused, a device
+        // principal revoke still goes through.
+        let reply = dispatch(
+            &ctx,
+            &session,
+            "daemon.auth.principal.revoke.request",
+            json!({ "principalId": target.principal_id }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "permission_denied", "{reply}");
+        let reply = dispatch(
+            &ctx,
+            &session,
+            "daemon.auth.credential.revoke.request",
+            json!({ "credentialId": target.credential_id }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "permission_denied", "{reply}");
+        let reply = dispatch(
+            &ctx,
+            &session,
+            "daemon.auth.principal.revoke.request",
+            json!({ "principalId": device.principal_id }),
+        )
+        .await;
+        assert_eq!(reply["payload"]["revoked"], true, "{reply}");
+
+        // Corrupt store: both guards refuse on the lookup
+        // error instead of proceeding to the mutation.
+        let store_path = home.path().join("daemon-auth.json");
+        let saved = std::fs::read(&store_path).unwrap();
+        std::fs::write(&store_path, b"not json").unwrap();
+        assert!(auth.principal_kind_of(&target.principal_id).is_err());
+        assert!(auth.credential_owner(&target.credential_id).is_err());
+        let reply = dispatch(
+            &ctx,
+            &session,
+            "daemon.auth.principal.revoke.request",
+            json!({ "principalId": target.principal_id }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "auth_store_error", "{reply}");
+        let reply = dispatch(
+            &ctx,
+            &session,
+            "daemon.auth.credential.revoke.request",
+            json!({ "credentialId": target.credential_id }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "auth_store_error", "{reply}");
+
+        // Restored: the target was never revoked.
+        std::fs::write(&store_path, saved).unwrap();
+        assert_eq!(
+            auth.principal_kind_of(&target.principal_id).unwrap(),
+            Some(PrincipalKind::Service)
+        );
+        assert_eq!(
+            auth.credential_owner(&target.credential_id).unwrap(),
+            Some((target.principal_id.clone(), PrincipalKind::Service))
+        );
+        assert!(auth.authenticate_credential(&target.token).is_ok());
     }
 
     #[tokio::test]
