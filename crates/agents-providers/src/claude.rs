@@ -1526,7 +1526,7 @@ pub struct ClaudeSession {
     mode: Mutex<String>,
     session_id: Mutex<Option<String>>,
     task_state: Mutex<ClaudeTaskState>,
-    mcp_config_file: Mutex<Option<PathBuf>>,
+    mcp_config_file: Mutex<Option<crate::process::TempFileGuard>>,
 }
 
 /// Build the Claude child command. Inherited daemon/operator
@@ -1562,14 +1562,13 @@ impl Drop for ClaudeSession {
         // successor): dropping the child slot alone is
         // leader-only kill_on_drop and orphans grandchildren.
         crate::process::kill_child_slot(&self.child);
-        if let Some(path) = self
-            .mcp_config_file
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        // Taking the guard out removes the file on its drop.
+        drop(
+            self.mcp_config_file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
     }
 }
 
@@ -1651,6 +1650,13 @@ impl ClaudeSession {
             self.thinking_option_id.lock().unwrap().as_deref(),
         );
         argv.extend(self.extra_args.iter().cloned());
+        // Local guard until the child slot publish below:
+        // abort/spawn-error before then removes the 0600 MCP
+        // config instead of leaving it in the session slot
+        // until the next kill/ensure/drop. After publish the
+        // session slot owns the guard (take/overwrite/drop
+        // remove), matching the one-shot CLI path.
+        let mut mcp_config_file = None;
         if let Some(servers) = &self.mcp_servers {
             if !servers.is_empty() {
                 let json = agents_core::provider::mcp_servers_claude_json(servers);
@@ -1658,7 +1664,7 @@ impl ClaudeSession {
                     .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))?;
                 argv.push("--mcp-config".to_string());
                 argv.push(path.to_string_lossy().into_owned());
-                *self.mcp_config_file.lock().unwrap() = Some(path);
+                mcp_config_file = Some(crate::process::TempFileGuard::new(path));
             }
         }
         let env = crate::process::launch_env(&self.env);
@@ -1755,6 +1761,7 @@ impl ClaudeSession {
         // there leaves it owned by the session slot (close /
         // next ensure group-kills) instead of a local handle.
         *self.child.lock().unwrap() = Some(guard.into_child());
+        *self.mcp_config_file.lock().unwrap() = mcp_config_file;
         // Until stdin/lines publish completes the session is
         // not reusable: an abort at the stdin lock must leave
         // respawn flagged, or the next ensure would reuse a
@@ -1790,9 +1797,7 @@ impl ClaudeSession {
             *guard = None;
         }
         *self.lines.lock().unwrap() = None;
-        if let Some(path) = self.mcp_config_file.lock().unwrap().take() {
-            let _ = std::fs::remove_file(path);
-        }
+        drop(self.mcp_config_file.lock().unwrap().take());
     }
 
     async fn send_line(&self, value: serde_json::Value) -> Result<()> {
