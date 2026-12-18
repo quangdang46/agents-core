@@ -155,7 +155,7 @@ Setup belongs to the workspace, including combined workspace-plus-agent creation
 
 Users can also detach an existing subagent from the subagents track. Detach is deliberately a manual lifecycle gesture, not an agent-facing MCP tool. It removes the parent and open-tab lifecycle labels: it does not stop, archive, move, or restart the agent. The agent keeps its current `cwd` and `workspaceId`, leaves the former parent's track, and behaves like a root agent for tab close, workspace activity, and future parent archive.
 
-`notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups because most delegated work needs to report back to the creating agent. Set it to `false` for explicit reporting or no completion callback. The finish notice is dropped when the parent no longer exists or is archived, and when the core stopped and restarted after the child's turn settled — it never queues for a gone parent or wakes one in the new epoch.
+`notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups because most delegated work needs to report back to the creating agent. Set it to `false` for explicit reporting or no completion callback. The setting persists on the agent: `agent.create.request`, `agent.prompt.request`, and MCP `create_agent` / `send_agent_message` (local and `serverId`-routed alike) all apply it, a later prompt omitting it keeps the stored value, and an explicit `true` re-enables. The finish notice is dropped when the parent no longer exists or is archived, and when the core stopped and restarted after the child's turn settled — it never queues for a gone parent or wakes one in the new epoch.
 
 Agent-originated messages and automatic notifications share a recipient-daemon delivery module. The daemon saves a queued message, then acknowledges it with a receipt, before provider dispatch. The module keeps one ordered queue per recipient, and the recipient reads its prompts in the order the daemon admitted them. Nothing overtakes an older queued message. A prompt takes its place when the daemon admits it, even while the provider is still starting an earlier turn, and a message stays in the queue until the turn that carries it starts. The turn has started when the agent manager acknowledges the run start; a turn that fails after that point is not delivered again.
 
@@ -253,9 +253,10 @@ resume prompt for an agent that restart recovery resumes. A crash can leave a me
 `dispatching`, so the daemon looks for it in the recipient's history: a message found there is
 removed, and one not found, or whose history cannot be read, is sent again.
 
-**Prompt receipt wire:** `agent.prompt.request` accepts an optional `messageId` (1–256 bytes) and
-`activeTurnBehavior` (`queue` | `steer` | `interrupt`; absent, the sender kind decides) and needs
-`workspace.write|hub.execute`. The daemon awaits admission — queue admission plus the receipt
+**Prompt receipt wire:** `agent.prompt.request` accepts an optional `messageId` (1–256 bytes),
+`activeTurnBehavior` (`queue` | `steer` | `interrupt`; absent, the sender kind decides), and a
+strict-boolean `notifyOnFinish` (applied to the agent before admission, under the same
+`workspace.write|hub.execute` gate as the prompt), and needs `workspace.write|hub.execute`. The daemon awaits admission — queue admission plus the receipt
 claim, and a steer attempt when the behaviour asks for one — then answers
 `agent.prompt.response` with `payload: {agentId, accepted: true, messageId, status, behavior}`,
 where `status` is `queued` (waiting behind a running turn or a held queue), `dispatched` (handed

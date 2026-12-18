@@ -23,8 +23,8 @@ use crate::provider::{
 };
 use crate::registry::{write_json_atomic, AgentRegistry};
 use crate::schedule::{
-    validate_schedule_prompt, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus,
-    ScheduleTarget, ScheduleUpdate,
+    validate_schedule_name, validate_schedule_prompt, Schedule, ScheduleCadence, ScheduleRun,
+    ScheduleRunStatus, ScheduleTarget, ScheduleUpdate,
 };
 use crate::session::{IdleCollectionPolicy, ManagedAgent};
 use crate::stream_coalescer::StreamCoalescerHost;
@@ -12112,7 +12112,8 @@ impl AgentsCore {
     ) -> Result<Schedule> {
         self.require_writable("create_schedule")?;
         validate_schedule_prompt(&prompt)?;
-        target.validate()?;
+        validate_schedule_name(name.as_deref())?;
+        target.validate_admission()?;
         // An `agent` target must name an existing agent now, not
         // fail every run later. A secondary/unstarted core may
         // hold a stale registry (the daemon created the agent
@@ -12295,6 +12296,12 @@ impl AgentsCore {
     }
 
     pub async fn update_schedule(&self, id: &str, update: ScheduleUpdate) -> Result<Schedule> {
+        // Blank name is refused before the record is touched
+        // (clearing is `Some(None)`); same admission rule as
+        // create, on every surface.
+        if let Some(name) = &update.name {
+            validate_schedule_name(name.as_deref())?;
+        }
         if let Some(cadence) = &update.cadence {
             cadence.validate()?;
         }
@@ -14995,6 +15002,108 @@ mod schedule_safety_tests {
             serde_json::to_value(&schedule.target).unwrap(),
             serde_json::json!({ "type": "agent", "agentId": "real-agent" })
         );
+    }
+
+    #[tokio::test]
+    async fn create_update_schedule_blank_optional_strings_refused() {
+        // Admission parity for every surface that funnels into
+        // the core (CLI, daemon RPC, MCP local): blank optional
+        // strings are InvalidConfig and nothing is persisted;
+        // a blank update name leaves the record untouched and
+        // clearing with None still works.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let cadence = || ScheduleCadence::Every { every_ms: 60_000 };
+        let base = || ScheduleTarget::NewAgent {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            model: None,
+            mode_id: None,
+            provider_options: None,
+            thinking_option_id: None,
+            title: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        };
+        for field in [
+            "name",
+            "model",
+            "modeId",
+            "thinkingOptionId",
+            "title",
+            "systemPrompt",
+        ] {
+            let mut target = base();
+            let mut name = None;
+            match field {
+                "name" => name = Some("  ".to_string()),
+                _ => {
+                    let ScheduleTarget::NewAgent {
+                        model,
+                        mode_id,
+                        thinking_option_id,
+                        title,
+                        system_prompt,
+                        ..
+                    } = &mut target
+                    else {
+                        unreachable!()
+                    };
+                    match field {
+                        "model" => *model = Some(" ".into()),
+                        "modeId" => *mode_id = Some(String::new()),
+                        "thinkingOptionId" => *thinking_option_id = Some(" ".into()),
+                        "title" => *title = Some(String::new()),
+                        _ => *system_prompt = Some(" ".into()),
+                    }
+                }
+            }
+            let err = core
+                .create_schedule_detailed("hi".into(), cadence(), target, name, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{field}: {err:?}"
+            );
+        }
+        assert!(core.list_schedules().await.is_empty());
+        let schedule = core
+            .create_schedule_detailed("hi".into(), cadence(), base(), Some("nightly".into()), None)
+            .await
+            .unwrap();
+        let err = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    name: Some(Some("  ".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            core.get_schedule(&schedule.id)
+                .await
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("nightly"),
+            "blank update name must not mutate the record"
+        );
+        let cleared = core
+            .update_schedule(
+                &schedule.id,
+                ScheduleUpdate {
+                    name: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.name, None);
     }
 
     #[tokio::test]

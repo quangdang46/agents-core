@@ -4933,7 +4933,14 @@ async fn dispatch_admitted_inner(
             // dispatching by a previous process is
             // `agent_request_outcome_unknown`. `activeTurnBehavior`
             // is `queue`|`steer`|`interrupt`; absent, the sender
-            // kind decides. The response carries `messageId`
+            // kind decides. Optional `notifyOnFinish` (strict
+            // boolean, same `workspace.write|hub.execute` gate as
+            // the prompt itself and as `agent.create`) persists
+            // the finish-notification opt-out on the agent before
+            // admission — local MCP `send_agent_message` parity,
+            // and the field routed MCP forwards — so `false`
+            // stays silent for later prompts that omit it and
+            // `true` re-enables. The response carries `messageId`
             // (the client's, or the generated queue id),
             // `status` (`queued`|`dispatched`|`duplicate`), and
             // the effective `behavior`. Creation idempotency keys
@@ -5018,6 +5025,15 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
+            // Strict-typed like agent.create: a wrong-typed
+            // notifyOnFinish is invalid_request before any
+            // mutation or admission (no receipt claimed), never
+            // silently dropped while the prompt runs.
+            let Some(notify_on_finish) =
+                opt_bool_option_or_err(body, "notifyOnFinish", out, request_id)
+            else {
+                return;
+            };
             if ctx.core.snapshot_async(&agent_id).await.is_none() {
                 err(
                     out,
@@ -5074,6 +5090,26 @@ async fn dispatch_admitted_inner(
             } else {
                 behavior
             };
+            // Persist the opt-out before admission, matching
+            // local MCP send: the turn this prompt starts (and
+            // every later one, until re-enabled) settles under
+            // the new setting, never the previous one.
+            if let Some(notify) = notify_on_finish {
+                if let Err(e) = ctx.core.set_notify_on_finish(&agent_id, notify).await {
+                    match e {
+                        agents_core::AgentsError::AgentNotFound(ref id) => {
+                            err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
+                        }
+                        e => err(
+                            out,
+                            request_id,
+                            core_error_code(&e, "agent_prompt_failed"),
+                            &e.to_string(),
+                        ),
+                    }
+                    return;
+                }
+            }
             match ctx
                 .core
                 .admit_message(&agent_id, &prompt, sender, behavior, message_id.as_deref())

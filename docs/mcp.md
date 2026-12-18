@@ -209,6 +209,10 @@ Notes on individual tools:
 - `create_agent` / `send_agent_message` accept `notifyAgentId`
   for durable finish notification of a remote child; it requires
   a remote `serverId` and is refused (not ignored) without one.
+  Their `notifyOnFinish` persists on the child local and routed
+  alike (routed send forwards it to the destination
+  `agent.prompt`): `false` stays silent for later prompts that
+  omit it, `true` re-enables.
   With `--caller-agent` injection it defaults to the caller —
   on those two tools only. Other routed tools (list, cancel,
   schedule, …) get no defaulted `notifyAgentId` and route
@@ -225,6 +229,9 @@ Notes on individual tools:
 - `schedule_create` / `schedule_update` `timezone` is UTC
   only (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`); cron next-run
   computes UTC, so other zones are refused, not reinterpreted.
+  Blank optional schedule strings (`name`, `model`, `modeId`,
+  `thinkingOptionId`, `title`, `systemPrompt`) are refused at
+  admission on CLI and daemon RPC too, not only here.
 - `respond_to_permission` requires an explicit `behavior`
   (`allow`/`deny`); omission is never consent.
 - `images` / `attachments` arguments exist in some schemas for
