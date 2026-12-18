@@ -3157,6 +3157,49 @@ impl AgentsCore {
         Ok(())
     }
 
+    /// Prune the in-memory residue of agents another process
+    /// removed, shared by `refresh_external_state` (primary
+    /// merge tombstones) and `reload_state` (secondary/read-only
+    /// re-read). Refresh used to drop only the machine and
+    /// queue version, and reload dropped nothing, so a gone
+    /// agent's queue, timeline projection, pending permissions,
+    /// idle-collection deferral, and session-client entry
+    /// leaked for the process lifetime — pending prompts stayed
+    /// answerable-looking and vetoed idle collection, and the
+    /// session-client entry kept a retired client alive.
+    ///
+    /// In-memory only, no durable touch: the removing process
+    /// owns the record/timeline/queue/receipt teardown, and a
+    /// secondary mirroring its empty queue view would erase the
+    /// primary's persisted rows (see `persist_queue_locked`).
+    /// Pending permissions clear through
+    /// `clear_pending_permissions`, publishing a
+    /// `PermissionResolved` deny per request like `delete_agent`
+    /// does before `AgentRemoved`. A machine with an active
+    /// turn is kept — its settle path still expects it — while
+    /// the rest of the residue goes; the next refresh/reload
+    /// after the turn settles prunes the machine itself.
+    async fn prune_external_removal_residue(&self, removed: &[String]) {
+        for id in removed {
+            self.clear_pending_permissions(id, None, "agent removed")
+                .await;
+            {
+                let mut machines = self.inner.machines.lock().await;
+                if machines
+                    .get(id)
+                    .is_none_or(|machine| machine.active_turn_id.is_none())
+                {
+                    machines.remove(id);
+                }
+            }
+            self.inner.queues.lock().await.remove(id);
+            self.inner.projections.lock().await.remove(id);
+            self.inner.idle_collect_not_before.lock().await.remove(id);
+            self.inner.session_clients.lock().await.remove(id);
+            self.inner.queue_versions.lock().unwrap().remove(id);
+        }
+    }
+
     /// Re-read registry, workspaces, and schedules from disk
     /// without migration or recovery, so a secondary/read-only
     /// core observes what the primary daemon (or another process)
@@ -3191,6 +3234,52 @@ impl AgentsCore {
                     .collect()
             })
             .await;
+        // Agents gone from disk since load: prune their
+        // in-memory residue (see
+        // `prune_external_removal_residue`) instead of leaking
+        // it across every poll. Candidates are every id the
+        // residue maps still hold that the re-read registry
+        // no longer lists.
+        let present: HashSet<&str> = records.iter().map(|(id, _)| id.as_str()).collect();
+        let mut removed: HashSet<String> = HashSet::new();
+        for id in self.inner.machines.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.queues.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.projections.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.pending_permissions.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.idle_collect_not_before.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.session_clients.lock().await.keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self.inner.queue_versions.lock().unwrap().keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        let mut removed: Vec<String> = removed.into_iter().collect();
+        removed.sort();
+        self.prune_external_removal_residue(&removed).await;
         let mut machines = self.inner.machines.lock().await;
         for (id, status) in records {
             machines.entry(id.clone()).or_insert(ManagedAgent {
@@ -3289,9 +3378,11 @@ impl AgentsCore {
                     .bus
                     .publish(CoreEvent::AgentState { agent_id: id });
             }
+            // Residue first (pending-permission resolved
+            // denies included), then `AgentRemoved`, matching
+            // `delete_agent`'s order.
+            self.prune_external_removal_residue(&removed).await;
             for id in removed {
-                self.inner.machines.lock().await.remove(&id);
-                self.inner.queue_versions.lock().unwrap().remove(&id);
                 self.inner
                     .bus
                     .publish(CoreEvent::AgentRemoved { agent_id: id });
@@ -15541,6 +15632,301 @@ mod start_mode_tests {
         assert_eq!(
             core.snapshot(&seeded.agent_id).unwrap().record.last_status,
             AgentStatus::Idle
+        );
+        core.stop().await.unwrap();
+    }
+
+    /// Plant every in-memory residue kind an externally
+    /// removed agent can leave behind: queue, timeline
+    /// projection, pending permission, idle-collection
+    /// deferral, session-client entry, queue version.
+    async fn plant_external_residue(core: &AgentsCore, agent_id: &str) {
+        let mut queue = MessageQueue::new();
+        queue
+            .admit(QueuedMessage {
+                message_id: "planted-1".into(),
+                text: "follow up".into(),
+                sender: MessageSenderKind::Human,
+                behavior: ActiveTurnBehavior::Queue,
+                seq: 0,
+                provider_switch: None,
+                dispatching: false,
+                has_receipt: false,
+            })
+            .unwrap();
+        core.inner
+            .queues
+            .lock()
+            .await
+            .insert(agent_id.to_string(), queue);
+        core.inner
+            .projections
+            .lock()
+            .await
+            .insert(agent_id.to_string(), TimelineProjection::new());
+        core.inner.pending_permissions.lock().await.insert(
+            agent_id.to_string(),
+            vec![PendingPermission {
+                turn_generation: 1,
+                turn_id: Some("turn-1".into()),
+                request: crate::provider::AgentPermissionRequest {
+                    id: "perm-planted".into(),
+                    provider: "mock".into(),
+                    name: "tool".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+            }],
+        );
+        core.inner
+            .idle_collect_not_before
+            .lock()
+            .await
+            .insert(agent_id.to_string(), Utc::now());
+        let client = core
+            .inner
+            .providers
+            .read()
+            .await
+            .clients
+            .values()
+            .next()
+            .cloned()
+            .expect("mock client registered");
+        core.inner
+            .session_clients
+            .lock()
+            .await
+            .insert(agent_id.to_string(), client);
+        core.inner
+            .queue_versions
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string(), 7);
+    }
+
+    async fn assert_external_residue_gone(core: &AgentsCore, agent_id: &str) {
+        assert!(
+            !core.inner.queues.lock().await.contains_key(agent_id),
+            "queue residue leaked for {agent_id}"
+        );
+        assert!(
+            !core.inner.projections.lock().await.contains_key(agent_id),
+            "projection residue leaked for {agent_id}"
+        );
+        assert!(
+            !core
+                .inner
+                .pending_permissions
+                .lock()
+                .await
+                .contains_key(agent_id),
+            "pending-permission residue leaked for {agent_id}"
+        );
+        assert!(
+            !core
+                .inner
+                .idle_collect_not_before
+                .lock()
+                .await
+                .contains_key(agent_id),
+            "idle-collect residue leaked for {agent_id}"
+        );
+        assert!(
+            !core
+                .inner
+                .session_clients
+                .lock()
+                .await
+                .contains_key(agent_id),
+            "session-client residue leaked for {agent_id}"
+        );
+        assert!(
+            !core
+                .inner
+                .queue_versions
+                .lock()
+                .unwrap()
+                .contains_key(agent_id),
+            "queue-version residue leaked for {agent_id}"
+        );
+    }
+
+    /// Drain queued events, returning (resolved-deny request
+    /// ids in order, index of the `AgentRemoved` for
+    /// `agent_id`, index of its resolved deny).
+    fn drain_removal_events(
+        events: &mut crate::events::EventReceiver,
+        agent_id: &str,
+    ) -> (Vec<String>, Option<usize>, Option<usize>) {
+        let mut resolved = Vec::new();
+        let mut removed_at = None;
+        let mut resolved_at = None;
+        let mut index = 0;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                CoreEvent::AgentStream {
+                    agent_id: id,
+                    event:
+                        AgentStreamEvent::PermissionResolved {
+                            request_id,
+                            resolution: AgentPermissionResponse::Deny { .. },
+                            ..
+                        },
+                } if id == agent_id => {
+                    resolved.push(request_id);
+                    resolved_at = Some(index);
+                }
+                CoreEvent::AgentRemoved { agent_id: id } if id == agent_id => {
+                    removed_at = Some(index);
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        (resolved, removed_at, resolved_at)
+    }
+
+    #[tokio::test]
+    async fn primary_refresh_prunes_external_removal_residue() {
+        let home = tempfile::tempdir().unwrap();
+        let (primary, _s, _t) = counting_core(home.path()).await;
+        primary.start_with_mode(StartMode::Primary).await.unwrap();
+        let (secondary, _s2, _t2) = counting_core(home.path()).await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let mut created = Vec::new();
+        for _ in 0..2 {
+            created.push(
+                secondary
+                    .create_agent(AgentSessionConfig {
+                        provider: "mock".into(),
+                        cwd: home.path().to_string_lossy().into_owned(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (removed, kept) = (&created[0], &created[1]);
+        primary.refresh_external_state().await;
+        assert!(primary.snapshot(&removed.id).is_some());
+        assert!(primary.snapshot(&kept.id).is_some());
+        plant_external_residue(&primary, &removed.id).await;
+        plant_external_residue(&primary, &kept.id).await;
+        // The planted queue is durable too: pruning the
+        // in-memory mirror must not touch the persisted row
+        // (the removing process owns durable teardown).
+        primary.persist_queue(&removed.id).await.unwrap();
+        #[cfg(feature = "sqlite")]
+        assert_eq!(persisted_queue_len(home.path(), &removed.id), 1);
+        let mut events = primary.subscribe();
+        // External removal: the record file goes away under
+        // the primary (another process deleted the agent).
+        let record = primary.snapshot(&removed.id).unwrap().record;
+        let record_path = AgentRegistry::new(home.path().to_path_buf()).path_for(&record);
+        std::fs::remove_file(&record_path).unwrap();
+        primary.refresh_external_state().await;
+
+        assert!(primary.snapshot(&removed.id).is_none());
+        assert!(primary.snapshot(&kept.id).is_some());
+        assert_external_residue_gone(&primary, &removed.id).await;
+        assert!(
+            !primary
+                .inner
+                .machines
+                .lock()
+                .await
+                .contains_key(&removed.id),
+            "machine leaked for externally removed agent"
+        );
+        // The surviving agent's residue is untouched.
+        assert!(primary.inner.queues.lock().await.contains_key(&kept.id));
+        assert!(primary
+            .inner
+            .pending_permissions
+            .lock()
+            .await
+            .contains_key(&kept.id));
+        // Pending clear published its resolved deny, before
+        // `AgentRemoved`, like `delete_agent`.
+        let (resolved, removed_at, resolved_at) = drain_removal_events(&mut events, &removed.id);
+        assert_eq!(resolved, vec!["perm-planted".to_string()]);
+        assert!(
+            resolved_at < removed_at,
+            "resolved deny must precede AgentRemoved: {resolved_at:?} vs {removed_at:?}"
+        );
+        #[cfg(feature = "sqlite")]
+        assert_eq!(
+            persisted_queue_len(home.path(), &removed.id),
+            1,
+            "prune touched the durable queue"
+        );
+        primary.stop().await.unwrap();
+        secondary.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_prunes_external_removal_residue_keeps_active_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let seeded = seed_home(home.path());
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::ReadOnly).await.unwrap();
+        plant_external_residue(&core, &seeded.agent_id).await;
+        // A turn is live in this process when the agent
+        // disappears from disk: its machine must survive the
+        // prune (the settle path still expects it) while the
+        // rest of the residue goes.
+        core.inner
+            .machines
+            .lock()
+            .await
+            .get_mut(&seeded.agent_id)
+            .expect("seeded machine")
+            .active_turn_id = Some("turn-live".into());
+        let mut events = core.subscribe();
+        std::fs::remove_file(&seeded.record_path).unwrap();
+        core.reload_state().await.unwrap();
+
+        assert!(core.snapshot(&seeded.agent_id).is_none());
+        assert_external_residue_gone(&core, &seeded.agent_id).await;
+        {
+            let machines = core.inner.machines.lock().await;
+            let machine = machines
+                .get(&seeded.agent_id)
+                .expect("active-turn machine pruned on reload");
+            assert_eq!(machine.active_turn_id.as_deref(), Some("turn-live"));
+        }
+        let (resolved, _removed_at, _resolved_at) =
+            drain_removal_events(&mut events, &seeded.agent_id);
+        assert_eq!(resolved, vec!["perm-planted".to_string()]);
+        // No durable touch: the seeded persisted queue row
+        // survives the in-memory prune.
+        #[cfg(feature = "sqlite")]
+        assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+        // Once the turn settles, the next reload prunes the
+        // machine itself.
+        core.inner
+            .machines
+            .lock()
+            .await
+            .get_mut(&seeded.agent_id)
+            .unwrap()
+            .active_turn_id = None;
+        core.reload_state().await.unwrap();
+        assert!(
+            !core
+                .inner
+                .machines
+                .lock()
+                .await
+                .contains_key(&seeded.agent_id),
+            "settled machine leaked across reload"
         );
         core.stop().await.unwrap();
     }
