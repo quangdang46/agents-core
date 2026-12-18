@@ -780,15 +780,13 @@ impl SqliteTimeline {
         seq: u64,
         retired_child_ids: &[String],
     ) -> Result<TimelineHead> {
-        let retired = self
-            .store
-            .retire(
+        self.store
+            .retire_light(
                 agent_id,
                 i64::try_from(seq).unwrap_or(i64::MAX),
                 retired_child_ids,
             )
-            .map_err(store_error)?;
-        Ok(retired.head)
+            .map_err(store_error)
     }
 
     /// Mirror one recipient's in-memory queue into the durable
