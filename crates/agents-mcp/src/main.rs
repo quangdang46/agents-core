@@ -8,7 +8,7 @@
 //! Usage: `agents-mcp [--home <dir>] [--provider <id>] [--caller-agent <id>]`
 
 use agents_core::{AgentsCore, CoreConfig, StartMode};
-use agents_mcp::core_mcp_server_with_policy_and_caller;
+use agents_mcp::core_mcp_server_with_live_config;
 use agents_providers::registry_with_overrides;
 use clap::Parser;
 use std::path::PathBuf;
@@ -121,7 +121,14 @@ async fn main() {
             std::process::exit(2);
         }
     }
-    let server = core_mcp_server_with_policy_and_caller(core, &policy, cli.caller_agent);
+    // Live config: startup resolved the registry/policy
+    // above (and refused an unknown provider/caller), but
+    // the daemon patches config without restarting this
+    // injected server — each tools/list/call re-fingerprints
+    // config.json and applies provider/policy changes, or
+    // refuses while the config does not parse.
+    let server =
+        core_mcp_server_with_live_config(core, cli.provider.clone(), cli.caller_agent, &policy);
     // Prefixed stderr + exit 1 on a stdio serve failure,
     // never the `Error: <Debug>` a `main() -> io::Result`
     // prints (a broken stdout pipe already ends serve

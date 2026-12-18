@@ -66,6 +66,17 @@ impl From<agents_core::AgentsError> for ToolCallError {
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError>;
+
+    /// Current catalog when the executor owns a live one (the
+    /// production executor with config reload enabled): the
+    /// server asks before `tools/list` and `tools/call` so a
+    /// policy change is reflected without a restart instead of
+    /// serving the catalog filtered once at startup. `None`
+    /// keeps the server's static catalog. An error fails
+    /// closed: no tools are listed or called.
+    async fn refresh_catalog(&self) -> Result<Option<ToolCatalog>, ToolCallError> {
+        Ok(None)
+    }
 }
 
 /// Production executor: catalog tools backed by `AgentsCore`.
@@ -99,6 +110,215 @@ pub struct CoreToolExecutor {
     /// processes are picked up within the window).
     finish_resume_last: std::sync::Mutex<Option<std::time::Instant>>,
     finish_poll_interval: std::time::Duration,
+    /// Live `config.json` reload (injected/secondary server):
+    /// provider registry + tool policy follow daemon config
+    /// patches instead of the startup snapshot. `None` is the
+    /// static embedder shape: the caller registered whatever
+    /// registry it wanted and policy lives in the catalog.
+    live_config: Option<LiveConfigReload>,
+}
+
+/// Live-reload state for one injected MCP server. The daemon
+/// applies `agents.providers` patches to its own registry
+/// without a restart, but the injected MCP server is a
+/// separate secondary process: without this it kept serving
+/// the startup registry/policy, so a newly added provider was
+/// unavailable through MCP, a disabled one still created
+/// agents, and `daemon.tools` changes were ignored until the
+/// agent session (and its MCP server) restarted.
+struct LiveConfigReload {
+    /// Provider whose `agentsTools` policy applies
+    /// (`--provider`); `None` means global policy only. The
+    /// identity is fixed at injection; what reloads is the
+    /// config entry it resolves against.
+    provider_id: Option<String>,
+    state: tokio::sync::Mutex<LiveConfigState>,
+}
+
+struct LiveConfigState {
+    /// Content fingerprint of the `config.json` last applied
+    /// (or last deterministically refused). `None` forces a
+    /// reload on the next call: initial state, and after a
+    /// transient read failure that must be retried.
+    fingerprint: Option<u64>,
+    /// Policy resolved from the applied config. Disabled
+    /// while `error` is set, so a stale allow never survives
+    /// a config that no longer parses.
+    policy: agents_core::tools::ToolPolicy,
+    /// Fail-closed refusal (unreadable/unparseable config, or
+    /// the injected provider no longer known), reported on
+    /// every call until the config is fixed. Startup refuses
+    /// to serve in these states (exit 2); live reload refuses
+    /// per call instead of falling back to the startup
+    /// registry/policy.
+    error: Option<String>,
+}
+
+impl LiveConfigReload {
+    fn new(provider_id: Option<String>) -> Self {
+        LiveConfigReload {
+            provider_id,
+            state: tokio::sync::Mutex::new(LiveConfigState {
+                fingerprint: None,
+                policy: agents_core::tools::ToolPolicy {
+                    enabled: false,
+                    ..Default::default()
+                },
+                error: None,
+            }),
+        }
+    }
+
+    /// Fingerprint `config.json`; on change, reload it,
+    /// replace the provider registry, and re-resolve the tool
+    /// policy. Serialized on the state lock so concurrent
+    /// calls cannot apply an older config over a newer one;
+    /// an unchanged fingerprint skips the parse and the
+    /// registry rebuild (which would retire every client).
+    async fn refresh(
+        &self,
+        core: &AgentsCore,
+    ) -> Result<agents_core::tools::ToolPolicy, ToolCallError> {
+        let mut state = self.state.lock().await;
+        // A config rewritten mid-load must not be marked
+        // applied under the pre-load fingerprint: re-check
+        // after loading and loop until the fingerprint is
+        // stable across the load. Bounded so a config under
+        // continuous rewrite fails closed for this call and
+        // retries on the next instead of spinning.
+        for _ in 0..4 {
+            let fingerprint = match config_fingerprint(core.home().clone()).await {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => {
+                    state.fingerprint = None;
+                    state.policy.enabled = false;
+                    state.error = Some(error.0.clone());
+                    return Err(error);
+                }
+            };
+            if state.fingerprint == Some(fingerprint) {
+                return match &state.error {
+                    Some(error) => Err(ToolCallError(error.clone())),
+                    None => Ok(state.policy.clone()),
+                };
+            }
+            let config = match core.load_daemon_config_async().await {
+                Ok(config) => config,
+                Err(e) => {
+                    if config_fingerprint(core.home().clone()).await.ok() != Some(fingerprint) {
+                        continue;
+                    }
+                    // Parse/invalid-config failures are a
+                    // property of this exact content: remember
+                    // the fingerprint and keep refusing until
+                    // it changes. IO failures may be transient
+                    // and retry on the next call.
+                    let deterministic = matches!(
+                        e,
+                        agents_core::AgentsError::InvalidConfig(_)
+                            | agents_core::AgentsError::Serde(_)
+                    );
+                    let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
+                        format!("config load failed, refusing to serve tools: {e}"),
+                    ));
+                    state.fingerprint = deterministic.then_some(fingerprint);
+                    state.policy.enabled = false;
+                    state.error = Some(error.0.clone());
+                    eprintln!("agents-mcp: {}", error.0);
+                    return Err(error);
+                }
+            };
+            if config_fingerprint(core.home().clone()).await.ok() != Some(fingerprint) {
+                continue;
+            }
+            let registry = agents_providers::registry_with_overrides(&config.agents.providers);
+            for diagnostic in registry.diagnostics() {
+                eprintln!(
+                    "agents-mcp: warning: agents.providers.{}: {}",
+                    diagnostic.provider, diagnostic.error
+                );
+            }
+            // Same known-provider rule as startup: registered
+            // (incl. diagnostic-only) or an exact
+            // `agents.providers` key. A provider removed from
+            // config must not silently widen to the global
+            // policy its `agentsTools` used to narrow.
+            let unknown_provider = self.provider_id.as_deref().filter(|provider| {
+                !config.agents.providers.contains_key(*provider)
+                    && !registry.listing_ids().iter().any(|id| id == provider)
+            });
+            let policy = agents_core::tools::ToolPolicy::resolve_daemon(
+                &config.daemon,
+                self.provider_id
+                    .as_deref()
+                    .and_then(|id| config.agents.providers.get(id))
+                    .and_then(|p| p.agents_tools.as_ref()),
+            );
+            // The valid config's providers apply even when
+            // tool serving is refused below: a removed/
+            // disabled provider's idle sessions are evicted
+            // instead of lingering behind the refusal.
+            core.replace_provider_registry(registry).await;
+            state.fingerprint = Some(fingerprint);
+            if let Some(provider) = unknown_provider {
+                let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
+                    format!(
+                        "unknown --provider {provider:?} (not a registered provider or agents.providers config key); refusing to serve with the global tool policy"
+                    ),
+                ));
+                state.policy = agents_core::tools::ToolPolicy {
+                    enabled: false,
+                    ..Default::default()
+                };
+                state.error = Some(error.0.clone());
+                eprintln!("agents-mcp: {}", error.0);
+                return Err(error);
+            }
+            state.policy = policy.clone();
+            state.error = None;
+            return Ok(policy);
+        }
+        let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
+            "config changed repeatedly while reloading, refusing to serve tools".to_string(),
+        ));
+        state.fingerprint = None;
+        state.policy.enabled = false;
+        state.error = Some(error.0.clone());
+        Err(error)
+    }
+}
+
+/// Content fingerprint of `$HOME/config.json` (absent hashes
+/// as absent, distinct from an empty file). Content, not
+/// stat: a same-length patch inside one mtime tick must
+/// still reload. The text is hashed and dropped, never
+/// retained — provider entries can carry secrets.
+async fn config_fingerprint(home: std::path::PathBuf) -> Result<u64, ToolCallError> {
+    use std::hash::{Hash, Hasher};
+    let text = tokio::task::spawn_blocking(move || {
+        match agents_core::read_to_string_capped(
+            &home.join("config.json"),
+            agents_core::MAX_STATE_FILE_BYTES,
+        ) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|e| {
+        ToolCallError::from(agents_core::AgentsError::InvalidConfig(format!(
+            "config load failed, refusing to serve tools: {e}"
+        )))
+    })?
+    .map_err(|e| {
+        ToolCallError::from(agents_core::AgentsError::InvalidConfig(format!(
+            "config load failed, refusing to serve tools: {e}"
+        )))
+    })?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    Ok(hasher.finish())
 }
 
 impl CoreToolExecutor {
@@ -110,6 +330,32 @@ impl CoreToolExecutor {
             finish_observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
+            live_config: None,
+        }
+    }
+
+    /// Follow `config.json` live: before every tool call (and
+    /// catalog refresh) the config is fingerprinted, and on
+    /// change the provider registry is replaced and the tool
+    /// policy re-resolved for `provider_id` (the `--provider`
+    /// identity; `None` is global policy only) and enforced
+    /// here at the executor, routed calls included. A config
+    /// that no longer parses, or a provider that is no
+    /// longer known, refuses every call until fixed — the
+    /// startup refusal, applied per call.
+    pub fn with_live_config_reload(mut self, provider_id: Option<String>) -> Self {
+        self.live_config = Some(LiveConfigReload::new(provider_id));
+        self
+    }
+
+    /// Reload config if it changed; `None` when live reload
+    /// is not enabled on this executor.
+    async fn refresh_live_config(
+        &self,
+    ) -> Result<Option<agents_core::tools::ToolPolicy>, ToolCallError> {
+        match &self.live_config {
+            Some(live) => live.refresh(&self.core).await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -1640,7 +1886,31 @@ fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCal
 
 #[async_trait]
 impl ToolExecutor for CoreToolExecutor {
+    async fn refresh_catalog(&self) -> Result<Option<ToolCatalog>, ToolCallError> {
+        Ok(self
+            .refresh_live_config()
+            .await?
+            .map(|policy| builtin_tool_catalog().filtered_catalog(&policy)))
+    }
+
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        // Live config first, before validation and routing: a
+        // provider/policy patch applies to this call (create/
+        // run/switch see the new registry; a tool disabled
+        // since startup is unknown here exactly as in
+        // `tools/list`, routed calls included), and a broken
+        // config refuses instead of serving the startup
+        // snapshot.
+        if let Some(policy) = self.refresh_live_config().await? {
+            static BUILTIN: std::sync::OnceLock<ToolCatalog> = std::sync::OnceLock::new();
+            let allowed = BUILTIN
+                .get_or_init(builtin_tool_catalog)
+                .get(name)
+                .is_some_and(|tool| policy.is_allowed(tool));
+            if !allowed {
+                return Err(ToolCallError(format!("unknown tool '{name}'")));
+            }
+        }
         validate_tool_args(name, &args)?;
         // Attachment honesty, before routing rebuilds params from
         // a whitelist and would drop the field silently.
@@ -2698,14 +2968,21 @@ impl McpServer {
         McpServer { catalog, executor }
     }
 
-    /// `tools/list` payload: one entry per catalog tool, sorted by id.
+    /// Static catalog as a `tools/list` payload: one entry per
+    /// catalog tool, sorted by id. `handle_request` asks a live
+    /// executor for its current catalog first; this is the
+    /// startup snapshot (and the drift-test surface).
     /// `annotations` carries the catalog's advisory
     /// `readOnlyHint`/`destructiveHint` classification
     /// (docs/mcp.md); both are always explicit, so a custom
     /// catalog tool defaults to neither hint rather than the
     /// MCP spec's destructive-by-default reading.
     pub fn list_tools(&self) -> Vec<Value> {
-        self.catalog
+        Self::list_tools_from(&self.catalog)
+    }
+
+    fn list_tools_from(catalog: &ToolCatalog) -> Vec<Value> {
+        catalog
             .list()
             .iter()
             .map(|t| {
@@ -2785,7 +3062,18 @@ impl McpServer {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.list_tools() })),
+            // A live executor re-fingerprints config here: a
+            // policy patch since startup changes this list
+            // (and the unknown-tool check below) without a
+            // restart. A config that no longer parses fails
+            // closed — internal error on list, `isError` on
+            // call, the same refusal the executor returns —
+            // never the startup catalog.
+            "tools/list" => match self.executor.refresh_catalog().await {
+                Ok(Some(catalog)) => Ok(json!({ "tools": Self::list_tools_from(&catalog) })),
+                Ok(None) => Ok(json!({ "tools": self.list_tools() })),
+                Err(e) => return Some(error_response(id, -32603, &e.0)),
+            },
             "tools/call" => {
                 let name = params
                     .get("name")
@@ -2793,7 +3081,24 @@ impl McpServer {
                     .unwrap_or("")
                     .to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                if self.catalog.get(&name).is_none() {
+                let catalog = match self.executor.refresh_catalog().await {
+                    Ok(catalog) => catalog,
+                    Err(e) => {
+                        return Some(success_response(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": e.0 }],
+                                "isError": true,
+                            }),
+                        ));
+                    }
+                };
+                if catalog
+                    .as_ref()
+                    .unwrap_or(&self.catalog)
+                    .get(&name)
+                    .is_none()
+                {
                     return Some(error_response(
                         id,
                         -32602,
@@ -3033,6 +3338,10 @@ pub fn core_mcp_server_with_policy(
 
 /// Policy-filtered server bound to a caller agent identity
 /// (per-session injection passes `--caller-agent <id>`).
+/// Static snapshot: registry and policy are whatever the
+/// caller registered/resolved at startup. The injected
+/// secondary server uses
+/// [`core_mcp_server_with_live_config`] instead.
 pub fn core_mcp_server_with_policy_and_caller(
     core: AgentsCore,
     policy: &agents_core::tools::ToolPolicy,
@@ -3041,6 +3350,34 @@ pub fn core_mcp_server_with_policy_and_caller(
     McpServer::with_catalog(
         agents_core::tools::builtin_tool_catalog().filtered_catalog(policy),
         Arc::new(CoreToolExecutor::new(core).with_caller_agent(caller_agent_id)),
+    )
+}
+
+/// Injected/secondary server that follows `config.json`
+/// live: `initial_policy` filters the catalog until the
+/// first `tools/list`/`tools/call`, which fingerprints the
+/// config and — on any change since startup — replaces the
+/// provider registry and re-resolves the policy for
+/// `provider_id` (`--provider`; `None` is global only),
+/// enforced at the executor. Daemon config patches (new/
+/// disabled providers, `daemon.tools`, provider
+/// `agentsTools`) apply without restarting the agent
+/// session that owns this server; a config that no longer
+/// parses, or a provider that is no longer known, refuses
+/// tools until fixed.
+pub fn core_mcp_server_with_live_config(
+    core: AgentsCore,
+    provider_id: Option<String>,
+    caller_agent_id: Option<String>,
+    initial_policy: &agents_core::tools::ToolPolicy,
+) -> McpServer {
+    McpServer::with_catalog(
+        agents_core::tools::builtin_tool_catalog().filtered_catalog(initial_policy),
+        Arc::new(
+            CoreToolExecutor::new(core)
+                .with_caller_agent(caller_agent_id)
+                .with_live_config_reload(provider_id),
+        ),
     )
 }
 
@@ -3603,6 +3940,209 @@ mod tests {
             .collect();
         assert!(ids.contains(&created.id.as_str()), "listed: {ids:?}");
         primary.stop().await.unwrap();
+    }
+
+    /// Secondary core + live-config executor/server built the
+    /// way `main` builds them: startup config loaded,
+    /// registry registered, policy resolved for `provider`.
+    async fn live_config_server(
+        home: &std::path::Path,
+        provider: &str,
+    ) -> (AgentsCore, Arc<CoreToolExecutor>, McpServer) {
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.to_path_buf()));
+        let config = core.load_daemon_config().unwrap();
+        let policy = agents_core::tools::ToolPolicy::resolve_daemon(
+            &config.daemon,
+            config
+                .agents
+                .providers
+                .get(provider)
+                .and_then(|p| p.agents_tools.as_ref()),
+        );
+        core.register_provider_registry(agents_providers::registry_with_overrides(
+            &config.agents.providers,
+        ))
+        .await;
+        core.start_with_mode(agents_core::StartMode::Secondary)
+            .await
+            .unwrap();
+        let executor = Arc::new(
+            CoreToolExecutor::new(core.clone()).with_live_config_reload(Some(provider.to_string())),
+        );
+        let server = McpServer::with_catalog(
+            builtin_tool_catalog().filtered_catalog(&policy),
+            executor.clone(),
+        );
+        (core, executor, server)
+    }
+
+    async fn mcp_request(server: &McpServer, method: &str, params: Value) -> Value {
+        let line = json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        })
+        .to_string();
+        serde_json::from_str(&server.handle_request(&line).await.unwrap()).unwrap()
+    }
+
+    async fn mcp_tool_names(server: &McpServer) -> Vec<String> {
+        let resp = mcp_request(server, "tools/list", json!({})).await;
+        resp["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("tools/list must succeed: {resp}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn mcp_create_agent(server: &McpServer, provider: &str, cwd: &str) -> Value {
+        mcp_request(
+            server,
+            "tools/call",
+            json!({
+                "name": "create_agent",
+                "arguments": { "provider": provider, "cwd": cwd },
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn live_config_reload_applies_provider_and_policy_patches_without_restart() {
+        // Injected MCP secondary: the daemon patches config
+        // live, so this process must follow — new provider
+        // available, disabled provider refused, tool policy
+        // re-resolved — with no restart of the MCP server.
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let write_config = |text: &str| {
+            std::fs::write(home.path().join("config.json"), text).unwrap();
+        };
+        write_config(r#"{"version":1}"#);
+        let (core, executor, server) = live_config_server(home.path(), "mock").await;
+
+        let names = mcp_tool_names(&server).await;
+        for expected in ["create_agent", "list_agents", "schedule_list"] {
+            assert!(names.iter().any(|n| n == expected), "{names:?}");
+        }
+        let created = mcp_create_agent(&server, "mock", &cwd).await;
+        assert!(
+            created["result"]["structuredContent"]["agentId"].is_string(),
+            "{created}"
+        );
+
+        // Patch: disable mock (its agentsTools also disables
+        // list_agents for this caller) and add custom-mock.
+        write_config(
+            r#"{"version":1,"agents":{"providers":{
+                "mock":{"enabled":false,"agentsTools":{"disabledTools":["list_agents"]}},
+                "custom-mock":{"extends":"mock"}
+            }}}"#,
+        );
+        let names = mcp_tool_names(&server).await;
+        assert!(names.iter().any(|n| n == "create_agent"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "list_agents"), "{names:?}");
+        // Enforced at the executor too, not only filtered
+        // from the catalog.
+        let err = executor.call("list_agents", json!({})).await.unwrap_err();
+        assert_eq!(err.0, "unknown tool 'list_agents'");
+        let refused = mcp_create_agent(&server, "mock", &cwd).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(
+            refused["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("provider_unavailable"),
+            "{refused}"
+        );
+        let created = mcp_create_agent(&server, "custom-mock", &cwd).await;
+        assert!(
+            created["result"]["structuredContent"]["agentId"].is_string(),
+            "{created}"
+        );
+
+        // Patch: daemon.tools disables the schedules group.
+        let patched = r#"{"version":1,
+            "daemon":{"tools":{"groups":{"schedules":false}}},
+            "agents":{"providers":{
+                "mock":{"enabled":false,"agentsTools":{"disabledTools":["list_agents"]}},
+                "custom-mock":{"extends":"mock"}
+            }}}"#;
+        write_config(patched);
+        let names = mcp_tool_names(&server).await;
+        assert!(names.iter().any(|n| n == "create_agent"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "schedule_list"), "{names:?}");
+        let err = executor.call("schedule_list", json!({})).await.unwrap_err();
+        assert_eq!(err.0, "unknown tool 'schedule_list'");
+
+        // Broken config fails closed (no startup snapshot),
+        // then recovers when fixed — still no restart.
+        write_config("{not json");
+        let resp = mcp_request(&server, "tools/list", json!({})).await;
+        assert_eq!(resp["error"]["code"], -32603, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("config load failed"),
+            "{resp}"
+        );
+        let err = executor
+            .call(
+                "create_agent",
+                json!({ "provider": "custom-mock", "cwd": cwd }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("invalid_request"), "{}", err.0);
+        assert!(err.0.contains("config load failed"), "{}", err.0);
+        let refused = mcp_create_agent(&server, "custom-mock", &cwd).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+
+        write_config(patched);
+        let names = mcp_tool_names(&server).await;
+        assert!(names.iter().any(|n| n == "create_agent"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "schedule_list"), "{names:?}");
+        let created = mcp_create_agent(&server, "custom-mock", &cwd).await;
+        assert!(
+            created["result"]["structuredContent"]["agentId"].is_string(),
+            "{created}"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_config_reload_refuses_when_injected_provider_is_removed() {
+        // Removing the --provider entry must not silently
+        // widen to the global policy (the startup refusal,
+        // live); restoring it serves again.
+        let home = tempfile::tempdir().unwrap();
+        let config = r#"{"version":1,"agents":{"providers":{"custom-mock":{"extends":"mock"}}}}"#;
+        std::fs::write(home.path().join("config.json"), config).unwrap();
+        let (core, executor, server) = live_config_server(home.path(), "custom-mock").await;
+        assert!(mcp_tool_names(&server)
+            .await
+            .iter()
+            .any(|n| n == "create_agent"));
+
+        std::fs::write(home.path().join("config.json"), r#"{"version":1}"#).unwrap();
+        let resp = mcp_request(&server, "tools/list", json!({})).await;
+        assert_eq!(resp["error"]["code"], -32603, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown --provider"),
+            "{resp}"
+        );
+        let err = executor.call("list_agents", json!({})).await.unwrap_err();
+        assert!(err.0.contains("unknown --provider"), "{}", err.0);
+
+        std::fs::write(home.path().join("config.json"), config).unwrap();
+        assert!(mcp_tool_names(&server)
+            .await
+            .iter()
+            .any(|n| n == "create_agent"));
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

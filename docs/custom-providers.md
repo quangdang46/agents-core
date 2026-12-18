@@ -17,8 +17,12 @@
 > a removed/disabled provider are evicted and closed, a mid-turn
 > session finishes its turn and is evicted once idle, and retired
 > clients shut down at daemon stop so shared processes such as
-> OpenCode serve do not orphan). Editing `config.json`
-> directly still needs a restart to rebuild the registry.
+> OpenCode serve do not orphan). The injected MCP server
+> re-fingerprints `config.json` per `tools/list`/`tools/call`
+> and applies provider and tool-policy changes the same way,
+> so an already-running agent session sees them without a
+> restart (docs/mcp.md). Editing `config.json` directly still
+> needs a daemon restart to rebuild the daemon's registry.
 > `enabled: false` hides a provider; `models` accepts bare ids
 > or `{id, label, description, isDefault, thinkingOptions}`
 > objects, and configured models replace runtime discovery
