@@ -506,11 +506,11 @@ impl AgentClient for MspClient {
             native_id,
             view_cursor: Mutex::new(view_cursor),
             transport,
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            active_turn_id: Mutex::new(None),
-            native_turn_id: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(config.model.clone()),
             mode: Mutex::new(
@@ -597,11 +597,11 @@ impl AgentClient for MspClient {
             native_id,
             view_cursor: Mutex::new(view_cursor),
             transport,
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            active_turn_id: Mutex::new(None),
-            native_turn_id: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(resumed_model),
             mode: Mutex::new(
@@ -634,11 +634,11 @@ pub struct MspSession {
     native_id: String,
     view_cursor: Mutex<Option<String>>,
     transport: Arc<MspTransport>,
-    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
+    incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
-    closed: AtomicBool,
-    active_turn_id: Mutex<Option<String>>,
-    native_turn_id: Mutex<Option<String>>,
+    closed: Arc<AtomicBool>,
+    active_turn_id: Arc<Mutex<Option<String>>>,
+    native_turn_id: Arc<Mutex<Option<String>>>,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     mode: Mutex<String>,
@@ -851,9 +851,25 @@ impl AgentSession for MspSession {
             return Err(AgentsError::provider("muse", "session is closed"));
         }
         // Claim the turn slot before resetting shared flags.
-        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
-            AgentsError::provider("muse", "MSP session already has a running turn")
-        })?;
+        // Abandon-posture guard: aborting the turn future
+        // marks the session dead (closed + child killed +
+        // active ids cleared) instead of dropping the
+        // receiver and wedging the slot empty.
+        let abandon_transport = self.transport.clone();
+        let abandon_closed = self.closed.clone();
+        let abandon_active = self.active_turn_id.clone();
+        let abandon_native = self.native_turn_id.clone();
+        let mut incoming = crate::common::ReceiverGuard::take_abandon(&self.incoming, move || {
+            abandon_closed.store(true, Ordering::SeqCst);
+            *abandon_active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            *abandon_native
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            abandon_transport.kill_child();
+        })
+        .ok_or_else(|| AgentsError::provider("muse", "MSP session already has a running turn"))?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("muse", turn_no);
@@ -1024,7 +1040,7 @@ impl AgentSession for MspSession {
                 Err(_) => {} // tick: re-check the cancel flag
             }
         }
-        *self.incoming.lock().unwrap() = Some(incoming);
+        incoming.restore();
         *self.active_turn_id.lock().unwrap() = None;
         *self.native_turn_id.lock().unwrap() = None;
         match outcome {
@@ -1153,7 +1169,7 @@ impl AgentSession for MspSession {
     }
 
     fn is_dead(&self) -> bool {
-        self.transport.is_closed()
+        self.closed.load(Ordering::SeqCst) || self.transport.is_closed()
     }
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
@@ -1646,5 +1662,40 @@ done
             .unwrap();
         assert!(result.is_err(), "interrupted turn errors: {result:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_run_marks_session_dead_and_clears_active() {
+        // Aborting the turn future dropped the incoming
+        // receiver and left active_turn_id stale. The
+        // receiver guard marks the session dead instead.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "fake", "#!/bin/sh\ncat >/dev/null\n");
+        let (transport, incoming) = MspTransport::spawn(&script, &[], "/tmp").await.unwrap();
+        let session = Arc::new(MspSession {
+            native_id: "ses_1".into(),
+            view_cursor: Mutex::new(None),
+            transport,
+            incoming: Arc::new(Mutex::new(Some(incoming))),
+            cancelled: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            mode: Mutex::new("default".into()),
+        });
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(session.is_turn_active());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.is_dead(), "aborted session not marked dead");
+        assert!(!session.is_turn_active(), "stale active turn id");
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("again", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 }

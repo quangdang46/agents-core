@@ -193,6 +193,7 @@ impl TempFileGuard {
         TempFileGuard { path: Some(path) }
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         self.path.as_deref().expect("temp file guard path present")
     }

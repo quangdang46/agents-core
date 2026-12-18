@@ -820,11 +820,11 @@ impl PiClient {
         Ok(Arc::new(PiSession {
             provider_id: self.id.clone(),
             transport,
-            events: Mutex::new(Some(events)),
+            events: Arc::new(Mutex::new(Some(events))),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
+            dead: Arc::new(AtomicBool::new(false)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(effective_model),
             default_model: crate::common::default_model(&self.models),
@@ -960,14 +960,14 @@ impl AgentClient for PiClient {
 pub struct PiSession {
     provider_id: String,
     transport: Arc<PiTransport>,
-    events: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<PiEvent>>>,
+    events: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<PiEvent>>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     /// A `run` turn is executing (steer/fork guards).
     active: AtomicBool,
     /// Process state no longer matches the parent handle
     /// (fork switch-back failed): evict, never reuse.
-    dead: AtomicBool,
+    dead: Arc<AtomicBool>,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Configured catalog default a clear returns to
@@ -1066,15 +1066,17 @@ impl PiSession {
         command: Value,
         wait_timeout: Option<Duration>,
     ) -> Result<Value> {
-        let mut events = self.events.lock().unwrap().take();
+        // Restore-posture guard: aborting the idle request
+        // returns the receiver instead of wedging the session.
+        let mut events = crate::common::ReceiverGuard::take_restore(&self.events);
         let result = match events.as_mut() {
             Some(rx) => {
                 crate::jsonrpc::drain_while(rx, self.transport.request(command, wait_timeout)).await
             }
             None => self.transport.request(command, wait_timeout).await,
         };
-        if events.is_some() {
-            *self.events.lock().unwrap() = events;
+        if let Some(events) = events.as_mut() {
+            events.restore();
         }
         result
     }
@@ -1365,7 +1367,17 @@ impl AgentSession for PiSession {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut incoming = self.events.lock().unwrap().take().ok_or_else(|| {
+        // Abandon-posture guard: aborting the turn future
+        // marks the session dead (dead flag + child killed;
+        // the turn claim clears `active`) instead of dropping
+        // the receiver and wedging the slot empty.
+        let abandon_transport = self.transport.clone();
+        let abandon_dead = self.dead.clone();
+        let mut incoming = crate::common::ReceiverGuard::take_abandon(&self.events, move || {
+            abandon_dead.store(true, Ordering::SeqCst);
+            abandon_transport.kill_child();
+        })
+        .ok_or_else(|| {
             AgentsError::provider(&self.provider_id, "Pi session already has a running turn")
         })?;
         // Pi acks the prompt on acceptance (data.disposition);
@@ -1544,7 +1556,7 @@ impl AgentSession for PiSession {
                 .request(json!({ "type": "get_state" }), Some(self.rpc_timeout)),
         )
         .await;
-        *self.events.lock().unwrap() = Some(incoming);
+        incoming.restore();
         if let Ok(state) = state {
             if let Some(handle) = persistence_from_state(&self.provider_id, &state) {
                 *self.persistence.lock().unwrap() = Some(handle);
@@ -3221,5 +3233,52 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(err.to_string().contains("poisoned"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_run_marks_session_dead() {
+        // Aborting the turn future dropped the events
+        // receiver: slot empty forever behind a live child.
+        // The receiver guard marks the session dead instead.
+        let (transport, events) = PiTransport::spawn(
+            "pi",
+            std::path::Path::new("/bin/cat"),
+            &[],
+            "/tmp",
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(PiSession {
+            provider_id: "pi".into(),
+            transport,
+            events: Arc::new(Mutex::new(Some(events))),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            dead: Arc::new(AtomicBool::new(false)),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            default_model: None,
+            thinking_option_id: None,
+            synthetic_model: false,
+            modes: crate::cli::builtin_modes("pi"),
+            session_id: Mutex::new(Some("ses_1".into())),
+            persistence: Mutex::new(None),
+            rpc_timeout: Duration::from_secs(30),
+            abort_grace: Duration::from_secs(5),
+        });
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(session.is_turn_active());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.is_dead(), "aborted session not marked dead");
+        assert!(!session.is_turn_active());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("again", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("dead"), "{err}");
     }
 }
