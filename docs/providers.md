@@ -338,6 +338,20 @@ Rules that hold for every adapter:
   the same thread with the new `approvalPolicy`/`sandbox` preset
   before the next turn (no `turn/start` sandbox shape is documented,
   so none is invented), and Pi accepts only its `default` mode.
+- **Permission responses are honest.** A driver validates
+  the full response against its own wire shape before
+  consuming the pending request: ACP refuses an unknown or
+  opposite-kind `selectedActionId` (never a silent fallback
+  or a selection winning over `behavior`) and a deny
+  `message` (no outcome shape carries one); Codex and
+  OpenCode refuse `selectedActionId`, Codex refuses a deny
+  `message` on current `item/*/requestApproval` decisions
+  (bare `accept`/`decline`, no message field — legacy
+  approvals deliver it as `denied.rejection`), and OpenCode
+  delivers it as the serve reply's reject-feedback
+  `message`. A refusal leaves the request pending and
+  answerable, and the core publishes no `PermissionResolved`
+  for it.
 - **Steer only into a live turn.** `steer_active_turn` with no turn
   running returns `Ok(false)` without sending anything on the wire
   (OpenCode `prompt_async`, Pi `steer`, mock alike); the caller queues

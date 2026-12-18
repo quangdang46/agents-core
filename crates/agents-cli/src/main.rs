@@ -560,11 +560,15 @@ enum PermissionCommands {
         /// allow or deny the request.
         #[arg(long, value_parser = ["allow", "deny"])]
         behavior: String,
-        /// Selected permission action id, when the request
-        /// offered actions to choose from.
+        /// Selected permission action id (ACP only: an option
+        /// the request offered, matching --behavior; refused
+        /// by Codex/OpenCode, leaving the request pending).
         #[arg(long)]
         selected_action_id: Option<String>,
-        /// Deny message shown to the agent.
+        /// Deny message shown to the agent where the driver
+        /// can deliver it (OpenCode, legacy Codex approvals);
+        /// refused where it cannot (ACP, current Codex
+        /// approvals), leaving the request pending.
         #[arg(long)]
         message: Option<String>,
     },

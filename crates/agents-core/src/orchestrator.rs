@@ -10561,6 +10561,13 @@ impl AgentsCore {
                 request_id.to_string(),
             ));
         }
+        // The driver validates the full response against its
+        // own wire shape before consuming its pending entry
+        // (unknown/opposite-kind `selectedActionId`, a deny
+        // `message` it cannot deliver): a refusal propagates
+        // here, so the core pending entry stays answerable
+        // and no `PermissionResolved` is published for a
+        // response that was never delivered.
         let follow_up = session
             .respond_to_permission(request_id, response.clone())
             .await?;
@@ -23166,8 +23173,24 @@ mod pending_permission_settle_tests {
         async fn respond_to_permission(
             &self,
             _r: &str,
-            _x: AgentPermissionResponse,
+            response: AgentPermissionResponse,
         ) -> Result<Option<String>> {
+            // Driver-shaped refusal: a field it cannot
+            // deliver refuses before consuming the pending
+            // request (Codex/OpenCode selectedActionId).
+            let selected = match &response {
+                AgentPermissionResponse::Allow {
+                    selected_action_id, ..
+                }
+                | AgentPermissionResponse::Deny {
+                    selected_action_id, ..
+                } => selected_action_id.as_deref(),
+            };
+            if selected.is_some_and(|id| !id.is_empty()) {
+                return Err(AgentsError::InvalidConfig(
+                    "selectedActionId is not supported".into(),
+                ));
+            }
             Ok(None)
         }
         fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
@@ -23292,6 +23315,111 @@ mod pending_permission_settle_tests {
                 "{prompt}: PermissionResolved deny published"
             );
         }
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_permission_response_keeps_pending_and_publishes_nothing() {
+        // A driver refusal (undeliverable field) must not
+        // resolve the core pending entry or publish
+        // PermissionResolved for the full response: the
+        // request stays answerable, and a plain answer then
+        // resolves and publishes exactly once.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let session = Arc::new(UnansweredPermissionSession {
+            flags: Default::default(),
+        });
+        core.register_provider(Arc::new(UnansweredPermissionClient {
+            session: session.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let agent_id = record.id;
+        core.inner
+            .sessions
+            .lock()
+            .await
+            .insert(agent_id.clone(), session as Arc<dyn AgentSession>);
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        core.handle_stream_event(
+            &agent_id,
+            1,
+            &AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: permission_request("perm-1"),
+                turn_id: Some("turn-1".into()),
+            },
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+        )
+        .await;
+        let mut events = core.subscribe();
+        let err = core
+            .respond_to_permission(
+                &agent_id,
+                "perm-1",
+                AgentPermissionResponse::Allow {
+                    selected_action_id: Some("always".into()),
+                    updated_input: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            core.snapshot(&agent_id).unwrap().pending_permissions,
+            1,
+            "refusal consumed the core pending entry"
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    CoreEvent::AgentStream {
+                        event: AgentStreamEvent::PermissionResolved { .. },
+                        ..
+                    }
+                ),
+                "refusal published PermissionResolved"
+            );
+        }
+        core.respond_to_permission(
+            &agent_id,
+            "perm-1",
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.snapshot(&agent_id).unwrap().pending_permissions, 0);
+        let mut resolved = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                CoreEvent::AgentStream {
+                    event: AgentStreamEvent::PermissionResolved { .. },
+                    ..
+                }
+            ) {
+                resolved += 1;
+            }
+        }
+        assert_eq!(resolved, 1);
         core.stop().await.unwrap();
     }
 
