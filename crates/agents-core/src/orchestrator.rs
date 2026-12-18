@@ -9789,6 +9789,20 @@ impl AgentsCore {
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
         drop(guard);
+        // Native archive hook, best-effort and after the record
+        // is durably archived: only when the record carries a
+        // persistence handle and its provider client is still
+        // registered. A hook failure is logged, never fatal —
+        // the core record is the authoritative archive state,
+        // and re-archiving retries the (idempotent) hook. This
+        // mirrors the workspace-restore unarchive hook.
+        if let Some(handle) = &snapshot.persistence {
+            if let Some(client) = self.inner.providers.read().await.get(&snapshot.provider) {
+                if let Err(e) = client.archive_native_session(handle).await {
+                    eprintln!("archive: native archive hook for {id} failed: {e}");
+                }
+            }
+        }
         Ok(snapshot)
     }
 
@@ -13761,6 +13775,8 @@ mod idle_collection_tests {
         run_started: AtomicBool,
         run_dropped: AtomicBool,
         interrupts: std::sync::atomic::AtomicUsize,
+        archive_native_calls: std::sync::atomic::AtomicUsize,
+        archive_native_fail: AtomicBool,
     }
 
     impl FakeBehavior {
@@ -13948,6 +13964,15 @@ mod idle_collection_tests {
             _c: &AgentSessionConfig,
         ) -> Result<Arc<dyn AgentSession>> {
             Ok(self.session())
+        }
+        async fn archive_native_session(&self, _h: &crate::PersistenceHandle) -> Result<()> {
+            self.behavior
+                .archive_native_calls
+                .fetch_add(1, Ordering::SeqCst);
+            if self.behavior.archive_native_fail.load(Ordering::SeqCst) {
+                return Err(AgentsError::provider("mock", "native archive failed"));
+            }
+            Ok(())
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
             Ok(crate::provider::ProviderCatalog {
@@ -14870,6 +14895,50 @@ mod idle_collection_tests {
             Err(AgentsError::AgentArchived(ref a)) if a == &id
         ));
         assert_eq!(core.list_schedules().await.len(), 1);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_native_hook_best_effort_only_with_handle_and_client() {
+        let behavior = Arc::new(FakeBehavior::default());
+        let (core, id, home) = idle_fixture(behavior.clone()).await;
+        // No persistence handle: the hook is not called.
+        core.archive_agent(&id).await.unwrap();
+        assert_eq!(behavior.archive_native_calls.load(Ordering::SeqCst), 0);
+        // With a handle, a failing hook is logged, not fatal:
+        // the record still archives.
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let owned_id = record.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
+                    provider: "mock".into(),
+                    session_id: "native-1".into(),
+                    native_handle: None,
+                    metadata: None,
+                });
+            })
+            .await;
+        }
+        behavior.archive_native_fail.store(true, Ordering::SeqCst);
+        let archived = core.archive_agent(&record.id).await.unwrap();
+        assert!(archived.archived_at.is_some());
+        assert_eq!(behavior.archive_native_calls.load(Ordering::SeqCst), 1);
+        // Re-archiving retries the idempotent hook.
+        behavior.archive_native_fail.store(false, Ordering::SeqCst);
+        core.archive_agent(&record.id).await.unwrap();
+        assert_eq!(behavior.archive_native_calls.load(Ordering::SeqCst), 2);
+        // No registered client for the provider: no call, still ok.
+        core.inner.providers.write().await.unregister("mock");
+        core.archive_agent(&record.id).await.unwrap();
+        assert_eq!(behavior.archive_native_calls.load(Ordering::SeqCst), 2);
         core.stop().await.unwrap();
     }
 

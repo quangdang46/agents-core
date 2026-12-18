@@ -4769,21 +4769,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let core = build_core(home, StartMode::ReadOnly).await?;
             let overrides = core.load_daemon_config()?.agents.providers;
             let registry = registry_with_overrides(&overrides);
-            let binaries: std::collections::HashMap<&str, &str> = [
-                ("claude", "claude"),
-                ("codex", "codex"),
-                ("opencode", "opencode"),
-                ("opencode-acp", "opencode"),
-                ("pi", "pi"),
-                ("cursor", "cursor-agent"),
-                ("kimi", "kimi"),
-                ("kiro", "kiro-cli"),
-                ("trae", "traecli"),
-                ("copilot", "copilot"),
-                ("antigravity", "agy"),
-            ]
-            .into_iter()
-            .collect();
+            // Built-in binaries resolve from the provider specs
+            // (`agents_providers::builtin_binary`, ACP spec wins),
+            // never a CLI-local copy that drifts from them.
             let ids: Vec<String> = match &id {
                 Some(id) => vec![id.clone()],
                 None => registry.listing_ids(),
@@ -4797,7 +4785,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let resolve_binary = |pid: &str| -> Option<String> {
                 let mut current = pid.to_string();
                 for _ in 0..16 {
-                    if let Some(binary) = binaries.get(current.as_str()) {
+                    if let Some(binary) = agents_providers::builtin_binary(&current) {
                         // An override command on a built-in id wins.
                         if current == pid {
                             if let Some(command) = overrides
@@ -4808,7 +4796,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 return Some(command.to_string());
                             }
                         }
-                        return Some(binary.to_string());
+                        return Some(binary);
                     }
                     let over = overrides.get(&current)?;
                     if let Some(command) =

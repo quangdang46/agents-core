@@ -1228,10 +1228,22 @@ pub trait AgentClient: Send + Sync {
         Ok(())
     }
 
+    /// Best-effort native archive hook: `archive_agent` calls
+    /// this after the record is durably archived, only when
+    /// the record carries a persistence handle and this client
+    /// is still registered. A failure is logged, never fatal
+    /// to the archive, and re-archiving retries the hook, so
+    /// an override must be idempotent. The default is a no-op:
+    /// no built-in adapter overrides it yet.
     async fn archive_native_session(&self, _handle: &PersistenceHandle) -> Result<()> {
         Ok(())
     }
 
+    /// Best-effort native unarchive hook, called by workspace
+    /// restore before the stamped agents are unarchived, only
+    /// with a persistence handle and a registered client. A
+    /// failure is logged, never fatal to the restore; an
+    /// override must be idempotent. Default no-op.
     async fn unarchive_native_session(&self, _handle: &PersistenceHandle) -> Result<()> {
         Ok(())
     }
