@@ -186,7 +186,9 @@ behind everything already queued, and `"interrupt"` admits direct then promotes 
 are `invalid_request`, because a switch cannot enter a running turn. A client-supplied
 `messageId` is ignored — the core generates the queued message id. The response is
 `agent.provider.switch.response` with `payload: {agentId, accepted: true, queued, messageId,
-provider, requestId}`. Mid-turn admission acknowledges at once with `queued: true`; on an idle
+provider, finalText, error, code, canceled, requestId}` (`finalText`/`error`/`code` null and
+`canceled` false while queued; a dispatched switch that settled carries its outcome, like
+`agent.run`). Mid-turn admission acknowledges at once with `queued: true`; on an idle
 agent admission dispatches synchronously, so the response can wait for the switch turn to settle
 and reports `queued: false`. A pre-swap failure (unknown or unavailable target) answers
 `rpc_error` code `provider_unavailable` and the switch message stays in the held queue. The same
@@ -376,6 +378,11 @@ settled `finished`.
 
 Permission requests are notification checkpoints, not the end of that subscription. The caller is notified again after a permission response when the child finishes, errors, or requests another permission.
 The permission notification includes the normalized request plus the child and request IDs, so the caller can inspect it and respond without fetching agent status.
+The response fields `updatedInput` (allow) and `interrupt` (deny) exist only on the daemon
+`agent.permission.respond.request` RPC payload — neither the CLI `permission respond` nor the MCP
+`respond_to_permission` tool exposes them — and no provider driver consumes them yet: the core
+refuses a non-empty `updatedInput` or `interrupt: true` as `invalid_request` instead of acking a
+no-op, leaving the request pending.
 A watched child that closes before its finish event also notifies the caller so delegated work cannot disappear silently during archive or workspace teardown.
 
 ## Provider-managed child agents

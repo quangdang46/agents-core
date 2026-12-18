@@ -1996,14 +1996,16 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                     .to_string(),
             ));
         }
-        if obj.get("action").and_then(|v| v.as_str()) == Some("checkout")
-            && obj
-                .get("refName")
-                .and_then(|v| v.as_str())
-                .is_none_or(|v| v.trim().is_empty())
+        if matches!(
+            obj.get("action").and_then(|v| v.as_str()),
+            Some("checkout" | "checkout-branch")
+        ) && obj
+            .get("refName")
+            .and_then(|v| v.as_str())
+            .is_none_or(|v| v.trim().is_empty())
         {
             return Err(ToolCallError(
-                "tool 'create_workspace' argument 'refName' is required for action 'checkout'"
+                "tool 'create_workspace' argument 'refName' is required for action 'checkout'/'checkout-branch'"
                     .to_string(),
             ));
         }
@@ -2310,8 +2312,18 @@ impl ToolExecutor for CoreToolExecutor {
             agents_core::provider::reject_nonempty_attachments(&args).map_err(ToolCallError)?;
         }
         if matches!(name, "schedule_create" | "schedule_update") {
-            agents_core::provider::reject_nonempty_attachments_recursive(&args)
-                .map_err(ToolCallError)?;
+            // `attachments_unsupported:` prefix is the MCP
+            // spelling of the daemon RPC error code (docs/
+            // data-model.md); this check runs before routing,
+            // so local and routed refusals carry it alike. A
+            // wrong-typed field stays a plain shape error.
+            agents_core::provider::reject_nonempty_attachments_recursive(&args).map_err(|e| {
+                if e.contains("attachments are not supported") {
+                    ToolCallError(format!("attachments_unsupported: {e}"))
+                } else {
+                    ToolCallError(e)
+                }
+            })?;
         }
         if let Some(routed) = self.routed_call(name, &args).await {
             return routed;
@@ -3371,8 +3383,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "cwd": { "type": "string" },
                     "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
                     "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; with kind worktree cuts a new worktree, omission (or null) with kind worktree records an existing worktree at cwd" },
-                    "refName": { "type": "string", "description": "Base/existing branch for the native worktree (requires worktreeSlug; required for action checkout)" },
-                    "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Native worktree action (requires worktreeSlug); default branch-off" },
+                    "refName": { "type": "string", "description": "Base/existing branch for the native worktree (requires worktreeSlug; required for action checkout/checkout-branch)" },
+                    "action": { "type": "string", "enum": ["branch-off", "checkout", "checkout-branch"], "description": "Native worktree action (requires worktreeSlug); default branch-off; checkout-branch is the checkout alias the executor/RPC/CLI accept" },
                     "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                     "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
                     "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same workspace" }
@@ -3398,7 +3410,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                       present("worktreeSlug")
                   ] } },
                 { "if": {
-                      "properties": { "action": { "const": "checkout" } },
+                      "properties": { "action": { "enum": ["checkout", "checkout-branch"] } },
                       "required": ["action"]
                   },
                   "then": present("refName") }
@@ -5093,6 +5105,23 @@ mod tests {
             &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout"})
         )
         .is_err());
+        // checkout-branch is the alias the executor/RPC/CLI
+        // accept: schema enum carries it and the refName
+        // conditional applies to it exactly as to checkout.
+        assert_eq!(
+            tool_input_schema("create_workspace")["properties"]["action"]["enum"],
+            json!(["branch-off", "checkout", "checkout-branch", null])
+        );
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout-branch"})
+        )
+        .is_err());
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout-branch", "refName": "main"})
+        )
+        .is_ok());
         assert!(validate_tool_args(
             "create_workspace",
             &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x"})
@@ -5190,7 +5219,7 @@ mod tests {
                 "allOf",
                 json!({
                     "if": {
-                        "properties": { "action": { "const": "checkout" } },
+                        "properties": { "action": { "enum": ["checkout", "checkout-branch"] } },
                         "required": ["action"]
                     },
                     "then": present("refName")
@@ -6823,8 +6852,23 @@ mod tests {
                     "images": [{}] }),
                 "'images'",
             ),
+            // Routed alike: the refusal fires before routing,
+            // so a serverId call carries the same prefix
+            // without reaching the destination.
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock",
+                    "cwd": home.path().to_string_lossy(), "serverId": "dest",
+                    "attachments": [{ "id": "f1" }] }),
+                "'attachments'",
+            ),
         ] {
             let err = executor.call(name, args).await.unwrap_err();
+            assert!(
+                err.0.starts_with("attachments_unsupported: "),
+                "{name}: {}",
+                err.0
+            );
             assert!(err.0.contains(needle), "{name}: {}", err.0);
             assert!(err.0.contains("not supported"), "{name}: {}", err.0);
         }

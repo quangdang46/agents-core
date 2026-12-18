@@ -166,6 +166,14 @@ calls of the same kind are serialized where the handler locks
 in spawn order, not wire order — await when their relative
 order matters.
 
+`agent.permission.respond.request` is the only surface whose
+response payload carries `updatedInput` (allow) / `interrupt`
+(deny); the CLI and MCP permission-respond surfaces do not
+expose them, and the core refuses a non-empty `updatedInput`
+or `interrupt: true` as `invalid_request` until a provider
+driver consumes them (see
+[agent-lifecycle.md](agent-lifecycle.md)).
+
 ## Methods (101)
 
 <!-- rpc-index:begin -->

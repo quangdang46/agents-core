@@ -238,6 +238,11 @@ applies and the message id is core-generated. Send
 `agent.prompt.request` over the daemon RPC for either field
 (`switch --behavior` and `queue promote --behavior` are the
 CLI's behavior flags, for those operations only).
+Likewise `permission respond` takes no `--updated-input` /
+`--interrupt` flag: those response fields are daemon-RPC-only
+(`agent.permission.respond.request`), and the core refuses
+meaningful values until a driver consumes them (see
+agent-lifecycle.md).
 
 Human `plugin ls` prints the lowercase status spelling
 (`running`/`stopped`/`crashed`/`failed`) on the local and
