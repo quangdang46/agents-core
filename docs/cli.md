@@ -58,11 +58,13 @@ to the default address.
 
 The command table is kept honest by a drift test in
 `crates/agents-cli/src/main.rs`: it walks the clap command tree
-and fails if the table's command paths diverge, and it rejects
-routing cells outside the three classes above. Which class a
-command belongs to is maintained by hand against the `routed()`
-call sites — update it in the same change that moves a command
-between classes.
+and fails if the table's command paths diverge, rejects
+routing cells outside the three classes above, and compares
+every routing cell against the `EXPECTED_ROUTING` table beside
+the dispatch in `run`. Which class a command belongs to is
+maintained by hand against the `routed()` call sites — update
+`EXPECTED_ROUTING` and this table in the same change that
+moves a command between classes.
 `agents forge <github|gitlab|gitea> pr|issue ...` takes the forge
 as a positional, so its paths below omit it; see
 [forge-providers.md](forge-providers.md) for the forge matrix.
