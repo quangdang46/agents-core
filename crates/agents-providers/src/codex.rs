@@ -685,7 +685,7 @@ impl CodexClient {
             default_model: crate::common::default_model(&self.models),
             mode: Mutex::new(config.mode_id.clone().unwrap_or_else(|| "auto".to_string())),
             cwd: config.cwd.clone(),
-            pending_permissions: Mutex::new(HashMap::new()),
+            pending_permissions: crate::common::PendingPermissions::new(),
             mcp_servers: config.mcp_servers.clone(),
             provider_options: config.provider_options.clone(),
             thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
@@ -941,7 +941,7 @@ pub struct CodexSession {
     cwd: String,
     /// Server approval requests awaiting respond_to_permission,
     /// keyed by the permission request id we surface.
-    pending_permissions: Mutex<HashMap<String, (Value, AgentPermissionRequest)>>,
+    pending_permissions: crate::common::PendingPermissions<(Value, AgentPermissionRequest)>,
     /// Session MCP servers from creation/resume, re-applied to the
     /// forked thread on rewind (fork config inheritance is not
     /// documented, so pass them explicitly like thread/start).
@@ -1011,7 +1011,7 @@ impl CodexSession {
         &self,
     ) -> Result<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>> {
         self.transport().kill_child();
-        self.pending_permissions.lock().unwrap().clear();
+        self.pending_permissions.clear();
         *self.native_turn_id.lock().unwrap() = None;
         let (transport, mut incoming) = spawn_initialized(
             &self.binary,
@@ -1498,17 +1498,11 @@ impl AgentSession for CodexSession {
                         // first request) decline at once instead
                         // of storing/surfacing — never auto-accept,
                         // and the pending map stays bounded.
-                        let admitted = {
-                            let mut pending = self.pending_permissions.lock().unwrap();
-                            if pending.len() >= agents_core::MAX_PENDING_PERMISSIONS
-                                || pending.contains_key(&request_id)
-                            {
-                                false
-                            } else {
-                                pending.insert(request_id, (id.clone(), request.clone()));
-                                true
-                            }
-                        };
+                        let admitted = self.pending_permissions.admit(
+                            request_id,
+                            (id.clone(), request.clone()),
+                            agents_core::MAX_PENDING_PERMISSIONS,
+                        );
                         if admitted {
                             let _ = events.send(AgentStreamEvent::PermissionRequested {
                                 provider: self.provider_id.clone(),
@@ -1542,7 +1536,7 @@ impl AgentSession for CodexSession {
         // approvals are stale — clear them so they cannot veto
         // idle collection or be answered into a later turn, and
         // decline outstanding server requests detached.
-        for (_, (id, _)) in self.pending_permissions.lock().unwrap().drain() {
+        for (_, (id, _)) in self.pending_permissions.drain() {
             self.transport()
                 .respond_detached(id, json!({ "decision": "decline" }));
         }
@@ -1729,10 +1723,9 @@ impl AgentSession for CodexSession {
 
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest> {
         self.pending_permissions
-            .lock()
-            .unwrap()
             .values()
-            .map(|(_, r)| r.clone())
+            .into_iter()
+            .map(|(_, r)| r)
             .collect()
     }
 
@@ -1750,7 +1743,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn can_stop_runtime(&self) -> Result<bool> {
-        Ok(!self.is_turn_active() && self.pending_permissions.lock().unwrap().is_empty())
+        Ok(!self.is_turn_active() && self.pending_permissions.is_empty())
     }
 
     async fn respond_to_permission(
@@ -1764,29 +1757,36 @@ impl AgentSession for CodexSession {
         // publishes nothing on this error). The pending
         // request's name is the server-request method, which
         // decides whether a deny message has a wire shape.
-        let decision = {
-            let pending = self.pending_permissions.lock().unwrap();
-            let method = pending
-                .get(request_id)
-                .map(|(_, request)| request.name.as_str());
-            codex_permission_decision(&self.provider_id, method, &response)?
-        };
-        let entry = self.pending_permissions.lock().unwrap().remove(request_id);
-        if let Some((id, request)) = entry {
-            if let Err(error) = self
-                .transport()
-                .respond(&id, json!({ "decision": decision }))
-                .await
-            {
-                // Nothing was delivered: restore the pending
-                // request so it stays answerable.
-                self.pending_permissions
-                    .lock()
-                    .unwrap()
-                    .insert(request_id.to_string(), (id, request));
-                return Err(error);
+        // Absent entry refuses not-found before validation
+        // (double-respond loser / after turn-end drain): no
+        // ack, and no consuming a successor under the same id.
+        let decision = match self.pending_permissions.with_entry(request_id, |pending| {
+            pending.map(|(_, request)| {
+                codex_permission_decision(&self.provider_id, Some(request.name.as_str()), &response)
+            })
+        }) {
+            None => {
+                return Err(AgentsError::PermissionRequestNotFound(
+                    request_id.to_string(),
+                ))
             }
-        }
+            Some(result) => result?,
+        };
+        // Guard owns the removed entry across the send await:
+        // abort/error restores it only in the same generation
+        // (no turn-end drain, no successor). No entry means
+        // already answered/cleared: refuse instead of acking,
+        // so the core publishes no resolved event for a
+        // response never delivered (double-respond loser).
+        let mut guard = self
+            .pending_permissions
+            .take_for_respond(request_id)
+            .ok_or_else(|| AgentsError::PermissionRequestNotFound(request_id.to_string()))?;
+        let (id, _) = guard.entry();
+        self.transport()
+            .respond(id, json!({ "decision": decision }))
+            .await?;
+        guard.disarm();
         Ok(None)
     }
 
@@ -2084,7 +2084,7 @@ mod tests {
             default_model: None,
             mode: Mutex::new("auto".into()),
             cwd: "/tmp".into(),
-            pending_permissions: Mutex::new(HashMap::new()),
+            pending_permissions: crate::common::PendingPermissions::new(),
             mcp_servers: None,
             provider_options: None,
             thinking_option_id: Mutex::new(None),
@@ -2226,7 +2226,7 @@ done
         *session.active_turn_id.lock().unwrap() = Some("turn-1".into());
         assert!(!session.can_stop_runtime().await.unwrap());
         *session.active_turn_id.lock().unwrap() = None;
-        session.pending_permissions.lock().unwrap().insert(
+        session.pending_permissions.insert(
             "perm-1".into(),
             (
                 json!(1),
@@ -2258,7 +2258,7 @@ done
                 .unwrap();
         let session = test_session(transport, incoming);
         let insert = |id: &str, method: &str| {
-            session.pending_permissions.lock().unwrap().insert(
+            session.pending_permissions.insert(
                 id.into(),
                 (
                     json!(1),
@@ -2312,6 +2312,23 @@ done
             .await
             .unwrap();
         assert!(session.get_pending_permissions().is_empty());
+        // Double-respond loser: refuses instead of acking, so
+        // the core publishes no resolved event for it.
+        let err = session
+            .respond_to_permission(
+                "perm-1",
+                AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: None,
+                    interrupt: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::PermissionRequestNotFound(_)),
+            "{err:?}"
+        );
 
         // Legacy approval: the deny message is deliverable
         // in the ReviewDecision shape, selectedActionId is

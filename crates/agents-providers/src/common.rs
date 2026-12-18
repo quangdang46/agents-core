@@ -8,12 +8,14 @@
 //! (custom-provider sessions keep the base prefix), and cancel /
 //! error epilogues differ per provider, so those are not unified.
 
-use agents_core::provider::AgentPermissionResponse;
+use agents_core::provider::{AgentPermissionRequest, AgentPermissionResponse};
 use agents_core::{
     AgentMode, AgentModelDefinition, AgentStreamEvent, AgentsError, PersistenceHandle, Result,
     RuntimeInfo, TimelineItem, TimelineKind,
 };
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn timeline_event(
     provider: &str,
@@ -315,7 +317,6 @@ pub(crate) fn models_catalog(
 
 use agents_core::provider::{provider_option_error, validate_known_provider_options};
 use serde_json::Value;
-use std::collections::HashMap;
 
 pub(crate) type ProviderOptions = HashMap<String, Value>;
 
@@ -660,6 +661,216 @@ pub(crate) fn bound_permission_field(value: &str) -> String {
     agents_core::bound_permission_field(value)
 }
 
+/// Pending permission answer targets (ACP `server_requests`,
+/// Codex approvals) with a generation token. `respond` removes
+/// the entry before the send await; a bare local lost it on
+/// abort (request wedged unanswerable, turn hangs), and
+/// restore-on-error resurrected it after a turn-end clear or
+/// overwrote a successor admitted under the same id. The
+/// generation lives under the same lock as the entries:
+/// every clear/drain bumps it atomically with emptying the
+/// map, and [`PendingRespondGuard`] captures it atomically
+/// with the removal, so restore-on-drop can tell "still the
+/// same pending epoch" from "cleared meanwhile".
+pub(crate) struct PendingPermissions<V> {
+    inner: Arc<Mutex<PendingInner<V>>>,
+}
+
+impl<V> Clone for PendingPermissions<V> {
+    fn clone(&self) -> Self {
+        PendingPermissions {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+struct PendingInner<V> {
+    generation: u64,
+    entries: HashMap<String, V>,
+}
+
+impl<V> PendingPermissions<V> {
+    pub(crate) fn new() -> Self {
+        Self::from_map(HashMap::new())
+    }
+
+    pub(crate) fn from_map(entries: HashMap<String, V>) -> Self {
+        PendingPermissions {
+            inner: Arc::new(Mutex::new(PendingInner {
+                generation: 0,
+                entries,
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingInner<V>> {
+        // Poison-safe: guard Drop paths restore through here
+        // and must never panic.
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn insert(&self, request_id: String, entry: V) {
+        self.lock().entries.insert(request_id, entry);
+    }
+
+    /// Admit under the pending cap: duplicate id or cap
+    /// reached refuses without storing (the caller answers
+    /// the request cancelled/declined at once instead).
+    pub(crate) fn admit(&self, request_id: String, entry: V, cap: usize) -> bool {
+        let mut inner = self.lock();
+        if inner.entries.len() >= cap || inner.entries.contains_key(&request_id) {
+            false
+        } else {
+            inner.entries.insert(request_id, entry);
+            true
+        }
+    }
+
+    pub(crate) fn contains_key(&self, request_id: &str) -> bool {
+        self.lock().entries.contains_key(request_id)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().entries.is_empty()
+    }
+
+    pub(crate) fn with_entry<R>(&self, request_id: &str, f: impl FnOnce(Option<&V>) -> R) -> R {
+        f(self.lock().entries.get(request_id))
+    }
+
+    /// Turn-end / interrupt / respawn clear: bump the
+    /// generation atomically with emptying, so an in-flight
+    /// respond guard cannot restore into the next epoch.
+    pub(crate) fn clear(&self) {
+        let mut inner = self.lock();
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.entries.clear();
+    }
+
+    /// Like [`PendingPermissions::clear`], returning the
+    /// drained entries for detached cancelled/decline answers.
+    pub(crate) fn drain(&self) -> Vec<(String, V)> {
+        let mut inner = self.lock();
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.entries.drain().collect()
+    }
+
+    /// Remove the entry for a respond send, capturing the
+    /// generation atomically. `None` means no such pending
+    /// request (already answered/cleared): the caller must
+    /// refuse, not ack — acking lets the core publish a
+    /// resolved event for a response never delivered, and a
+    /// double-respond loser must not publish resolved.
+    pub(crate) fn take_for_respond(&self, request_id: &str) -> Option<PendingRespondGuard<V>> {
+        let mut inner = self.lock();
+        let entry = inner.entries.remove(request_id)?;
+        Some(PendingRespondGuard {
+            map: self.clone(),
+            token: inner.generation,
+            request_id: request_id.to_string(),
+            entry: Some(entry),
+        })
+    }
+}
+
+impl<V: Clone> PendingPermissions<V> {
+    pub(crate) fn values(&self) -> Vec<V> {
+        self.lock().entries.values().cloned().collect()
+    }
+}
+
+/// RAII for one permission respond send. Armed on removal:
+/// drop (send error return, abort mid-send, panic) restores
+/// the entry only if the generation is unchanged (no
+/// turn-end/interrupt/respawn clear meanwhile) and no
+/// successor was admitted under the same id. [`disarm`] on
+/// a delivered answer.
+pub(crate) struct PendingRespondGuard<V> {
+    map: PendingPermissions<V>,
+    token: u64,
+    request_id: String,
+    entry: Option<V>,
+}
+
+impl<V> PendingRespondGuard<V> {
+    pub(crate) fn entry(&self) -> &V {
+        self.entry.as_ref().expect("respond guard entry present")
+    }
+
+    /// Answer delivered: drop restores nothing.
+    pub(crate) fn disarm(&mut self) {
+        self.entry = None;
+    }
+}
+
+impl<V> Drop for PendingRespondGuard<V> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            let mut inner = self.map.lock();
+            if inner.generation == self.token {
+                inner
+                    .entries
+                    .entry(self.request_id.clone())
+                    .or_insert(entry);
+            }
+        }
+    }
+}
+
+/// RAII for OpenCode `set_mode("full-access")`: the pending
+/// list is drained, then each request is auto-replied over
+/// HTTP. A bare drained Vec lost every unreplied request on
+/// abort (including the one whose reply was in flight).
+/// The guard holds the remainder — front is the in-flight
+/// request until its reply succeeds — and drop re-queues
+/// whatever is left, skipping ids a successor was admitted
+/// under meanwhile.
+pub(crate) struct PermissionRequeueGuard {
+    pending: Arc<Mutex<Vec<AgentPermissionRequest>>>,
+    remaining: VecDeque<AgentPermissionRequest>,
+}
+
+impl PermissionRequeueGuard {
+    pub(crate) fn drain(pending: Arc<Mutex<Vec<AgentPermissionRequest>>>) -> Self {
+        let remaining = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect();
+        PermissionRequeueGuard { pending, remaining }
+    }
+
+    pub(crate) fn front(&self) -> Option<&AgentPermissionRequest> {
+        self.remaining.front()
+    }
+
+    /// The front request's reply landed (or was re-queued by
+    /// the caller after a failed reply): drop restores it
+    /// no longer.
+    pub(crate) fn pop_front(&mut self) {
+        self.remaining.pop_front();
+    }
+}
+
+impl Drop for PermissionRequeueGuard {
+    fn drop(&mut self) {
+        if self.remaining.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for request in self.remaining.drain(..) {
+            if !pending.iter().any(|r| r.id == request.id) {
+                pending.push(request);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod turn_claim_tests {
     use super::*;
@@ -683,5 +894,89 @@ mod turn_claim_tests {
         assert!(!resume_rpc_error("codex", &auth).is_stale_session_handle());
         let transport = Value::String("codex process ended".into());
         assert!(!resume_rpc_error("codex", &transport).is_stale_session_handle());
+    }
+
+    fn permission_request(id: &str) -> AgentPermissionRequest {
+        AgentPermissionRequest {
+            id: id.into(),
+            provider: "p".into(),
+            name: "Bash".into(),
+            kind: "tool".into(),
+            title: None,
+            description: None,
+            input: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn respond_guard_restores_on_drop_only_in_same_epoch() {
+        let map = PendingPermissions::new();
+        map.insert("a".into(), 1);
+        // Abort/error drop in the same epoch: entry restored,
+        // still answerable.
+        drop(map.take_for_respond("a").unwrap());
+        assert!(map.contains_key("a"));
+        // Delivered answer disarms: nothing restored, and a
+        // double-respond loser finds no entry to ack.
+        let mut guard = map.take_for_respond("a").unwrap();
+        assert_eq!(*guard.entry(), 1);
+        guard.disarm();
+        drop(guard);
+        assert!(!map.contains_key("a"));
+        assert!(map.take_for_respond("a").is_none());
+        // Turn-end clear during the send: restore must not
+        // resurrect into the next epoch.
+        map.insert("b".into(), 2);
+        let guard = map.take_for_respond("b").unwrap();
+        map.clear();
+        drop(guard);
+        assert!(!map.contains_key("b"), "restored after clear");
+        // Successor admitted under the same id during the
+        // send: restore must not overwrite it.
+        map.insert("c".into(), 3);
+        let guard = map.take_for_respond("c").unwrap();
+        map.insert("c".into(), 4);
+        drop(guard);
+        assert_eq!(map.with_entry("c", |e| e.copied()), Some(4));
+        // Drain also bumps the epoch.
+        let guard = map.take_for_respond("c").unwrap();
+        assert!(map.drain().is_empty());
+        drop(guard);
+        assert!(!map.contains_key("c"), "restored after drain");
+    }
+
+    #[test]
+    fn requeue_guard_restores_unreplied_on_drop() {
+        let pending = Arc::new(Mutex::new(vec![
+            permission_request("a"),
+            permission_request("b"),
+            permission_request("c"),
+        ]));
+        let mut guard = PermissionRequeueGuard::drain(pending.clone());
+        assert!(pending.lock().unwrap().is_empty());
+        // "a" replied; abort during "b"'s reply: b and c
+        // re-queue, a does not.
+        guard.pop_front();
+        drop(guard);
+        let ids: Vec<String> = pending
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, ["b", "c"]);
+        // A successor admitted under a drained id meanwhile
+        // is not duplicated by the re-queue.
+        let guard = PermissionRequeueGuard::drain(pending.clone());
+        pending.lock().unwrap().push(permission_request("b"));
+        drop(guard);
+        let ids: Vec<String> = pending
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, ["b", "c"]);
     }
 }
