@@ -4967,30 +4967,30 @@ impl AgentsCore {
             .filter(|m| m.has_receipt)
             .map(|m| (m.message_id.clone(), m.behavior))
             .collect();
-        for (key, behavior) in &receipted {
-            // Fail closed: without the durable `dispatching`
-            // transition a crash mid-turn would leave an
-            // `admitted` receipt a retry could resubmit.
-            match self
-                .transition_prompt_receipt(
-                    id,
-                    key,
-                    ReceiptFrom::Admitted,
-                    ReceiptTo::Dispatching,
-                    Some((SendMessageStatus::Dispatched, *behavior)),
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(DispatchFailure::return_batch(AgentsError::storage(
-                        format!(
-                            "prompt receipt {key} for agent {id} was not in admitted state; batch held"
-                        ),
-                    )));
-                }
-                Err(e) => return Err(DispatchFailure::return_batch(e)),
+        // Fail closed, all-or-none: without the durable
+        // `dispatching` transition a crash mid-turn would leave
+        // an `admitted` receipt a retry could resubmit, and a
+        // part-moved batch would strand its head as
+        // outcome-unknown while the batch itself is held.
+        match self
+            .transition_prompt_receipts(
+                id,
+                &receipted,
+                ReceiptFrom::Admitted,
+                ReceiptTo::Dispatching,
+                SendMessageStatus::Dispatched,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(DispatchFailure::return_batch(AgentsError::storage(
+                    format!(
+                        "a prompt receipt for agent {id} was not in admitted state; batch held"
+                    ),
+                )));
             }
+            Err(e) => return Err(DispatchFailure::return_batch(e)),
         }
         // A lone receipted message owns the canonical user row id;
         // a joined batch keeps the generated row id (one row, many
@@ -5005,34 +5005,30 @@ impl AgentsCore {
             .await;
         match &result {
             Ok(_) => {
-                for (key, behavior) in &receipted {
-                    let _ = self
-                        .transition_prompt_receipt(
-                            id,
-                            key,
-                            ReceiptFrom::Dispatching,
-                            ReceiptTo::Completed,
-                            Some((SendMessageStatus::Dispatched, *behavior)),
-                        )
-                        .await;
-                }
+                let _ = self
+                    .transition_prompt_receipts(
+                        id,
+                        &receipted,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Completed,
+                        SendMessageStatus::Dispatched,
+                    )
+                    .await;
             }
             Err(_) => {
                 // The batch returns to the queue (see
                 // `drain_queue_locked`) and will dispatch again in
                 // this process, so receipts revert to `admitted`
                 // rather than stranding as outcome-unknown.
-                for (key, behavior) in &receipted {
-                    let _ = self
-                        .transition_prompt_receipt(
-                            id,
-                            key,
-                            ReceiptFrom::Dispatching,
-                            ReceiptTo::Admitted,
-                            Some((SendMessageStatus::Queued, *behavior)),
-                        )
-                        .await;
-                }
+                let _ = self
+                    .transition_prompt_receipts(
+                        id,
+                        &receipted,
+                        ReceiptFrom::Dispatching,
+                        ReceiptTo::Admitted,
+                        SendMessageStatus::Queued,
+                    )
+                    .await;
             }
         }
         result.map_err(DispatchFailure::return_batch)
@@ -8293,6 +8289,82 @@ impl AgentsCore {
         #[cfg(not(feature = "sqlite"))]
         {
             let _ = (agent_id, message_id, from, to, result);
+            Ok(false)
+        }
+    }
+
+    /// Batch form of [`Self::transition_prompt_receipt`] for a
+    /// dispatch batch: one all-or-none transaction, per-item
+    /// result JSON (each item keeps its own behaviour). Returns
+    /// whether every receipt moved; `Ok(false)` moved none.
+    async fn transition_prompt_receipts(
+        &self,
+        agent_id: &str,
+        receipted: &[(String, ActiveTurnBehavior)],
+        from: ReceiptFrom,
+        to: ReceiptTo,
+        status: SendMessageStatus,
+    ) -> Result<bool> {
+        if receipted.is_empty() {
+            return Ok(true);
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::{ReceiptState, ReceiptTransition};
+            let from_state = match from {
+                ReceiptFrom::Admitted => ReceiptState::Admitted,
+                ReceiptFrom::Dispatching => ReceiptState::Dispatching,
+            };
+            let to_state = match to {
+                ReceiptTo::Admitted => ReceiptState::Admitted,
+                ReceiptTo::Dispatching => ReceiptState::Dispatching,
+                ReceiptTo::Completed => ReceiptState::Completed,
+            };
+            let transitions: Vec<ReceiptTransition> = receipted
+                .iter()
+                .map(|(key, behavior)| ReceiptTransition {
+                    scope_id: agent_id.to_string(),
+                    key: key.clone(),
+                    from: vec![from_state],
+                    to: to_state,
+                    result_json: Some(Self::receipt_result_json(agent_id, key, status, *behavior)),
+                })
+                .collect();
+            let now = Utc::now().to_rfc3339();
+            let outcome = match self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.transition_receipts(PROMPT_RECEIPT_NAMESPACE, &transitions, &now)
+                })
+                .await
+            {
+                Some(outcome) => outcome,
+                None => Err(AgentsError::storage("paseo.db is not open")),
+            };
+            match outcome {
+                Ok(moved) => {
+                    if moved && to_state == ReceiptState::Completed {
+                        let mut claims = self.inner.receipt_claims.lock().await;
+                        for (key, _) in receipted {
+                            claims.remove(&(
+                                PROMPT_RECEIPT_NAMESPACE.to_string(),
+                                agent_id.to_string(),
+                                key.clone(),
+                            ));
+                        }
+                    }
+                    Ok(moved)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: prompt receipts for agent {agent_id} batch transition failed: {e}"
+                    );
+                    Err(e)
+                }
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = (agent_id, from, to, status);
             Ok(false)
         }
     }
@@ -16332,6 +16404,94 @@ mod start_mode_tests {
             3,
             "frozen mirror never overwrote the persisted rows"
         );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn drain_batch_receipt_transition_is_atomic_when_second_is_settled() {
+        // The second receipt is already completed, so the batch
+        // cannot move to dispatching: the whole batch is held
+        // and the first receipt stays admitted (the old per-item
+        // loop stranded it dispatching/outcome-unknown).
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        for key in ["m1", "m2"] {
+            let claimed = core
+                .claim_prompt_receipt(
+                    &agent_id,
+                    key,
+                    &format!("text {key}"),
+                    MessageSenderKind::Human,
+                    ActiveTurnBehavior::Queue,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(claimed.is_none(), "{key} freshly claimed");
+        }
+        assert!(core
+            .transition_prompt_receipt(
+                &agent_id,
+                "m2",
+                ReceiptFrom::Admitted,
+                ReceiptTo::Completed,
+                Some((SendMessageStatus::Dispatched, ActiveTurnBehavior::Queue)),
+            )
+            .await
+            .unwrap());
+        {
+            let mut queues = core.inner.queues.lock().await;
+            let queue = queues
+                .entry(agent_id.clone())
+                .or_insert_with(MessageQueue::new);
+            queue.admit(seed_queued("m1", true)).unwrap();
+            queue.admit(seed_queued("m2", true)).unwrap();
+        }
+        core.persist_queue(&agent_id).await.unwrap();
+        let generation = core.current_generation().unwrap();
+        let err = core
+            .drain_queue_locked(&agent_id, generation)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not in admitted state"), "{err}");
+        assert_eq!(
+            turns.load(Ordering::SeqCst),
+            0,
+            "provider never saw the batch"
+        );
+        // Batch returned to a held queue, in order.
+        let queued = core.queued_messages(&agent_id).await;
+        assert_eq!(
+            queued
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        assert!(core.queue_is_held(&agent_id).await);
+        // First receipt still admitted; second untouched.
+        for (key, expected) in [
+            ("m1", agents_store::ReceiptState::Admitted),
+            ("m2", agents_store::ReceiptState::Completed),
+        ] {
+            let agent_owned = agent_id.clone();
+            let record = core
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.get_receipt(PROMPT_RECEIPT_NAMESPACE, &agent_owned, key)
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.state, expected, "{key}");
+        }
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
