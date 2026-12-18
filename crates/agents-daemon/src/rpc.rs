@@ -1305,14 +1305,22 @@ fn err(out: &Out, request_id: Option<&str>, code: &str, message: &str) {
     send(out, rpc_error(request_id, code, message));
 }
 
-fn session_server_info(ctx: &RpcContext, session: &SessionState) -> Value {
+/// `password_configured` is passed in, not read here: callers
+/// hold the session lock while building the payload, and the
+/// auth fact (a stat, plus a bounded re-parse after an external
+/// change) must be computed before that lock is taken.
+fn session_server_info(
+    ctx: &RpcContext,
+    session: &SessionState,
+    password_configured: bool,
+) -> Value {
     let mut permissions: Vec<String> = session.permissions.iter().cloned().collect();
     permissions.sort();
     server_info_payload_with_auth(
         &ctx.server_id,
         &ctx.hostname,
         &ServerInfoAuth {
-            password_configured: ctx.auth.password_configured(),
+            password_configured,
             password_managed_by_env: ctx.auth.password_managed_by_env(),
             local_credential_auth: session.auth_kind.as_deref() == Some("localCredential"),
             permissions,
@@ -1587,10 +1595,13 @@ async fn broadcast_server_info(ctx: &RpcContext) {
         let registry = ctx.registry.lock().await;
         registry.values().cloned().collect()
     };
+    // One auth-fact read for the whole broadcast, before any
+    // session lock (it is daemon-wide, not per-session).
+    let password_configured = ctx.auth.password_configured();
     for handle in handles {
         let session = handle.session.lock().await;
         if session.authenticated {
-            let payload = session_server_info(ctx, &session);
+            let payload = session_server_info(ctx, &session, password_configured);
             send(
                 &handle.tx,
                 session_wrap(json!({ "type": "status", "payload": payload })),
@@ -2473,12 +2484,13 @@ async fn admit_and_greet(
             _ => return AdmitOutcome::Rejected,
         }
     };
+    let password_configured = ctx.auth.password_configured();
     let payload = {
         let mut s = session.lock().await;
         if !s.admit(who, session_permissions) {
             return AdmitOutcome::Closed;
         }
-        session_server_info(ctx, &s)
+        session_server_info(ctx, &s, password_configured)
     };
     send(
         out,
@@ -2742,6 +2754,9 @@ async fn handle_hello(
         },
         None => None,
     };
+    // Auth fact for a possible re-hello greeting, computed
+    // before the session lock below.
+    let password_configured = ctx.auth.password_configured();
     {
         let mut s = session.lock().await;
         if s.closed && !s.authenticated {
@@ -2769,7 +2784,7 @@ async fn handle_hello(
                 Some(requested) => s.attenuate(requested).await,
                 None => Vec::new(),
             };
-            let payload = session_server_info(ctx, &s);
+            let payload = session_server_info(ctx, &s, password_configured);
             drop(s);
             send(
                 out,
@@ -3570,8 +3585,12 @@ async fn handle_password_set(
         let s = session.lock().await;
         (s.auth_kind.clone(), s.conn_id, s.principal_id.clone())
     };
+    // One facts read: the epoch's presence is exactly
+    // "configured" (env-managed was refused above), and
+    // deriving both from it keeps them consistent across a
+    // concurrent rotation.
     let password_epoch = ctx.auth.password_epoch();
-    if ctx.auth.password_configured() && auth_kind.as_deref() != Some("localCredential") {
+    if password_epoch.is_some() && auth_kind.as_deref() != Some("localCredential") {
         let Some(current) = req_str(body, "currentPassword") else {
             err(
                 out,
@@ -8879,9 +8898,10 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
+            let password_configured = ctx.auth.password_configured();
             let payload = {
                 let s = session.lock().await;
-                session_server_info(ctx, &s)
+                session_server_info(ctx, &s, password_configured)
             };
             send(out, rpc_response("server.info", request_id, payload));
         }
@@ -9154,6 +9174,130 @@ mod bounds_tests {
         let outcome = admit_and_greet(&ctx, &session, &out, who, None).await;
         assert_eq!(outcome, AdmitOutcome::Admitted);
         assert!(session.lock().await.authenticated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_info_and_hello_rejection_do_not_block_behind_external_flock() {
+        // An external process holds the auth-store flock while
+        // an internal password mutation queues on it holding
+        // the store lock (flock wait up to 10s). `server.info`
+        // and hello rejection read the password-configured
+        // fact inline on the async worker (the former under
+        // the session lock): they must answer from the facts
+        // cache within a bound, not queue behind the mutation.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        auth.set_password_hash(Some(format!("$2b$04${}", "f".repeat(53))))
+            .unwrap();
+        assert!(auth.password_configured());
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: auth.clone(),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let lock_path = agents_fs::file_lock::lock_path_for(&auth.store_path());
+        let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("flock free");
+        let mutating = {
+            let auth = auth.clone();
+            std::thread::spawn(move || auth.set_password_hash(None))
+        };
+        // Let the mutation reach the flock wait.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!mutating.is_finished(), "mutation queued on the flock");
+
+        // server.info for an admitted session.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [PERM_DAEMON_READ.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let mut channel = Out::channel(1 << 20);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dispatch_admitted(
+                &ctx,
+                &session,
+                &channel.out,
+                "server.info.request",
+                Some("si-flock"),
+                &json!({}),
+            ),
+        )
+        .await
+        .expect("server.info must not block behind the flock");
+        let frame = channel.rx.try_recv().expect("server.info frame queued");
+        let Outbound::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["payload"]["passwordConfigured"], true, "{value}");
+
+        // Hello rejection for an unauthenticated peer.
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let mut channel = Out::channel(1 << 20);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_inbound(
+                &ctx,
+                &session,
+                &channel.out,
+                &json!({
+                    "type": "hello",
+                    "clientId": "anon",
+                    "capabilities": ["evolvable_hello_rejection"],
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("hello rejection must not block behind the flock");
+        let frame = channel.rx.try_recv().expect("hello.rejected frame queued");
+        let Outbound::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], "hello.rejected", "{value}");
+        assert_eq!(value["reason"], "password_required", "{value}");
+        assert!(
+            value["accepts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "password"),
+            "{value}"
+        );
+
+        drop(held);
+        mutating.join().unwrap().unwrap();
+        assert!(!auth.password_configured());
     }
 
     #[tokio::test]

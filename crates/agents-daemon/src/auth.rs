@@ -31,6 +31,17 @@
 //! so concurrent daemon/CLI writers cannot lose each other's
 //! principals, credentials, or invitations. It never contains
 //! a plaintext token, code, or password.
+//!
+//! One exception: the password-configured/epoch facts are cached
+//! (see `AuthManager::password_epoch`), because they are read inline
+//! on async workers — under session locks, in `server.info`, hello
+//! rejection, and admission — where a store reload queued behind a
+//! mutation waiting on the flock (up to 10s) would pin the worker.
+//! The cache is keyed by stat fingerprints of the store and
+//! `config.json`; an external CLI password set/clear is reflected
+//! on the first call after its rename changes a fingerprint, and
+//! only the changed file is re-parsed, without the store lock or
+//! flock. Internal mutations update the cache before returning.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,7 +49,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -1079,6 +1090,89 @@ impl Default for AttemptLimiter {
 // AuthManager
 // ---------------------------------------------------------------------------
 
+/// Stat fingerprint of a state file, for the password-facts
+/// cache: an atomic-rename writer changes the inode, an in-place
+/// edit changes length/mtime/ctime, so a matching fingerprint
+/// means the cached parse still describes the file. (A writer
+/// that replaces the contents while preserving every field —
+/// same inode, length, and nanosecond mtime+ctime — would be
+/// missed; the store/config writers here rename, and ctime
+/// cannot be reset from userspace.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(FileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        ctime_nsec,
+    })
+}
+
+/// Cached password facts: the store component (`password_hash` +
+/// legacy tombstone) and, only consulted when the store has no
+/// hash and no tombstone, the legacy `config.json` hash. Each
+/// component carries the fingerprint of the file it was parsed
+/// from; `None` fingerprint means "not yet known" (never parsed,
+/// or invalidated by an internal write), `Some(None)` means the
+/// file was absent. The epoch/configured answers derive from
+/// these exactly as the uncached reads did, including the
+/// corrupt-store fallback (no hash, no tombstone, legacy may
+/// still apply).
+#[derive(Debug, Default, Clone)]
+struct PasswordFactsCache {
+    store_fingerprint: Option<Option<FileFingerprint>>,
+    store_hash: Option<String>,
+    legacy_retired: bool,
+    config_fingerprint: Option<Option<FileFingerprint>>,
+    legacy_hash: Option<String>,
+}
+
+impl PasswordFactsCache {
+    /// The store component alone decides the epoch (a stored
+    /// hash wins over legacy; the tombstone retires it), so the
+    /// config file need not even be stat'ed.
+    fn store_determines_epoch(&self) -> bool {
+        self.store_hash.is_some() || self.legacy_retired
+    }
+
+    fn epoch(&self) -> Option<String> {
+        if let Some(hash) = &self.store_hash {
+            return Some(format!("store:{hash}"));
+        }
+        if !self.legacy_retired {
+            if let Some(hash) = &self.legacy_hash {
+                return Some(format!("legacy:{hash}"));
+            }
+        }
+        None
+    }
+}
+
 /// Owns the auth store under the daemon home plus this run's local
 /// credential. Cheap to share (`Arc`); the store is reloaded per operation.
 pub struct AuthManager {
@@ -1092,6 +1186,23 @@ pub struct AuthManager {
     /// non-Unix fallback); cross-process exclusion is the
     /// `daemon-auth.json.lock` flock in `with_store`.
     store_lock: Mutex<()>,
+    /// Password-configured/epoch cache (see module docs).
+    /// Lock order: `store_lock` → `password_facts_refresh` →
+    /// `password_facts`. The facts path itself never takes
+    /// `store_lock` or the file flock: a refresh parses the
+    /// changed file directly (atomic rename means a complete
+    /// old or new file), so it cannot queue behind a mutation
+    /// waiting out the flock, and a mutation waiting for the
+    /// refresh lock waits only for one bounded parse of a
+    /// capped state file.
+    password_facts: RwLock<PasswordFactsCache>,
+    /// Single-flights cache refreshes and internal cache
+    /// updates, so a fingerprint change costs one parse, not
+    /// one per concurrent caller.
+    password_facts_refresh: Mutex<()>,
+    /// Refresh parses performed, for cache-behaviour tests.
+    #[cfg(test)]
+    password_facts_parses: AtomicU64,
     /// Password verification limiter. Separate from pairing:
     /// pairing-code guessing must not lock out password login
     /// (or vice versa), and a success on one surface must not
@@ -1113,6 +1224,10 @@ impl AuthManager {
             env_password: env_password.filter(|p| !p.is_empty()),
             local_credential: Mutex::new(None),
             store_lock: Mutex::new(()),
+            password_facts: RwLock::new(PasswordFactsCache::default()),
+            password_facts_refresh: Mutex::new(()),
+            #[cfg(test)]
+            password_facts_parses: AtomicU64::new(0),
             password_limiter: AttemptLimiter::new(),
             pairing_limiter: AttemptLimiter::new(),
             credential_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CREDENTIAL_AUTHS)),
@@ -1215,7 +1330,23 @@ impl AuthManager {
                     .unwrap_or(false);
                 Ok::<_, AuthError>(((), removed))
             },
-        )
+        )?;
+        // The legacy hash is gone from config.json; drop it
+        // from the facts cache. The fingerprint is invalidated
+        // rather than re-stat'ed (an external rename between
+        // the flock release and a stat could pin this value to
+        // a file it does not describe): the config component
+        // is only re-parsed if the legacy fallback is ever
+        // consulted again, which the tombstone set by every
+        // caller of this removal normally prevents.
+        let _refresh = self
+            .password_facts_refresh
+            .lock()
+            .expect("password facts refresh lock");
+        let mut cache = self.password_facts.write().expect("password facts lock");
+        cache.legacy_hash = None;
+        cache.config_fingerprint = None;
+        Ok(())
     }
 
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
@@ -1308,7 +1439,7 @@ impl AuthManager {
         f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
     ) -> AuthResult<T> {
         let _guard = self.store_lock.lock().expect("store lock");
-        agents_fs::file_lock::update_json_atomic(
+        let result = agents_fs::file_lock::update_json_atomic(
             &self.store_path(),
             agents_core::MAX_STATE_FILE_BYTES,
             Duration::from_secs(10),
@@ -1329,12 +1460,77 @@ impl AuthManager {
                 check_store_unique_ids(store, &self.store_path())?;
                 Ok(result)
             },
-        )
+        );
+        if result.is_ok() {
+            self.note_mutated_store_facts();
+        }
+        // On error nothing is noted: if the rename landed
+        // before the failure, the fingerprint mismatch makes
+        // the next facts call re-parse; if it did not, the
+        // cache still describes the file.
+        result
+    }
+
+    /// Pin the facts cache to the store a mutation just wrote
+    /// (or reloaded, when it wrote nothing), so the next
+    /// `password_configured`/`password_epoch` is a stat, not a
+    /// parse. The flock is already released here, so an
+    /// external writer could rename between our write and a
+    /// stat; pinning our snapshot to that file's fingerprint
+    /// would serve stale facts until the next change. Instead
+    /// re-read under the refresh lock and pin only when the
+    /// fingerprint is stable across the read — the parsed
+    /// contents then provably match the fingerprint. This
+    /// extra parse runs on the mutation's thread (a blocking
+    /// auth task or the CLI), never on an async worker, and
+    /// mutations already pay a parse + serialize + fsync.
+    fn note_mutated_store_facts(&self) {
+        let _refresh = self
+            .password_facts_refresh
+            .lock()
+            .expect("password facts refresh lock");
+        let before = file_fingerprint(&self.store_path());
+        match self.load_store() {
+            Ok(store) => {
+                #[cfg(test)]
+                self.password_facts_parses.fetch_add(1, Ordering::SeqCst);
+                let after = file_fingerprint(&self.store_path());
+                let mut cache = self.password_facts.write().expect("password facts lock");
+                cache.store_hash = store.password_hash;
+                cache.legacy_retired = store.legacy_password_retired;
+                cache.store_fingerprint = (before == after).then_some(before);
+            }
+            Err(_) => {
+                // Leave the value; the unknown fingerprint
+                // forces the next facts call to re-parse and
+                // reproduce the load error's semantics there.
+                self.password_facts
+                    .write()
+                    .expect("password facts lock")
+                    .store_fingerprint = None;
+            }
+        }
     }
 
     fn read_store<T>(&self, f: impl FnOnce(&AuthStore) -> T) -> AuthResult<T> {
         let _guard = self.store_lock.lock().expect("store lock");
+        // Stat before the load: if an external rename lands
+        // between the two, the cache holds the newer contents
+        // under the older fingerprint and the next facts call
+        // re-parses — never the reverse (stale contents pinned
+        // to the current fingerprint).
+        let fingerprint = file_fingerprint(&self.store_path());
         let store = self.load_store()?;
+        {
+            let _refresh = self
+                .password_facts_refresh
+                .lock()
+                .expect("password facts refresh lock");
+            let mut cache = self.password_facts.write().expect("password facts lock");
+            cache.store_hash = store.password_hash.clone();
+            cache.legacy_retired = store.legacy_password_retired;
+            cache.store_fingerprint = Some(fingerprint);
+        }
         Ok(f(&store))
     }
 
@@ -1391,42 +1587,115 @@ impl AuthManager {
         self.env_password.is_some()
     }
 
+    /// Whether a password is configured (env / stored / legacy).
+    /// Served from the facts cache: one stat of the store (plus
+    /// one of `config.json` only while the legacy fallback is
+    /// live), re-parsing only a file whose fingerprint changed.
+    /// Safe inline on async workers and under session locks: it
+    /// never takes the store lock or the file flock, so it
+    /// cannot queue behind a mutation waiting out an external
+    /// flock holder; the worst case is one bounded parse of a
+    /// capped state file (single-flighted across callers) after
+    /// an external change. An external set/clear is reflected
+    /// on the first call after its rename.
     pub fn password_configured(&self) -> bool {
-        if self.env_password.is_some() {
-            return true;
-        }
-        self.read_store(|s| s.password_hash.is_some())
-            .unwrap_or(false)
-            || (!self.legacy_password_retired()
-                && self
-                    .legacy_config_password()
-                    .is_some_and(|v| is_bcrypt_hash(&v)))
+        self.password_epoch().is_some()
     }
 
-    /// Verify a password candidate. bcrypt is deliberately slow — call
-    /// from `spawn_blocking` in async contexts, under the attempt limiter.
     /// Opaque epoch of the currently configured password
     /// (env / stored hash / legacy hash / none). Compare
     /// before/after a slow bcrypt verify or hash so a rotation
     /// landing mid-flight cannot admit a session on the old
     /// password or be overwritten by a stale proof. The value
     /// is internal only — never log or return it.
+    ///
+    /// Cached like `password_configured` (same bound): an
+    /// internal rotation updates the cache before the mutation
+    /// returns, and an external rotation changes the store
+    /// fingerprint, so the first epoch read after it re-parses
+    /// and reports the new epoch — the compare-and-swap in
+    /// `set_password_hash_cas_guarded` additionally rechecks
+    /// the stored hash under the flock.
     pub fn password_epoch(&self) -> Option<String> {
         if self.env_password.is_some() {
             return Some("env".to_string());
         }
-        self.read_store(|s| s.password_hash.clone())
-            .ok()
-            .flatten()
-            .map(|h| format!("store:{h}"))
-            .or_else(|| {
-                (!self.legacy_password_retired())
-                    .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
-                    .flatten()
-                    .map(|h| format!("legacy:{h}"))
-            })
+        let store_fingerprint = file_fingerprint(&self.store_path());
+        {
+            let cache = self.password_facts.read().expect("password facts lock");
+            if cache.store_fingerprint == Some(store_fingerprint) && cache.store_determines_epoch()
+            {
+                return cache.epoch();
+            }
+        }
+        let config_fingerprint = file_fingerprint(&self.home.join("config.json"));
+        {
+            let cache = self.password_facts.read().expect("password facts lock");
+            if cache.store_fingerprint == Some(store_fingerprint)
+                && cache.config_fingerprint == Some(config_fingerprint)
+            {
+                return cache.epoch();
+            }
+        }
+        self.refresh_password_facts()
     }
 
+    /// Re-parse whichever facts component's fingerprint moved
+    /// and return the epoch. Runs under the refresh lock
+    /// (single-flight: waiters recheck the fingerprints after
+    /// acquiring it and usually parse nothing), without the
+    /// store lock or flock — `load_store` reads the atomically
+    /// renamed file directly. Must never call `read_store` or
+    /// `password_epoch`: a mutation holds the store lock while
+    /// waiting for the refresh lock, so taking the store lock
+    /// here would deadlock against it.
+    fn refresh_password_facts(&self) -> Option<String> {
+        let _refresh = self
+            .password_facts_refresh
+            .lock()
+            .expect("password facts refresh lock");
+        // Stat before parsing each file: a rename landing
+        // mid-parse leaves newer contents under the older
+        // fingerprint, so the next call re-parses instead of
+        // serving stale facts pinned to the current file.
+        let store_fingerprint = file_fingerprint(&self.store_path());
+        let config_fingerprint = file_fingerprint(&self.home.join("config.json"));
+        let mut cache = self
+            .password_facts
+            .read()
+            .expect("password facts lock")
+            .clone();
+        if cache.store_fingerprint != Some(store_fingerprint) {
+            #[cfg(test)]
+            self.password_facts_parses.fetch_add(1, Ordering::SeqCst);
+            match self.load_store() {
+                Ok(store) => {
+                    cache.store_hash = store.password_hash;
+                    cache.legacy_retired = store.legacy_password_retired;
+                }
+                Err(_) => {
+                    // The uncached reads treated an unreadable
+                    // store as no hash and no tombstone, with
+                    // the legacy fallback still applying.
+                    cache.store_hash = None;
+                    cache.legacy_retired = false;
+                }
+            }
+            cache.store_fingerprint = Some(store_fingerprint);
+        }
+        if !cache.store_determines_epoch() && cache.config_fingerprint != Some(config_fingerprint) {
+            #[cfg(test)]
+            self.password_facts_parses.fetch_add(1, Ordering::SeqCst);
+            cache.legacy_hash = self.legacy_config_password().filter(|v| is_bcrypt_hash(v));
+            cache.config_fingerprint = Some(config_fingerprint);
+        }
+        let epoch = cache.epoch();
+        *self.password_facts.write().expect("password facts lock") = cache;
+        epoch
+    }
+
+    /// Verify a password candidate. bcrypt is deliberately slow — call
+    /// from `spawn_blocking` in async contexts, under the attempt limiter.
     pub fn verify_password(&self, candidate: &str) -> bool {
         self.verify_password_with_epoch(candidate).0
     }
@@ -3038,6 +3307,119 @@ mod tests {
         let current = auth.password_epoch();
         auth.set_password_hash_cas(&current, None).unwrap();
         assert!(!auth.password_configured());
+    }
+
+    #[test]
+    fn password_facts_cache_updates_on_mutation_and_external_change() {
+        let (auth, home) = manager();
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+        // Repeated reads are stat-only: no re-parse while the
+        // fingerprints hold.
+        let parses = auth.password_facts_parses.load(Ordering::SeqCst);
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+        assert_eq!(auth.password_facts_parses.load(Ordering::SeqCst), parses);
+
+        // An internal set updates the cache before returning;
+        // the next read parses nothing.
+        let hash1 = format!("$2b$04${}", "a".repeat(53));
+        auth.set_password_hash(Some(hash1)).unwrap();
+        let parses = auth.password_facts_parses.load(Ordering::SeqCst);
+        assert!(auth.password_configured());
+        let epoch1 = auth.password_epoch();
+        assert!(epoch1.is_some());
+        assert_eq!(auth.password_facts_parses.load(Ordering::SeqCst), parses);
+
+        // An external writer (a second manager on the same
+        // home, as the CLI is) rotating the password is
+        // reflected on the next read via the fingerprint, with
+        // a new epoch; an external clear is reflected too.
+        let cli = AuthManager::new(home.path().to_path_buf(), None);
+        let hash2 = format!("$2b$04${}", "b".repeat(53));
+        cli.set_password_hash(Some(hash2)).unwrap();
+        assert!(auth.password_configured());
+        let epoch2 = auth.password_epoch();
+        assert!(epoch2.is_some());
+        assert_ne!(epoch2, epoch1);
+        cli.set_password_hash(None).unwrap();
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+
+        // Internal clear likewise.
+        auth.set_password_hash(Some(format!("$2b$04${}", "c".repeat(53))))
+            .unwrap();
+        assert!(auth.password_configured());
+        auth.set_password_hash(None).unwrap();
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+    }
+
+    #[test]
+    fn password_facts_cache_tracks_external_legacy_config_change() {
+        // No stored hash and no tombstone: the legacy
+        // config.json fallback is live, so its fingerprint
+        // drives the cache.
+        let (auth, home) = manager();
+        assert!(!auth.password_configured());
+        let hash = format!("$2b$04${}", "d".repeat(53));
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": hash}}}).to_string(),
+        )
+        .unwrap();
+        assert!(auth.password_configured());
+        assert!(
+            auth.password_epoch()
+                .is_some_and(|e| e.starts_with("legacy:")),
+            "legacy epoch after external config write"
+        );
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {}}}).to_string(),
+        )
+        .unwrap();
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn password_facts_do_not_block_behind_external_flock() {
+        // An external process holds the store flock while an
+        // internal mutation queues on it holding `store_lock`
+        // (the flock wait is up to 10s). The facts reads run
+        // inline on async workers, so they must answer from
+        // the cache instead of queueing behind that mutation.
+        let (auth, _home) = manager();
+        let auth = Arc::new(auth);
+        auth.set_password_hash(Some(format!("$2b$04${}", "e".repeat(53))))
+            .unwrap();
+        assert!(auth.password_configured());
+        let lock_path = agents_fs::file_lock::lock_path_for(&auth.store_path());
+        let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("flock free");
+        let mutating = {
+            let auth = auth.clone();
+            std::thread::spawn(move || auth.set_password_hash(None))
+        };
+        // Let the mutation reach the flock wait.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!mutating.is_finished(), "mutation queued on the flock");
+        let started = Instant::now();
+        assert!(auth.password_configured());
+        assert!(auth.password_epoch().is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "facts reads blocked behind the flock: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        mutating.join().unwrap().unwrap();
+        // The completed mutation updated the cache.
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
     }
 
     #[test]
