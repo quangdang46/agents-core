@@ -6273,6 +6273,46 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
         "removal restores the fail-closed default"
     );
 
+    // Provider patch classification through the registry
+    // rebuild: known registry paths (label, rpcTimeoutMs) and
+    // the live disallowedTools apply; a far-unknown override
+    // key and options.clientCapabilities have no consumer and
+    // stay stored-no-consumer, never applied.
+    owner
+        .send(json!({
+            "type": "daemon.config.update.request",
+            "requestId": "cfg-8",
+            "patch": { "agents": { "providers": { "claude": {
+                "label": "Claude 2",
+                "futureKnob": 3,
+                "disallowedTools": ["WebSearch"],
+                "options": {
+                    "rpcTimeoutMs": 5000,
+                    "clientCapabilities": { "fs": true },
+                },
+            } } } },
+        }))
+        .await;
+    let provider = owner.next_of_type("daemon.config.update.response").await;
+    assert_eq!(
+        provider["payload"]["applied"],
+        json!([
+            "agents.providers.claude.disallowedTools",
+            "agents.providers.claude.label",
+            "agents.providers.claude.options.rpcTimeoutMs",
+        ]),
+        "{provider}"
+    );
+    assert_eq!(provider["payload"]["restartRequired"], json!([]));
+    assert_eq!(
+        provider["payload"]["storedNoConsumer"],
+        json!([
+            "agents.providers.claude.futureKnob",
+            "agents.providers.claude.options.clientCapabilities.fs",
+        ]),
+        "{provider}"
+    );
+
     owner.close().await;
     let _ = daemon.shutdown.send(());
 }

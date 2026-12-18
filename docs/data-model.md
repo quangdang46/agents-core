@@ -302,7 +302,10 @@ secret-named field, with keys and shape visible — plus the startup-only paths 
 launch snapshot. `update` takes `{patch}` — a sparse object merged recursively into the raw
 document — and returns `{config, applied, restartRequired, storedNoConsumer}` with the same redacted view.
 `null` removes a key and restores its default semantics; arrays replace whole, never merge
-(see [Profile lists](#profile-lists)); unknown fields pass through raw in both directions.
+(see [Profile lists](#profile-lists)). A near-miss spelling of a known key is rejected naming
+the likely key; a far-unknown key inside a known section and an unknown top-level section
+pass through raw and stay preserved in the file and the read view. Their classification
+differs, as stated below.
 Known fields are validated before writing, and a malformed patch (or one whose result no
 longer parses) leaves the file byte-for-byte unchanged. `daemon.auth` is not
 patchable — password changes go through `daemon.auth.password.set` — and writing the
@@ -310,26 +313,40 @@ patchable — password changes go through `daemon.auth.password.set` — and wri
 round trip cannot overwrite a secret; omit unchanged env entries instead.
 
 Live fields are the ones a consumer re-reads per session or per operation:
-`daemon.appendSystemPrompt`, `daemon.tools`, `daemon.mcp`,
-`agents.skills`, `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
-`agents.providers.<id>.options`, `agents.providers.<id>.agentsTools`, and `worktrees.root`.
-Provider registry fields (`command`, `env`, `enabled`, `models`, …) are live when
-patched through `daemon.config.update` (the registry rebuilds); editing
-`config.json` directly takes effect on restart or the next such patch.
-Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors`, `daemon.git`,
-`agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`/`plugins`, and any unknown field —
-are written immediately but reported in `restartRequired` until a patch
-reverts them to their launch value (spelling an explicit default does not count as a change).
-`applied` names only the requested live paths that actually changed.
+`daemon.appendSystemPrompt`, `daemon.tools.enabled`,
+`daemon.tools.groups.orchestration`/`schedules`/`changeRequests`/`browser`,
+`daemon.mcp.enabled`/`injectIntoAgents`, `agents.skills.selection` (only that subtree of
+`agents.skills`), `agents.idleRuntimeCleanup`, `agents.catalogRefreshTimeoutMs`,
+`agents.providers.<id>.options.*`, `agents.providers.<id>.disallowedTools`,
+`agents.providers.<id>.agentsTools`/`paseoTools` `enabled`/`disabledTools`, and
+`worktrees.root`. Two `options` keys are excluded from the live class:
+`options.rpcTimeoutMs` is captured when the provider registry is built, and
+`options.clientCapabilities` has no consumer (stored-no-consumer, below).
+Known provider registry fields — `extends`, `label`, `description`, `order`, `command`,
+`args`, `env`, `envPassThrough`, `enabled`, `models`, `additionalModels`, and
+`options.rpcTimeoutMs` — apply when patched through `daemon.config.update`, because the
+daemon rebuilds the registry; editing `config.json` directly takes effect on restart or
+the next such patch.
+Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors.allowedOrigins`,
+`daemon.git.*`, `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`, known
+`plugins.<id>` fields, and unknown top-level sections — are written immediately but
+reported in `restartRequired` until a patch reverts them to their launch value (spelling
+an explicit default does not count as a change).
+`applied` names only the changed live paths and the changed known provider paths the
+registry rebuild took in.
 
-Known fields with no consumer are a third class, reported in `storedNoConsumer` (changed paths
-on `update`, stored paths on `get`): `log.*`, `daemon.trustedProxies`, `daemon.agentProfiles`,
-`daemon.terminalProfiles`, `daemon.relay.*` (including `requireProtectedSecurity`),
-`app.baseUrl`, `worktrees.servicePorts`, `providers.local.modelsDir`,
-`agents.metadataGeneration`, and `features.dictation`/`features.voiceMode`. They persist for
-forward compatibility, but nothing reads them — they are never `applied`, and a restart does
-not make them take effect, so they never appear in `restartRequired` either. In particular
-there is no file logging: the daemon logs to stderr, and `log.file` configures nothing.
+Fields with no consumer are a third class, reported in `storedNoConsumer` (changed paths
+on `update`, stored paths on `get`): `log.*`, `daemon.log.*`, `daemon.trustedProxies`,
+`daemon.agentProfiles`, `daemon.terminalProfiles`, `daemon.relay.*` (including
+`requireProtectedSecurity`), `daemon.browserTools.*`,
+`agents.providers.<id>.options.clientCapabilities`, `app.baseUrl`,
+`worktrees.servicePorts`, `providers.local.modelsDir`, `agents.metadataGeneration`,
+`features.dictation`/`features.voiceMode`, and any far-unknown key inside a known section,
+`agents.providers.<id>.<unknown>` included. They persist for forward compatibility, but
+nothing reads them: they are never `applied` — the provider registry rebuild does not move
+them there — and a restart does not make them take effect, so they never appear in
+`restartRequired` either. There is no file logging: the daemon logs to stderr, and
+`log.*`/`daemon.log.*` configure nothing.
 
 `relay.requireProtectedSecurity` in a patch maps to the stored
 `daemon.relay.requireProtectedSecurity`; the read view mirrors the effective value at both
@@ -396,7 +413,9 @@ patch, so a selection save writes only that field.
 }
 ```
 
-All fields are optional with sensible defaults. **Stored-no-consumer in the Rust daemon:** `log.*`, `daemon.trustedProxies`, `daemon.agentProfiles`, `daemon.terminalProfiles`, `daemon.relay.*`, `app.baseUrl`, `worktrees.servicePorts`, `providers.local.modelsDir`, and `agents.metadataGeneration` are validated and persisted target-contract fields with no consumer yet; the daemon neither advertises `features.agentProfiles` nor acts on them, and config reads/writes name them in `storedNoConsumer`.
+All fields are optional with sensible defaults. The live / restart-required /
+stored-no-consumer classification is stated above; the daemon does not advertise
+`features.agentProfiles`.
 
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition
@@ -415,11 +434,6 @@ Absent and empty mean different things for terminal profiles in the target contr
 the key falls back to the default profile list, while `[]` means the user removed them all.
 Agent profiles have no defaults, so both mean none. Neither list has a daemon consumer today
 (stored-no-consumer, above); the distinction is preserved in storage for the future consumer.
-
-`PersistedConfigSchema` parses strictly, so a daemon that predates a field drops it on write
-rather than storing something it cannot describe. That is why the client gates the agent profiles
-UI on `server_info.features.agentProfiles` instead of letting a save appear to succeed against an
-older daemon.
 
 ### Agent provider core tools
 

@@ -4389,8 +4389,11 @@ async fn dispatch_admitted_inner(
                     // touching agents.providers rebuilds the
                     // registry now instead of requiring a daemon
                     // restart (real dogfood: new custom provider
-                    // invisible until restart). Those paths move
-                    // from restartRequired to applied.
+                    // invisible until restart). Known provider
+                    // paths move from restartRequired to applied;
+                    // stored-no-consumer paths (unknown override
+                    // keys, `options.clientCapabilities`) never
+                    // do — the rebuild has no consumer for them.
                     // `agents: null` removes the whole section
                     // (providers included) and must reload too.
                     let touches_providers = match patch.get("agents") {
@@ -4404,10 +4407,12 @@ async fn dispatch_admitted_inner(
                                 agents_providers::registry_with_overrides(&config.agents.providers);
                             ctx.core.replace_provider_registry(registry).await;
                             let _ = ctx.core.mark_provider_config_live_applied_async().await;
-                            let (provider_paths, rest): (Vec<String>, Vec<String>) = result
-                                .restart_required
-                                .drain(..)
-                                .partition(|path| path.starts_with("agents.providers."));
+                            let stored_no_consumer = result.stored_no_consumer.clone();
+                            let (provider_paths, rest): (Vec<String>, Vec<String>) =
+                                result.restart_required.drain(..).partition(|path| {
+                                    path.starts_with("agents.providers.")
+                                        && !stored_no_consumer.contains(path)
+                                });
                             result.restart_required = rest;
                             result.applied.extend(provider_paths);
                             result.applied.sort();
