@@ -428,7 +428,10 @@ manager first, and creates the workspace record at the
 settled `worktreeRoot`/`cwd`/`path` with that path as
 `worktreeRoot` and the plugin id in workspace metadata. A
 manager failure, or a result with no path, creates no
-workspace. Validation runs before side effects: the fields,
+workspace. A top-level `cwd`/`worktreeSlug`/`refName` conflicting with
+the nested `worktreeRequest` value, or a blank slug/ref in
+either place, is `invalid_request` (equal duplicates pass).
+Validation runs before side effects: the fields,
 a supplied `projectId` (which must exist), and the manager
 itself are checked before any project is find-or-created or
 worktree cut, so a refused creation leaves neither behind;

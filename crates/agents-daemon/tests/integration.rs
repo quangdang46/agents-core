@@ -3197,6 +3197,46 @@ for line in sys.stdin:
         "orphan project persisted for invalid slug: {projects_text}"
     );
 
+    // Conflicting top-level vs nested worktreeRequest fields
+    // and blank slug/ref refuse before the manager runs or a
+    // project persists (nested-wins was silent).
+    for (request_id, extra) in [
+        (
+            "wt-conflict-slug",
+            json!({ "worktreeSlug": "feature-x",
+                    "worktreeRequest": { "worktreeSlug": "other" } }),
+        ),
+        (
+            "wt-conflict-cwd",
+            json!({ "worktreeRequest": { "cwd": "/elsewhere" } }),
+        ),
+        ("wt-blank-slug", json!({ "worktreeSlug": "  " })),
+        (
+            "wt-blank-nested-ref",
+            json!({ "worktreeRequest": { "refName": " " } }),
+        ),
+    ] {
+        let mut frame = json!({
+            "type": "workspace.create.request",
+            "requestId": request_id,
+            "cwd": cwd,
+            "kind": "worktree",
+            "worktreeManagerPluginId": "wt-plugin",
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        owner.send(frame).await;
+        let denied = owner.next_of_type("rpc_error").await;
+        assert_eq!(denied["error"]["code"], "invalid_request", "{denied}");
+        assert_eq!(denied["requestId"], request_id);
+    }
+    assert!(
+        !std::path::Path::new(&format!("{cwd}-wt")).exists(),
+        "manager ran for a refused duplicate/blank request"
+    );
+
     owner
         .send(json!({
             "type": "workspace.create.request",
@@ -3269,6 +3309,59 @@ async fn agent_prompt_acknowledges_acceptance() {
     let ack = client.next_of_type("agent.prompt.response").await;
     assert_eq!(ack["payload"]["accepted"], true);
     assert_eq!(ack["payload"]["agentId"], agent_id);
+    // prompt/message are exactly-one (MCP switch parity):
+    // both present never silently drops one, a supplied blank
+    // alias never falls back, null is absent.
+    for (request_id, extra) in [
+        ("p-both", json!({ "prompt": "x", "message": "y" })),
+        ("p-both-equal", json!({ "prompt": "x", "message": "x" })),
+        ("p-blank-prompt", json!({ "prompt": "  ", "message": "y" })),
+        ("p-blank-message", json!({ "message": "" })),
+    ] {
+        let mut frame = json!({
+            "type": "agent.prompt.request",
+            "requestId": request_id,
+            "agentId": agent_id,
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(err["requestId"], request_id);
+    }
+    client
+        .send(json!({
+            "type": "agent.prompt.request",
+            "requestId": "p-alias",
+            "agentId": agent_id,
+            "prompt": null,
+            "message": "via alias",
+        }))
+        .await;
+    let ack = client.next_of_type("agent.prompt.response").await;
+    assert_eq!(ack["payload"]["accepted"], true, "{ack}");
+    // Forge `state` is consumed by no forge RPC: refuse it
+    // instead of validating then dropping it.
+    client
+        .send(json!({
+            "type": "forge.github.pull_request.request",
+            "requestId": "f-state",
+            "repo": "owner/repo",
+            "number": 1,
+            "state": "open",
+        }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'state'")),
+        "{err}"
+    );
     client.close().await;
     let _ = daemon.shutdown.send(());
 }
@@ -4540,6 +4633,10 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
             json!({ "prompt": "go", "thinkingOptionId": " " }),
         ),
         ("sw-blank-mode", json!({ "prompt": "go", "modeId": " " })),
+        // prompt/message exactly-one, blank alias included.
+        ("sw-both", json!({ "prompt": "go", "message": "go" })),
+        ("sw-blank-alias", json!({ "prompt": "go", "message": " " })),
+        ("sw-blank-message", json!({ "message": "" })),
     ] {
         let mut frame = json!({
             "type": "agent.provider.switch.request",
@@ -4627,6 +4724,8 @@ async fn provider_switch_rpc_mock_to_mock2_and_gates() {
         "provider": "mock2",
         "message": "same provider, new settings",
         "modeId": "default",
+        // Null behavior is absent (direct), like prompt/promote.
+        "activeTurnBehavior": null,
     }))
     .await;
     let same = hub.next_of_type("agent.provider.switch.response").await;
