@@ -3584,6 +3584,39 @@ impl AgentsCore {
         self.schedule_tick_generation() == Some(generation)
     }
 
+    /// Persist a schedule record from a blocking closure only
+    /// if `generation` is still the live schedule epoch at
+    /// persist time, holding the lifecycle lock across the
+    /// check and the write: `stop` flips the phase/generation
+    /// under that same lock, so a claim/settle/outcome-merge
+    /// persist either lands entirely before stop's flip or is
+    /// refused — never after stop returns. (Checking first
+    /// and persisting after left exactly that window.) The
+    /// write is one atomic file replace, so stop waits at
+    /// most that long on the lock. `Ok(false)` = epoch moved
+    /// (or the core is gone): nothing was written.
+    fn persist_schedule_if_generation_current(
+        weak: &Weak<Inner>,
+        generation: u64,
+        dir: &Path,
+        schedule: &Schedule,
+    ) -> Result<bool> {
+        let Some(core) = AgentsCore::from_weak(weak) else {
+            return Ok(false);
+        };
+        let state = core.inner.lifecycle.lock().expect("lifecycle lock");
+        let current = match state.phase {
+            CoreLifecycle::Started => state.generation == generation,
+            CoreLifecycle::Stopped if core.start_mode().is_none() => state.generation == generation,
+            _ => false,
+        };
+        if !current {
+            return Ok(false);
+        }
+        Self::persist_schedule_at(dir, schedule)?;
+        Ok(true)
+    }
+
     fn require_generation(&self, generation: u64) -> Result<()> {
         if self.is_current_generation(generation) {
             Ok(())
@@ -14730,345 +14763,405 @@ impl AgentsCore {
             let Ok(permit) = SCHEDULE_RUNS.try_acquire() else {
                 break;
             };
-            // Re-read under the file flock and re-check due-ness
-            // on the fresh record: a pause/update/delete that
-            // landed after the load above (CLI/MCP, another
-            // process) wins over this tick, and the run record
-            // merges into the fresh copy instead of persisting
-            // the stale loaded one over that edit. The whole
-            // claim (flock wait, reload, claim file, persist)
-            // runs on the blocking pool with `schedules_io`
-            // held across the await, so ordering against
-            // in-process writers is unchanged and no async
-            // worker is pinned; the permit above is still taken
-            // before any claim is recorded.
-            let claimed = {
-                let _io = self.inner.schedules_io.lock().await;
-                let dir = self.schedules_path();
-                let due_id = due.id.clone();
-                let running = self.inner.schedule_running.clone();
-                // Weak for the generation recheck: the claim
-                // must not keep a dropped core alive, and a
-                // gone core reads as a superseded epoch.
-                let weak = self.downgrade();
+            // Claim and fire-spawn as one detached unit: the
+            // claim commits on the blocking pool, which abort
+            // cannot recall, so a tick aborted while the claim
+            // waits on the flock (or between claim persist and
+            // the fire spawn) used to strand a Running run that
+            // burned maxRuns/total_runs and never fired. The
+            // detached task runs claim -> map insert -> fire
+            // spawn to completion even if this tick future is
+            // aborted/dropped; aborting the tick only skips the
+            // remaining due schedules, which stay due for the
+            // next tick with nothing claimed. Normally the tick
+            // awaits it, so claim ordering/visibility is as
+            // before.
+            let core = self.clone();
+            let _ = tokio::spawn(async move {
+                core.claim_and_fire_schedule(due, now, generation, permit)
+                    .await;
+            })
+            .await;
+        }
+    }
+
+    /// One due schedule's claim + fire spawn (see the
+    /// detached-unit note in `tick_schedules`): re-read and
+    /// claim under the file flock, record the Running run,
+    /// then spawn the run task. Runs detached from the tick
+    /// future so an aborted tick cannot strand the claim.
+    async fn claim_and_fire_schedule(
+        &self,
+        due: Schedule,
+        now: DateTime<Utc>,
+        generation: u64,
+        permit: tokio::sync::SemaphorePermit<'static>,
+    ) {
+        // Re-read under the file flock and re-check due-ness
+        // on the fresh record: a pause/update/delete that
+        // landed after the load above (CLI/MCP, another
+        // process) wins over this tick, and the run record
+        // merges into the fresh copy instead of persisting
+        // the stale loaded one over that edit. The whole
+        // claim (flock wait, reload, claim file, persist)
+        // runs on the blocking pool with `schedules_io`
+        // held across the await, so ordering against
+        // in-process writers is unchanged and no async
+        // worker is pinned; the permit above is still taken
+        // before any claim is recorded.
+        let claimed = {
+            let _io = self.inner.schedules_io.lock().await;
+            let dir = self.schedules_path();
+            let due_id = due.id.clone();
+            let running = self.inner.schedule_running.clone();
+            // Weak for the generation recheck: the claim
+            // must not keep a dropped core alive, and a
+            // gone core reads as a superseded epoch.
+            let weak = self.downgrade();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let Ok(_lock) = Self::acquire_schedule_file_lock(&dir, &due_id) else {
+                    return ScheduleBlockingOutcome::Skip;
+                };
+                let fresh = match Self::read_schedule_file_at(&dir, &due_id) {
+                    Ok(Some(fresh)) => fresh,
+                    Ok(None) => return ScheduleBlockingOutcome::Remove,
+                    Err(e) => {
+                        eprintln!("warning: schedule {due_id} reload failed: {e}");
+                        return ScheduleBlockingOutcome::Skip;
+                    }
+                };
+                let from = fresh.baseline();
+                let Some(scheduled_for) = fresh.next_run_after(from) else {
+                    // Cap reached / expired: settle status to
+                    // completed instead of leaving it active.
+                    let mut fresh = fresh;
+                    fresh.refresh_completion(from);
+                    // Generation rechecked inside the flock
+                    // at persist (stop barrier): a settle
+                    // queued behind the flock across a stop
+                    // writes nothing after stop returns.
+                    match Self::persist_schedule_if_generation_current(
+                        &weak, generation, &dir, &fresh,
+                    ) {
+                        Ok(true) => return ScheduleBlockingOutcome::Refresh(fresh),
+                        Ok(false) => return ScheduleBlockingOutcome::Skip,
+                        Err(_) => return ScheduleBlockingOutcome::Refresh(fresh),
+                    }
+                };
+                if scheduled_for > now {
+                    return ScheduleBlockingOutcome::Refresh(fresh);
+                }
+                let claims = dir.join(".claims");
+                // A symlinked or uncreatable claims dir
+                // skips this tick like a failed claim
+                // create did; never claim through a link.
+                if agents_fs::ensure_private_dir(&claims).is_err() {
+                    return ScheduleBlockingOutcome::Skip;
+                }
+                let claim = claims.join(format!("{}-{}.lock", fresh.id, scheduled_for.timestamp()));
+                let try_claim = |claim: &Path| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(claim)
+                };
+                if let Err(e) = try_claim(&claim) {
+                    // Claim creation and the run persist both happen
+                    // under this schedule's flock, which we now hold:
+                    // a claim with no persisted run for its
+                    // `scheduled_for` is orphaned by a crash/kill/
+                    // ENOSPC between claim and persist, not a live
+                    // peer. Reclaim it instead of wedging the
+                    // schedule until the 7-day prune. A persisted
+                    // run for this instant means it really fired.
+                    let already_recorded =
+                        fresh.runs.iter().any(|r| r.scheduled_for == scheduled_for);
+                    if e.kind() != std::io::ErrorKind::AlreadyExists
+                        || already_recorded
+                        || agents_fs::atomic_file::remove_file_durable(&claim).is_err()
+                        || try_claim(&claim).is_err()
+                    {
+                        return ScheduleBlockingOutcome::Skip;
+                    }
+                    eprintln!(
+                        "warning: schedule {} reclaimed orphaned run claim for {scheduled_for}",
+                        fresh.id
+                    );
+                }
+                if !running.lock().unwrap().insert(fresh.id.clone()) {
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
+                    return ScheduleBlockingOutcome::Skip;
+                }
+                // Drop guard: a panic/abort in the run task must
+                // not leave the id in `schedule_running` forever,
+                // wedging every later tick of this schedule.
+                let running_guard = ScheduleRunningGuard {
+                    set: running,
+                    id: fresh.id.clone(),
+                };
+                let run_id = schedule_run_id(&fresh.id, scheduled_for);
+                let mut stored = fresh;
+                stored.last_run_at = Some(now);
+                stored.updated_at = now;
+                // Record before refreshing: the durable counter
+                // includes this run (history trims to the newest
+                // MAX_SCHEDULE_RUNS_KEPT), so a cap above the
+                // history bound still completes — the final run
+                // settles the schedule completed at claim time,
+                // since the cap counts attempted runs.
+                stored.record_run(ScheduleRun {
+                    id: run_id.clone(),
+                    scheduled_for,
+                    started_at: Some(now),
+                    ended_at: None,
+                    status: ScheduleRunStatus::Running,
+                    agent_id: None,
+                    output: None,
+                    error: None,
+                });
+                stored.refresh_completion(now);
+                // Generation rechecked inside the flock at
+                // persist, lifecycle lock held across check
+                // + write (stop barrier): stop landing
+                // between a bare check and the persist used
+                // to record/fire after stop returned.
+                let persist =
+                    Self::persist_schedule_if_generation_current(&weak, generation, &dir, &stored);
+                if matches!(persist, Ok(false)) {
+                    // Stop landed during claim: do not record
+                    // or fire this run after stop returns,
+                    // and refund the claim file so the instant
+                    // is not burned.
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
+                    drop(running_guard);
+                    return ScheduleBlockingOutcome::Skip;
+                }
+                if let Err(e) = persist {
+                    // Never fire a run we could not record, and
+                    // never leave the claim behind: either would
+                    // wedge (or duplicate) this scheduled instant.
+                    // The next tick retries from the on-disk record.
+                    eprintln!(
+                        "warning: schedule {} persist failed, run not fired: {e}",
+                        stored.id
+                    );
+                    let _ = agents_fs::atomic_file::remove_file_durable(&claim);
+                    drop(running_guard);
+                    return ScheduleBlockingOutcome::Skip;
+                }
+                ScheduleBlockingOutcome::Claimed(stored, run_id, running_guard)
+            })
+            .await
+            .unwrap_or(ScheduleBlockingOutcome::Skip);
+            match outcome {
+                ScheduleBlockingOutcome::Claimed(stored, run_id, running_guard) => {
+                    self.inner
+                        .schedules
+                        .lock()
+                        .await
+                        .insert(stored.id.clone(), stored.clone());
+                    Some((stored, run_id, running_guard))
+                }
+                ScheduleBlockingOutcome::Refresh(fresh) => {
+                    self.inner
+                        .schedules
+                        .lock()
+                        .await
+                        .insert(fresh.id.clone(), fresh);
+                    None
+                }
+                ScheduleBlockingOutcome::Remove => {
+                    self.inner.schedules.lock().await.remove(&due.id);
+                    None
+                }
+                ScheduleBlockingOutcome::Skip => None,
+            }
+        };
+        let Some((schedule, run_id, running_guard)) = claimed else {
+            return;
+        };
+        let permit = permit;
+        // Weak: a claimed run that has not started yet must
+        // not keep a dropped core alive or fire after the
+        // embedder dropped it. Like stop-before-fire, the
+        // run stays Running for next start's repair.
+        let weak = self.downgrade();
+        tokio::spawn(async move {
+            let _running_guard = running_guard;
+            // Permit was acquired before the claim (see
+            // tick loop); held for the whole run.
+            let _permit = permit;
+            let Some(core) = AgentsCore::from_weak(&weak) else {
+                return;
+            };
+            if !core.schedule_generation_current(generation) {
+                // Stop before fire: leave the run Running;
+                // next start's repair settles it interrupted
+                // instead of firing/merging after stop.
+                return;
+            }
+            let outcome: Result<String> = async {
+                match &schedule.target {
+                    ScheduleTarget::Agent { agent_id } => {
+                        core.run_agent(agent_id, &schedule.prompt).await?;
+                        Ok(agent_id.clone())
+                    }
+                    ScheduleTarget::NewAgent {
+                        provider,
+                        cwd,
+                        model,
+                        mode_id,
+                        thinking_option_id,
+                        title,
+                        provider_options,
+                        feature_values,
+                        system_prompt,
+                        mcp_servers,
+                    } => {
+                        // Every documented target config field
+                        // reaches the run's agent. Legacy
+                        // `featureValues` fold under explicit
+                        // `providerOptions` (options win per
+                        // key, objects deep-merge), matching
+                        // `foldFeatureValues`; the merged map
+                        // is what persists on the agent record.
+                        let record = core
+                            .create_agent(AgentSessionConfig {
+                                provider: provider.clone(),
+                                cwd: cwd.clone(),
+                                model: model.clone(),
+                                mode_id: mode_id.clone(),
+                                thinking_option_id: thinking_option_id.clone(),
+                                system_prompt: system_prompt.clone(),
+                                provider_options: crate::provider::merge_provider_options(
+                                    feature_values.as_ref(),
+                                    provider_options.as_ref(),
+                                ),
+                                mcp_servers: mcp_servers.clone(),
+                                title: title
+                                    .clone()
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| schedule.name.clone())
+                                    .or_else(|| Some(format!("schedule {}", schedule.id))),
+                                ..Default::default()
+                            })
+                            .await?;
+                        core.run_agent(&record.id, &schedule.prompt).await?;
+                        Ok(record.id)
+                    }
+                }
+            }
+            .await;
+            if !core.schedule_generation_current(generation) {
+                // Stop during the run: no outcome merge
+                // after stop returns. The run stays Running
+                // for next start's interrupted-run repair.
+                return;
+            }
+            // Merge the outcome into the freshest record
+            // under the flock: edits made while the run
+            // executed survive, and a schedule deleted
+            // mid-run is not resurrected by this persist.
+            // Flock wait + reload + persist run on the
+            // blocking pool with `schedules_io` held across
+            // the await; the map update stays here.
+            {
+                let _io = core.inner.schedules_io.lock().await;
+                let dir = core.schedules_path();
+                let schedule_id = schedule.id.clone();
+                // Weak + generation for the merge persist's
+                // in-flock recheck (stop barrier): the bare
+                // check above cannot cover a stop landing
+                // during the flock wait below.
+                let merge_weak = core.downgrade();
+                let settled = match &outcome {
+                    Ok(agent_id) => (ScheduleRunStatus::Succeeded, Some(agent_id.clone()), None),
+                    Err(e) => (ScheduleRunStatus::Failed, None, Some(e.to_string())),
+                };
                 let outcome = tokio::task::spawn_blocking(move || {
-                    let Ok(_lock) = Self::acquire_schedule_file_lock(&dir, &due_id) else {
-                        return ScheduleBlockingOutcome::Skip;
-                    };
-                    let fresh = match Self::read_schedule_file_at(&dir, &due_id) {
-                        Ok(Some(fresh)) => fresh,
-                        Ok(None) => return ScheduleBlockingOutcome::Remove,
+                    let _lock = match Self::acquire_schedule_file_lock(&dir, &schedule_id) {
+                        Ok(lock) => lock,
                         Err(e) => {
-                            eprintln!("warning: schedule {due_id} reload failed: {e}");
+                            eprintln!(
+                                "warning: schedule {schedule_id} completion lock failed: {e}"
+                            );
                             return ScheduleBlockingOutcome::Skip;
                         }
                     };
-                    let from = fresh.baseline();
-                    let Some(scheduled_for) = fresh.next_run_after(from) else {
-                        // Cap reached / expired: settle status to
-                        // completed instead of leaving it active.
-                        let mut fresh = fresh;
-                        fresh.refresh_completion(from);
-                        let _ = Self::persist_schedule_at(&dir, &fresh);
-                        return ScheduleBlockingOutcome::Refresh(fresh);
-                    };
-                    if scheduled_for > now {
-                        return ScheduleBlockingOutcome::Refresh(fresh);
-                    }
-                    let claims = dir.join(".claims");
-                    // A symlinked or uncreatable claims dir
-                    // skips this tick like a failed claim
-                    // create did; never claim through a link.
-                    if agents_fs::ensure_private_dir(&claims).is_err() {
-                        return ScheduleBlockingOutcome::Skip;
-                    }
-                    let claim =
-                        claims.join(format!("{}-{}.lock", fresh.id, scheduled_for.timestamp()));
-                    let try_claim = |claim: &Path| {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(claim)
-                    };
-                    if let Err(e) = try_claim(&claim) {
-                        // Claim creation and the run persist both happen
-                        // under this schedule's flock, which we now hold:
-                        // a claim with no persisted run for its
-                        // `scheduled_for` is orphaned by a crash/kill/
-                        // ENOSPC between claim and persist, not a live
-                        // peer. Reclaim it instead of wedging the
-                        // schedule until the 7-day prune. A persisted
-                        // run for this instant means it really fired.
-                        let already_recorded =
-                            fresh.runs.iter().any(|r| r.scheduled_for == scheduled_for);
-                        if e.kind() != std::io::ErrorKind::AlreadyExists
-                            || already_recorded
-                            || agents_fs::atomic_file::remove_file_durable(&claim).is_err()
-                            || try_claim(&claim).is_err()
-                        {
-                            return ScheduleBlockingOutcome::Skip;
+                    match Self::read_schedule_file_at(&dir, &schedule_id) {
+                        Ok(Some(mut stored)) => {
+                            if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {
+                                run.ended_at = Some(Utc::now());
+                                run.status = settled.0;
+                                run.agent_id = settled.1;
+                                run.error = settled.2;
+                                crate::schedule::Schedule::bound_run_error(&mut run.error);
+                            }
+                            stored.updated_at = Utc::now();
+                            // From the baseline (claim time, or
+                            // a mid-run resume/cadence-update
+                            // reset), not completion time, so
+                            // nextRunAt is the actual due
+                            // instant.
+                            let from = stored.baseline();
+                            stored.refresh_completion(from);
+                            match Self::persist_schedule_if_generation_current(
+                                &merge_weak,
+                                generation,
+                                &dir,
+                                &stored,
+                            ) {
+                                Ok(true) => ScheduleBlockingOutcome::Refresh(stored),
+                                // Stop landed during the flock
+                                // wait: no merge after stop; the
+                                // run stays Running for repair.
+                                Ok(false) => ScheduleBlockingOutcome::Skip,
+                                Err(e) => {
+                                    // Memory must not diverge from
+                                    // disk: keep/reload the stored
+                                    // record instead of inserting
+                                    // the unpersisted outcome.
+                                    eprintln!(
+                                        "warning: schedule {} persist failed: {e}",
+                                        stored.id
+                                    );
+                                    match Self::read_schedule_file_at(&dir, &stored.id) {
+                                        Ok(Some(on_disk)) => {
+                                            ScheduleBlockingOutcome::Refresh(on_disk)
+                                        }
+                                        _ => ScheduleBlockingOutcome::Skip,
+                                    }
+                                }
+                            }
                         }
-                        eprintln!(
-                            "warning: schedule {} reclaimed orphaned run claim for {scheduled_for}",
-                            fresh.id
-                        );
+                        Ok(None) => ScheduleBlockingOutcome::Remove,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: schedule {schedule_id} completion reload failed: {e}"
+                            );
+                            ScheduleBlockingOutcome::Skip
+                        }
                     }
-                    if !running.lock().unwrap().insert(fresh.id.clone()) {
-                        let _ = agents_fs::atomic_file::remove_file_durable(&claim);
-                        return ScheduleBlockingOutcome::Skip;
-                    }
-                    // Drop guard: a panic/abort in the run task must
-                    // not leave the id in `schedule_running` forever,
-                    // wedging every later tick of this schedule.
-                    let running_guard = ScheduleRunningGuard {
-                        set: running,
-                        id: fresh.id.clone(),
-                    };
-                    let run_id = schedule_run_id(&fresh.id, scheduled_for);
-                    let mut stored = fresh;
-                    stored.last_run_at = Some(now);
-                    stored.updated_at = now;
-                    // Record before refreshing: the durable counter
-                    // includes this run (history trims to the newest
-                    // MAX_SCHEDULE_RUNS_KEPT), so a cap above the
-                    // history bound still completes — the final run
-                    // settles the schedule completed at claim time,
-                    // since the cap counts attempted runs.
-                    stored.record_run(ScheduleRun {
-                        id: run_id.clone(),
-                        scheduled_for,
-                        started_at: Some(now),
-                        ended_at: None,
-                        status: ScheduleRunStatus::Running,
-                        agent_id: None,
-                        output: None,
-                        error: None,
-                    });
-                    stored.refresh_completion(now);
-                    let generation_current = AgentsCore::from_weak(&weak)
-                        .is_some_and(|core| core.schedule_generation_current(generation));
-                    if !generation_current {
-                        // Stop landed during claim: do not record
-                        // or fire this run after stop returns.
-                        let _ = agents_fs::atomic_file::remove_file_durable(&claim);
-                        drop(running_guard);
-                        return ScheduleBlockingOutcome::Skip;
-                    }
-                    if let Err(e) = Self::persist_schedule_at(&dir, &stored) {
-                        // Never fire a run we could not record, and
-                        // never leave the claim behind: either would
-                        // wedge (or duplicate) this scheduled instant.
-                        // The next tick retries from the on-disk record.
-                        eprintln!(
-                            "warning: schedule {} persist failed, run not fired: {e}",
-                            stored.id
-                        );
-                        let _ = agents_fs::atomic_file::remove_file_durable(&claim);
-                        drop(running_guard);
-                        return ScheduleBlockingOutcome::Skip;
-                    }
-                    ScheduleBlockingOutcome::Claimed(stored, run_id, running_guard)
                 })
                 .await
                 .unwrap_or(ScheduleBlockingOutcome::Skip);
                 match outcome {
-                    ScheduleBlockingOutcome::Claimed(stored, run_id, running_guard) => {
-                        self.inner
+                    ScheduleBlockingOutcome::Refresh(stored) => {
+                        core.inner
                             .schedules
                             .lock()
                             .await
-                            .insert(stored.id.clone(), stored.clone());
-                        Some((stored, run_id, running_guard))
-                    }
-                    ScheduleBlockingOutcome::Refresh(fresh) => {
-                        self.inner
-                            .schedules
-                            .lock()
-                            .await
-                            .insert(fresh.id.clone(), fresh);
-                        None
+                            .insert(stored.id.clone(), stored);
                     }
                     ScheduleBlockingOutcome::Remove => {
-                        self.inner.schedules.lock().await.remove(&due.id);
-                        None
+                        core.inner.schedules.lock().await.remove(&schedule.id);
                     }
-                    ScheduleBlockingOutcome::Skip => None,
+                    _ => {}
                 }
-            };
-            let Some((schedule, run_id, running_guard)) = claimed else {
-                continue;
-            };
-            let permit = permit;
-            // Weak: a claimed run that has not started yet must
-            // not keep a dropped core alive or fire after the
-            // embedder dropped it. Like stop-before-fire, the
-            // run stays Running for next start's repair.
-            let weak = self.downgrade();
-            tokio::spawn(async move {
-                let _running_guard = running_guard;
-                // Permit was acquired before the claim (see
-                // tick loop); held for the whole run.
-                let _permit = permit;
-                let Some(core) = AgentsCore::from_weak(&weak) else {
-                    return;
-                };
-                if !core.schedule_generation_current(generation) {
-                    // Stop before fire: leave the run Running;
-                    // next start's repair settles it interrupted
-                    // instead of firing/merging after stop.
-                    return;
-                }
-                let outcome: Result<String> = async {
-                    match &schedule.target {
-                        ScheduleTarget::Agent { agent_id } => {
-                            core.run_agent(agent_id, &schedule.prompt).await?;
-                            Ok(agent_id.clone())
-                        }
-                        ScheduleTarget::NewAgent {
-                            provider,
-                            cwd,
-                            model,
-                            mode_id,
-                            thinking_option_id,
-                            title,
-                            provider_options,
-                            feature_values,
-                            system_prompt,
-                            mcp_servers,
-                        } => {
-                            // Every documented target config field
-                            // reaches the run's agent. Legacy
-                            // `featureValues` fold under explicit
-                            // `providerOptions` (options win per
-                            // key, objects deep-merge), matching
-                            // `foldFeatureValues`; the merged map
-                            // is what persists on the agent record.
-                            let record = core
-                                .create_agent(AgentSessionConfig {
-                                    provider: provider.clone(),
-                                    cwd: cwd.clone(),
-                                    model: model.clone(),
-                                    mode_id: mode_id.clone(),
-                                    thinking_option_id: thinking_option_id.clone(),
-                                    system_prompt: system_prompt.clone(),
-                                    provider_options: crate::provider::merge_provider_options(
-                                        feature_values.as_ref(),
-                                        provider_options.as_ref(),
-                                    ),
-                                    mcp_servers: mcp_servers.clone(),
-                                    title: title
-                                        .clone()
-                                        .filter(|t| !t.trim().is_empty())
-                                        .or_else(|| schedule.name.clone())
-                                        .or_else(|| Some(format!("schedule {}", schedule.id))),
-                                    ..Default::default()
-                                })
-                                .await?;
-                            core.run_agent(&record.id, &schedule.prompt).await?;
-                            Ok(record.id)
-                        }
-                    }
-                }
-                .await;
-                if !core.schedule_generation_current(generation) {
-                    // Stop during the run: no outcome merge
-                    // after stop returns. The run stays Running
-                    // for next start's interrupted-run repair.
-                    return;
-                }
-                // Merge the outcome into the freshest record
-                // under the flock: edits made while the run
-                // executed survive, and a schedule deleted
-                // mid-run is not resurrected by this persist.
-                // Flock wait + reload + persist run on the
-                // blocking pool with `schedules_io` held across
-                // the await; the map update stays here.
-                {
-                    let _io = core.inner.schedules_io.lock().await;
-                    let dir = core.schedules_path();
-                    let schedule_id = schedule.id.clone();
-                    let settled = match &outcome {
-                        Ok(agent_id) => {
-                            (ScheduleRunStatus::Succeeded, Some(agent_id.clone()), None)
-                        }
-                        Err(e) => (ScheduleRunStatus::Failed, None, Some(e.to_string())),
-                    };
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        let _lock = match Self::acquire_schedule_file_lock(&dir, &schedule_id) {
-                            Ok(lock) => lock,
-                            Err(e) => {
-                                eprintln!(
-                                    "warning: schedule {schedule_id} completion lock failed: {e}"
-                                );
-                                return ScheduleBlockingOutcome::Skip;
-                            }
-                        };
-                        match Self::read_schedule_file_at(&dir, &schedule_id) {
-                            Ok(Some(mut stored)) => {
-                                if let Some(run) = stored.runs.iter_mut().find(|r| r.id == run_id) {
-                                    run.ended_at = Some(Utc::now());
-                                    run.status = settled.0;
-                                    run.agent_id = settled.1;
-                                    run.error = settled.2;
-                                    crate::schedule::Schedule::bound_run_error(&mut run.error);
-                                }
-                                stored.updated_at = Utc::now();
-                                // From the baseline (claim time, or
-                                // a mid-run resume/cadence-update
-                                // reset), not completion time, so
-                                // nextRunAt is the actual due
-                                // instant.
-                                let from = stored.baseline();
-                                stored.refresh_completion(from);
-                                match Self::persist_schedule_at(&dir, &stored) {
-                                    Ok(()) => ScheduleBlockingOutcome::Refresh(stored),
-                                    Err(e) => {
-                                        // Memory must not diverge from
-                                        // disk: keep/reload the stored
-                                        // record instead of inserting
-                                        // the unpersisted outcome.
-                                        eprintln!(
-                                            "warning: schedule {} persist failed: {e}",
-                                            stored.id
-                                        );
-                                        match Self::read_schedule_file_at(&dir, &stored.id) {
-                                            Ok(Some(on_disk)) => {
-                                                ScheduleBlockingOutcome::Refresh(on_disk)
-                                            }
-                                            _ => ScheduleBlockingOutcome::Skip,
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(None) => ScheduleBlockingOutcome::Remove,
-                            Err(e) => {
-                                eprintln!(
-                                    "warning: schedule {schedule_id} completion reload failed: {e}"
-                                );
-                                ScheduleBlockingOutcome::Skip
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or(ScheduleBlockingOutcome::Skip);
-                    match outcome {
-                        ScheduleBlockingOutcome::Refresh(stored) => {
-                            core.inner
-                                .schedules
-                                .lock()
-                                .await
-                                .insert(stored.id.clone(), stored);
-                        }
-                        ScheduleBlockingOutcome::Remove => {
-                            core.inner.schedules.lock().await.remove(&schedule.id);
-                        }
-                        _ => {}
-                    }
-                }
-                // `_running_guard` drops here (or on panic/abort),
-                // freeing the schedule for its next tick.
-            });
-        }
+            }
+            // `_running_guard` drops here (or on panic/abort),
+            // freeing the schedule for its next tick.
+        });
     }
 
     /// Schedules due to fire at `now`, in the same deterministic
@@ -21813,6 +21906,80 @@ mod start_mode_tests {
         let after = core.get_schedule(&schedule.id).await.unwrap();
         assert_eq!(after.runs.len(), 1, "no claim after stop");
         assert_eq!(turns.load(Ordering::SeqCst), 0);
+    }
+
+    /// Abort the tick while its claim waits on the schedule
+    /// flock: claim+fire is one detached unit, so the run
+    /// still fires exactly once instead of stranding a
+    /// Running record that burns the maxRuns=1 cap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tick_abort_during_claim_flock_hold_fires_once_max_runs_one() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let schedule = core
+            .create_schedule_detailed(
+                "scheduled hi".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                ScheduleTarget::Agent {
+                    agent_id: record.id.clone(),
+                },
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        // External holder wedges the claim's flock wait.
+        let lock_path = agents_fs::file_lock::lock_path_for(&core.schedule_file(&schedule.id));
+        let external =
+            agents_fs::file_lock::FileLock::acquire(&lock_path, std::time::Duration::from_secs(1))
+                .unwrap();
+        let tick_core = core.clone();
+        let tick = tokio::spawn(async move {
+            tick_core
+                .tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+                .await
+        });
+        // Let the detached claim reach the flock wait, then
+        // abort the tick future that spawned it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tick.abort();
+        assert!(tick.await.unwrap_err().is_cancelled());
+        drop(external);
+        // The detached claim lands and fires exactly once.
+        for _ in 0..200 {
+            if turns.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 1, "claimed run fired once");
+        for _ in 0..200 {
+            let after = core.get_schedule(&schedule.id).await.unwrap();
+            if after.runs.len() == 1 && after.runs[0].status == ScheduleRunStatus::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.total_runs, 1);
+        assert_eq!(after.runs.len(), 1);
+        assert_eq!(after.runs[0].status, ScheduleRunStatus::Succeeded);
+        // Cap reached: a later tick never refires.
+        core.tick_schedules(Utc::now() + chrono::Duration::seconds(10))
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        core.stop().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
