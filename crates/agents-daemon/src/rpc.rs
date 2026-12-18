@@ -3590,13 +3590,17 @@ async fn forge_rpc<F>(
     // started `spawn_blocking`, so permits held here would
     // release while the forge CLI (60s, checkout 300s) is
     // still running — cap bypass by disconnect churn. Held
-    // in the closure they release only at CLI exit. The CLI
-    // itself is not cancelled on evict (no cancellation
-    // token threads through the forge clients yet), so a
-    // mutation already running may still land after revoke;
-    // it stays bounded by the CLI timeout and counted
-    // against the caps for its whole run.
-    match tokio::task::spawn_blocking(move || {
+    // in the closure they release only at CLI exit.
+    // Cancellation rides the same path: the guard lives in
+    // this async future across the await, so abort/drop
+    // cancels the token the client's runners captured and the
+    // blocking thread kills and reaps the CLI process group.
+    // That stops the local CLI only — a mutation request
+    // already sent to the forge may still land after revoke;
+    // it stays counted against the caps until the CLI exits.
+    let cancel = agents_core::subprocess::CancelToken::new();
+    let mut cancel_guard = agents_core::subprocess::CancelOnDrop::new(cancel.clone());
+    let result = tokio::task::spawn_blocking(move || {
         let _slots = slots;
         let client = match &host {
             // Pin with the normalized host, never the raw
@@ -3605,11 +3609,15 @@ async fn forge_rpc<F>(
                 &agents_core::forge::normalize_host(host),
             ),
             None => agents_core::forge_github::GitHubClient::new(),
-        };
+        }
+        .with_cancellation(cancel);
         operation(&client)
     })
-    .await
-    {
+    .await;
+    // Blocking work finished normally: a later drop of this
+    // future must not cancel anything.
+    cancel_guard.disarm();
+    match result {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
         Ok(Err(e)) => err(
             out,
@@ -3643,13 +3651,19 @@ async fn gitlab_rpc<F>(
     };
     // Permits move into the blocking closure (see
     // `forge_rpc`): they must outlive an abort of this
-    // async task and release only when the CLI exits.
-    match tokio::task::spawn_blocking(move || {
+    // async task and release only when the CLI exits. The
+    // cancel guard likewise lives in this future across the
+    // await: abort/drop kills the local CLI process group
+    // (a request already sent to GitLab may still land).
+    let cancel = agents_core::subprocess::CancelToken::new();
+    let mut cancel_guard = agents_core::subprocess::CancelOnDrop::new(cancel.clone());
+    let result = tokio::task::spawn_blocking(move || {
         let _slots = slots;
-        operation(&agents_core::forge_gitlab::GitLabClient::new())
+        operation(&agents_core::forge_gitlab::GitLabClient::new().with_cancellation(cancel))
     })
-    .await
-    {
+    .await;
+    cancel_guard.disarm();
+    match result {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
         Ok(Err(e)) => err(
             out,
@@ -3683,13 +3697,20 @@ async fn gitea_rpc<F>(
     };
     // Permits move into the blocking closure (see
     // `forge_rpc`): they must outlive an abort of this
-    // async task and release only when the CLI exits.
-    match tokio::task::spawn_blocking(move || {
+    // async task and release only when the CLI exits. The
+    // cancel guard likewise lives in this future across the
+    // await: abort/drop kills the local CLI process group
+    // (a request already sent to the instance may still
+    // land).
+    let cancel = agents_core::subprocess::CancelToken::new();
+    let mut cancel_guard = agents_core::subprocess::CancelOnDrop::new(cancel.clone());
+    let result = tokio::task::spawn_blocking(move || {
         let _slots = slots;
-        operation(&agents_core::forge_gitea::GiteaClient::new())
+        operation(&agents_core::forge_gitea::GiteaClient::new().with_cancellation(cancel))
     })
-    .await
-    {
+    .await;
+    cancel_guard.disarm();
+    match result {
         Ok(Ok(payload)) => send(out, rpc_response(rpc_name, request_id, payload)),
         Ok(Err(e)) => err(
             out,

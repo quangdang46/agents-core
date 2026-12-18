@@ -2622,6 +2622,9 @@ fn run_workspace_script_timeout(
         agents_core::subprocess::BoundedError::Overloaded(message) => {
             ToolCallError(format!("script '{script}': {message}"))
         }
+        agents_core::subprocess::BoundedError::Cancelled => {
+            ToolCallError(format!("script '{script}' cancelled"))
+        }
         agents_core::subprocess::BoundedError::Io(e) => ToolCallError(format!("wait script: {e}")),
     })?;
     let status = output.status;

@@ -205,14 +205,36 @@ pub fn default_cli_runner(
     binary: &'static str,
     preserve_env: &'static [&'static str],
 ) -> ForgeCliRunner {
+    cli_runner(binary, preserve_env, None)
+}
+
+/// [`default_cli_runner`] capturing a cancellation token: the
+/// runner signature is unchanged, so clients swap this in
+/// without any caller learning about cancellation. Cancelling
+/// kills the local CLI's process group only; a request already
+/// sent to the forge may still land.
+pub fn default_cli_runner_with_cancel(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+    cancel: crate::subprocess::CancelToken,
+) -> ForgeCliRunner {
+    cli_runner(binary, preserve_env, Some(cancel))
+}
+
+fn cli_runner(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+    cancel: Option<crate::subprocess::CancelToken>,
+) -> ForgeCliRunner {
     Arc::new(move |args: &[String]| {
         let preserve = preserve_env_for(binary, preserve_env, args, gh_host_env().as_deref());
-        crate::subprocess::run_cli_text(
+        crate::subprocess::run_cli_text_with_cancel(
             binary,
             args,
             Some(std::env::temp_dir()),
             std::time::Duration::from_secs(60),
             &preserve,
+            cancel.clone(),
         )
     })
 }
@@ -222,15 +244,65 @@ pub fn default_cli_cwd_runner(
     binary: &'static str,
     preserve_env: &'static [&'static str],
 ) -> ForgeCliCwdRunner {
+    cli_cwd_runner(binary, preserve_env, None)
+}
+
+/// [`default_cli_cwd_runner`] capturing a cancellation token
+/// (see [`default_cli_runner_with_cancel`]).
+pub fn default_cli_cwd_runner_with_cancel(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+    cancel: crate::subprocess::CancelToken,
+) -> ForgeCliCwdRunner {
+    cli_cwd_runner(binary, preserve_env, Some(cancel))
+}
+
+fn cli_cwd_runner(
+    binary: &'static str,
+    preserve_env: &'static [&'static str],
+    cancel: Option<crate::subprocess::CancelToken>,
+) -> ForgeCliCwdRunner {
     Arc::new(move |args: &[String], cwd: &std::path::Path| {
         let preserve = preserve_env_for(binary, preserve_env, args, gh_host_env().as_deref());
-        crate::subprocess::run_cli_text(
+        crate::subprocess::run_cli_text_with_cancel(
             binary,
             args,
             Some(cwd.to_path_buf()),
             std::time::Duration::from_secs(300),
             &preserve,
+            cancel.clone(),
         )
+    })
+}
+
+/// Wrap an injected runner with a pre-invocation cancellation
+/// check. An injected closure owns its own execution, so a
+/// cancel landing mid-call cannot recall it — unlike the
+/// default runners above, which thread the token into the
+/// bounded subprocess. Used by the clients'
+/// `with_cancellation` when the runner was injected.
+pub(crate) fn cancellable_runner(
+    runner: ForgeCliRunner,
+    cancel: crate::subprocess::CancelToken,
+) -> ForgeCliRunner {
+    Arc::new(move |args: &[String]| {
+        if cancel.is_cancelled() {
+            return Err(crate::AgentsError::Io(std::io::Error::other("cancelled")));
+        }
+        runner(args)
+    })
+}
+
+/// [`cancellable_runner`] for the checkout (cwd) shape.
+pub(crate) fn cancellable_cwd_runner(
+    runner: ForgeCliCwdRunner,
+    cancel: crate::subprocess::CancelToken,
+) -> ForgeCliCwdRunner {
+    Arc::new(move |args: &[String], cwd: &std::path::Path| {
+        if cancel.is_cancelled() {
+            return Err(crate::AgentsError::Io(std::io::Error::other("cancelled")));
+        }
+        runner(args, cwd)
     })
 }
 
