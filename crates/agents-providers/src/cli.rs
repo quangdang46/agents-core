@@ -812,6 +812,10 @@ impl CliSession {
             self.thinking_option_id.lock().unwrap().as_deref(),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
+        // Guard, not a bare path removed after the await:
+        // aborting the turn future mid-run must not leak the
+        // 0600 MCP config (may carry secrets) until the stale
+        // sweep. Drop removes it on every exit path.
         let mut mcp_config_file = None;
         if let Some(servers) = &self.config.mcp_servers {
             if !servers.is_empty() {
@@ -820,7 +824,7 @@ impl CliSession {
                     Ok(path) => {
                         argv.push("--mcp-config".to_string());
                         argv.push(path.to_string_lossy().into_owned());
-                        mcp_config_file = Some(path);
+                        mcp_config_file = Some(crate::process::TempFileGuard::new(path));
                     }
                     Err(e) => {
                         return Err(agents_core::AgentsError::provider(
@@ -851,9 +855,7 @@ impl CliSession {
             },
         )
         .await;
-        if let Some(path) = mcp_config_file {
-            let _ = std::fs::remove_file(path);
-        }
+        drop(mcp_config_file);
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
         }
@@ -1992,5 +1994,81 @@ mod tests {
         assert!(stdin_log.contains("hello"), "stdin log: {stdin_log}");
         assert!(stdin_log.contains("again"), "stdin log: {stdin_log}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn claude_one_shot_abort_removes_mcp_config_file() {
+        // Aborting the turn future mid-run used to skip the
+        // post-await remove and leak the 0600 MCP config
+        // (may carry secrets) until the stale sweep. The
+        // TempFileGuard drop removes it on abort too.
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.log");
+        let content = format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nsleep 30",
+            argv_log.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "claude", &content);
+        let spec = ProviderSpec {
+            id: std::borrow::Cow::Borrowed("claude"),
+            base_id: "claude",
+            extra_args: Vec::new(),
+            label: std::borrow::Cow::Borrowed("Claude Code"),
+            binary: std::borrow::Cow::Owned(script.to_string_lossy().into_owned()),
+            one_shot_args: Some(vec!["--print"]),
+            prompt_via_stdin: false,
+            session_dir: None,
+            modes: vec![mode("default", "Default", Some(false))],
+            models: vec![],
+            env: HashMap::new(),
+            env_pass_through: Vec::new(),
+            rpc_timeout_ms: None,
+            models_configured: false,
+        };
+        let session = std::sync::Arc::new(CliSession::new(
+            spec,
+            script,
+            AgentSessionConfig {
+                provider: "claude".into(),
+                cwd: "/tmp".into(),
+                mcp_servers: Some(HashMap::from([(
+                    "paseo".to_string(),
+                    agents_core::provider::McpServerConfig::Stdio {
+                        command: "/bin/agents-mcp".into(),
+                        args: None,
+                        env: None,
+                        always_load: None,
+                    },
+                )])),
+                ..Default::default()
+            },
+        ));
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hello", &tx).await });
+        // Wait for the fake to record argv (config written,
+        // child running), then abort the turn future.
+        let mut config_path = None;
+        for _ in 0..100 {
+            if let Ok(logged) = std::fs::read_to_string(&argv_log) {
+                let parts: Vec<&str> = logged.split_whitespace().collect();
+                if let Some(pos) = parts.iter().position(|part| *part == "--mcp-config") {
+                    config_path = parts.get(pos + 1).map(|path| path.to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let config_path = config_path.expect("fake claude never saw --mcp-config");
+        assert!(
+            std::path::Path::new(&config_path).exists(),
+            "config missing while turn runs"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            !std::path::Path::new(&config_path).exists(),
+            "mcp config leaked after abort: {config_path}"
+        );
     }
 }

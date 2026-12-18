@@ -123,28 +123,85 @@ pub(crate) fn take_and_kill_child_slot(child: &std::sync::Mutex<Option<tokio::pr
 /// own close/drop paths group-kill instead.
 pub(crate) struct SpawnGuard {
     child: Option<tokio::process::Child>,
+    /// Helper tasks (stdin writer, stdout reader, stderr
+    /// drain) that must not outlive the spawn: aborting the
+    /// owning future otherwise detaches them against a dead
+    /// child's pipes (writer parked on a full stdin pipe,
+    /// reader holding parse-budget guards for queued lines).
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 impl SpawnGuard {
     pub(crate) fn new(child: tokio::process::Child) -> Self {
-        SpawnGuard { child: Some(child) }
+        SpawnGuard {
+            child: Some(child),
+            tasks: Vec::new(),
+        }
     }
 
     pub(crate) fn child_mut(&mut self) -> &mut tokio::process::Child {
         self.child.as_mut().expect("spawn guard child present")
     }
 
+    /// Track a helper task: guard drop aborts it. Tracking
+    /// the same handle twice is harmless (abort is
+    /// idempotent).
+    pub(crate) fn track<T>(&mut self, task: &tokio::task::JoinHandle<T>) {
+        self.tasks.push(task.abort_handle());
+    }
+
+    /// The child was waited on (reaped): drop must not
+    /// group-kill, because the pid/pgid may already have
+    /// been reused by an unrelated process. Tracked tasks
+    /// still abort on drop.
+    pub(crate) fn disarm_kill(&mut self) {
+        self.child = None;
+    }
+
     /// Hand the child to its long-term owner; drop is then
     /// a no-op for the guard.
     pub(crate) fn into_child(mut self) -> tokio::process::Child {
+        self.tasks.clear();
         self.child.take().expect("spawn guard child present")
     }
 }
 
 impl Drop for SpawnGuard {
     fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
         if let Some(mut child) = self.child.take() {
             kill_child_group(&mut child);
+        }
+    }
+}
+
+/// RAII owner for a private temp file (MCP config, may carry
+/// secrets at 0600): drop removes it, so aborting the future
+/// that was using it (one-shot Claude turn, interactive
+/// respawn handshake) cannot leak the file until the stale
+/// sweep. Shared by the one-shot CLI path (local guard) and
+/// the interactive Claude session (guard in the session
+/// slot; take/overwrite/drop all remove).
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        TempFileGuard { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard path present")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -384,7 +441,7 @@ async fn run_one_shot_with_exit_grace(
     parse_budget: std::sync::Arc<agents_core::parse_budget::ParseBudget>,
     mut on_line: impl FnMut(String),
 ) -> Result<std::process::ExitStatus, AgentsError> {
-    let mut child = spawn_retrying_etxtbsy(|| {
+    let child = spawn_retrying_etxtbsy(|| {
         let mut cmd = Command::new(binary);
         cmd.args(args)
             .current_dir(cwd)
@@ -400,13 +457,20 @@ async fn run_one_shot_with_exit_grace(
     })
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
-    let (mut stderr_tail, stderr_shared) = drain_child_stderr(&mut child);
+    // Guard from spawn to wait: aborting this future (caller
+    // timeout, task abort) must group-kill (kill_on_drop is
+    // leader-only and orphans grandchildren) and abort the
+    // writer/reader/stderr tasks instead of detaching them.
+    // `disarm_kill` runs once the child is waited on.
+    let mut guard = SpawnGuard::new(child);
+    let (mut stderr_tail, stderr_shared) = drain_child_stderr(guard.child_mut());
+    guard.track(&stderr_tail);
     // Writer task, concurrent with the stdout reader below: a
     // prompt larger than the pipe buffer deadlocked against a
     // child flooding stdout before consuming stdin, and cancel
     // was unreachable while the inline write blocked. EPIPE on
     // early child exit stays non-fatal, as before.
-    let writer = child.stdin.take().map(|mut stdin| {
+    let writer = guard.child_mut().stdin.take().map(|mut stdin| {
         let prompt = prompt.to_owned();
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt as _;
@@ -414,7 +478,10 @@ async fn run_one_shot_with_exit_grace(
             let _ = stdin.shutdown().await;
         })
     });
-    let stdout = child.stdout.take();
+    if let Some(writer) = &writer {
+        guard.track(writer);
+    }
+    let stdout = guard.child_mut().stdout.take();
     if let Some(stdout) = stdout {
         // Reader task owns the bounded line reader: polling
         // cancellation by timing out the read future directly
@@ -433,7 +500,7 @@ async fn run_one_shot_with_exit_grace(
             ReadFailed(std::io::Error),
         }
         let (tx, mut rx) = crate::transport_channel::transport_incoming_channel::<OneShotLine>();
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout);
             loop {
                 let read = agents_core::line_reader::read_line_bounded(
@@ -464,13 +531,14 @@ async fn run_one_shot_with_exit_grace(
                 }
             }
         });
+        guard.track(&reader_task);
         let mut child_exited_at: Option<tokio::time::Instant> = None;
         loop {
             // Child exited but a grandchild inherits stdout:
             // EOF may never come. Drain briefly for in-flight
             // lines, then stop instead of hanging on the
             // grandchild's lifetime.
-            if child_exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
+            if child_exited_at.is_none() && matches!(guard.child_mut().try_wait(), Ok(Some(_))) {
                 child_exited_at = Some(tokio::time::Instant::now());
             }
             if let Some(exited_at) = child_exited_at {
@@ -482,8 +550,9 @@ async fn run_one_shot_with_exit_grace(
                 if let Some(writer) = &writer {
                     writer.abort();
                 }
-                kill_child_group(&mut child);
-                let _ = child.wait().await;
+                kill_child_group(guard.child_mut());
+                let _ = guard.child_mut().wait().await;
+                guard.disarm_kill();
                 return Err(AgentsError::provider(
                     binary.to_string_lossy(),
                     "interrupted",
@@ -501,8 +570,9 @@ async fn run_one_shot_with_exit_grace(
                     if let Some(writer) = &writer {
                         writer.abort();
                     }
-                    kill_child_group(&mut child);
-                    let _ = child.wait().await;
+                    kill_child_group(guard.child_mut());
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
                     stderr_tail.abort();
                     return Err(AgentsError::provider(
                         binary.to_string_lossy(),
@@ -513,8 +583,9 @@ async fn run_one_shot_with_exit_grace(
                     if let Some(writer) = &writer {
                         writer.abort();
                     }
-                    kill_child_group(&mut child);
-                    let _ = child.wait().await;
+                    kill_child_group(guard.child_mut());
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
                     return Err(AgentsError::provider(
                         binary.to_string_lossy(),
                         "provider stdout line exceeded 100 MiB cap; killed",
@@ -528,8 +599,9 @@ async fn run_one_shot_with_exit_grace(
                     if let Some(writer) = &writer {
                         writer.abort();
                     }
-                    kill_child_group(&mut child);
-                    let _ = child.wait().await;
+                    kill_child_group(guard.child_mut());
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
                     stderr_tail.abort();
                     return Err(AgentsError::provider(
                         binary.to_string_lossy(),
@@ -552,12 +624,13 @@ async fn run_one_shot_with_exit_grace(
     // turn (and the session behind it) forever.
     let deadline = tokio::time::Instant::now() + exit_grace;
     let status = loop {
-        match child.try_wait() {
+        match guard.child_mut().try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    kill_child_group(&mut child);
-                    let _ = child.wait().await;
+                    kill_child_group(guard.child_mut());
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
                     stderr_tail.abort();
                     return Err(AgentsError::provider(
                         binary.to_string_lossy(),
@@ -565,8 +638,9 @@ async fn run_one_shot_with_exit_grace(
                     ));
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    kill_child_group(&mut child);
-                    let _ = child.wait().await;
+                    kill_child_group(guard.child_mut());
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
                     stderr_tail.abort();
                     return Err(AgentsError::provider(
                         binary.to_string_lossy(),
@@ -583,6 +657,10 @@ async fn run_one_shot_with_exit_grace(
             }
         }
     };
+    // Waited on (try_wait reaped it): guard drop must not
+    // group-kill a possibly-reused pgid. Tracked tasks still
+    // abort on drop, including an abort during the tail wait.
+    guard.disarm_kill();
     if !status.success() {
         // Bounded tail wait: a grandchild inheriting stderr
         // keeps the pipe open after the child exits; awaiting
@@ -834,6 +912,94 @@ mod tests {
         drop(guard);
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "grandchild survived spawn guard drop");
+    }
+
+    #[tokio::test]
+    async fn one_shot_abort_group_kills_grandchildren() {
+        // Aborting the run future (caller timeout / task
+        // abort) drops the bare child handle: kill_on_drop
+        // reaches only the leader. The SpawnGuard must
+        // group-kill so the grandchild never runs.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
+        let task = tokio::spawn(async move {
+            run_one_shot(
+                &sh,
+                &["-c".to_string(), script],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived one-shot abort");
+    }
+
+    #[tokio::test]
+    async fn spawn_guard_drop_aborts_tracked_tasks_and_disarm_spares_group() {
+        let sh = find_binary("sh").expect("sh on PATH");
+        // Tracked helper tasks abort on guard drop instead
+        // of detaching against the dead child's pipes.
+        let mut cmd = Command::new(&sh);
+        cmd.args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_provider_child(&mut cmd);
+        let mut guard = SpawnGuard::new(cmd.spawn().unwrap());
+        let helper = tokio::spawn(std::future::pending::<()>());
+        guard.track(&helper);
+        drop(guard);
+        assert!(helper.await.unwrap_err().is_cancelled());
+        // Disarmed after wait: the leader was reaped, its
+        // pgid may be reused, so drop must not group-kill.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-ran");
+        let script = format!("(sleep 1; touch {}) & exit 0", marker.display());
+        let mut cmd = Command::new(&sh);
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_provider_child(&mut cmd);
+        let mut guard = SpawnGuard::new(cmd.spawn().unwrap());
+        assert!(guard.child_mut().wait().await.unwrap().success());
+        guard.disarm_kill();
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(marker.exists(), "disarmed guard still group-killed");
+    }
+
+    #[test]
+    fn temp_file_guard_drop_removes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let guard = TempFileGuard::new(path.clone());
+        assert_eq!(guard.path(), path);
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists(), "temp file survived guard drop");
+        // Slot overwrite (interactive respawn publish) drops
+        // the previous guard and removes its file.
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        std::fs::write(&first, "{}").unwrap();
+        std::fs::write(&second, "{}").unwrap();
+        let mut slot = Some(TempFileGuard::new(first.clone()));
+        assert!(slot.is_some() && first.exists());
+        slot = Some(TempFileGuard::new(second.clone()));
+        assert!(!first.exists() && second.exists());
+        drop(slot.take());
+        assert!(!second.exists());
     }
 
     #[tokio::test]
