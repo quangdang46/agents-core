@@ -493,6 +493,79 @@ where
     }
 }
 
+/// Typed daemon construction/startup/serve failure: the
+/// process exit is decided by the variant, never by sniffing
+/// an `io::ErrorKind` -- a bind-policy refusal and an OS
+/// `EACCES` on a privileged port are both `PermissionDenied`
+/// as kinds, but the policy refusal is invalid config
+/// (exit 2, docs/cli.md) and the OS failure is generic
+/// (exit 1). Likewise a corrupt persisted server identity
+/// (`Core(InvalidConfig)`, exit 2) must not flatten into the
+/// same bucket as an unwritable home (`Core(Io)` / `Io`,
+/// exit 1).
+#[derive(Debug)]
+pub enum DaemonStartupError {
+    /// Invalid operator configuration (e.g. a non-UTF-8
+    /// password environment variable): exit 2.
+    Config(String),
+    /// Fail-closed bind policy refusal (non-loopback without
+    /// auth, or without anything a remote client could
+    /// authenticate with): exit 2.
+    Policy(String),
+    /// Core failure, carrying its own taxonomy
+    /// (`AgentsError::cli_exit_code`): a corrupt `server-id`
+    /// is `InvalidConfig` (2), an unwritable home is `Io` (1).
+    Core(agents_core::AgentsError),
+    /// OS / I/O failure (bind `EACCES`, address in use,
+    /// credential write, accept/serve I/O): exit 1.
+    Io(std::io::Error),
+}
+
+impl DaemonStartupError {
+    /// Process exit for this failure (docs/cli.md matrix).
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            DaemonStartupError::Config(_) | DaemonStartupError::Policy(_) => 2,
+            DaemonStartupError::Core(error) => error.cli_exit_code(),
+            DaemonStartupError::Io(_) => 1,
+        }
+    }
+}
+
+impl std::fmt::Display for DaemonStartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DaemonStartupError::Config(message) | DaemonStartupError::Policy(message) => {
+                write!(f, "{message}")
+            }
+            DaemonStartupError::Core(error) => write!(f, "{error}"),
+            DaemonStartupError::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonStartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DaemonStartupError::Core(error) => Some(error),
+            DaemonStartupError::Io(error) => Some(error),
+            DaemonStartupError::Config(_) | DaemonStartupError::Policy(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for DaemonStartupError {
+    fn from(error: std::io::Error) -> Self {
+        DaemonStartupError::Io(error)
+    }
+}
+
+impl From<agents_core::AgentsError> for DaemonStartupError {
+    fn from(error: agents_core::AgentsError) -> Self {
+        DaemonStartupError::Core(error)
+    }
+}
+
 /// Daemon configuration (CLI flags / env).
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -696,19 +769,19 @@ impl Daemon {
     /// server identity is an error, never a silently rotated
     /// fresh UUID (peers pin this identity; rotating it per run
     /// breaks pinning and looks like a different host).
-    pub fn try_new(core: AgentsCore, config: DaemonConfig) -> std::io::Result<Self> {
+    pub fn try_new(core: AgentsCore, config: DaemonConfig) -> Result<Self, DaemonStartupError> {
         let home = core.home().clone();
         let auth = Arc::new(match &config.password {
             Some(password) => AuthManager::new(home.clone(), Some(password.clone())),
             // Non-UTF-8 password env fails construction (and so
             // daemon start) instead of serving with no password.
-            None => AuthManager::from_env(home.clone())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            None => AuthManager::from_env(home.clone()).map_err(DaemonStartupError::Config)?,
         });
         // Empty server_id means persistent identity from the core home.
         let server_id = if config.server_id.is_empty() {
-            agents_core::load_or_create_server_id(&home)
-                .map_err(|e| std::io::Error::other(e.to_string()))?
+            // Typed: corrupt identity is InvalidConfig
+            // (exit 2), unwritable home is Io (exit 1).
+            agents_core::load_or_create_server_id(&home)?
         } else {
             config.server_id.clone()
         };
@@ -757,7 +830,7 @@ impl Daemon {
     /// Bind the listener, enforcing the bind policy and writing the
     /// local-credential file. The caller picks the port (`0` = ephemeral,
     /// used by tests); `listener.local_addr()` reports the bound port.
-    pub async fn bind(&self) -> std::io::Result<TcpListener> {
+    pub async fn bind(&self) -> Result<TcpListener, DaemonStartupError> {
         // Pre-bind check on the configured host string: a plainly
         // non-loopback host fails before any socket exists.
         let mut warned_non_loopback = false;
@@ -782,7 +855,7 @@ impl Daemon {
         // Fresh local credential every run, mode 0600 (see auth.rs).
         self.auth
             .write_local_credential()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(|e| DaemonStartupError::Io(std::io::Error::other(e.to_string())))?;
         // Record the actually-bound address so routed CLI
         // commands find this daemon even on --port 0 / overrides
         // that appear nowhere in config.
@@ -796,7 +869,7 @@ impl Daemon {
     /// Enforce the bind policy against an actually-bound address
     /// (post-bind in `bind`, or an embedder-supplied listener in
     /// `serve`). IPv4-mapped IPv6 loopback counts as loopback.
-    fn enforce_bound_addr(&self, addr: SocketAddr, label: &str) -> std::io::Result<()> {
+    fn enforce_bound_addr(&self, addr: SocketAddr, label: &str) -> Result<(), DaemonStartupError> {
         if is_loopback_ip(addr.ip()) {
             return Ok(());
         }
@@ -806,26 +879,20 @@ impl Daemon {
     /// Fail-closed policy for a non-loopback bind, however it was
     /// detected (host string or bound address): auth must be enabled
     /// and a remote client must have something to authenticate with.
-    fn enforce_non_loopback_policy(&self, label: &str) -> std::io::Result<()> {
+    fn enforce_non_loopback_policy(&self, label: &str) -> Result<(), DaemonStartupError> {
         if !self.config.auth_required {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing non-loopback bind {label} with auth disabled: \
-                     --unsafe-disable-auth is loopback-only"
-                ),
-            ));
+            return Err(DaemonStartupError::Policy(format!(
+                "refusing non-loopback bind {label} with auth disabled: \
+                 --unsafe-disable-auth is loopback-only"
+            )));
         }
         if !self.auth.password_configured() && !self.auth.has_live_credential() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing non-loopback bind {label}: no password configured and no \
-                     live credential principal exists, so no remote client could \
-                     authenticate. Set AGENTS_CORE_PASSWORD or pair a device first \
-                     (`agents daemon pair`)."
-                ),
-            ));
+            return Err(DaemonStartupError::Policy(format!(
+                "refusing non-loopback bind {label}: no password configured and no \
+                 live credential principal exists, so no remote client could \
+                 authenticate. Set AGENTS_CORE_PASSWORD or pair a device first \
+                 (`agents daemon pair`)."
+            )));
         }
         eprintln!(
             "agents-daemon: WARNING binding non-loopback {label} over plaintext ws:// — \
@@ -900,7 +967,7 @@ impl Daemon {
         &self,
         listener: TcpListener,
         mut shutdown: oneshot::Receiver<()>,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), DaemonStartupError> {
         // An embedder-supplied listener bypasses `bind`, so enforce
         // the same policy on its actual address before serving.
         let bound = listener.local_addr()?;
@@ -912,7 +979,7 @@ impl Daemon {
             // file for routed CLI commands to find.
             self.auth
                 .write_local_credential()
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                .map_err(|e| DaemonStartupError::Io(std::io::Error::other(e.to_string())))?;
         }
         if let Err(e) = crate::discovery::write_discovery(self.core.home(), bound, &self.server_id)
         {
@@ -2460,8 +2527,68 @@ mod bind_policy_tests {
         let err = daemon
             .enforce_non_loopback_policy("foo.localhost (resolved to 192.168.1.5:6767)")
             .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(err, DaemonStartupError::Policy(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("resolved to 192.168.1.5"));
+    }
+
+    #[test]
+    fn startup_exit_codes_are_typed() {
+        // Corrupt persisted identity: InvalidConfig, exit 2.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("server-id"), "has space\n").unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let config = DaemonConfig {
+            password: Some("test-password".into()),
+            ..Default::default()
+        };
+        let err = Daemon::try_new(core, config)
+            .err()
+            .expect("try_new must fail");
+        assert!(
+            matches!(
+                err,
+                DaemonStartupError::Core(agents_core::AgentsError::InvalidConfig(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("corrupt"), "{err}");
+
+        // Unwritable home (a file where the home dir must
+        // be): I/O failure, exit 1 -- not the blanket 2 the
+        // flattened io::Error used to get in main.
+        let file_home = tempfile::NamedTempFile::new().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(file_home.path().to_path_buf()));
+        let config = DaemonConfig {
+            password: Some("test-password".into()),
+            ..Default::default()
+        };
+        let err = Daemon::try_new(core, config)
+            .err()
+            .expect("try_new must fail");
+        assert_eq!(err.exit_code(), 1, "{err:?}");
+
+        // Policy refusal is exit 2; an OS EACCES bind failure
+        // is exit 1 even though both are PermissionDenied as
+        // io kinds -- the variant decides, not the kind.
+        let policy = DaemonStartupError::Policy("refusing".into());
+        assert_eq!(policy.exit_code(), 2);
+        let eacces = DaemonStartupError::from(std::io::Error::from_raw_os_error(13));
+        assert!(matches!(eacces, DaemonStartupError::Io(_)));
+        assert_eq!(eacces.exit_code(), 1);
+        assert_eq!(DaemonStartupError::Config("bad env".into()).exit_code(), 2);
+    }
+
+    #[tokio::test]
+    async fn bind_policy_refusal_is_typed_policy_exit_2() {
+        let (daemon, _home) = make_daemon(|c| {
+            c.host = "0.0.0.0".to_string();
+            c.auth_required = false;
+        });
+        let err = daemon.bind().await.unwrap_err();
+        assert!(matches!(err, DaemonStartupError::Policy(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]

@@ -48,7 +48,11 @@ and port overrides are found without flags. An explicit
 `--daemon-url`/`$AGENTS_DAEMON_URL` value is validated at startup
 for every command: blank, non-`ws://`, non-loopback, userinfo, or
 a malformed port is `invalid_config` (exit `2`), including on
-local commands that never contact a daemon. A discovered or
+local commands that never contact a daemon. Bare/group help
+is the exception, answered before that validation: `agents
+forge` and `agents forge <name>` print forge help and exit
+`0` even with an invalid `$AGENTS_DAEMON_URL`, like the
+bare/group commands clap answers at parse time. A discovered or
 config-derived URL is handled distinctly: a non-loopback
 `daemon.listen` is a legitimate bind, so it resolves as-is and is
 refused only when a daemon call would send the loopback-only
@@ -208,7 +212,9 @@ returns the same workspace, a different payload conflicts),
 local and routed alike.
 `logs --after-seq <seq>` pages forward and
 `logs --before-seq <seq>` pages backward (daemon `agent.logs`
-direction parity; the two conflict).
+direction parity; the two conflict). `--after-seq` must be at
+least `1`: `--after-seq 0` is a usage error (exit `2`), never
+the tail page — omit both flags for the most recent rows.
 
 Two RPC fields have no CLI flag, deliberately. Plugin-managed
 worktree creation is RPC-only: `workspace create` takes no
@@ -229,6 +235,9 @@ applies and the message id is core-generated. Send
 (`switch --behavior` and `queue promote --behavior` are the
 CLI's behavior flags, for those operations only).
 
+Human `plugin ls` prints the lowercase status spelling
+(`running`/`stopped`/`crashed`/`failed`) on the local and
+daemon-routed paths alike.
 Schedule and plugin state is reported as stored, never
 hardcoded: human `schedule create|pause|resume` prints the
 schedule's real status (`active`/`paused`/`completed` — a
@@ -286,8 +295,9 @@ appear alongside the built-ins.
 - `provider doctor [<id>] --json` prints an array of rows even
   for a single id, each exactly `{provider, status, version,
   binary, missingEnv, auth, error}`: `version` is the first
-  `--version` line or `null`, `binary` is the resolved binary
-  name or `null` (built-ins resolve from the provider specs —
+  `--version` line or `null` (a probe that succeeds
+  with empty output reports `null`, never `""`), `binary` is
+  the resolved binary name or `null` (built-ins resolve from the provider specs —
   ACP spec wins, so `antigravity` is `agy`; a config override
   `command` wins over the spec, and a custom provider resolves
   through its `extends` chain; the built-in `mock`/`muse` are never probed
@@ -298,7 +308,9 @@ appear alongside the built-ins.
   `status` is one of `ok`, `missing-env`, `missing`,
   `unknown-binary`, `broken-config`, `not-registered`,
   `disabled`, `catalog-only`, or `broken (...)` with the probe
-  failure in parentheses. Exit behavior is under Exit codes.
+  failure in parentheses (`broken (exit 1)` for a nonzero
+  probe exit, `broken (signal 9)` for a signal death). Exit
+  behavior is under Exit codes.
 
 ## `--json`
 
@@ -321,6 +333,10 @@ without `--json`, and so do the plugin payload commands:
 (`plugin ls|logs|restart|reload|stop` and
 `plugin validate|init` have human text without the flag).
 
+`status --json` prints `{home, agents, running, providers}`
+with `home` always a string: a non-UTF-8 home (a valid path,
+honored byte-for-byte) renders in its lossy
+replacement-character spelling, like human output.
 Routed and local `--json` shapes match: agent documents
 (`create`/`archive`/`fork`/`ls`/`inspect`) are the one core projection
 (`agent_wire_json`) on both paths — local output previously
@@ -465,7 +481,8 @@ The matrix in detail:
   under `--json`), an invalid explicit
   `--daemon-url`/`$AGENTS_DAEMON_URL` (blank, non-`ws://`,
   non-loopback, userinfo, malformed port — on every command,
-  local included; see Routing), plus empty
+  local included, except bare/group help including bare
+  `forge`; see Routing), plus empty
   `switch` prompt/provider, unparseable or invalid-params
   (`-32602`, e.g. non-object tool arguments) plugin JSON
   arguments (`plugin call`/`settings set`/`provider
@@ -488,6 +505,19 @@ The matrix in detail:
   (fail closed, never an empty identity). A relative
   `worktrees.root` in config.json resolves against the core
   home; blank/tilde roots are invalid config.
+- Daemon startup (`agents daemon start`, which execs
+  `agents-daemon` on Unix, so its exit is the daemon's) uses
+  the same matrix by typed failure, never by `io` error kind:
+  a corrupt `server-id` / invalid `AGENTS_CORE_SERVER_ID`,
+  invalid config, and a bind-policy refusal (non-loopback
+  without auth or without anything a remote client could
+  authenticate with) exit `2`; an unwritable home, an OS bind
+  failure (including `EACCES` on a privileged port and
+  address-in-use), and other startup/serve I/O failures exit
+  `1`. The policy refusal and an OS `EACCES` are both
+  `PermissionDenied` as `io` kinds, so the daemon carries
+  them as distinct typed errors
+  (`agents_daemon::DaemonStartupError`).
 - `provider doctor <id>` for one bad provider prints its one
   report document and exits `1`; `provider catalog <id>` whose
   entry carries an `error` (broken config, failed/timed-out

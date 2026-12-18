@@ -24,4 +24,4 @@ pub use auth::{AuthManager, Authenticated, IssuerBinding, PrincipalKind};
 pub use home_lock::DaemonHomeLock;
 pub use protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
 pub use rpc::{RpcContext, SessionState};
-pub use server::{Daemon, DaemonConfig};
+pub use server::{Daemon, DaemonConfig, DaemonStartupError};
