@@ -131,16 +131,31 @@ fn metadata(over: &ProviderOverride, label: &str) -> ProviderMetadata {
 /// Record why an `agents.providers` entry was not registered as
 /// written. Diagnostics surface in the daemon log and as the
 /// provider's `error` in `provider ls` / `provider.list`; the
-/// entry is never silently dropped. A diagnostic for an id that
-/// still has a built-in client (e.g. an empty `command` override
-/// on `claude`) rides on that built-in's listing entry.
+/// entry is never silently dropped. Built-ins register first,
+/// so a broken entry for a built-in id (typo `enable: false`,
+/// unknown `extends`, `extends: "omp"`, empty `command`, …)
+/// unregisters that built-in before the diagnostic is recorded:
+/// the provider lists unavailable with its `error` and cannot
+/// run with default settings the config never asked for
+/// (docs/custom-providers.md). The built-in's label carries
+/// into the diagnostic when the entry sets none.
 fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride, error: String) {
+    let existing = registry.metadata(id).cloned();
+    registry.unregister(id);
     registry.add_diagnostic(ProviderDiagnostic {
         provider: id.to_string(),
         error,
-        label: over.label.clone(),
-        description: over.description.clone(),
-        order: over.order,
+        label: over
+            .label
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|m| m.label.clone())),
+        description: over
+            .description
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|m| m.description.clone())),
+        order: over
+            .order
+            .or_else(|| existing.as_ref().and_then(|m| m.order)),
     });
 }
 
@@ -385,11 +400,14 @@ pub fn builtin_registry() -> ProviderRegistry {
 ///
 /// An entry that cannot register as written (invalid id, unknown
 /// `extends`, `extends: "acp"` without a command, an empty
-/// `command`, the unwired `omp`) is skipped — a typo must not
-/// take the daemon down — but recorded as a
-/// [`ProviderDiagnostic`] on the registry instead of silently
-/// dropped. `enabled: false` hides a provider without a
-/// diagnostic.
+/// `command`, a near-miss typo key, the unwired `omp`) is
+/// skipped — a typo must not take the daemon down — but recorded
+/// as a [`ProviderDiagnostic`] on the registry instead of
+/// silently dropped. When the entry's id is a built-in, the
+/// built-in client is unregistered too: a broken `claude` entry
+/// lists unavailable with its error instead of running the
+/// default `claude` behind it. `enabled: false` hides a
+/// provider without a diagnostic.
 pub fn registry_with_overrides(overrides: &HashMap<String, ProviderOverride>) -> ProviderRegistry {
     let discovered = default_claude_settings_path()
         .map(|path| load_claude_settings_models(&path))
@@ -940,16 +958,21 @@ mod tests {
         assert!(diagnostics["blank-command"].contains("'command' is empty"));
         assert!(diagnostics["omp"].contains("'omp' is not wired"));
         assert!(diagnostics["omp-work"].contains("'omp' is not wired"));
-        // Empty command on a built-in: diagnostic rides on the
-        // built-in, which stays registered with its default binary.
+        // Empty command on a built-in: the built-in is
+        // unregistered, not left running its default binary
+        // behind the diagnostic.
         assert!(diagnostics["claude"].contains("'command' is empty"));
-        assert!(registry.get("claude").is_some());
+        assert!(registry.get("claude").is_none());
+        assert_eq!(
+            registry.diagnostic("claude").unwrap().label.as_deref(),
+            Some("Claude Code")
+        );
         // Disabled entries are intentional: no diagnostic, hidden.
         assert!(!diagnostics.contains_key("hidden"));
         assert!(!diagnostics.contains_key("omp-off"));
         assert!(registry.get("hidden").is_none());
         // Broken customs do not register, but list with their error.
-        for id in ["mystery", "no-command", "empty-command", "omp"] {
+        for id in ["mystery", "no-command", "empty-command", "omp", "claude"] {
             assert!(registry.get(id).is_none(), "{id}");
             assert!(registry.listing_ids().iter().any(|listed| listed == id));
             assert!(!registry.providers().iter().any(|listed| listed == id));
@@ -980,6 +1003,7 @@ mod tests {
         assert_eq!(ids[3], "antigravity");
         let mystery = &entries[0];
         assert!(!mystery.available);
+        assert!(!mystery.runnable);
         assert!(mystery
             .error
             .as_deref()
@@ -990,12 +1014,125 @@ mod tests {
         assert_eq!(alpha.description.as_deref(), Some("First custom"));
         assert_eq!(alpha.order, Some(1.0));
         assert!(alpha.error.is_none());
+        assert!(alpha.runnable);
         // A single diagnostic id lists its error entry instead of
         // provider_unavailable; a truly unknown id still errors.
         let one = core.provider_catalogs(Some("mystery")).await.unwrap();
         assert_eq!(one.len(), 1);
         assert!(one[0].error.is_some());
         assert!(core.provider_catalogs(Some("nope")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn broken_builtin_entry_unregisters_default_client() {
+        // Every diagnostic kind on a built-in id — typo
+        // `enable: false` (the user meant to disable it),
+        // unknown `extends`, `extends: "omp"`, empty `command`,
+        // `extends: "acp"` without a command — unregisters the
+        // built-in instead of leaving the default client
+        // runnable behind an `error` listing. ACP built-ins
+        // (copilot) behave the same as CLI built-ins (claude).
+        for (id, entry, needle) in [
+            ("claude", serde_json::json!({ "enable": false }), "'enable'"),
+            (
+                "claude",
+                serde_json::json!({ "extends": "nope" }),
+                "unknown extends 'nope'",
+            ),
+            (
+                "claude",
+                serde_json::json!({ "extends": "omp" }),
+                "'omp' is not wired",
+            ),
+            (
+                "claude",
+                serde_json::json!({ "command": "" }),
+                "'command' is empty",
+            ),
+            (
+                "codex",
+                serde_json::json!({ "extends": "acp" }),
+                "requires a 'command'",
+            ),
+            (
+                "copilot",
+                serde_json::json!({ "enable": false }),
+                "'enable'",
+            ),
+        ] {
+            let registry =
+                registry_with_overrides(&overrides_from_json(serde_json::json!({ id: entry })));
+            assert!(registry.get(id).is_none(), "{id} {entry} must not run");
+            assert!(
+                !registry.providers().iter().any(|listed| listed == id),
+                "{id} {entry}"
+            );
+            assert!(
+                registry.listing_ids().iter().any(|listed| listed == id),
+                "{id} {entry} must still list"
+            );
+            let diagnostic = registry.diagnostic(id).expect("diagnostic");
+            assert!(
+                diagnostic.error.contains(needle),
+                "{id} {entry}: {}",
+                diagnostic.error
+            );
+            // The catalog entry is unavailable + non-runnable
+            // with the error, never available:true + error.
+            let home = tempfile::tempdir().unwrap();
+            let core = agents_core::AgentsCore::new(agents_core::CoreConfig::new(
+                home.path().to_path_buf(),
+            ));
+            core.register_provider_registry(registry).await;
+            let entries = core.provider_catalogs(Some(id)).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(!entries[0].available, "{id} {entry}");
+            assert!(!entries[0].runnable, "{id} {entry}");
+            assert!(entries[0].error.as_deref().unwrap().contains(needle));
+            let json = serde_json::to_value(&entries[0]).unwrap();
+            assert_eq!(json["available"], false, "{id} {entry}: {json}");
+            assert_eq!(json["runnable"], false, "{id} {entry}: {json}");
+        }
+        // A valid entry for the same built-in still registers.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "claude": { "label": "Claude Work" }
+        })));
+        assert!(registry.get("claude").is_some());
+        assert!(registry.diagnostics().is_empty());
+    }
+
+    #[tokio::test]
+    async fn muse_base_catalog_only_runnable_false() {
+        // Muse (and a custom extending it) is catalog-only:
+        // `available` tracks the binary, but `runnable` is
+        // false so JSON consumers do not read available:true +
+        // empty models as a runnable provider.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "musey": { "extends": "muse", "label": "Musey" }
+        })));
+        assert!(registry.diagnostics().is_empty());
+        for id in ["muse", "musey"] {
+            let client = registry.get(id).expect(id);
+            assert!(!client.runnable(), "{id}");
+        }
+        assert!(registry.get("mock").unwrap().runnable());
+        assert!(registry.get("claude").unwrap().runnable());
+        let home = tempfile::tempdir().unwrap();
+        let core =
+            agents_core::AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider_registry(registry).await;
+        for id in ["muse", "musey"] {
+            let entries = core.provider_catalogs(Some(id)).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(!entries[0].runnable, "{id}");
+            assert!(entries[0].models.is_empty(), "{id}");
+            assert!(entries[0].error.is_none(), "{id}");
+            let json = serde_json::to_value(&entries[0]).unwrap();
+            assert_eq!(json["runnable"], false, "{id}: {json}");
+        }
+        let entries = core.provider_catalogs(Some("mock")).await.unwrap();
+        assert!(entries[0].runnable);
+        assert_eq!(serde_json::to_value(&entries[0]).unwrap()["runnable"], true);
     }
 
     #[tokio::test]

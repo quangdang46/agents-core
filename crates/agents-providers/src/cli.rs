@@ -311,6 +311,13 @@ impl AgentClient for CliProviderClient {
     async fn is_available(&self) -> bool {
         self.binary_path.is_some()
     }
+
+    fn runnable(&self) -> bool {
+        // Mirror the `run` gate in `CliSession::run`: the
+        // claude base runs stream-json, every other base needs
+        // a one-shot argv. No one-shot (muse) is catalog-only.
+        self.spec.base_id == "claude" || self.spec.one_shot_args.is_some()
+    }
 }
 
 /// Extra argv for one-shot providers: the selected model and mode

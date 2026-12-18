@@ -4489,12 +4489,20 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             // register; they carry their diagnostic as `error`
             // instead of vanishing (docs/custom-providers.md).
             for id in registry.listing_ids() {
-                let available = match registry.get(&id) {
+                let client = registry.get(&id);
+                let available = match &client {
                     Some(client) => client.is_available().await,
                     None => false,
                 };
                 let metadata = registry.metadata(&id);
                 let diagnostic = registry.diagnostic(&id);
+                // `available` is binary presence; `runnable`
+                // separates catalog-only bases (muse, incl.
+                // customs extending it) and diagnostic entries
+                // (broken config, no client) from providers a
+                // run can actually use.
+                let runnable =
+                    diagnostic.is_none() && client.as_ref().is_some_and(|c| c.runnable());
                 rows.push(serde_json::json!({
                     "provider": id,
                     "label": metadata.and_then(|m| m.label.clone())
@@ -4504,6 +4512,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "order": metadata.and_then(|m| m.order)
                         .or_else(|| diagnostic.and_then(|d| d.order)),
                     "available": available,
+                    "runnable": runnable,
                     "error": diagnostic.map(|d| d.error.clone()),
                 }));
             }
@@ -4511,10 +4520,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &rows);
             } else {
                 for row in rows {
-                    let base = provider_base(&overrides, row["provider"].as_str().unwrap_or(""));
                     let status = if let Some(error) = row["error"].as_str() {
                         format!("error: {}", display_field(error))
-                    } else if base == "muse" {
+                    } else if !row["runnable"].as_bool().unwrap_or(true) {
                         // Binary may be present, but run is
                         // catalog-only (doctor says the same).
                         "catalog-only".to_string()
@@ -4534,7 +4542,6 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         }
         Commands::Provider(ProviderCommands::Catalog { id }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
-            let overrides = core.load_daemon_config()?.agents.providers;
             let entries = core.provider_catalogs(Some(&id)).await?;
             let entry = entries
                 .into_iter()
@@ -4551,7 +4558,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         // never checked; the error line below
                         // carries the reason.
                         "unavailable"
-                    } else if provider_base(&overrides, &entry.provider) == "muse" {
+                    } else if !entry.runnable {
+                        // Catalog-only base (muse): binary may
+                        // be present, run is unavailable.
                         "catalog-only"
                     } else if entry.available {
                         "available"

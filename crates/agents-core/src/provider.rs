@@ -1195,6 +1195,15 @@ pub trait AgentClient: Send + Sync {
 
     async fn is_available(&self) -> bool;
 
+    /// Whether sessions of this provider can actually run a
+    /// turn. Catalog-only clients (the muse base: availability
+    /// and catalog only, `run` always `ProviderUnavailable`)
+    /// return `false` so listings can say so (`runnable: false`)
+    /// instead of a bare `available: true` with no models.
+    fn runnable(&self) -> bool {
+        true
+    }
+
     /// Validate merged `providerOptions` (provider defaults from
     /// `agents.providers.<id>.options` deep-merged under the
     /// agent's own options, core-owned keys already excluded) at

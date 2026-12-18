@@ -31,7 +31,17 @@ names the likely key; far unknown keys stay preserved), or
 > is logged by the daemon at startup and listed by
 > `agents provider ls` / `provider.list` as an unavailable
 > provider carrying the reason in its `error` field; it is
-> never silently dropped. Providers with an explicit `order`
+> never silently dropped. That includes a broken entry for a
+> built-in id (e.g. `claude` with `enable: false`): the
+> built-in is unregistered, so `create`/`run --provider claude`
+> refuse instead of running the default `claude` behind the
+> error, `provider doctor claude` reports `broken-config`, and
+> the listing carries `available: false` with `runnable: false`.
+> Catalog-only bases (`muse`, including customs extending it)
+> likewise list `runnable: false` in `provider ls --json`,
+> `provider catalog --json`, and `provider.list` even when the
+> binary makes them `available: true`; runnable providers list
+> `runnable: true`. Providers with an explicit `order`
 > list first, ascending; unordered providers follow
 > alphabetically. The rest of this file is partly the upstream
 > target contract: `omp`, `options.*` beyond
@@ -141,7 +151,7 @@ See [providers.md](providers.md) for the adapter contract.
 
 ## Extending a built-in provider
 
-Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, mock, muse, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending `mock` gives a custom mock (doctor `ok`); extending `muse` stays catalog-only (doctor `catalog-only`, run unavailable), like the built-in. Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
+Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, mock, muse, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending `mock` gives a custom mock (doctor `ok`); extending `muse` stays catalog-only (doctor `catalog-only`, `runnable: false` in provider listings, run unavailable), like the built-in. Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
 
 ```json
 {
