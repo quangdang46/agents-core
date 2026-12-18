@@ -64,12 +64,36 @@ same agents. Do not add `--caller-agent` here: that flag is how
 the daemon stamps an injected per-agent server with its caller's
 identity, and a hand-configured server has no caller agent.
 
-Methods: `initialize` (protocol versions `2025-06-18`,
-`2025-03-26`, `2024-11-05`; the client's version is echoed when
-known, otherwise the newest supported is negotiated), `ping`,
-`tools/list`, `tools/call`. Notifications (no `id`, e.g.
-`notifications/initialized`) get no reply. A line over the 100 MiB
-stdio cap is refused with a parse error and discarded to the next
+Methods: `initialize`, `ping`, `tools/list`, `tools/call`.
+`initialize` is negotiation only, not a lifecycle gate: the
+handler is stateless and requests dispatch concurrently, so
+`tools/list` / `tools/call` / `ping` work without it,
+`initialize` may repeat, and `notifications/initialized` is an
+optional no-op. Its `protocolVersion` is echoed when it names
+a supported version (`2025-06-18`, `2025-03-26`, `2024-11-05`);
+a missing, non-string, or unknown version negotiates the
+newest supported (`2025-06-18`), and `capabilities` /
+`clientInfo` are accepted and ignored. `tools/list` is a
+single page — the whole policy-filtered catalog, no
+`nextCursor` member — so a `cursor` parameter (any non-null
+value; this server never issues one) is refused `-32602`
+instead of being ignored into a re-served first page.
+
+Envelope rules are exact. A notification is a JSON object
+with no `id` member: it never gets a reply and is never
+dispatched, even when the rest of the envelope is invalid
+(wrong `jsonrpc`, non-string `method`, array `params`,
+unknown method, a `tools/call` shape). A request carries
+`"jsonrpc": "2.0"` exactly, a non-empty string `method`, an
+`id` that is a string (empty included) or an integer, and
+`params` absent or an object; extra top-level members are
+ignored. Anything else with an `id` member — null, boolean,
+object, array, or fractional id, missing/empty/non-string
+method, non-object `params` (null and arrays included),
+wrong `jsonrpc` — plus batches and non-objects, which have
+no `id` member to claim notification status, answers
+`-32600` with a null id when no valid id can be echoed.
+A line over the 100 MiB stdio cap is refused with a parse error and discarded to the next
 newline. At most 32 requests are in flight: the permit is taken
 before a line is read, so the line being read counts against the
 bound instead of buffering unboundedly behind it. Dispatched
@@ -98,10 +122,9 @@ aborted, and the server exits instead of hanging on the dead
 pipe after stdin closes.
 
 Errors follow JSON-RPC: `-32700` parse error, `-32600` invalid
-request envelope (batch/non-object, wrong `jsonrpc`, non-string
-method, null/bool/object id, non-object params), `-32601` unknown
-method, `-32602` invalid params (unknown tool, or arguments that
-fail the tool's schema validation — missing/empty required
+request envelope (above), `-32601` unknown method, `-32602`
+invalid params (unknown tool, a `tools/list` cursor, or
+arguments that fail the tool's schema validation — missing/empty required
 arguments, blank optional strings, blank or over-256-byte
 `idempotencyKey` / `messageId` values (the bound is bytes,
 so the schemas carry no `maxLength`), a non-UTC schedule
@@ -116,6 +139,16 @@ canonical wire code (`agent_not_found: ...`,
 taxonomy daemon RPC reports; the CLI alias for the latter is
 `invalid_config`, see [cli.md](cli.md)). Successful results carry the JSON value both as text
 content and as `structuredContent`.
+
+Explicit `null` on an optional tool argument means absent,
+uniformly: schemas advertise `[type, "null"]` for every
+non-required property (enums include `null`), the validator
+counts a null as not present for every conditional rule, and
+the executor and routed daemon RPC read it as omitted.
+Required arguments refuse null. The exception is
+`schedule_update` `name` / `maxRuns`, where null clears the
+stored value instead of meaning absent. Blank strings are
+neither absent nor a clear: they refuse as invalid params.
 
 Tool policy (`daemon.tools` ∩ provider `agentsTools`, legacy alias `paseoTools`) filters the
 catalog per session: a disabled tool is absent from `tools/list`
@@ -218,6 +251,11 @@ Notes on individual tools:
   schedule, …) get no defaulted `notifyAgentId` and route
   normally from an agent-scoped server; passing one explicitly
   there is still refused.
+- `create_workspace` with `kind: "worktree"` and no
+  `worktreeSlug` records an existing worktree at `cwd` (the
+  daemon `workspace.create` record path); with a slug it cuts
+  a native worktree, and `refName` / `action` require that
+  slug. Worktree fields with any other kind refuse.
 - `list_workspaces` accepts `includeArchived` and
   `includeBackground` (both excluded by default), local and
   routed alike.
