@@ -51,6 +51,15 @@
 //! already pending. An auto-reply that fails on the wire falls
 //! back to surfacing the request instead of dropping it.
 //!
+//! SSE event data and HTTP response bodies charge their
+//! estimated JSON parse expansion to the shared parse budget
+//! before parsing (the 100 MiB body/block caps alone let a
+//! number-dense payload expand many times past its raw size,
+//! per serve). The guard travels with the event / response
+//! value and releases when the consumer drops it; refusal in
+//! the turn loop kills the serve child group (next turn
+//! respawns) instead of parsing unadmitted.
+//!
 //! MCP: serve has no per-session MCP surface — servers come from
 //! the global/project `opencode.json` (`mcp` config) shared by
 //! every session on the server, so per-session paseo injection
@@ -60,6 +69,7 @@
 //! client, not this driver.
 
 use crate::cli::ProviderSpec;
+use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentEventSink, AgentPermissionRequest,
     AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, AgentStreamEvent,
@@ -88,8 +98,22 @@ pub fn base64_encode(data: &[u8]) -> String {
     agents_text::base64_codec::from_byte_array(data)
 }
 
-/// One OpenCode bus event, as delivered over SSE.
-#[derive(Debug, Clone, PartialEq)]
+/// Parse-budget refusal message (SSE data / HTTP body).
+/// The turn loop matches it to kill the serve child: the
+/// reader that refused owns no child handle, the session's
+/// shared server handle does.
+const PARSE_REFUSAL: &str = "parse expansion exceeded shared budget";
+
+fn is_parse_refusal(error: &AgentsError) -> bool {
+    error.to_string().contains(PARSE_REFUSAL)
+}
+
+/// One OpenCode bus event, as delivered over SSE. `guard`
+/// is the event data's parse-expansion charge, held while
+/// the event queues in the turn channel and while the
+/// consumer maps `properties`; `None` only for synthetic
+/// events constructed in tests.
+#[derive(Debug)]
 pub struct OpenCodeEvent {
     /// Bus event type, e.g. `message.part.delta`, `session.idle`.
     pub event_type: String,
@@ -99,31 +123,45 @@ pub struct OpenCodeEvent {
     pub properties: Value,
     /// `directory` when present.
     pub directory: Option<String>,
+    pub guard: Option<ParseGuard>,
 }
 
 impl OpenCodeEvent {
-    pub fn from_value(value: &Value) -> Option<Self> {
+    pub fn from_value(value: Value) -> Option<Self> {
         let event_type = value.get("type")?.as_str()?.to_string();
-        let properties = value.get("properties").cloned().unwrap_or(Value::Null);
+        let mut obj = match value {
+            Value::Object(obj) => obj,
+            _ => return None,
+        };
+        // Move `properties`/`directory` out by value instead
+        // of cloning the payload tree.
+        let properties = obj.remove("properties").unwrap_or(Value::Null);
         Some(OpenCodeEvent {
             session_id: properties
                 .get("sessionID")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            directory: value
-                .get("directory")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            directory: obj
+                .remove("directory")
+                .and_then(|v| v.as_str().map(str::to_string)),
             event_type,
             properties,
+            guard: None,
         })
     }
 }
 
 /// Parse one SSE event block (lines up to the blank line) into an
 /// [`OpenCodeEvent`]. Handles `data:` lines (joined with `\n`) and an
-/// `event:` line as the type fallback.
-pub fn parse_sse_block(block: &str) -> Option<OpenCodeEvent> {
+/// `event:` line as the type fallback. The joined data charges
+/// its parse expansion to `parse_budget` before parsing; the
+/// guard travels with the event. Refusal is an error (the
+/// caller kills the serve child), unparseable/heartbeat
+/// blocks are `Ok(None)`.
+pub fn parse_sse_block(
+    block: &str,
+    parse_budget: &Arc<ParseBudget>,
+) -> Result<Option<OpenCodeEvent>> {
     let mut event_name: Option<String> = None;
     let mut data = String::new();
     for line in block.lines() {
@@ -138,16 +176,24 @@ pub fn parse_sse_block(block: &str) -> Option<OpenCodeEvent> {
         }
     }
     if data.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let value: Value = serde_json::from_str(&data).ok()?;
-    let mut event = OpenCodeEvent::from_value(&value)?;
+    let guard = parse_budget
+        .try_acquire_json(data.as_bytes())
+        .ok_or_else(|| provider_err(PARSE_REFUSAL))?;
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        return Ok(None);
+    };
+    let Some(mut event) = OpenCodeEvent::from_value(value) else {
+        return Ok(None);
+    };
     if let Some(name) = event_name {
         if event.event_type.is_empty() {
             event.event_type = name;
         }
     }
-    Some(event)
+    event.guard = Some(guard);
+    Ok(Some(event))
 }
 
 /// Caps for the hand-rolled HTTP client: header block 64 KiB
@@ -402,6 +448,9 @@ pub struct OpenCodeHttp {
     pub password: Option<String>,
     /// Project directory for the `x-opencode-directory` header.
     pub directory: Option<String>,
+    /// Parse-expansion account for response bodies and SSE
+    /// event data (shared in production; tests inject small).
+    parse_budget: Arc<ParseBudget>,
 }
 
 impl std::fmt::Debug for OpenCodeHttp {
@@ -424,6 +473,7 @@ impl OpenCodeHttp {
             port,
             password: None,
             directory: None,
+            parse_budget: agents_core::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -442,14 +492,19 @@ impl OpenCodeHttp {
             .map_err(|e| AgentsError::provider(self.provider.clone(), e.to_string()))
     }
 
-    /// One request/response round trip. Returns `(status, body)`.
+    /// One request/response round trip. Returns
+    /// `(status, body, guard)`: the guard is the body's
+    /// parse-expansion charge and travels with the value —
+    /// hold it (a named binding, not `_`) for as long as the
+    /// parsed tree is retained. `None` only for an empty
+    /// body, which parsed nothing.
     pub async fn request(
         &self,
         method: &str,
         path: &str,
         body: Option<Value>,
         wait_timeout: Option<Duration>,
-    ) -> Result<(u16, Value)> {
+    ) -> Result<(u16, Value, Option<ParseGuard>)> {
         validate_http_parts(method, path, &self.host, self.directory.as_deref())?;
         let work = async {
             let mut stream = self.connect().await?;
@@ -481,16 +536,23 @@ impl OpenCodeHttp {
                 .await
                 .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
             let (status, _, body) = read_http_response(&mut stream).await?;
-            // A non-JSON body is preserved as text, not dropped
-            // to Null: on a non-2xx it is often the only place
-            // the real upstream cause is stated.
-            let value = if body.is_empty() {
-                Value::Null
+            // Charge parse expansion before parsing; refusal
+            // is an error the turn loop turns into a serve
+            // kill. A non-JSON body is preserved as text, not
+            // dropped to Null: on a non-2xx it is often the
+            // only place the real upstream cause is stated.
+            let (value, guard) = if body.is_empty() {
+                (Value::Null, None)
             } else {
-                serde_json::from_slice(&body)
-                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
+                let guard = self
+                    .parse_budget
+                    .try_acquire_json(&body)
+                    .ok_or_else(|| provider_err(PARSE_REFUSAL))?;
+                let value = serde_json::from_slice(&body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+                (value, Some(guard))
             };
-            Ok((status, value))
+            Ok((status, value, guard))
         };
         match wait_timeout {
             Some(limit) => timeout(limit, work)
@@ -558,6 +620,7 @@ impl OpenCodeHttp {
             chunked,
             chunk_remaining: 0,
             pending: Vec::new(),
+            parse_budget: self.parse_budget.clone(),
         })
     }
 
@@ -569,7 +632,7 @@ impl OpenCodeHttp {
                 .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
                 .await
             {
-                Ok((status, _)) if (200..300).contains(&status) => return Ok(()),
+                Ok((status, _, _)) if (200..300).contains(&status) => return Ok(()),
                 _ => {
                     if start.elapsed() >= deadline {
                         return Err(AgentsError::provider(
@@ -591,6 +654,7 @@ pub struct OpenCodeSseStream {
     chunked: bool,
     chunk_remaining: usize,
     pending: Vec<u8>,
+    parse_budget: Arc<ParseBudget>,
 }
 
 impl OpenCodeSseStream {
@@ -658,11 +722,11 @@ impl OpenCodeSseStream {
                 let line = match self.next_line().await? {
                     Some(line) => line,
                     None => {
-                        return Ok(if block.trim().is_empty() {
-                            None
+                        return if block.trim().is_empty() {
+                            Ok(None)
                         } else {
-                            parse_sse_block(&block)
-                        });
+                            parse_sse_block(&block, &self.parse_budget)
+                        };
                     }
                 };
                 if line.trim().is_empty() {
@@ -674,7 +738,7 @@ impl OpenCodeSseStream {
                 block.push_str(&line);
                 block.push('\n');
             }
-            if let Some(event) = parse_sse_block(&block) {
+            if let Some(event) = parse_sse_block(&block, &self.parse_budget)? {
                 return Ok(Some(event));
             }
             // Heartbeat/comment block: keep reading.
@@ -1070,7 +1134,7 @@ pub async fn spawn_server_with_env_and_declared(
                 .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
                 .await
             {
-                Ok((status, _)) if (200..300).contains(&status) => {
+                Ok((status, _, _)) if (200..300).contains(&status) => {
                     // Re-check liveness after a 200: the answer
                     // must come from our child, not a squatter
                     // that raced it.
@@ -1562,7 +1626,7 @@ impl AgentClient for OpenCodeClient {
         {
             create_body["title"] = title.clone();
         }
-        let (status, value) = http
+        let (status, value, _parse_guard) = http
             .request("POST", "/session", Some(create_body), Some(DEFAULT_TIMEOUT))
             .await?;
         if !(200..300).contains(&status) {
@@ -1590,7 +1654,7 @@ impl AgentClient for OpenCodeClient {
             overrides.provider_options.as_ref(),
         )?;
         let http = self.ensure_http(&overrides.cwd).await?;
-        let (status, value) = http
+        let (status, value, _parse_guard) = http
             .request(
                 "GET",
                 &session_path(&handle.session_id, ""),
@@ -1635,7 +1699,7 @@ impl AgentClient for OpenCodeClient {
             return http
                 .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
                 .await
-                .map(|(status, _)| (200..300).contains(&status))
+                .map(|(status, _, _)| (200..300).contains(&status))
                 .unwrap_or(false);
         }
         self.server
@@ -1787,7 +1851,7 @@ impl OpenCodeSession {
             .http()
             .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
             .await
-            .map(|(status, _)| (200..300).contains(&status))
+            .map(|(status, _, _)| (200..300).contains(&status))
             .unwrap_or(false);
         if healthy {
             self.dead.store(false, Ordering::SeqCst);
@@ -1804,10 +1868,10 @@ impl OpenCodeSession {
                 Some(DEFAULT_TIMEOUT),
             )
             .await
-            .map(|(status, _)| (200..300).contains(&status))
+            .map(|(status, _, _)| (200..300).contains(&status))
             .unwrap_or(false);
         if !exists {
-            let (status, value) = http
+            let (status, value, _parse_guard) = http
                 .request("POST", "/session", Some(json!({})), Some(DEFAULT_TIMEOUT))
                 .await?;
             if !(200..300).contains(&status) {
@@ -1859,7 +1923,7 @@ impl OpenCodeSession {
             }
         }
         for path in ["/config/providers", "/provider"] {
-            if let Ok((status, value)) = self
+            if let Ok((status, value, _parse_guard)) = self
                 .http()
                 .request("GET", path, None, Some(Duration::from_secs(5)))
                 .await
@@ -1892,7 +1956,7 @@ impl OpenCodeSession {
                 Some(Duration::from_secs(5)),
             )
             .await
-            .map(|(status, _)| (200..300).contains(&status))
+            .map(|(status, _, _)| (200..300).contains(&status))
             .unwrap_or(false);
         if !aborted {
             self.dead.store(true, Ordering::SeqCst);
@@ -1916,7 +1980,7 @@ impl OpenCodeSession {
                 Some(Duration::from_secs(5)),
             )
             .await
-            .map(|(status, _)| (200..300).contains(&status))
+            .map(|(status, _, _)| (200..300).contains(&status))
             .unwrap_or(false)
     }
 
@@ -2566,6 +2630,18 @@ impl AgentSession for OpenCodeSession {
                         }
                         Err(e) => {
                             self.dead.store(true, Ordering::SeqCst);
+                            if is_parse_refusal(&e) {
+                                // Dense SSE payload refused:
+                                // kill the serve group like an
+                                // oversize block; next turn
+                                // respawns instead of reusing a
+                                // serve emitting unadmitted
+                                // expansion. (Fixed/operator
+                                // servers are not ours to kill.)
+                                if let Some(server) = &self.server {
+                                    server.kill_child().await;
+                                }
+                            }
                             outcome = Err(e);
                             break;
                         }
@@ -2573,7 +2649,7 @@ impl AgentSession for OpenCodeSession {
                 }
                 result = &mut message_fut => {
                     match result {
-                        Ok((status, value)) => {
+                        Ok((status, value, _parse_guard)) => {
                             if !(200..300).contains(&status) {
                                 outcome = Err(AgentsError::provider(
                                     &self.provider_id,
@@ -2621,7 +2697,14 @@ impl AgentSession for OpenCodeSession {
                         Err(e) => {
                             // Connection-level failure of the
                             // blocking message call: server gone.
+                            // A parse refusal kills the serve
+                            // group the same way (see SSE arm).
                             self.dead.store(true, Ordering::SeqCst);
+                            if is_parse_refusal(&e) {
+                                if let Some(server) = &self.server {
+                                    server.kill_child().await;
+                                }
+                            }
                             outcome = Err(e);
                             break;
                         }
@@ -2746,7 +2829,7 @@ impl AgentSession for OpenCodeSession {
             )
             .await
         {
-            Ok((status, _)) if (200..300).contains(&status) => Ok(true),
+            Ok((status, _, _)) if (200..300).contains(&status) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -2847,7 +2930,7 @@ impl AgentSession for OpenCodeSession {
             "/permission/{}/reply",
             agents_js::js_text::encode_uri_component(request_id)
         );
-        let (status, value) = self
+        let (status, value, _parse_guard) = self
             .http()
             .request(
                 "POST",
@@ -2976,6 +3059,7 @@ mod tests {
             session_id: Some("ses_1".into()),
             properties: json!({ "sessionID": "ses_1", "permission": "bash" }),
             directory: None,
+            guard: None,
         };
         let (tx, _rx) = agents_core::agent_event_channel();
         let mut final_text = String::new();
@@ -3054,6 +3138,7 @@ mod tests {
             session_id: Some(session_id.into()),
             properties: json!({ "sessionID": session_id, "id": id, "permission": "bash" }),
             directory: None,
+            guard: None,
         }
     }
 
@@ -3462,17 +3547,111 @@ mod tests {
 
     #[test]
     fn sse_blocks_parse() {
+        let budget = agents_core::parse_budget::shared_parse_budget();
         let event = parse_sse_block(
             "event: message.part.delta\ndata: {\"type\":\"message.part.delta\",\"properties\":{\"sessionID\":\"ses_1\",\"part\":{\"type\":\"text\",\"text\":\"Hi\"}}}\n",
+            &budget,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(event.event_type, "message.part.delta");
         assert_eq!(event.session_id.as_deref(), Some("ses_1"));
-        let event =
-            parse_sse_block("data: {\"type\":\"server.connected\",\"properties\":{}}\n").unwrap();
+        let event = parse_sse_block(
+            "data: {\"type\":\"server.connected\",\"properties\":{}}\n",
+            &budget,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(event.event_type, "server.connected");
-        assert!(parse_sse_block("event: server.heartbeat\n").is_none());
-        assert!(parse_sse_block("").is_none());
+        assert!(parse_sse_block("event: server.heartbeat\n", &budget)
+            .unwrap()
+            .is_none());
+        assert!(parse_sse_block("", &budget).unwrap().is_none());
+    }
+
+    #[test]
+    fn dense_sse_block_refused_and_guard_travels_with_event() {
+        // Number-dense SSE data is refused before parsing;
+        // a string-heavy event of larger raw size passes and
+        // its guard is held until the event drops.
+        let budget = ParseBudget::new(256 * 1024);
+        let dense = format!(
+            "data: {{\"type\":\"x\",\"properties\":{{\"data\":[{}]}}}}\n",
+            vec!["0"; 8000].join(",")
+        );
+        let err = parse_sse_block(&dense, &budget).unwrap_err();
+        assert!(err.to_string().contains("parse expansion"), "{err}");
+        assert_eq!(budget.used_bytes(), 0);
+        let pad = format!(
+            "data: {{\"type\":\"x\",\"properties\":{{\"pad\":\"{}\"}}}}\n",
+            "x".repeat(64 * 1024)
+        );
+        let event = parse_sse_block(&pad, &budget).unwrap().unwrap();
+        let charged = event.guard.as_ref().unwrap().charged_bytes();
+        assert!(charged > 64 * 1024);
+        assert_eq!(budget.used_bytes(), charged);
+        drop(event);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn dense_http_body_refused_and_guard_travels_with_response() {
+        // Same charge on HTTP response bodies: dense refused
+        // before parsing, string-heavy passes with the guard
+        // travelling in the response tuple.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body = if request.contains("/dense") {
+                        format!("[{}]", vec!["0"; 8000].join(","))
+                    } else {
+                        format!("{{\"pad\":\"{}\"}}", "x".repeat(64 * 1024))
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let budget = ParseBudget::new(256 * 1024);
+        let mut http = OpenCodeHttp::new("127.0.0.1", port);
+        http.parse_budget = budget.clone();
+        let err = http
+            .request("GET", "/dense", None, Some(Duration::from_secs(2)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("parse expansion"), "{err}");
+        assert_eq!(budget.used_bytes(), 0);
+        let (status, value, guard) = http
+            .request("GET", "/pad", None, Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            value.get("pad").and_then(|p| p.as_str()).map(str::len),
+            Some(64 * 1024)
+        );
+        let charged = guard.as_ref().unwrap().charged_bytes();
+        assert!(charged > 64 * 1024);
+        assert_eq!(budget.used_bytes(), charged);
+        drop(guard);
+        drop(value);
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[tokio::test]
@@ -3792,6 +3971,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
                 "info": { "id": id, "parentID": "ses_1", "title": title },
             }),
             directory: None,
+            guard: None,
         };
         // Full of live children: new admission refused.
         session

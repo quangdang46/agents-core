@@ -998,6 +998,7 @@ pub fn interactive_args_with_options(
     args
 }
 
+use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::provider::{
     AgentCapabilityFlags, AgentClient, AgentModelDefinition, AgentPermissionRequest,
     AgentPermissionResponse, AgentRunResult, AgentSession, AgentSessionConfig, ProviderCatalog,
@@ -1080,6 +1081,12 @@ fn line_opens_turn_segment(line: &str) -> bool {
 pub struct ClaudeClient {
     interrupt_grace: std::time::Duration,
     steer_grace: std::time::Duration,
+    /// Parse-expansion account for stdout lines (shared in
+    /// production; tests inject a small one).
+    parse_budget: Arc<ParseBudget>,
+    /// Stdout line cap (100 MiB in production; tests shrink
+    /// it so reader-death is reachable without a huge line).
+    line_cap: usize,
     id: String,
     binary: Option<PathBuf>,
     binary_name: String,
@@ -1094,6 +1101,8 @@ impl ClaudeClient {
         ClaudeClient {
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             steer_grace: DEFAULT_STEER_GRACE,
+            parse_budget: agents_core::parse_budget::shared_parse_budget(),
+            line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: spec.id.to_string(),
             binary: crate::process::find_binary(&spec.binary),
             binary_name: spec.binary.to_string(),
@@ -1108,6 +1117,8 @@ impl ClaudeClient {
         ClaudeClient {
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             steer_grace: DEFAULT_STEER_GRACE,
+            parse_budget: agents_core::parse_budget::shared_parse_budget(),
+            line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: "claude".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
             binary: Some(binary),
@@ -1122,7 +1133,7 @@ impl ClaudeClient {
         &self,
         config: &AgentSessionConfig,
         resume: Option<String>,
-    ) -> Result<Arc<dyn AgentSession>> {
+    ) -> Result<Arc<ClaudeSession>> {
         crate::common::validate_provider_options(
             "claude",
             &self.id,
@@ -1137,6 +1148,8 @@ impl ClaudeClient {
         Ok(Arc::new(ClaudeSession {
             interrupt_grace: self.interrupt_grace,
             steer_grace: self.steer_grace,
+            parse_budget: self.parse_budget.clone(),
+            line_cap: self.line_cap,
             provider_id: self.id.clone(),
             binary,
             extra_args: self.args.clone(),
@@ -1146,12 +1159,15 @@ impl ClaudeClient {
             mcp_servers: config.mcp_servers.clone(),
             provider_options: config.provider_options.clone(),
             stdin: tokio::sync::Mutex::new(None),
-            child: Mutex::new(None),
+            child: Arc::new(Mutex::new(None)),
             lines: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             running: AtomicBool::new(false),
-            respawn_needed: AtomicBool::new(false),
+            respawn_needed: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            write_poisoned_generation: Arc::new(AtomicU64::new(0)),
+            reader_dead_generation: Arc::new(AtomicU64::new(0)),
             pending_steers: AtomicU64::new(0),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
@@ -1189,7 +1205,7 @@ impl AgentClient for ClaudeClient {
         crate::common::validate_provider_options("claude", &self.id, options)
     }
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
-        self.make_session(config, None)
+        Ok(self.make_session(config, None)?)
     }
     async fn resume_session(
         &self,
@@ -1216,7 +1232,7 @@ impl AgentClient for ClaudeClient {
                 "Claude resume handle is empty; start a fresh session",
             ));
         }
-        self.make_session(overrides, Some(id))
+        Ok(self.make_session(overrides, Some(id))?)
     }
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
         Ok(ProviderCatalog {
@@ -1231,9 +1247,20 @@ impl AgentClient for ClaudeClient {
     }
 }
 
+/// One stdout line with its parse-expansion charge: the
+/// guard travels the lines channel and is held while the
+/// turn loop parses the line (activity checks + mapper), so
+/// queued backlog and the parse in flight are both charged.
+struct ClaudeLine {
+    text: String,
+    _guard: ParseGuard,
+}
+
 pub struct ClaudeSession {
     interrupt_grace: std::time::Duration,
     steer_grace: std::time::Duration,
+    parse_budget: Arc<ParseBudget>,
+    line_cap: usize,
     /// Bounded stderr tail of the current child, shared with
     /// the drain task. Discarding it left process-death errors
     /// opaque ("ended mid-turn" with the real auth/CLI error
@@ -1249,13 +1276,27 @@ pub struct ClaudeSession {
     /// Merged `providerOptions` from creation/resume, mapped to
     /// launch argv on every (re)spawn.
     provider_options: Option<HashMap<String, serde_json::Value>>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    child: Mutex<Option<Child>>,
-    lines: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<String>>>,
+    /// Stdin tagged with its spawn generation: a writer (or
+    /// reader) from a superseded generation must never
+    /// poison/kill the successor a respawn published while it
+    /// was wedged (see `process::WriteGuard`).
+    stdin: tokio::sync::Mutex<Option<(u64, ChildStdin)>>,
+    /// Shared with the reader task and write guards, which
+    /// kill the group on reader death / cancelled write
+    /// without holding the session.
+    child: Arc<Mutex<Option<Child>>>,
+    lines: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<ClaudeLine>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     running: AtomicBool,
-    respawn_needed: AtomicBool,
+    respawn_needed: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    /// Generation whose stdin a cancelled/failed write
+    /// poisoned (0 = none; generations start at 1).
+    write_poisoned_generation: Arc<AtomicU64>,
+    /// Generation whose stdout reader died (EOF / oversize /
+    /// IO error / parse refusal / channel gone).
+    reader_dead_generation: Arc<AtomicU64>,
     pending_steers: AtomicU64,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
@@ -1305,7 +1346,23 @@ impl ClaudeSession {
     }
 
     async fn ensure_process(&self) -> Result<()> {
-        if self.stdin.lock().await.is_some() && !self.respawn_needed.load(Ordering::SeqCst) {
+        let stdin_generation = self
+            .stdin
+            .lock()
+            .await
+            .as_ref()
+            .map(|(generation, _)| *generation);
+        // Reader-dead / write-poisoned tags are checked here
+        // as well as the respawn flag: the reader/writer sets
+        // its tag before the flag/kill, and reusing the stream
+        // in that window would sacrifice this turn to the
+        // send_line refusal instead of respawning first.
+        if let Some(generation) = stdin_generation.filter(|generation| {
+            !self.respawn_needed.load(Ordering::SeqCst)
+                && self.reader_dead_generation.load(Ordering::SeqCst) != *generation
+                && self.write_poisoned_generation.load(Ordering::SeqCst) != *generation
+        }) {
+            let _ = generation;
             // Idle death: the child exited between turns
             // (crash, OOM kill, host suspend) while stdin/lines
             // still look usable. Reusing it sacrifices this
@@ -1363,27 +1420,64 @@ impl ClaudeSession {
         let stdout = child.stdout.take().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "no stdout on Claude process")
         })?;
+        // Publish a fresh generation before the reader starts:
+        // a superseded generation's reader/writer can then
+        // tell it must not kill or poison this successor.
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Bounded: lines await channel space, so an idle Claude
         // flooding stdout backpressures into its pipe instead of
         // accumulating lines in daemon memory; the next turn
-        // drains the backlog and completes.
-        let (tx, rx) = crate::transport_channel::transport_incoming_channel::<String>();
+        // drains the backlog and completes. Each line charges
+        // its parse expansion before queueing; the guard
+        // travels with it and is held while the turn loop
+        // parses it.
+        let (tx, rx) = crate::transport_channel::transport_incoming_channel::<ClaudeLine>();
+        let parse_budget = self.parse_budget.clone();
+        let line_cap = self.line_cap;
+        let reader_child = self.child.clone();
+        let reader_generation = self.generation.clone();
+        let reader_dead = self.reader_dead_generation.clone();
+        let reader_respawn = self.respawn_needed.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
+            // TooLong / EOF / IO or invalid-UTF8 error ends
+            // the loop: reader death, handled below.
             while let Ok(agents_core::line_reader::BoundedLine::Line(line)) =
-                agents_core::line_reader::read_line_bounded(
-                    &mut reader,
-                    agents_core::line_reader::MAX_STDIO_LINE_BYTES,
-                )
-                .await
+                agents_core::line_reader::read_line_bounded(&mut reader, line_cap).await
             {
                 let bytes = line.len();
-                if tx.send(line, bytes).await.is_err() {
+                // Refusal is reader death like an oversize
+                // line (below): kill the child, mark respawn,
+                // never queue a line whose parse was not
+                // admitted.
+                let Some(guard) = parse_budget.try_acquire_json(line.as_bytes()) else {
+                    break;
+                };
+                let item = ClaudeLine {
+                    text: line,
+                    _guard: guard,
+                };
+                if tx.send(item, bytes).await.is_err() {
                     break;
                 }
             }
+            // Reader death while idle used to leave a live
+            // child behind a dead lines channel: stdin still
+            // looked usable, the child had not exited, so the
+            // next turn was sacrificed to "ended mid-turn"
+            // before respawn. Kill the group and flag respawn
+            // now — but only if this generation is still
+            // current; a superseded reader (respawn/close
+            // dropped its receiver) must not kill the
+            // successor. Mid-turn death settles the turn via
+            // the closed channel and the same respawn flag.
+            if reader_generation.load(Ordering::SeqCst) == generation {
+                reader_dead.fetch_max(generation, Ordering::SeqCst);
+                reader_respawn.store(true, Ordering::SeqCst);
+                crate::process::take_and_kill_child_slot(&reader_child);
+            }
         });
-        *self.stdin.lock().await = Some(stdin);
+        *self.stdin.lock().await = Some((generation, stdin));
         *self.child.lock().unwrap() = Some(child);
         *self.lines.lock().unwrap() = Some(rx);
         self.respawn_needed.store(false, Ordering::SeqCst);
@@ -1398,9 +1492,7 @@ impl ClaudeSession {
         // writer still holds it, its write errors against the
         // dead pipe and the next ensure_process overwrites the
         // stale slot (it treats a missing child as exited).
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            crate::process::kill_child_group(&mut child);
-        }
+        crate::process::take_and_kill_child_slot(&self.child);
         if let Ok(mut guard) = self.stdin.try_lock() {
             *guard = None;
         }
@@ -1411,22 +1503,66 @@ impl ClaudeSession {
     }
 
     async fn send_line(&self, value: serde_json::Value) -> Result<()> {
+        // Dropping this future while it waits for the stdin
+        // lock writes nothing and poisons nothing: the guard
+        // arms only under the lock, once the stream is known
+        // live and the write is about to start.
         let mut guard = self.stdin.lock().await;
-        let stdin = guard.as_mut().ok_or_else(|| {
+        let (generation, stdin) = guard.as_mut().ok_or_else(|| {
             AgentsError::provider(self.provider_id.clone(), "Claude process not running")
         })?;
+        let generation = *generation;
+        if self.write_poisoned_generation.load(Ordering::SeqCst) == generation {
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "stdin poisoned by a cancelled write",
+            ));
+        }
+        if self.reader_dead_generation.load(Ordering::SeqCst) == generation {
+            return Err(AgentsError::provider(
+                self.provider_id.clone(),
+                "Claude process reader ended; respawn required",
+            ));
+        }
+        let poisoned = self.write_poisoned_generation.clone();
+        let current_generation = self.generation.clone();
+        let respawn = self.respawn_needed.clone();
+        let child = self.child.clone();
+        let mut write_guard = crate::process::WriteGuard::armed(move || {
+            // Partial line in the pipe: poison this
+            // generation synchronously, then — only if it is
+            // still current — flag respawn and kill the
+            // group. A superseded writer never kills the
+            // successor a respawn published while it wedged.
+            poisoned.fetch_max(generation, Ordering::SeqCst);
+            if current_generation.load(Ordering::SeqCst) == generation {
+                respawn.store(true, Ordering::SeqCst);
+                crate::process::take_and_kill_child_slot(&child);
+            }
+        });
         // No-progress deadline (see process.rs): a child that
         // stops reading stdin parks every sender behind this
-        // lock. Callers kill the child on error — a timed-out
-        // write may leave a partial line, so the stream must
-        // not be reused.
-        crate::process::write_with_progress_deadline(
+        // lock.
+        let result = crate::process::write_with_progress_deadline(
             stdin,
             format!("{value}\n").as_bytes(),
             crate::process::SEND_PROGRESS_DEADLINE,
         )
-        .await
-        .map_err(|e| AgentsError::provider(self.provider_id.clone(), e.to_string()))
+        .await;
+        match result {
+            Ok(()) => {
+                write_guard.disarm();
+                Ok(())
+            }
+            // Guard stays armed: its drop poisons + kills, as
+            // a timed-out/failed write may be partial. (The
+            // interrupt timeout wrapper dropping this future
+            // mid-write takes the same path.)
+            Err(e) => Err(AgentsError::provider(
+                self.provider_id.clone(),
+                e.to_string(),
+            )),
+        }
     }
 
     fn user_message(prompt: &str) -> serde_json::Value {
@@ -1530,11 +1666,14 @@ impl AgentSession for ClaudeSession {
                         "turn interrupted while sending prompt",
                     ));
                 }
-                let Ok(line) = lines.try_recv() else { break };
-                if line_opens_turn_segment(&line) {
+                let Ok(item) = lines.try_recv() else { break };
+                // Parse guard held in `item` across the
+                // activity check and mapper parse below.
+                let line = &item.text;
+                if line_opens_turn_segment(line) {
                     backlog_segment_open = true;
                 }
-                for event in mapper.feed(&line, &self.provider_id, &turn_id) {
+                for event in mapper.feed(line, &self.provider_id, &turn_id) {
                     let _ = events.send(event);
                 }
                 if mapper.saw_result() {
@@ -1601,8 +1740,8 @@ impl AgentSession for ClaudeSession {
                         sent_result?;
                         sent = true;
                     }
-                    line = lines.recv() => {
-                        let Some(line) = line else {
+                    item = lines.recv() => {
+                        let Some(item) = item else {
                             return Err(AgentsError::provider(
                                 self.provider_id.clone(),
                                 format!(
@@ -1611,18 +1750,21 @@ impl AgentSession for ClaudeSession {
                                 ),
                             ));
                         };
+                        // Parse guard held in `item` across
+                        // the checks and mapper parse below.
+                        let line = &item.text;
                         // Activity after a result proves a
                         // queued steer turn actually started;
                         // clear the folded-steer deadline.
                         if steer_deadline.is_some()
-                            && line_activity_starts_turn(&line)
+                            && line_activity_starts_turn(line)
                         {
                             steer_deadline = None;
                         }
-                        if !sent && line_opens_turn_segment(&line) {
+                        if !sent && line_opens_turn_segment(line) {
                             backlog_segment_open = true;
                         }
-                        for event in mapper.feed(&line, &self.provider_id, &turn_id) {
+                        for event in mapper.feed(line, &self.provider_id, &turn_id) {
                             let _ = events.send(event);
                         }
                         if mapper.saw_result() {
@@ -2814,6 +2956,207 @@ done
         .await
         .expect("prompt after wakeup backlog must not hang")
         .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_reader_too_long_kills_child_and_next_turn_respawns() {
+        // Reader death while idle (oversize line; child still
+        // alive) must kill the group and flag respawn at once:
+        // the next turn respawns and succeeds instead of being
+        // sacrificed to "ended mid-turn" on a dead channel.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = std::env::temp_dir().join(format!("claude-idle-toolong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first-ran");
+        let survived = dir.join("grandchild-survived");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+if [ -f {marker} ]; then
+  while IFS= read -r line; do
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello2"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello2","session_id":"sess-tl"}}'
+  done
+else
+  touch {marker}
+  while IFS= read -r line; do
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-tl"}}'
+    (sleep 1; touch {survived}) &
+    python3 -c 'print("x" * 70000, flush=True)'
+    sleep 30
+  done
+fi
+"#,
+                marker = marker.display(),
+                survived = survived.display()
+            ),
+        );
+        let mut client = ClaudeClient::with_command(script, Vec::new());
+        client.line_cap = 64 * 1024;
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hi", &tx).await.unwrap();
+        assert_eq!(result.final_text, "hello");
+        // Let the oversize line kill the reader + group, and
+        // the grandchild's marker window pass.
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        assert!(
+            session.respawn_needed.load(Ordering::SeqCst),
+            "reader death must flag respawn while idle"
+        );
+        assert!(
+            session.child.lock().unwrap().is_none(),
+            "reader death must take/kill the child"
+        );
+        assert!(!survived.exists(), "grandchild survived reader-death kill");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("hi again", &tx),
+        )
+        .await
+        .expect("turn after idle reader death must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dense_line_refused_kills_child_and_next_turn_respawns() {
+        // A number-dense stdout line whose parse expansion
+        // does not fit the budget is refused in the reader:
+        // child killed, turn fails (never parsed), next turn
+        // respawns and succeeds.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = std::env::temp_dir().join(format!("claude-dense-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first-ran");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &format!(
+                r#"#!/usr/bin/env python3
+import os, sys, json
+marker = {marker:?}
+if os.path.exists(marker):
+    for line in sys.stdin:
+        print(json.dumps({{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello2"}}]}}}}), flush=True)
+        print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":"hello2","session_id":"sess-dense"}}), flush=True)
+else:
+    open(marker, "w").close()
+    for line in sys.stdin:
+        print(json.dumps([0] * 8000), flush=True)
+"#,
+                marker = marker.to_string_lossy().into_owned()
+            ),
+        );
+        let mut client = ClaudeClient::with_command(script, Vec::new());
+        let budget = ParseBudget::new(256 * 1024);
+        client.parse_budget = budget.clone();
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), session.run("hi", &tx))
+            .await
+            .expect("dense refusal must not hang the turn")
+            .unwrap_err();
+        assert!(err.to_string().contains("ended mid-turn"), "{err}");
+        assert_eq!(budget.used_bytes(), 0);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run("hi again", &tx),
+        )
+        .await
+        .expect("respawned turn must not hang")
+        .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_mid_write_poisons_and_next_turn_respawns() {
+        // A send dropped mid-frame poisons its generation,
+        // kills the child, and flags respawn; the next turn
+        // runs on a fresh process instead of appending to the
+        // partial line.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = std::env::temp_dir().join(format!("claude-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("first-ran");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+if [ -f {marker} ]; then
+  while IFS= read -r line; do
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello2"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello2","session_id":"sess-abort"}}'
+  done
+else
+  touch {marker}
+  sleep 30
+fi
+"#,
+                marker = marker.display()
+            ),
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        session.ensure_process().await.unwrap();
+        let writer = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                session
+                    .send_line(ClaudeSession::user_message(&"y".repeat(1024 * 1024)))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            session.write_poisoned_generation.load(Ordering::SeqCst),
+            session.generation.load(Ordering::SeqCst)
+        );
+        assert!(session.respawn_needed.load(Ordering::SeqCst));
+        assert!(session.child.lock().unwrap().is_none());
+        // A further send on the poisoned generation refuses.
+        let err = session
+            .send_line(ClaudeSession::user_message("hi"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.run("hi", &tx))
+                .await
+                .expect("respawned turn must not hang")
+                .unwrap();
         assert_eq!(result.final_text, "hello2");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

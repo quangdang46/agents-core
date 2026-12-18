@@ -18,6 +18,13 @@
 //! queued incoming message or response oneshot — and releases
 //! when the consumer drops it; the incoming channel's raw-byte
 //! budget is charged on top, unchanged.
+//!
+//! Stdin writes arm a shared `WriteGuard` (see `process.rs`)
+//! once the stdin lock is held: dropping a send mid-frame
+//! poisons the stream, drains pending, and kills the child
+//! group instead of letting the next frame append to the
+//! partial one. Dropping while waiting for the lock writes
+//! nothing and poisons nothing.
 
 use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::{AgentsError, Result};
@@ -102,6 +109,10 @@ pub struct JsonRpcTransport {
     next_pending_token: AtomicU64,
     pending: Arc<JsonRpcPending>,
     closed: Arc<AtomicBool>,
+    /// A write dropped mid-frame (or failed) poisoned stdin:
+    /// later sends refuse instead of appending to the partial
+    /// frame, and the child group is already killed.
+    write_poisoned: Arc<AtomicBool>,
     detached: Arc<Semaphore>,
     // Sole strong owner (reader holds a Weak): dropping the
     // transport kills the child instead of an Arc cycle leaking
@@ -170,6 +181,7 @@ impl JsonRpcTransport {
             next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
+            write_poisoned: Arc::new(AtomicBool::new(false)),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             _child: Arc::new(Mutex::new(Some(child))),
         });
@@ -246,17 +258,13 @@ impl JsonRpcTransport {
     }
 
     pub fn kill_child(&self) {
-        if let Some(child) = self._child.lock().unwrap().as_mut() {
-            crate::process::kill_child_group(child);
-        }
+        crate::process::kill_child_slot(&self._child);
     }
 }
 
 fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     if let Some(child) = child.upgrade() {
-        if let Some(child) = child.lock().unwrap().as_mut() {
-            crate::process::kill_child_group(child);
-        }
+        crate::process::kill_child_slot(&child);
     }
 }
 
@@ -548,9 +556,7 @@ impl JsonRpcTransport {
         match self.detached.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                if let Some(child) = self._child.lock().unwrap().as_mut() {
-                    crate::process::kill_child_group(child);
-                }
+                self.kill_child();
                 None
             }
         }
@@ -600,7 +606,46 @@ impl JsonRpcTransport {
     async fn send_line(&self, message: &Value) -> Result<()> {
         let mut line = serde_json::to_string(message).map_err(AgentsError::Serde)?;
         line.push('\n');
+        // Poison is checked before and rechecked under the
+        // stdin lock: a writer queued behind the frame that
+        // poisoned the stream must refuse, not append to it.
+        // Dropping this future while it waits for the lock
+        // writes nothing and poisons nothing — the guard arms
+        // only once the lock is held and the write starts.
+        if self.write_poisoned.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.label,
+                "stdin poisoned by a cancelled write",
+            ));
+        }
         let mut stdin = self.stdin.lock().await;
+        if self.write_poisoned.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.label,
+                "stdin poisoned by a cancelled write",
+            ));
+        }
+        let poisoned = self.write_poisoned.clone();
+        let closed = self.closed.clone();
+        let child = self._child.clone();
+        let pending = self.pending.clone();
+        let label = self.label.clone();
+        let mut write_guard = crate::process::WriteGuard::armed(move || {
+            // Partial frame in the pipe: poison first so no
+            // queued writer reuses the stream, mark closed
+            // and drain pending (a grandchild holding stdout
+            // could otherwise delay reader EOF indefinitely),
+            // then kill the group.
+            poisoned.store(true, Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
+            crate::process::kill_child_slot(&child);
+            let mut pending = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, (_, tx)) in pending.drain() {
+                let _ = tx.send((Err(Value::String(format!("{label} process ended"))), None));
+            }
+        });
         let result = crate::process::write_with_progress_deadline(
             &mut *stdin,
             line.as_bytes(),
@@ -608,18 +653,14 @@ impl JsonRpcTransport {
         )
         .await;
         match result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    // Partial frame in the pipe: the stream is
-                    // corrupt, kill the child so pending waiters
-                    // fail via EOF instead of hanging behind the
-                    // stdin lock.
-                    drop(stdin);
-                    self.kill_child();
-                }
-                Err(AgentsError::provider(&self.label, e.to_string()))
+            Ok(()) => {
+                write_guard.disarm();
+                Ok(())
             }
+            // Guard stays armed: its drop poisons + kills. A
+            // timed-out or failed write may be partial, so
+            // the stream must never be reused either way.
+            Err(e) => Err(AgentsError::provider(&self.label, e.to_string())),
         }
     }
 }
@@ -1151,6 +1192,95 @@ for line in sys.stdin:
         }
         drop(item);
         assert_eq!(budget.used_bytes(), 0);
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_mid_write_poisons_kills_and_fails_pending() {
+        // Dropping a send future mid-frame (task abort) may
+        // leave a partial frame in the pipe: the WriteGuard
+        // must poison stdin, kill the child group, and fail
+        // pending waiters instead of letting the next frame
+        // append to the fragment and corrupting both.
+        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "sleep.sh", "#!/bin/sh\nsleep 30\n");
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let hang = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request("hang", json!({})).await })
+        };
+        wait_pending(&transport, 1).await;
+        let big = "y".repeat(1024 * 1024);
+        let writer = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.notify("big", json!({ "pad": big })).await })
+        };
+        // Let the large write park on the full stdin pipe.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(transport.write_poisoned.load(Ordering::SeqCst));
+        assert!(transport.is_closed());
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), hang)
+            .await
+            .expect("pending must fail on poison, not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
+        wait_child_dead(&transport).await;
+        // Later sends refuse on the poisoned stream.
+        let err = transport.notify("echo", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_waiting_for_stdin_lock_does_not_poison() {
+        // A send dropped while queued behind the stdin lock
+        // has written nothing: no poison, no kill, and the
+        // transport keeps working once the large write lands.
+        let dir =
+            std::env::temp_dir().join(format!("agents-jsonrpc-lockwait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(
+            &dir,
+            "slow.py",
+            "#!/usr/bin/env python3\nimport sys, json, time\ntime.sleep(1)\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if 'id' in msg:\n        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'ok':True}}), flush=True)\n",
+        );
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let big = "y".repeat(1024 * 1024);
+        let writer = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.notify("big", json!({ "pad": big })).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let queued = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.notify("queued", json!({})).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        assert!(
+            !transport.write_poisoned.load(Ordering::SeqCst),
+            "lock-wait drop must not poison"
+        );
+        assert!(!transport.is_closed());
+        tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+            .await
+            .expect("large write must land once child reads")
+            .unwrap()
+            .unwrap();
+        let result = transport.request("echo", json!({})).await.unwrap();
+        assert_eq!(result, json!({ "ok": true }));
         transport.kill_child();
         let _ = std::fs::remove_dir_all(&dir);
     }
