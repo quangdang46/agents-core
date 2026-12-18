@@ -1152,6 +1152,15 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
                     params[field] = json!(value);
                 }
             }
+            // The persistent opt-out reaches the destination
+            // (daemon `agent.prompt` `notifyOnFinish`, local
+            // `send_agent_message` parity): skipping only the
+            // local finish watch here made a routed
+            // `notifyOnFinish: false` notify again on the next
+            // prompt that omitted it.
+            if let Some(notify) = args.get("notifyOnFinish").and_then(|v| v.as_bool()) {
+                params["notifyOnFinish"] = json!(notify);
+            }
             ("agent.prompt", params)
         }
         // Remote switch forwards agent.provider.switch; the
@@ -1278,6 +1287,12 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
                 "target": serde_json::to_value(schedule_target_arg(args)?)
                     .unwrap_or(Value::Null),
             });
+            // Blank optional strings refuse here, before any
+            // frame is sent (the destination core refuses them
+            // too; validate_tool_args already did for the
+            // catalog path).
+            agents_core::schedule::validate_schedule_name(arg(args, "name"))
+                .map_err(|e| ToolCallError(e.to_string()))?;
             if let Some(name) = arg(args, "name") {
                 params["name"] = json!(name);
             }
@@ -1302,6 +1317,8 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
             let mut params = json!({
                 "scheduleId": required_arg(args, "scheduleId")?,
             });
+            agents_core::schedule::validate_schedule_name(arg(args, "name"))
+                .map_err(|e| ToolCallError(e.to_string()))?;
             for field in ["name", "prompt", "maxRuns"] {
                 if let Some(value) = args.get(field) {
                     params[field] = value.clone();
@@ -1856,11 +1873,15 @@ fn schedule_target_arg(args: &Value) -> Result<ScheduleTarget, ToolCallError> {
                 "'agentId' and '{field}' are mutually exclusive"
             )));
         }
-        return Ok(ScheduleTarget::Agent {
+        let target = ScheduleTarget::Agent {
             agent_id: agent_id.to_string(),
-        });
+        };
+        target
+            .validate_admission()
+            .map_err(|e| ToolCallError(e.to_string()))?;
+        return Ok(target);
     }
-    Ok(ScheduleTarget::NewAgent {
+    let target = ScheduleTarget::NewAgent {
         provider: required_arg(args, "provider")?.to_string(),
         cwd: required_arg(args, "cwd")?.to_string(),
         model: arg(args, "model").map(str::to_string),
@@ -1871,7 +1892,15 @@ fn schedule_target_arg(args: &Value) -> Result<ScheduleTarget, ToolCallError> {
         feature_values: object_arg(args, "featureValues")?,
         system_prompt: arg(args, "systemPrompt").map(str::to_string),
         mcp_servers: mcp_servers_arg(args)?,
-    })
+    };
+    // Same admission rule the core applies on create, checked
+    // here so a routed call refuses a blank optional string
+    // before any frame is sent instead of storing a schedule
+    // whose every run fails at the destination.
+    target
+        .validate_admission()
+        .map_err(|e| ToolCallError(e.to_string()))?;
+    Ok(target)
 }
 
 fn opt_u32_arg(args: &Value, field: &str) -> Result<Option<u32>, ToolCallError> {
@@ -1887,7 +1916,7 @@ fn opt_u32_arg(args: &Value, field: &str) -> Result<Option<u32>, ToolCallError> 
 fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCallError> {
     let cron = arg(args, "cron");
     let every_ms = opt_u64_arg(args, "everyMs")?;
-    match (cron, every_ms) {
+    let cadence = match (cron, every_ms) {
         (Some(_), Some(_)) => Err(ToolCallError(
             "'cron' and 'everyMs' are mutually exclusive".to_string(),
         )),
@@ -1904,7 +1933,15 @@ fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCal
             Ok(Some(ScheduleCadence::Every { every_ms }))
         }
         (None, None) => Ok(None),
+    }?;
+    // Blank cron/timezone and out-of-range everyMs refuse
+    // here (local and routed alike), matching core admission.
+    if let Some(cadence) = &cadence {
+        cadence
+            .validate()
+            .map_err(|e| ToolCallError(e.to_string()))?;
     }
+    Ok(cadence)
 }
 
 #[async_trait]
@@ -5683,8 +5720,28 @@ mod tests {
                 json!({ "prompt": "x", "cron": "0 9 * * *", "provider": "mock", "cwd": "/tmp", "model": " ", "title": "" }),
             ),
             (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "modeId": " " }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "thinkingOptionId": "" }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "systemPrompt": " " }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "name": "" }),
+            ),
+            (
                 "schedule_update",
                 json!({ "scheduleId": "s1", "name": " " }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s1", "cron": " " }),
             ),
             (
                 "schedule_update",
@@ -5883,6 +5940,33 @@ mod tests {
         assert_eq!(params["background"], true);
     }
     #[test]
+    fn routed_send_agent_message_forwards_notify_on_finish() {
+        // Persistent opt-out parity with local send: false and
+        // true both reach the destination agent.prompt, absent
+        // stays absent (never defaulted, so a later prompt
+        // omitting it keeps the stored setting).
+        for notify in [false, true] {
+            let (rpc, params) = routed_params(
+                "send_agent_message",
+                &json!({
+                    "agentId": "child-1",
+                    "message": "again",
+                    "notifyOnFinish": notify,
+                    "serverId": "dest",
+                }),
+            )
+            .unwrap();
+            assert_eq!(rpc, "agent.prompt");
+            assert_eq!(params["notifyOnFinish"], notify);
+        }
+        let (_, params) = routed_params(
+            "send_agent_message",
+            &json!({ "agentId": "child-1", "message": "again", "serverId": "dest" }),
+        )
+        .unwrap();
+        assert!(params.get("notifyOnFinish").is_none(), "{params}");
+    }
+    #[test]
     fn routed_schedule_tools_forward_schedule_rpcs() {
         let (rpc, params) = routed_params(
             "schedule_create",
@@ -5928,6 +6012,40 @@ mod tests {
             &json!({ "scheduleId": "s1", "timezone": "UTC" }),
         )
         .is_err());
+        // Blank optional strings refuse before any frame is
+        // sent, matching core admission at the destination.
+        for args in [
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "model": " " }),
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "modeId": "" }),
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "thinkingOptionId": " " }),
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "title": "" }),
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "systemPrompt": " " }),
+            json!({ "prompt": "x", "everyMs": 1000, "provider": "mock", "cwd": "/tmp", "name": " " }),
+            json!({ "prompt": "x", "cron": " ", "provider": "mock", "cwd": "/tmp" }),
+            json!({ "prompt": "x", "cron": "0 9 * * *", "timezone": " ", "provider": "mock", "cwd": "/tmp" }),
+        ] {
+            assert!(
+                routed_params("schedule_create", &args).is_err(),
+                "routed schedule_create admitted {args}"
+            );
+        }
+        for args in [
+            json!({ "scheduleId": "s1", "name": " " }),
+            json!({ "scheduleId": "s1", "cron": "" }),
+            json!({ "scheduleId": "s1", "cron": "0 9 * * *", "timezone": " " }),
+        ] {
+            assert!(
+                routed_params("schedule_update", &args).is_err(),
+                "routed schedule_update admitted {args}"
+            );
+        }
+        // Clearing the name with null still routes.
+        let (_, params) = routed_params(
+            "schedule_update",
+            &json!({ "scheduleId": "s1", "name": null }),
+        )
+        .unwrap();
+        assert!(params["name"].is_null(), "{params}");
     }
 
     /// Routed result key sets are the local key sets plus

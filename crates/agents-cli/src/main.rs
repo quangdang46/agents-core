@@ -5326,11 +5326,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             "schedule create requires --agent-id or --provider with --cwd".into(),
                         )
                     })?,
-                    cwd: agents_core::canonical_workspace_path(&cwd.ok_or_else(|| {
-                        agents_core::AgentsError::InvalidConfig(
-                            "schedule create requires --agent-id or --provider with --cwd".into(),
-                        )
-                    })?),
+                    // Blank --cwd refuses before absolutizing:
+                    // canonicalizing " " yields "$PWD/ ", a
+                    // non-blank path the core check can no
+                    // longer see (MCP/RPC refuse the blank form).
+                    cwd: {
+                        let cwd = cwd.ok_or_else(|| {
+                            agents_core::AgentsError::InvalidConfig(
+                                "schedule create requires --agent-id or --provider with --cwd"
+                                    .into(),
+                            )
+                        })?;
+                        if cwd.trim().is_empty() {
+                            return Err(agents_core::AgentsError::InvalidConfig(
+                                "schedule target 'new-agent' requires a non-empty 'cwd'".into(),
+                            ));
+                        }
+                        agents_core::canonical_workspace_path(&cwd)
+                    },
                     model,
                     mode_id: mode,
                     thinking_option_id: thinking,

@@ -2924,6 +2924,194 @@ fn relative_cwd_absolutized_and_schedule_timezone_unknown_id_exit3() {
 }
 
 #[test]
+fn schedule_blank_optional_strings_refused_create_and_update() {
+    // MCP parity: a present-but-blank optional schedule string
+    // is invalid_config (exit 2) on create and update, never
+    // stored to fail every run. Clearing the name stays
+    // --clear-name, not a blank --name.
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let base: Vec<&str> = vec![
+        "--json",
+        "schedule",
+        "create",
+        "--prompt",
+        "hi",
+        "--every-ms",
+        "60000",
+        "--provider",
+        "mock",
+        "--cwd",
+        &cwd,
+    ];
+    for flag in [
+        "--name",
+        "--model",
+        "--mode",
+        "--thinking",
+        "--title",
+        "--system-prompt",
+    ] {
+        let mut args = base.clone();
+        args.extend([flag, "  "]);
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{flag}: {doc}");
+    }
+    // Blank required/conditional strings refuse the same way,
+    // including --cwd (absolutizing " " would hide the blank).
+    for args in [
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            " ",
+            "--every-ms",
+            "60000",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--provider",
+            " ",
+            "--cwd",
+            &cwd,
+        ],
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--provider",
+            "mock",
+            "--cwd",
+            " ",
+        ],
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--agent-id",
+            " ",
+        ],
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--cron",
+            " ",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+        vec![
+            "--json",
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--cron",
+            "0 9 * * *",
+            "--timezone",
+            " ",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    let ls = agents(home.path(), &["--json", "schedule", "ls"]);
+    let doc: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(doc, serde_json::json!([]), "blank creates persisted: {doc}");
+
+    // A valid schedule, then blank updates refuse without
+    // mutating it; --clear-name still clears.
+    let mut args = base.clone();
+    args.extend(["--name", "nightly"]);
+    let out = agents(home.path(), &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    for extra in [
+        vec!["--name", "  "],
+        vec!["--prompt", ""],
+        vec!["--cron", " "],
+        vec!["--cron", "0 9 * * *", "--timezone", " "],
+        vec!["--timezone", " "],
+    ] {
+        let mut args = vec!["--json", "schedule", "update", &id];
+        args.extend(extra.iter().copied());
+        let out = agents(home.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{extra:?}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["code"], "invalid_config", "{extra:?}: {doc}");
+    }
+    let ls = agents(home.path(), &["--json", "schedule", "ls"]);
+    let doc: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(doc[0]["name"], "nightly", "blank update mutated: {doc}");
+    assert_eq!(doc[0]["prompt"], "hi", "{doc}");
+    let out = agents(
+        home.path(),
+        &["--json", "schedule", "update", &id, "--clear-name"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc["name"].is_null(), "{doc}");
+}
+
+#[test]
 fn workspace_ls_all_create_background_project_and_logs_paging() {
     let home = TempHome::new();
     let work = home.path().join("work");

@@ -29,6 +29,23 @@ pub const MAX_EVERY_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 /// record (target, run history) and refuse at admission.
 pub const MAX_SCHEDULE_PROMPT_BYTES: usize = (crate::MAX_STATE_FILE_BYTES as usize) - 64 * 1024;
 
+/// Admission check for the optional display name, shared by
+/// create/update on every surface (CLI, daemon RPC, MCP):
+/// a present-but-blank name is refused, never stored. Clearing
+/// is omission/`null`/`--clear-name`, not a blank string —
+/// matching the MCP catalog rule that no string field has
+/// blank-as-clear semantics. A blank name already on disk
+/// (written before this check) still loads; only new writes
+/// are refused.
+pub fn validate_schedule_name(name: Option<&str>) -> Result<()> {
+    if name.is_some_and(|name| name.trim().is_empty()) {
+        return Err(AgentsError::InvalidConfig(
+            "schedule 'name' must be non-empty when present".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Admission check shared by create/update.
 pub fn validate_schedule_prompt(prompt: &str) -> Result<()> {
     if prompt.trim().is_empty() {
@@ -157,8 +174,14 @@ impl ScheduleTarget {
     /// fails explicitly),
     /// but a new schedule must name a non-empty prompt target:
     /// provider/cwd for `new-agent`, agent id for `agent`.
-    /// Existence of the target agent is checked by the core,
-    /// which owns the registry.
+    /// The optional `model`/`modeId`/`thinkingOptionId` are
+    /// checked here too: a present-but-blank value reaches
+    /// agent creation verbatim on every run and fails it
+    /// permanently, so an on-disk record carrying one is
+    /// quarantined on load like a blank provider/cwd instead
+    /// of firing into the same failure forever. Existence of
+    /// the target agent is checked by the core, which owns
+    /// the registry.
     pub fn validate(&self) -> Result<()> {
         match self {
             ScheduleTarget::Agent { agent_id } => {
@@ -168,7 +191,14 @@ impl ScheduleTarget {
                     ));
                 }
             }
-            ScheduleTarget::NewAgent { provider, cwd, .. } => {
+            ScheduleTarget::NewAgent {
+                provider,
+                cwd,
+                model,
+                mode_id,
+                thinking_option_id,
+                ..
+            } => {
                 if provider.trim().is_empty() {
                     return Err(AgentsError::InvalidConfig(
                         "schedule target 'new-agent' requires a non-empty 'provider'".into(),
@@ -178,6 +208,50 @@ impl ScheduleTarget {
                     return Err(AgentsError::InvalidConfig(
                         "schedule target 'new-agent' requires a non-empty 'cwd'".into(),
                     ));
+                }
+                for (field, value) in [
+                    ("model", model),
+                    ("modeId", mode_id),
+                    ("thinkingOptionId", thinking_option_id),
+                ] {
+                    if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                        return Err(AgentsError::InvalidConfig(format!(
+                            "schedule target 'new-agent' '{field}' must be non-empty when present"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Admission validation for a newly created schedule:
+    /// [`ScheduleTarget::validate`] plus the optional
+    /// `title`/`systemPrompt`. Those two are filtered to
+    /// absent at run time (title falls back to the schedule
+    /// name, a blank system prompt composes to none), so a
+    /// legacy on-disk record carrying a blank one still loads
+    /// and fires — quarantining it would stop a working
+    /// schedule. New writes refuse the blank form on every
+    /// surface instead (MCP already did; CLI/RPC accepted and
+    /// stored it): omission is the absent form, and no
+    /// schedule string field has blank-as-clear semantics.
+    /// Nested `providerOptions`/`featureValues`/`mcpServers`
+    /// values are opaque client data (an empty env value is
+    /// legitimate) and are not blank-checked.
+    pub fn validate_admission(&self) -> Result<()> {
+        self.validate()?;
+        if let ScheduleTarget::NewAgent {
+            title,
+            system_prompt,
+            ..
+        } = self
+        {
+            for (field, value) in [("title", title), ("systemPrompt", system_prompt)] {
+                if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "schedule target 'new-agent' '{field}' must be non-empty when present"
+                    )));
                 }
             }
         }
@@ -491,7 +565,7 @@ pub struct ScheduleUpdate {
 impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
         validate_schedule_prompt(&prompt)?;
-        target.validate()?;
+        target.validate_admission()?;
         cadence.validate()?;
         let now = Utc::now();
         // next_run_at is computed at creation, not left null
@@ -1542,6 +1616,115 @@ mod tests {
             );
         }
         assert!(Schedule::new("hi".into(), cadence(), new_agent("mock", "/tmp")).is_ok());
+    }
+
+    #[test]
+    fn blank_optional_target_strings_refused_at_admission() {
+        // Every optional new-agent string: present-but-blank is
+        // InvalidConfig naming the field (MCP parity; CLI/RPC
+        // previously stored it and every run failed or silently
+        // fell back). Omission stays the absent form.
+        let base = || ScheduleTarget::NewAgent {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            model: None,
+            mode_id: None,
+            provider_options: None,
+            thinking_option_id: None,
+            title: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        };
+        for field in [
+            "model",
+            "modeId",
+            "thinkingOptionId",
+            "title",
+            "systemPrompt",
+        ] {
+            for blank in ["", "  \t "] {
+                let mut target = base();
+                let ScheduleTarget::NewAgent {
+                    model,
+                    mode_id,
+                    thinking_option_id,
+                    title,
+                    system_prompt,
+                    ..
+                } = &mut target
+                else {
+                    unreachable!()
+                };
+                match field {
+                    "model" => *model = Some(blank.into()),
+                    "modeId" => *mode_id = Some(blank.into()),
+                    "thinkingOptionId" => *thinking_option_id = Some(blank.into()),
+                    "title" => *title = Some(blank.into()),
+                    _ => *system_prompt = Some(blank.into()),
+                }
+                let err = target.validate_admission().unwrap_err();
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_)) && err.to_string().contains(field),
+                    "{field} {blank:?}: {err}"
+                );
+                assert!(
+                    Schedule::new(
+                        "hi".into(),
+                        ScheduleCadence::Every { every_ms: 60_000 },
+                        target.clone(),
+                    )
+                    .is_err(),
+                    "{field} {blank:?} admitted by Schedule::new"
+                );
+                // Load validation quarantines only the fields
+                // that fail every run; blank title/systemPrompt
+                // are filtered to absent at run time, so a
+                // legacy record carrying one still loads.
+                if matches!(field, "title" | "systemPrompt") {
+                    assert!(target.validate().is_ok(), "{field} legacy load");
+                } else {
+                    assert!(target.validate().is_err(), "{field} legacy load");
+                }
+            }
+        }
+        // Non-blank values and nested opaque empties stay valid:
+        // providerOptions/featureValues values and MCP env
+        // values may legitimately be empty strings.
+        let mut target = base();
+        let ScheduleTarget::NewAgent {
+            model,
+            provider_options,
+            feature_values,
+            mcp_servers,
+            ..
+        } = &mut target
+        else {
+            unreachable!()
+        };
+        *model = Some("mock-1".into());
+        *provider_options = Some(HashMap::from([("note".into(), serde_json::json!(""))]));
+        *feature_values = Some(HashMap::from([("note".into(), serde_json::json!(""))]));
+        *mcp_servers = Some(HashMap::from([(
+            "docs".into(),
+            McpServerConfig::Stdio {
+                command: "docs-mcp".into(),
+                args: None,
+                env: Some(HashMap::from([("EMPTY".into(), String::new())])),
+                always_load: None,
+            },
+        )]));
+        assert!(target.validate_admission().is_ok());
+        // Schedule name: blank refused, absent/non-blank fine.
+        assert!(validate_schedule_name(None).is_ok());
+        assert!(validate_schedule_name(Some("nightly")).is_ok());
+        for blank in ["", "  "] {
+            let err = validate_schedule_name(Some(blank)).unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)) && err.to_string().contains("'name'"),
+                "{blank:?}: {err}"
+            );
+        }
     }
 
     #[test]

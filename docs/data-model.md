@@ -635,7 +635,16 @@ through, and legacy `featureValues` fold under `providerOptions`
 (explicit options win per key, plain objects deep-merge) before
 provider-default merging. Creation validates a non-empty prompt,
 non-empty `provider`/`cwd` for `new-agent`, and that an `agent`
-target exists at creation time. A schedule file that cannot be read
+target exists at creation time. Optional strings (`name`, and
+`model`/`modeId`/`thinkingOptionId`/`title`/`systemPrompt` in the
+target config) refuse a present-but-blank value at admission on
+every surface (CLI, daemon RPC, MCP) — omission is the absent
+form, and clearing a name on update is `null`/`--clear-name`, not
+a blank string. A stored record with a blank
+`model`/`modeId`/`thinkingOptionId` is quarantined on load like a
+blank `provider`/`cwd` (it could only fail every run); blank
+`title`/`systemPrompt`/`name` records written before the check
+still load, since run time filters them to absent. A schedule file that cannot be read
 or parsed is skipped with a warning naming the file (left in place
 for the operator); the remaining schedules still load and fire.
 Schedule RPC authority is in [permissions.md](permissions.md).

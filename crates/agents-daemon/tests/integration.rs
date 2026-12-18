@@ -5802,8 +5802,11 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
         "high"
     );
 
-    // Validation: empty prompt/provider/cwd and a missing target
-    // agent are invalid_request/agent_not_found, never persisted.
+    // Validation: empty prompt/provider/cwd, blank optional
+    // strings (name/model/modeId/thinkingOptionId/title/
+    // systemPrompt/agentId — MCP parity, previously stored and
+    // failing every run), and a missing target agent are
+    // invalid_request/agent_not_found, never persisted.
     for (request_id, mut frame) in [
         (
             "s-empty-prompt",
@@ -5833,6 +5836,80 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
                 json!({ "type": "agent", "agentId": "no-such-agent" }),
             ),
         ),
+        (
+            "s-blank-agent-id",
+            create_body(
+                "s-blank-agent-id",
+                json!({ "type": "agent", "agentId": "  " }),
+            ),
+        ),
+        (
+            "s-blank-model",
+            create_body(
+                "s-blank-model",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd, "model": " " } }),
+            ),
+        ),
+        (
+            "s-blank-mode",
+            create_body(
+                "s-blank-mode",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd, "modeId": "" } }),
+            ),
+        ),
+        (
+            "s-blank-thinking",
+            create_body(
+                "s-blank-thinking",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd, "thinkingOptionId": " " } }),
+            ),
+        ),
+        (
+            "s-blank-title",
+            create_body(
+                "s-blank-title",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd, "title": "" } }),
+            ),
+        ),
+        (
+            "s-blank-system-prompt",
+            create_body(
+                "s-blank-system-prompt",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd, "systemPrompt": " " } }),
+            ),
+        ),
+        (
+            "s-blank-flat-thinking",
+            create_body(
+                "s-blank-flat-thinking",
+                json!({ "type": "new-agent", "provider": "mock", "cwd": cwd, "thinking_option_id": " " }),
+            ),
+        ),
+        ("s-blank-name", {
+            let mut frame = create_body(
+                "s-blank-name",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd } }),
+            );
+            frame["name"] = json!("  ");
+            frame
+        }),
+        ("s-blank-cron", {
+            let mut frame = create_body(
+                "s-blank-cron",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd } }),
+            );
+            frame["cadence"] = json!({ "type": "cron", "expression": " " });
+            frame
+        }),
+        ("s-blank-timezone", {
+            let mut frame = create_body(
+                "s-blank-timezone",
+                json!({ "type": "new-agent", "config": { "provider": "mock", "cwd": cwd } }),
+            );
+            frame["cadence"] =
+                json!({ "type": "cron", "expression": "0 9 * * *", "timezone": " " });
+            frame
+        }),
     ] {
         if request_id == "s-empty-prompt" {
             frame["prompt"] = json!("  ");
@@ -5846,6 +5923,44 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
         };
         assert_eq!(err["error"]["code"], expected, "{request_id}: {err}");
     }
+
+    // Blank update fields are invalid_request and leave the
+    // record untouched; clearing the name with null still works.
+    for (request_id, mut frame) in [
+        ("s-update-blank-name", json!({ "name": "  " })),
+        ("s-update-blank-prompt", json!({ "prompt": "" })),
+        (
+            "s-update-blank-cron",
+            json!({ "cadence": { "type": "cron", "expression": " " } }),
+        ),
+        (
+            "s-update-blank-timezone",
+            json!({ "cadence": { "type": "cron", "expression": "0 9 * * *", "timezone": "" } }),
+        ),
+    ] {
+        frame["type"] = json!("schedule.update.request");
+        frame["requestId"] = json!(request_id);
+        frame["scheduleId"] = json!(owner_schedule);
+        owner.send(frame).await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(
+            err["error"]["code"], "invalid_request",
+            "{request_id}: {err}"
+        );
+    }
+    let listed = rpc(
+        &mut owner,
+        json!({ "type": "schedule.list.request", "requestId": "s-list-after-blanks" }),
+        "schedule.list.response",
+    )
+    .await;
+    let schedules = listed["payload"]["schedules"].as_array().unwrap();
+    assert_eq!(schedules.len(), 1, "blank creates persisted: {listed}");
+    assert_eq!(
+        schedules[0]["name"], "nightly",
+        "blank update mutated: {listed}"
+    );
+    assert_eq!(schedules[0]["prompt"], "scheduled ping", "{listed}");
 
     // workspace.read: list only.
     let (reader_token, _, _) =
@@ -6412,6 +6527,151 @@ async fn agent_create_notify_on_finish_strict_and_applied() {
     assert_eq!(
         labels["paseo.notify-on-finish"], "false",
         "notify opt-out stamped: {created}"
+    );
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn agent_prompt_notify_on_finish_strict_persistent_and_gated() {
+    // Routed MCP send_agent_message forwards notifyOnFinish to
+    // agent.prompt: false must persist on the agent (later
+    // prompts omitting it stay silent), true re-enables, a
+    // wrong-typed value is invalid_request with no admission
+    // (its messageId stays retryable), and the field rides the
+    // prompt's own workspace.write|hub.execute gate.
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    let agent_id = create_mock_agent(&mut client, &daemon.home).await;
+
+    async fn labels(client: &mut Client, agent_id: &str) -> Value {
+        client
+            .send(json!({
+                "type": "agent.list.request",
+                "requestId": "notify-labels",
+                "includeArchived": true,
+                "includeBackground": true,
+            }))
+            .await;
+        let listed = client.next_of_type("agent.list.response").await;
+        listed["payload"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == agent_id)
+            .unwrap_or_else(|| panic!("agent listed: {listed}"))["labels"]
+            .clone()
+    }
+    async fn prompt(client: &mut Client, body: Value) -> Value {
+        client.send(body).await;
+        loop {
+            let frame = client.next().await;
+            if frame["type"] == "agent.prompt.response" || frame["type"] == "rpc_error" {
+                return frame;
+            }
+        }
+    }
+
+    // workspace.read alone cannot prompt, notify flag or not,
+    // and the refused attempt stamps nothing.
+    let (reader_token, _, _) =
+        pair_via_rpc(&mut client, &daemon.url, json!(["workspace.read"])).await;
+    let mut reader = Client::connect(&daemon.url).await;
+    hello_credential(&mut reader, &reader_token).await;
+    let denied = prompt(
+        &mut reader,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "notify-reader",
+            "agentId": agent_id,
+            "prompt": "hi",
+            "notifyOnFinish": false,
+        }),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+    reader.close().await;
+    assert!(
+        labels(&mut client, &agent_id).await["paseo.notify-on-finish"].is_null(),
+        "denied prompt must not stamp the opt-out"
+    );
+
+    // Wrong-typed notifyOnFinish: invalid_request, no mutation,
+    // and the messageId is not claimed (retry below succeeds).
+    let bad = prompt(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "notify-bad",
+            "agentId": agent_id,
+            "prompt": "hi",
+            "messageId": "notify-msg-1",
+            "notifyOnFinish": "no",
+        }),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
+    assert!(
+        labels(&mut client, &agent_id).await["paseo.notify-on-finish"].is_null(),
+        "rejected prompt must not stamp the opt-out"
+    );
+
+    // false applies before admission and persists.
+    let accepted = prompt(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "notify-off",
+            "agentId": agent_id,
+            "prompt": "hi",
+            "messageId": "notify-msg-1",
+            "notifyOnFinish": false,
+        }),
+    )
+    .await;
+    assert_eq!(accepted["type"], "agent.prompt.response", "{accepted}");
+    assert_eq!(
+        labels(&mut client, &agent_id).await["paseo.notify-on-finish"],
+        "false"
+    );
+
+    // A later prompt omitting the flag stays silent: the
+    // opt-out is still stamped after it is accepted.
+    let accepted = prompt(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "notify-later",
+            "agentId": agent_id,
+            "prompt": "again",
+        }),
+    )
+    .await;
+    assert_eq!(accepted["type"], "agent.prompt.response", "{accepted}");
+    assert_eq!(
+        labels(&mut client, &agent_id).await["paseo.notify-on-finish"],
+        "false",
+        "omitted notifyOnFinish must not re-enable"
+    );
+
+    // Explicit true re-enables (label cleared).
+    let accepted = prompt(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "notify-on",
+            "agentId": agent_id,
+            "prompt": "again",
+            "notifyOnFinish": true,
+        }),
+    )
+    .await;
+    assert_eq!(accepted["type"], "agent.prompt.response", "{accepted}");
+    assert!(
+        labels(&mut client, &agent_id).await["paseo.notify-on-finish"].is_null(),
+        "true must clear the opt-out"
     );
     client.close().await;
     let _ = daemon.shutdown.send(());
