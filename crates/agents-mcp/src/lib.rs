@@ -543,28 +543,8 @@ impl CoreToolExecutor {
             Ok(_) => {}
             Err(e) => return Some(Err(e)),
         }
-        let mapped = routed_params(name, args);
         Some(
             async {
-                let (rpc, mut params) = mapped?;
-                if name == "send_agent_message" {
-                    params["senderKind"] = json!(if self.caller_agent_id.is_some() {
-                        "agent"
-                    } else {
-                        "human"
-                    });
-                }
-                let required = agents_host_link::forwarded_rpc_permission(rpc)
-                    .ok_or_else(|| ToolCallError(format!("RPC '{rpc}' is not forwardable")))?;
-                // Local MCP is owner-trusted (tool policy already
-                // gated the catalog); caller grants are the full
-                // daemon set so plain (non-multiplexing) links are
-                // not widened beyond what this caller holds.
-                let caller: std::collections::HashSet<String> =
-                    agents_host::session_authorization::daemon_permissions()
-                        .into_iter()
-                        .collect();
-                let _ = required;
                 // Durable finish intent: for a remote prompt the
                 // child is known up front, so pending registration
                 // commits before the prompt is sent and acceptance
@@ -607,6 +587,67 @@ impl CoreToolExecutor {
                         "tool '{name}' does not accept notifyAgentId"
                     )));
                 }
+                // Local MCP is owner-trusted (tool policy already
+                // gated the catalog); caller grants are the full
+                // daemon set so plain (non-multiplexing) links are
+                // not widened beyond what this caller holds.
+                let caller: std::collections::HashSet<String> =
+                    agents_host::session_authorization::daemon_permissions()
+                        .into_iter()
+                        .collect();
+                // Producer identity asserted to the destination:
+                // the calling agent, or the top-level MCP owner.
+                let producer = self
+                    .caller_agent_id
+                    .as_deref()
+                    .map(|id| format!("agent:{id}"))
+                    .unwrap_or_else(|| "local".to_string());
+                // Routed schedule_update timezone-alone parity
+                // with the local executor: retiming needs the
+                // existing cron expression, which lives on the
+                // destination, so read its schedule list first
+                // and construct the cadence the update forwards.
+                // Like the local get-then-update, this is not
+                // atomic — the destination RPC has no
+                // compare-and-swap — so a cadence changed
+                // between the two calls is overwritten with the
+                // expression just read plus the new timezone.
+                // An interval schedule or an unknown id refuses
+                // here with the local error, before any update
+                // frame is sent.
+                let resolved_cadence = match (
+                    name,
+                    schedule_update_timezone_retime(args),
+                ) {
+                    ("schedule_update", Some(timezone)) => {
+                        let schedule_id = required_arg(args, "scheduleId")?;
+                        let list = self
+                            .host_links()?
+                            .call_by_server_id(
+                                server_id,
+                                "schedule.list",
+                                json!({}),
+                                &caller,
+                                &producer,
+                            )
+                            .await
+                            .map_err(ToolCallError)?;
+                        Some(retimed_cadence(&list, schedule_id, timezone)?)
+                    }
+                    _ => None,
+                };
+                let (rpc, mut params) =
+                    routed_params_with_resolved_cadence(name, args, resolved_cadence)?;
+                if name == "send_agent_message" {
+                    params["senderKind"] = json!(if self.caller_agent_id.is_some() {
+                        "agent"
+                    } else {
+                        "human"
+                    });
+                }
+                let required = agents_host_link::forwarded_rpc_permission(rpc)
+                    .ok_or_else(|| ToolCallError(format!("RPC '{rpc}' is not forwardable")))?;
+                let _ = required;
                 let mut finish_subscription_id: Option<String> = None;
                 let mut finish_created = false;
                 if name == "send_agent_message" {
@@ -623,13 +664,6 @@ impl CoreToolExecutor {
                         finish_created = created;
                     }
                 }
-                // Producer identity asserted to the destination:
-                // the calling agent, or the top-level MCP owner.
-                let producer = self
-                    .caller_agent_id
-                    .as_deref()
-                    .map(|id| format!("agent:{id}"))
-                    .unwrap_or_else(|| "local".to_string());
                 let payload = match self
                     .host_links()?
                     .call_by_server_id(server_id, rpc, params, &caller, &producer)
@@ -1067,10 +1101,86 @@ fn normalize_routed_result(
     }
 }
 
+/// `schedule_update` timezone-alone retime: the timezone to
+/// apply when neither `cron` nor `everyMs` accompanies it.
+/// `None` for every other shape (a cadence present, or no
+/// timezone), which maps in one round-trip.
+fn schedule_update_timezone_retime(args: &Value) -> Option<&str> {
+    let present = |field: &str| matches!(args.get(field), Some(v) if !v.is_null());
+    if present("cron") || present("everyMs") {
+        return None;
+    }
+    arg(args, "timezone")
+}
+
+/// Cadence for a timezone-alone retime, from the destination's
+/// `schedule.list` payload: the schedule's existing cron
+/// expression under the new timezone. Mirrors the local
+/// executor's errors — unknown id is `schedule_not_found`, an
+/// interval schedule refuses — so routed and local
+/// `schedule_update` answer the same way.
+fn retimed_cadence(
+    list: &Value,
+    schedule_id: &str,
+    timezone: &str,
+) -> Result<Value, ToolCallError> {
+    let row = list["schedules"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(schedule_id))
+        })
+        .ok_or_else(|| {
+            ToolCallError::from(agents_core::AgentsError::ScheduleNotFound(
+                schedule_id.to_string(),
+            ))
+        })?;
+    let cadence: ScheduleCadence =
+        serde_json::from_value(row["cadence"].clone()).map_err(|_| {
+            ToolCallError(format!(
+                "destination schedule '{schedule_id}' has a malformed cadence"
+            ))
+        })?;
+    match cadence {
+        ScheduleCadence::Cron { expression, .. } => {
+            let retimed = ScheduleCadence::Cron {
+                expression,
+                timezone: Some(timezone.to_string()),
+            };
+            retimed
+                .validate()
+                .map_err(|e| ToolCallError(e.to_string()))?;
+            Ok(serde_json::to_value(&retimed).unwrap_or(Value::Null))
+        }
+        ScheduleCadence::Every { .. } => Err(ToolCallError(
+            "'timezone' only applies to a cron schedule".to_string(),
+        )),
+    }
+}
+
 /// Tool -> (forwarded RPC, params) for `serverId` routing.
 /// Only tools whose semantics fit one request/response
 /// round-trip route today; anything else is an explicit error.
+/// Production mapping goes through
+/// [`routed_params_with_resolved_cadence`] (routed_call may
+/// resolve a cadence first); this one-shot form is the test
+/// surface for the pure mapping.
+#[cfg(test)]
 fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), ToolCallError> {
+    routed_params_with_resolved_cadence(name, args, None)
+}
+
+/// [`routed_params`] with a cadence the caller resolved from
+/// the destination first (routed `schedule_update`
+/// timezone-alone retime, see `retimed_cadence`): the pure
+/// mapping cannot fetch, so without a resolved cadence that
+/// shape stays an explicit error here rather than silently
+/// dropping the timezone.
+fn routed_params_with_resolved_cadence(
+    name: &str,
+    args: &Value,
+    resolved_cadence: Option<Value>,
+) -> Result<(&'static str, Value), ToolCallError> {
     Ok(match name {
         "list_agents" => (
             "agent.list",
@@ -1329,11 +1439,21 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
                     params["cadence"] = serde_json::to_value(&cadence).unwrap_or(Value::Null);
                 }
                 None if arg(args, "timezone").is_some() => {
-                    // Retiming by timezone alone needs the existing
-                    // cadence, which lives on the destination.
-                    return Err(ToolCallError(
-                        "routed schedule_update with 'timezone' also requires 'cron'".to_string(),
-                    ));
+                    // Retiming by timezone alone: routed_call
+                    // resolved the destination's existing cron
+                    // expression into `resolved_cadence` before
+                    // mapping (local parity). Without one, this
+                    // pure mapping refuses instead of dropping
+                    // the timezone.
+                    match resolved_cadence {
+                        Some(cadence) => params["cadence"] = cadence,
+                        None => {
+                            return Err(ToolCallError(
+                                "routed schedule_update with 'timezone' also requires 'cron'"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                 }
                 None => {}
             }
@@ -1502,7 +1622,7 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         }
     }
     if name == "switch_provider" {
-        // prompt/message are a documented one-of (schema anyOf):
+        // prompt/message are a documented one-of (schema oneOf):
         // exactly one, non-empty. Both present is ambiguous even
         // when equal; neither leaves the switch without a prompt.
         match (obj.get("prompt"), obj.get("message")) {
@@ -2804,9 +2924,13 @@ pub fn tool_input_schema(name: &str) -> Value {
                 &["provider", "cwd"],
             );
             // Keyed creation omits prompt (validator enforces
-            // the same mutual exclusion as -32602).
+            // the same mutual exclusion as -32602), and a
+            // durable finish watch needs the remote host it
+            // observes: notifyAgentId requires serverId.
             schema["allOf"] = json!([
-                { "not": { "required": ["idempotencyKey", "prompt"] } }
+                { "not": { "required": ["idempotencyKey", "prompt"] } },
+                { "if": { "required": ["notifyAgentId"] },
+                  "then": { "required": ["serverId"] } }
             ]);
             schema
         }
@@ -2860,20 +2984,30 @@ pub fn tool_input_schema(name: &str) -> Value {
             ]);
             schema
         }
-        "send_agent_message" => object(
-            json!({
-                "agentId": { "type": "string" },
-                "message": { "type": "string" },
-                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
-                "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
-                "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
-                "activeTurnBehavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "description": "How to deliver relative to a running turn; default steer for agent callers, interrupt for humans" },
-                "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; idempotency key, a retry returns duplicate status" },
-                "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
-                "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
-            }),
-            &["agentId", "message"],
-        ),
+        "send_agent_message" => {
+            let mut schema = object(
+                json!({
+                    "agentId": { "type": "string" },
+                    "message": { "type": "string" },
+                    "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts)" },
+                    "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
+                    "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification until re-enabled" },
+                    "activeTurnBehavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "description": "How to deliver relative to a running turn; default steer for agent callers, interrupt for humans" },
+                    "messageId": { "type": "string", "minLength": 1, "description": "1..=256 bytes; idempotency key, a retry returns duplicate status" },
+                    "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" }
+                }),
+                &["agentId", "message"],
+            );
+            // Same finish-watch rule as create_agent:
+            // notifyAgentId requires serverId (validator
+            // enforces it as -32602, never silently ignored).
+            schema["allOf"] = json!([
+                { "if": { "required": ["notifyAgentId"] },
+                  "then": { "required": ["serverId"] } }
+            ]);
+            schema
+        }
         "cancel_agent" | "archive_agent" => object(
             json!({
                 "agentId": { "type": "string" },
@@ -2899,11 +3033,12 @@ pub fn tool_input_schema(name: &str) -> Value {
                 &["agentId", "provider"],
             );
             // prompt/message one-of: neither is in `required`
-            // alone, exactly one must be present (validator
-            // enforces the same rule, including non-empty).
-            schema["anyOf"] = json!([
-                { "required": ["prompt"] },
-                { "required": ["message"] }
+            // alone, exactly one must be present — both is as
+            // invalid as neither (validator enforces the same
+            // rule, including non-empty).
+            schema["oneOf"] = json!([
+                { "required": ["prompt"], "not": { "required": ["message"] } },
+                { "required": ["message"], "not": { "required": ["prompt"] } }
             ]);
             schema
         }
@@ -2948,20 +3083,45 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &["agentId"],
         ),
-        "create_workspace" => object(
-            json!({
-                "projectId": { "type": "string" },
-                "cwd": { "type": "string" },
-                "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
-                "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; required when kind is worktree" },
-                "refName": { "type": "string", "description": "Base/existing branch for the worktree (required for action checkout)" },
-                "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Worktree action; default branch-off" },
-                "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
-                "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
-                "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same workspace" }
-            }),
-            &["cwd"],
-        ),
+        "create_workspace" => {
+            let mut schema = object(
+                json!({
+                    "projectId": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
+                    "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; required when kind is worktree" },
+                    "refName": { "type": "string", "description": "Base/existing branch for the worktree (required for action checkout)" },
+                    "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Worktree action; default branch-off" },
+                    "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
+                    "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
+                    "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same workspace" }
+                }),
+                &["cwd"],
+            );
+            // Worktree fields are conditional (validator
+            // enforces the same rules as -32602): kind
+            // worktree requires worktreeSlug; slug/refName/
+            // action without kind worktree would be silently
+            // dropped; action checkout requires refName.
+            schema["allOf"] = json!([
+                { "if": {
+                      "properties": { "kind": { "const": "worktree" } },
+                      "required": ["kind"]
+                  },
+                  "then": { "required": ["worktreeSlug"] },
+                  "else": { "not": { "anyOf": [
+                      { "required": ["worktreeSlug"] },
+                      { "required": ["refName"] },
+                      { "required": ["action"] }
+                  ] } } },
+                { "if": {
+                      "properties": { "action": { "const": "checkout" } },
+                      "required": ["action"]
+                  },
+                  "then": { "required": ["refName"] } }
+            ]);
+            schema
+        }
         "workspace_status" => object(
             json!({
                 "cwd": { "type": "string" },
@@ -3015,7 +3175,14 @@ pub fn tool_input_schema(name: &str) -> Value {
                     ]}},
                     { "required": ["provider", "cwd"],
                       "not": { "required": ["agentId"] } }
-                ]}
+                ]},
+                // timezone retimes a cron cadence only: with
+                // everyMs (or no cadence) it would be silently
+                // dropped, so it requires cron (validator
+                // enforces the same rule as -32602).
+                { "if": { "required": ["timezone"] },
+                  "then": { "required": ["cron"],
+                            "not": { "required": ["everyMs"] } } }
             ]);
             schema
         }
@@ -4266,6 +4433,125 @@ mod tests {
             &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x"})
         )
         .is_ok());
+        // Conditional rules are one shared table: each row
+        // pins the exact JSON Schema fragment advertising the
+        // rule AND an argument set the validator rejects for
+        // it (plus a valid counterpart it accepts), so schema
+        // and validator cannot drift apart in either
+        // direction — a client generating calls from the
+        // schema must never produce a -32602 the schema
+        // allowed, and a rule dropped from the validator
+        // fails here even if the schema keeps it.
+        // (tool, schema key, fragment, rejected args, accepted args)
+        let notify_fragment = json!({
+            "if": { "required": ["notifyAgentId"] },
+            "then": { "required": ["serverId"] }
+        });
+        let worktree_fragment = json!({
+            "if": {
+                "properties": { "kind": { "const": "worktree" } },
+                "required": ["kind"]
+            },
+            "then": { "required": ["worktreeSlug"] },
+            "else": { "not": { "anyOf": [
+                { "required": ["worktreeSlug"] },
+                { "required": ["refName"] },
+                { "required": ["action"] }
+            ] } }
+        });
+        let conditionals: Vec<(&str, &str, Value, Value, Value)> = vec![
+            (
+                "switch_provider",
+                "oneOf",
+                json!([
+                    { "required": ["prompt"], "not": { "required": ["message"] } },
+                    { "required": ["message"], "not": { "required": ["prompt"] } }
+                ]),
+                json!({"agentId": "a", "provider": "mock2", "prompt": "x", "message": "y"}),
+                json!({"agentId": "a", "provider": "mock2", "message": "y"}),
+            ),
+            (
+                "schedule_create",
+                "allOf",
+                json!({
+                    "if": { "required": ["timezone"] },
+                    "then": { "required": ["cron"],
+                              "not": { "required": ["everyMs"] } }
+                }),
+                json!({"prompt": "x", "everyMs": 60000, "timezone": "UTC", "provider": "mock", "cwd": "/tmp"}),
+                json!({"prompt": "x", "cron": "0 9 * * *", "timezone": "UTC", "provider": "mock", "cwd": "/tmp"}),
+            ),
+            (
+                "create_workspace",
+                "allOf",
+                worktree_fragment.clone(),
+                json!({"cwd": "/tmp", "kind": "worktree"}),
+                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x"}),
+            ),
+            (
+                "create_workspace",
+                "allOf",
+                worktree_fragment.clone(),
+                json!({"cwd": "/tmp", "kind": "directory", "refName": "main"}),
+                json!({"cwd": "/tmp", "kind": "directory"}),
+            ),
+            (
+                "create_workspace",
+                "allOf",
+                worktree_fragment,
+                json!({"cwd": "/tmp", "action": "branch-off"}),
+                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "branch-off"}),
+            ),
+            (
+                "create_workspace",
+                "allOf",
+                json!({
+                    "if": {
+                        "properties": { "action": { "const": "checkout" } },
+                        "required": ["action"]
+                    },
+                    "then": { "required": ["refName"] }
+                }),
+                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout"}),
+                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout", "refName": "main"}),
+            ),
+            (
+                "create_agent",
+                "allOf",
+                notify_fragment.clone(),
+                json!({"provider": "mock", "cwd": "/tmp", "notifyAgentId": "parent"}),
+                json!({"provider": "mock", "cwd": "/tmp", "notifyAgentId": "parent", "serverId": "dest"}),
+            ),
+            (
+                "send_agent_message",
+                "allOf",
+                notify_fragment,
+                json!({"agentId": "a", "message": "hi", "notifyAgentId": "parent"}),
+                json!({"agentId": "a", "message": "hi", "notifyAgentId": "parent", "serverId": "dest"}),
+            ),
+        ];
+        for (tool, key, fragment, rejected, accepted) in conditionals {
+            let schema = tool_input_schema(tool);
+            let advertised = if key == "allOf" {
+                schema["allOf"]
+                    .as_array()
+                    .is_some_and(|rules| rules.contains(&fragment))
+            } else {
+                schema[key] == fragment
+            };
+            assert!(
+                advertised,
+                "{tool} schema does not advertise {key} fragment {fragment}: {schema}"
+            );
+            assert!(
+                validate_tool_args(tool, &rejected).is_err(),
+                "{tool} validator accepted {rejected}"
+            );
+            assert!(
+                validate_tool_args(tool, &accepted).is_ok(),
+                "{tool} validator rejected {accepted}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5302,8 +5588,11 @@ mod tests {
         let schema = tool_input_schema("switch_provider");
         assert_eq!(schema["required"], json!(["agentId", "provider"]));
         assert_eq!(
-            schema["anyOf"],
-            json!([{ "required": ["prompt"] }, { "required": ["message"] }])
+            schema["oneOf"],
+            json!([
+                { "required": ["prompt"], "not": { "required": ["message"] } },
+                { "required": ["message"], "not": { "required": ["prompt"] } }
+            ])
         );
         assert_eq!(
             schema["properties"]["activeTurnBehavior"]["enum"],
@@ -6006,12 +6295,64 @@ mod tests {
                 "{tool}"
             );
         }
-        // Timezone alone cannot retime a remote schedule.
+        // Timezone alone retimes a remote cron schedule with
+        // local parity: routed_call reads the destination's
+        // schedule list and resolves the existing expression
+        // into a cadence before mapping. The pure mapping
+        // without a resolved cadence still refuses rather than
+        // dropping the timezone.
         assert!(routed_params(
             "schedule_update",
             &json!({ "scheduleId": "s1", "timezone": "UTC" }),
         )
         .is_err());
+        assert_eq!(
+            schedule_update_timezone_retime(&json!({ "scheduleId": "s1", "timezone": "Etc/UTC" })),
+            Some("Etc/UTC")
+        );
+        for args in [
+            json!({ "scheduleId": "s1", "timezone": "UTC", "cron": "0 9 * * *" }),
+            json!({ "scheduleId": "s1", "timezone": "UTC", "everyMs": 60000 }),
+            json!({ "scheduleId": "s1", "name": "x" }),
+        ] {
+            assert_eq!(schedule_update_timezone_retime(&args), None, "{args}");
+        }
+        let list = json!({ "schedules": [
+            { "id": "s1", "cadence": { "type": "cron", "expression": "0 9 * * *", "timezone": "GMT" } },
+            { "id": "s2", "cadence": { "type": "every", "everyMs": 60000 } },
+            { "id": "s3", "cadence": { "type": "bogus" } },
+        ]});
+        let cadence = retimed_cadence(&list, "s1", "Etc/UTC").unwrap();
+        assert_eq!(
+            cadence,
+            json!({ "type": "cron", "expression": "0 9 * * *", "timezone": "Etc/UTC" })
+        );
+        // The resolved cadence rides the update alongside the
+        // other fields, exactly one forwarded RPC.
+        let (rpc, params) = routed_params_with_resolved_cadence(
+            "schedule_update",
+            &json!({ "scheduleId": "s1", "timezone": "Etc/UTC", "name": "weekly", "maxRuns": 5 }),
+            Some(cadence),
+        )
+        .unwrap();
+        assert_eq!(rpc, "schedule.update");
+        assert_eq!(params["scheduleId"], "s1");
+        assert_eq!(params["name"], "weekly");
+        assert_eq!(params["maxRuns"], 5);
+        assert_eq!(params["cadence"]["expression"], "0 9 * * *");
+        assert_eq!(params["cadence"]["timezone"], "Etc/UTC");
+        // Local-parity refusals: interval schedule, unknown id,
+        // malformed destination cadence.
+        let err = retimed_cadence(&list, "s2", "UTC").unwrap_err();
+        assert!(
+            err.0.contains("only applies to a cron schedule"),
+            "{}",
+            err.0
+        );
+        let err = retimed_cadence(&list, "missing", "UTC").unwrap_err();
+        assert!(err.0.starts_with("schedule_not_found:"), "{}", err.0);
+        let err = retimed_cadence(&list, "s3", "UTC").unwrap_err();
+        assert!(err.0.contains("malformed cadence"), "{}", err.0);
         // Blank optional strings refuse before any frame is
         // sent, matching core admission at the destination.
         for args in [
@@ -6409,7 +6750,7 @@ mod tests {
                 // One-of groups (switch_provider prompt|message)
                 // render as a single `a|b` entry, escaped for the
                 // Markdown table.
-                if let Some(groups) = schema["anyOf"].as_array() {
+                if let Some(groups) = schema["oneOf"].as_array() {
                     let names: Vec<&str> = groups
                         .iter()
                         .flat_map(|group| {

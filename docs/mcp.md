@@ -229,6 +229,12 @@ Notes on individual tools:
 - `schedule_create` / `schedule_update` `timezone` is UTC
   only (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`); cron next-run
   computes UTC, so other zones are refused, not reinterpreted.
+  On `schedule_update`, `timezone` alone retimes an existing cron
+  schedule, local and routed alike: a routed call first reads the
+  destination's schedule list to recover the cron expression,
+  then forwards the update with that expression and the new
+  timezone. An interval (`everyMs`) schedule refuses it, and an
+  unknown schedule id is `schedule_not_found`, on both paths.
   Blank optional schedule strings (`name`, `model`, `modeId`,
   `thinkingOptionId`, `title`, `systemPrompt`) are refused at
   admission on CLI and daemon RPC too, not only here.

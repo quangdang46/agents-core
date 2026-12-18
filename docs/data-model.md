@@ -501,17 +501,26 @@ fails to load. Operator-configured `mcpServers` on the agent record
 are passed through regardless of this policy; the policy governs only
 the injected core catalog.
 
-The policy is resolved twice, at two different times. When a session
-is created, resumed, imported, or reloaded, the core resolves it to
-decide whether to inject the `agents-mcp` server at all (only the
-enabled/opt-out outcome matters there). The injected `agents-mcp`
-process then re-resolves the full policy — global groups plus the
-provider's `disabledTools`, for the exact provider ID it was launched
-with — once at its own startup, and that catalog is fixed for the
-process's life. A config change between session creation and MCP
-startup can therefore make the two resolutions disagree, and a change
-after MCP startup affects neither until the next session. A standalone
-`agents-mcp` without `--provider` resolves the global policy only.
+The policy is resolved at two different times, and then kept live.
+When a session is created, resumed, imported, or reloaded, the core
+resolves it to decide whether to inject the `agents-mcp` server at
+all (only the enabled/opt-out outcome matters there). The injected
+`agents-mcp` process resolves the full policy — global groups plus
+the provider's `disabledTools`, for the exact provider ID it was
+launched with — at startup, then re-fingerprints `config.json` on
+every `tools/list` and `tools/call`: on change it reloads the
+config, replaces its provider registry, and re-resolves the policy,
+so a daemon config patch that adds or disables a provider, or
+changes `daemon.tools` / a provider's `agentsTools`, applies to the
+already-injected server without restarting the agent session
+(docs/mcp.md). A config that no longer parses, or a launched
+provider that is no longer known, refuses tools until the config is
+fixed instead of serving the startup registry or widening to the
+global policy. The injection decision itself is not revisited: a
+policy change does not inject a server into a session that started
+without one, or remove the server process from one that has it. A
+standalone `agents-mcp` without `--provider` resolves the global
+policy only, live the same way.
 
 Target contract (stored-no-consumer today): `agents.metadataGeneration.providers` selects the models for daemon-side metadata tasks: commit messages, PR text, branch names, and generated titles. An empty list is Automatic; a non-empty list is Manual and only those models are tried. `agents.metadataGeneration.instructions` adds host-wide guidance to every metadata generation prompt alongside the built-in or per-project style.
 
