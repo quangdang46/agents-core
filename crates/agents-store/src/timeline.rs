@@ -8,8 +8,8 @@
 
 use crate::error::StoreError;
 use crate::timeline_backend::{
-    AppendResult, CommitProviderSwitchResult, RetireResult, TimelineChild, TimelineEntry,
-    TimelineHead, TimelineScope, TimelineSeed,
+    AppendResult, CommitProviderSwitchResult, RetireResult, RewindCut, TimelineChild,
+    TimelineEntry, TimelineHead, TimelineScope, TimelineSeed,
 };
 use crate::SqliteStore;
 use serde_json::Value;
@@ -49,6 +49,35 @@ pub trait TimelineStore {
     /// All active (non-retired) rows, oldest first, as projected rows
     /// (`seqStart`/`seqEnd`/`timestamp`/`turnId`/`item`).
     fn read_rows(&self, agent_id: &str) -> Result<Vec<Value>, StoreError>;
+
+    /// Targeted rewind cut for `message_id` (first active
+    /// user row carrying it, user ordinal before it, typed
+    /// rows removed at/after it) without loading the
+    /// timeline. `known_item_types` bounds the removed count
+    /// to typed rows.
+    fn rewind_cut(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        known_item_types: &[&str],
+    ) -> Result<Option<RewindCut>, StoreError>;
+
+    /// Whether any active typed row sits at/after `from_seq`.
+    fn has_active_from(
+        &self,
+        agent_id: &str,
+        from_seq: i64,
+        known_item_types: &[&str],
+    ) -> Result<bool, StoreError>;
+
+    /// One page of the active tail (newest `limit` rows after
+    /// skipping `offset` newest, oldest-first).
+    fn read_rows_tail_page(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>, StoreError>;
 
     /// Paged authoritative fetch. `options` is the kernel fetch object
     /// (`direction` `"tail"`/`"after"`, `cursor`, `limit`, `wholeTurns`);
@@ -120,6 +149,45 @@ impl TimelineStore for SqliteStore {
         Ok(self
             .timeline_backend()
             .read_rows(&TimelineScope::root(agent_id))?)
+    }
+
+    fn rewind_cut(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        known_item_types: &[&str],
+    ) -> Result<Option<RewindCut>, StoreError> {
+        Ok(self.timeline_backend().rewind_cut(
+            &TimelineScope::root(agent_id),
+            message_id,
+            known_item_types,
+        )?)
+    }
+
+    fn has_active_from(
+        &self,
+        agent_id: &str,
+        from_seq: i64,
+        known_item_types: &[&str],
+    ) -> Result<bool, StoreError> {
+        Ok(self.timeline_backend().has_active_from(
+            &TimelineScope::root(agent_id),
+            from_seq,
+            known_item_types,
+        )?)
+    }
+
+    fn read_rows_tail_page(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        Ok(self.timeline_backend().read_rows_tail_page(
+            &TimelineScope::root(agent_id),
+            limit,
+            offset,
+        )?)
     }
 
     fn fetch(&self, agent_id: &str, options: Value) -> Result<Value, StoreError> {
@@ -225,6 +293,116 @@ mod tests {
         assert_eq!(page["rows"].as_array().unwrap().len(), 1);
         assert_eq!(page["hasOlder"], true);
         assert_eq!(page["hasNewer"], false);
+    }
+
+    #[test]
+    fn rewind_cut_targeted_duplicate_foreign_unknown_and_counts() {
+        // Planted assembled history: duplicate user id, a
+        // foreign user row carrying only `messageId` (no
+        // clientMessageId column), an assistant row, and an
+        // unknown foreign row at the tail. The targeted cut
+        // must match the typed full-load semantics exactly:
+        // first duplicate wins, ordinal counts user rows
+        // before the cut, removed counts typed rows at/after
+        // it (the unknown row never counts), and unknown /
+        // non-user ids answer None.
+        const KNOWN: &[&str] = &[
+            "user_message",
+            "assistant_message",
+            "reasoning",
+            "tool_call",
+            "tool_result",
+            "permission_request",
+            "system",
+            "error",
+            "turn_metrics",
+            "provider_switch",
+        ];
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_timeline("a1", TimelineSeed::default())
+            .unwrap();
+        let entry = |item: serde_json::Value| {
+            TimelineEntry::with_turn(item, "t1", "2026-12-11T10:00:00.000Z")
+        };
+        store
+            .append(
+                "a1",
+                &[
+                    user("first", "m1"),                                                     // seq 1
+                    entry(json!({"type":"assistant_message","text":"hi","messageId":"a1"})), // 2
+                    user("second", "m2"),                                                    // 3
+                    user("duplicate", "m1"),                                                 // 4
+                    entry(json!({"type":"user_message","text":"foreign","messageId":"f1"})), // 5
+                    user("last", "m3"),                                                      // 6
+                    entry(json!({"type":"future_kind","payload":1})),                        // 7
+                ],
+            )
+            .unwrap();
+        let cut = |id: &str| store.rewind_cut("a1", id, KNOWN).unwrap();
+        // First duplicate wins; removed excludes the unknown tail row.
+        let first = cut("m1").unwrap();
+        assert_eq!(first.row["item"]["text"], "first");
+        assert_eq!((first.ordinal, first.removed), (0, 6));
+        // Middle cut: one user before, typed rows from seq 3 on.
+        let second = cut("m2").unwrap();
+        assert_eq!(second.row["item"]["text"], "second");
+        assert_eq!((second.ordinal, second.removed), (1, 4));
+        // Foreign messageId-only row resolves via the fallback.
+        let foreign = cut("f1").unwrap();
+        assert_eq!(foreign.row["item"]["text"], "foreign");
+        assert_eq!((foreign.ordinal, foreign.removed), (3, 2));
+        // Last user row: ordinal counts every earlier user row.
+        let last = cut("m3").unwrap();
+        assert_eq!((last.ordinal, last.removed), (4, 1));
+        // Assistant id and unknown id are not rewind points.
+        assert!(cut("a1").is_none());
+        assert!(cut("nope").is_none());
+        // EXISTS reconcile check: unknown-only tail is nothing
+        // typed left to retire.
+        assert!(store.has_active_from("a1", 6, KNOWN).unwrap());
+        assert!(!store.has_active_from("a1", 7, KNOWN).unwrap());
+        assert!(!store.has_active_from("a1", 8, KNOWN).unwrap());
+        // Tail pages walk newest-first in bounded pages.
+        let seqs = |rows: &[Value]| {
+            rows.iter()
+                .map(|r| r["seqStart"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seqs(&store.read_rows_tail_page("a1", 2, 0).unwrap()),
+            vec![6, 7]
+        );
+        assert_eq!(
+            seqs(&store.read_rows_tail_page("a1", 2, 2).unwrap()),
+            vec![4, 5]
+        );
+        // A foreign duplicate earlier than an indexed one
+        // still wins (the fallback scan is bounded by, not
+        // replaced by, the indexed candidate).
+        store
+            .create_timeline("a2", TimelineSeed::default())
+            .unwrap();
+        store
+            .append(
+                "a2",
+                &[
+                    entry(json!({"type":"user_message","text":"foreign first","messageId":"dup1"})),
+                    user("indexed second", "dup1"),
+                    user("other", "m9"),
+                ],
+            )
+            .unwrap();
+        let foreign_first = store.rewind_cut("a2", "dup1", KNOWN).unwrap().unwrap();
+        assert_eq!(foreign_first.row["item"]["text"], "foreign first");
+        assert_eq!((foreign_first.ordinal, foreign_first.removed), (0, 3));
+        // Retired rows leave every targeted answer.
+        store.retire("a1", 3, &[]).unwrap();
+        assert!(cut("m2").is_none());
+        assert!(cut("f1").is_none());
+        let first = cut("m1").unwrap();
+        assert_eq!((first.ordinal, first.removed), (0, 2));
+        assert!(!store.has_active_from("a1", 3, KNOWN).unwrap());
     }
 
     #[test]

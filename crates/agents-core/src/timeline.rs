@@ -143,20 +143,21 @@ pub enum TimelineKind {
 /// skip it with a warning (the raw row stays on disk / on the
 /// wire) instead of failing the whole fetch, while a malformed
 /// row of a known type is corruption and still errors.
+pub const KNOWN_TIMELINE_ITEM_TYPES: &[&str] = &[
+    "user_message",
+    "assistant_message",
+    "reasoning",
+    "tool_call",
+    "tool_result",
+    "permission_request",
+    "system",
+    "error",
+    "turn_metrics",
+    "provider_switch",
+];
+
 pub fn is_known_timeline_item_type(item_type: &str) -> bool {
-    matches!(
-        item_type,
-        "user_message"
-            | "assistant_message"
-            | "reasoning"
-            | "tool_call"
-            | "tool_result"
-            | "permission_request"
-            | "system"
-            | "error"
-            | "turn_metrics"
-            | "provider_switch"
-    )
+    KNOWN_TIMELINE_ITEM_TYPES.contains(&item_type)
 }
 
 /// Bound one item's content before storage or live delivery:
@@ -344,7 +345,18 @@ impl TimelineProjection {
     /// append through SQLite use [`TimelineProjection::append_stored`],
     /// which advances the counter to the real stored sequence.
     pub fn from_stored_rows(rows: Vec<TimelineItem>) -> Self {
-        let next_seq = rows.iter().map(|r| r.seq).max().unwrap_or(0);
+        Self::from_stored_rows_with_floor(rows, 0)
+    }
+
+    /// [`TimelineProjection::from_stored_rows`] with a sequence
+    /// floor: `next_seq` never regresses below `floor` (the
+    /// highest seq already consumed before a rewind retired
+    /// the tail — the retirement seq on SQLite, the pre-cut
+    /// max on the JSONL fallback), so a later append cannot
+    /// re-assign a retired row's seq even when the retained
+    /// tail ends well before the cut.
+    pub fn from_stored_rows_with_floor(rows: Vec<TimelineItem>, floor: u64) -> Self {
+        let next_seq = rows.iter().map(|r| r.seq).max().unwrap_or(0).max(floor);
         let mut projection = TimelineProjection {
             mirror_bytes: rows.iter().map(approx_item_bytes).sum(),
             rows,
@@ -352,6 +364,12 @@ impl TimelineProjection {
         };
         projection.trim_mirror();
         projection
+    }
+
+    /// Highest seq this projection has consumed (the next
+    /// append assigns `next_seq + 1` on the JSONL path).
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
     }
 
     /// Drop oldest rows until both mirror caps hold. The
@@ -560,6 +578,19 @@ pub(crate) struct WindowedRows {
     pub max_seq: Option<u64>,
 }
 
+/// A streaming rewind-cut scan (see
+/// [`TimelineStore::scan_rewind`]): cut seq, user ordinal
+/// before it, typed rows removed at/after it, the merged
+/// max seq (the mirror's sequence floor after the cut), and
+/// the bounded on-disk window at/below the cut.
+pub(crate) struct RewindScan {
+    pub cut_seq: u64,
+    pub ordinal: usize,
+    pub removed: usize,
+    pub max_seq: Option<u64>,
+    pub disk_rows: Vec<TimelineItem>,
+}
+
 impl TimelineStore {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         TimelineStore {
@@ -668,32 +699,23 @@ impl TimelineStore {
         Ok(self.load_window(agent_id, TimelineWindow::All)?.rows)
     }
 
-    pub(crate) fn load_window(
-        &self,
-        agent_id: &str,
-        window: TimelineWindow,
-    ) -> std::io::Result<WindowedRows> {
+    /// Stream the JSONL file line by line (per-line cap,
+    /// regular-file open so a FIFO errors instead of blocking,
+    /// missing file = no lines). The callback receives each
+    /// non-blank line plus whether it is the final line of a
+    /// file with no trailing newline — the only line a torn
+    /// append may have truncated, and so the only unparseable
+    /// line a reader may skip.
+    fn scan_lines<F>(&self, agent_id: &str, mut on_line: F) -> std::io::Result<()>
+    where
+        F: FnMut(&str, bool) -> std::io::Result<()>,
+    {
         let path = self.path_for(agent_id);
-        // Stream line by line with a per-line cap: the JSONL file
-        // is append-only and legitimately large, but one hostile
-        // line must not be slurped whole.
-        // Regular-file open: a FIFO at the timeline path errors
-        // fast instead of blocking the load forever.
         let mut file = match crate::open_regular_file(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(WindowedRows {
-                    rows: Vec::new(),
-                    min_seq: None,
-                    max_seq: None,
-                })
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        // A final line without a trailing newline may be a torn
-        // append from a crash; only that line may be skipped.
-        // Probe the last byte on the same handle, then rewind
-        // for the reader.
         let torn_tail_possible = {
             use std::io::{Read as _, Seek as _, SeekFrom};
             let len = file.metadata()?.len();
@@ -705,6 +727,26 @@ impl TimelineStore {
             torn
         };
         let mut reader = std::io::BufReader::new(file);
+        let mut pending =
+            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
+        while let Some(line) = pending.take() {
+            pending = read_line_capped_sync(
+                &mut reader,
+                crate::line_reader::MAX_STDIO_LINE_BYTES as u64,
+            )?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            on_line(&line, pending.is_none() && torn_tail_possible)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_window(
+        &self,
+        agent_id: &str,
+        window: TimelineWindow,
+    ) -> std::io::Result<WindowedRows> {
         // The store is append-only, but the projection folds continuations
         // in place: an update to an existing row is appended as a new line
         // with the SAME seq. Loading keeps the last line per seq (the
@@ -718,24 +760,15 @@ impl TimelineStore {
         let mut max_seq: Option<u64> = None;
         let mut low_watermark: u64 = 0;
         let mut high_watermark: u64 = u64::MAX;
-        let mut pending =
-            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
-        while let Some(line) = pending.take() {
-            pending = read_line_capped_sync(
-                &mut reader,
-                crate::line_reader::MAX_STDIO_LINE_BYTES as u64,
-            )?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let item = match serde_json::from_str::<TimelineItem>(&line) {
+        self.scan_lines(agent_id, |line, torn_tail| {
+            let item = match serde_json::from_str::<TimelineItem>(line) {
                 Ok(item) => item,
                 Err(error) => {
                     // Unknown row type (newer/foreign writer):
                     // skip that row with a warning and keep the
                     // rest of the history; the row stays on disk
                     // for a build that understands it.
-                    let unknown_type = serde_json::from_str::<Value>(&line)
+                    let unknown_type = serde_json::from_str::<Value>(line)
                         .ok()
                         .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
                         .filter(|t| !is_known_timeline_item_type(t));
@@ -744,14 +777,14 @@ impl TimelineStore {
                             "warning: skipping timeline row with unknown type \
                              '{item_type}' for agent {agent_id}"
                         );
-                        continue;
+                        return Ok(());
                     }
                     // Torn final append: keep every complete row
                     // instead of failing the whole history. A
                     // corrupt line with more lines after it is
                     // still an error.
-                    if pending.is_none() && torn_tail_possible {
-                        continue;
+                    if torn_tail {
+                        return Ok(());
                     }
                     return Err(std::io::Error::other(error));
                 }
@@ -768,12 +801,12 @@ impl TimelineStore {
                 TimelineWindow::Before { seq, limit } => (item.seq < seq, limit, true),
             };
             if !eligible || cap == 0 {
-                continue;
+                return Ok(());
             }
             if !retained.contains_key(&item.seq)
                 && (item.seq <= low_watermark || item.seq >= high_watermark)
             {
-                continue;
+                return Ok(());
             }
             retained.insert(item.seq, item);
             while retained.len() > cap {
@@ -787,12 +820,129 @@ impl TimelineStore {
                     high_watermark = high_watermark.min(evicted);
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(WindowedRows {
             rows: retained.into_values().collect(),
             min_seq,
             max_seq,
         })
+    }
+
+    /// Streaming rewind-cut scan over the JSONL fallback,
+    /// merged with the live mirror (mirror wins a shared seq,
+    /// as in the merged window loads): the first user row
+    /// carrying `message_id` by seq is the cut (duplicates
+    /// after it retire with it), `ordinal` counts user rows
+    /// before it, `removed` counts typed rows at/after it.
+    /// Retention is one small flag per distinct seq (folded
+    /// updates replace their seq's flag, last line wins) plus
+    /// the bounded tail window below — never the full rows or
+    /// their text. `disk_rows` holds the on-disk window of
+    /// the `tail_cap + 1` largest seqs at/below the cut (the
+    /// target row when it is on disk, plus the tail before
+    /// it); the caller merges mirror rows over it and trims
+    /// to `tail_cap`. `Ok(None)` when no user row carries the
+    /// id. A corrupt line errors like a windowed load; the
+    /// caller falls back to the mirror alone, as the merged
+    /// loads do.
+    pub(crate) fn scan_rewind(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        mirror: &[TimelineItem],
+        tail_cap: usize,
+    ) -> std::io::Result<Option<RewindScan>> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum RowFlag {
+            Other,
+            User,
+            Target,
+        }
+        // Head-only row shape: seq/type/id, no text retention.
+        #[derive(Deserialize)]
+        struct RowHead {
+            seq: u64,
+            #[serde(rename = "type")]
+            item_type: String,
+            #[serde(default)]
+            message_id: Option<String>,
+        }
+        let mut flags: std::collections::HashMap<u64, RowFlag> = std::collections::HashMap::new();
+        self.scan_lines(agent_id, |line, torn_tail| {
+            let head = match serde_json::from_str::<RowHead>(line) {
+                Ok(head) => head,
+                Err(error) => {
+                    let unknown_type = serde_json::from_str::<Value>(line)
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+                        .filter(|t| !is_known_timeline_item_type(t));
+                    if unknown_type.is_some() || torn_tail {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::other(error));
+                }
+            };
+            if !is_known_timeline_item_type(&head.item_type) {
+                return Ok(());
+            }
+            if !is_valid_stored_seq(head.seq) {
+                return Err(corrupt_seq_error(agent_id, head.seq));
+            }
+            let flag = if head.item_type != "user_message" {
+                RowFlag::Other
+            } else if head.message_id.as_deref() == Some(message_id) {
+                RowFlag::Target
+            } else {
+                RowFlag::User
+            };
+            flags.insert(head.seq, flag);
+            Ok(())
+        })?;
+        for item in mirror {
+            let flag = match &item.kind {
+                TimelineKind::UserMessage { message_id: m, .. } if m == message_id => {
+                    RowFlag::Target
+                }
+                TimelineKind::UserMessage { .. } => RowFlag::User,
+                _ => RowFlag::Other,
+            };
+            flags.insert(item.seq, flag);
+        }
+        let Some(cut_seq) = flags
+            .iter()
+            .filter(|(_, flag)| **flag == RowFlag::Target)
+            .map(|(seq, _)| *seq)
+            .min()
+        else {
+            return Ok(None);
+        };
+        let ordinal = flags
+            .iter()
+            .filter(|(seq, flag)| **seq < cut_seq && **flag != RowFlag::Other)
+            .count();
+        let removed = flags.keys().filter(|seq| **seq >= cut_seq).count();
+        let max_seq = flags.keys().max().copied();
+        // One bounded window pass for the target row + tail:
+        // the largest `tail_cap + 1` on-disk seqs at/below the
+        // cut. The mirror may hold the target instead (or
+        // override it); the caller resolves that merge.
+        let disk_rows = self
+            .load_window(
+                agent_id,
+                TimelineWindow::Before {
+                    seq: cut_seq.saturating_add(1),
+                    limit: tail_cap.saturating_add(1),
+                },
+            )?
+            .rows;
+        Ok(Some(RewindScan {
+            cut_seq,
+            ordinal,
+            removed,
+            max_seq,
+            disk_rows,
+        }))
     }
 
     /// Highest `seq` present in the file, counting rows whose
@@ -807,21 +957,9 @@ impl TimelineStore {
     /// and errors: silently ignoring it would seed the
     /// projection under a taken seq.
     pub fn max_seq(&self, agent_id: &str) -> std::io::Result<u64> {
-        let path = self.path_for(agent_id);
-        let file = match crate::open_regular_file(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        let mut reader = std::io::BufReader::new(file);
         let mut max_seq = 0u64;
-        while let Some(line) =
-            read_line_capped_sync(&mut reader, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?
-        {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+        self.scan_lines(agent_id, |line, _torn_tail| {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
                 let seq = value
                     .get("seq")
                     .and_then(Value::as_u64)
@@ -839,7 +977,8 @@ impl TimelineStore {
                     })?;
                 max_seq = max_seq.max(seq);
             }
-        }
+            Ok(())
+        })?;
         Ok(max_seq)
     }
 
@@ -986,6 +1125,100 @@ mod tests {
         let all = store.load("a1").unwrap();
         assert_eq!(all.len(), 100);
         assert_eq!(all[0].assistant_text(), Some("folded old"));
+    }
+
+    #[test]
+    fn jsonl_rewind_scan_duplicate_ordinal_removed_and_tail() {
+        // Planted assembled history with a duplicate user id
+        // and a folded assistant update (same seq, later
+        // line). The streaming scan must resolve the same cut
+        // a full merged load would: first duplicate wins,
+        // ordinal/removed count distinct seqs, the disk
+        // window holds the target plus the bounded tail
+        // before it, and the mirror can override a disk row.
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        let user = |seq: u64, id: &str, text: &str| {
+            let mut item = TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::UserMessage {
+                    message_id: id.into(),
+                    text: text.into(),
+                },
+            );
+            item.seq = seq;
+            item
+        };
+        for item in [
+            user(1, "m1", "first"),
+            {
+                let mut item = assistant("a1", "Hel", "t1");
+                item.seq = 2;
+                item
+            },
+            user(3, "m2", "second"),
+            user(4, "m1", "duplicate"),
+            user(5, "m3", "last"),
+        ] {
+            store.append("a1", &item).unwrap();
+        }
+        // Folded update to seq 2.
+        let mut folded = assistant("a1", "Hello", "t1");
+        folded.seq = 2;
+        store.append("a1", &folded).unwrap();
+
+        let scan = store.scan_rewind("a1", "m2", &[], 10).unwrap().unwrap();
+        assert_eq!(scan.cut_seq, 3);
+        assert_eq!((scan.ordinal, scan.removed), (1, 3));
+        assert_eq!(scan.max_seq, Some(5));
+        assert_eq!(
+            scan.disk_rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(scan.disk_rows[1].assistant_text(), Some("Hello"));
+        // Bounded tail: cap 1 keeps only seq 2 plus the target.
+        let scan = store.scan_rewind("a1", "m2", &[], 1).unwrap().unwrap();
+        assert_eq!(
+            scan.disk_rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        // First duplicate wins; last row ordinal counts all users.
+        let scan = store.scan_rewind("a1", "m1", &[], 0).unwrap().unwrap();
+        assert_eq!((scan.cut_seq, scan.ordinal, scan.removed), (1, 0, 5));
+        let scan = store.scan_rewind("a1", "m3", &[], 0).unwrap().unwrap();
+        assert_eq!((scan.cut_seq, scan.ordinal, scan.removed), (5, 3, 1));
+        // Assistant id / unknown id: no cut.
+        assert!(store.scan_rewind("a1", "a1", &[], 0).unwrap().is_none());
+        assert!(store.scan_rewind("a1", "nope", &[], 0).unwrap().is_none());
+        // Mirror override: seq 3 becomes a different user id
+        // in the mirror, so m2 no longer resolves and the
+        // mirror id cuts at seq 3 with the same counts.
+        let mirror = vec![user(3, "m2-mirror", "second (mirror)")];
+        assert!(store.scan_rewind("a1", "m2", &mirror, 0).unwrap().is_none());
+        let scan = store
+            .scan_rewind("a1", "m2-mirror", &mirror, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((scan.cut_seq, scan.ordinal, scan.removed), (3, 1, 3));
+    }
+
+    #[test]
+    fn from_stored_rows_with_floor_never_regresses_next_seq() {
+        // A rewind tail ending at seq 2 with a pre-cut floor
+        // of 9: the next append assigns 10, never reusing a
+        // retired seq. A floor below the tail max is inert.
+        let rows: Vec<TimelineItem> = (1..=2u64)
+            .map(|seq| {
+                let mut item = assistant(&format!("s{seq}"), "x", "t1");
+                item.seq = seq;
+                item
+            })
+            .collect();
+        let mut p = TimelineProjection::from_stored_rows_with_floor(rows.clone(), 9);
+        assert_eq!(p.next_seq(), 9);
+        assert_eq!(p.append(assistant("next", "y", "t1")).seq, 10);
+        let p = TimelineProjection::from_stored_rows_with_floor(rows, 1);
+        assert_eq!(p.next_seq(), 2);
     }
 
     #[test]

@@ -40,7 +40,9 @@ use serde_json::{json, Value};
 
 use crate::error::{AgentsError, Result};
 use crate::tasks::{ActiveTurnBehavior, MessageSenderKind, ProviderSwitch, QueuedMessage};
-use crate::timeline::{is_known_timeline_item_type, TimelineItem};
+use crate::timeline::{
+    is_known_timeline_item_type, TimelineItem, TimelineKind, KNOWN_TIMELINE_ITEM_TYPES,
+};
 
 pub use agents_store::MessageQueueStore as SqliteMessageQueueStore;
 pub use agents_store::TimelineStore as SqliteTimelineStore;
@@ -381,6 +383,20 @@ pub fn persisted_to_queued(message: &PersistedQueuedMessage) -> Result<QueuedMes
     })
 }
 
+/// A resolved rewind cut from the targeted store query:
+/// cut seq/timestamp (children spawned at/after `cut_at`
+/// retire with it), the target user text and its ordinal
+/// among user rows (the provider target), and how many
+/// typed rows retire.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindCutInfo {
+    pub cut_seq: u64,
+    pub cut_at: chrono::DateTime<chrono::Utc>,
+    pub text: String,
+    pub ordinal: usize,
+    pub removed: usize,
+}
+
 /// `TimelineItem`-typed adapter over a `SqliteStore`: the orchestrator's
 /// durable write path (issue #7). Append-only writes of raw stream
 /// entries — the kernel folds assistant continuations and tool-call
@@ -471,6 +487,104 @@ impl SqliteTimeline {
             Err(e) => return Err(store_error(e)),
         };
         timeline_rows_to_items(&rows)
+    }
+
+    /// Targeted rewind cut for `message_id`: one indexed
+    /// candidate query plus ordinal/removed counts, never a
+    /// full timeline load. `Ok(None)` when no active user row
+    /// carries the id (unknown or non-user), including a
+    /// timeline that was never created.
+    pub fn rewind_cut(&self, agent_id: &str, message_id: &str) -> Result<Option<RewindCutInfo>> {
+        let cut = match self
+            .store
+            .rewind_cut(agent_id, message_id, KNOWN_TIMELINE_ITEM_TYPES)
+        {
+            Ok(cut) => cut,
+            Err(e) if is_unknown_timeline(&e) => return Ok(None),
+            Err(e) => return Err(store_error(e)),
+        };
+        let Some(cut) = cut else {
+            return Ok(None);
+        };
+        // The target row converts through the same typed
+        // reader as a full load, so a malformed target errors
+        // instead of reading as not-found.
+        let item = timeline_row_to_item(&cut.row)?;
+        let TimelineKind::UserMessage {
+            message_id: found,
+            text,
+        } = item.kind
+        else {
+            return Err(AgentsError::storage("rewind cut row is not a user message"));
+        };
+        if found != message_id {
+            return Err(AgentsError::storage(
+                "rewind cut row carries a different message id",
+            ));
+        }
+        Ok(Some(RewindCutInfo {
+            cut_seq: item.seq,
+            cut_at: item.timestamp,
+            text,
+            ordinal: usize::try_from(cut.ordinal).unwrap_or(usize::MAX),
+            removed: usize::try_from(cut.removed).unwrap_or(usize::MAX),
+        }))
+    }
+
+    /// Whether any active typed row sits at/after `seq`
+    /// (rewind journal reconcile). A timeline that was never
+    /// created has nothing to retire.
+    pub fn has_active_from(&self, agent_id: &str, seq: u64) -> Result<bool> {
+        match self.store.has_active_from(
+            agent_id,
+            i64::try_from(seq).unwrap_or(i64::MAX),
+            KNOWN_TIMELINE_ITEM_TYPES,
+        ) {
+            Ok(exists) => Ok(exists),
+            Err(e) if is_unknown_timeline(&e) => Ok(false),
+            Err(e) => Err(store_error(e)),
+        }
+    }
+
+    /// The newest `limit` typed active rows, oldest first —
+    /// the mirror tail after a retire, fetched as tail pages
+    /// instead of loading the whole remaining history.
+    /// Unknown foreign rows in a page do not count toward
+    /// the limit: paging continues past them until the typed
+    /// tail is full or the history is exhausted, so the
+    /// result matches trimming a full load to its last
+    /// `limit` typed rows.
+    pub fn load_tail_items(&self, agent_id: &str, limit: usize) -> Result<Vec<TimelineItem>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut pages: Vec<Vec<TimelineItem>> = Vec::new();
+        let mut typed = 0usize;
+        let mut offset = 0usize;
+        while typed < limit {
+            let want = limit - typed;
+            let rows = match self.store.read_rows_tail_page(agent_id, want, offset) {
+                Ok(rows) => rows,
+                Err(e) if is_unknown_timeline(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(store_error(e)),
+            };
+            let raw = rows.len();
+            if raw == 0 {
+                break;
+            }
+            offset += raw;
+            let items = timeline_rows_to_items(&rows)?;
+            typed += items.len();
+            pages.push(items);
+            if raw < want {
+                break;
+            }
+        }
+        let mut tail: Vec<TimelineItem> = pages.into_iter().rev().flatten().collect();
+        if tail.len() > limit {
+            tail.drain(..tail.len() - limit);
+        }
+        Ok(tail)
     }
 
     /// Authoritative catch-up page: rows after `after_seq`, oldest first.
@@ -1211,6 +1325,79 @@ mod tests {
             .unwrap();
         assert_eq!(wire["rows"].as_array().unwrap().len(), 3);
         assert_eq!(wire["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rewind_cut_and_tail_items_targeted() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let user = |id: &str, text: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::UserMessage {
+                    message_id: id.into(),
+                    text: text.into(),
+                },
+            )
+        };
+        timeline.append_item("a1", &user("m1", "first")).unwrap();
+        timeline
+            .append_item("a1", &assistant("a1", "hi", "t1"))
+            .unwrap();
+        // Unknown foreign row between typed rows.
+        timeline
+            .store
+            .append(
+                "a1",
+                &[TimelineEntry {
+                    item: json!({"type": "future_kind", "payload": 1}),
+                    provider: None,
+                    timestamp: Some("2026-12-16T00:00:00Z".into()),
+                    turn_id: None,
+                    provider_message_id: None,
+                    provider_prompt_text: None,
+                    rejected: false,
+                    turn_metrics: None,
+                }],
+            )
+            .unwrap();
+        timeline.append_item("a1", &user("m2", "second")).unwrap();
+        timeline
+            .append_item("a1", &user("m1", "duplicate"))
+            .unwrap();
+
+        // First duplicate wins; removed counts typed rows only
+        // (the unknown row is not one).
+        let cut = timeline.rewind_cut("a1", "m1").unwrap().unwrap();
+        assert_eq!(cut.cut_seq, 1);
+        assert_eq!(cut.text, "first");
+        assert_eq!((cut.ordinal, cut.removed), (0, 4));
+        let cut = timeline.rewind_cut("a1", "m2").unwrap().unwrap();
+        assert_eq!((cut.cut_seq, cut.ordinal, cut.removed), (4, 1, 2));
+        // Non-user / unknown / missing timeline: None, and the
+        // EXISTS check agrees.
+        assert!(timeline.rewind_cut("a1", "a1").unwrap().is_none());
+        assert!(timeline.rewind_cut("a1", "nope").unwrap().is_none());
+        assert!(timeline.rewind_cut("missing", "m1").unwrap().is_none());
+        assert!(timeline.has_active_from("a1", 5).unwrap());
+        assert!(!timeline.has_active_from("a1", 6).unwrap());
+        assert!(!timeline.has_active_from("missing", 1).unwrap());
+        // Tail pages past the unknown row: the newest 2 typed
+        // rows are seq 4 and 5; the newest 3 reach seq 2.
+        let seqs = |rows: &[TimelineItem]| rows.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(&timeline.load_tail_items("a1", 2).unwrap()),
+            vec![4, 5]
+        );
+        assert_eq!(
+            seqs(&timeline.load_tail_items("a1", 3).unwrap()),
+            vec![2, 4, 5]
+        );
+        assert_eq!(
+            seqs(&timeline.load_tail_items("a1", 100).unwrap()),
+            vec![1, 2, 4, 5]
+        );
+        assert!(timeline.load_tail_items("missing", 3).unwrap().is_empty());
     }
 
     #[test]

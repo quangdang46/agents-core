@@ -1004,6 +1004,27 @@ struct LifecycleState {
     generation: u64,
 }
 
+/// A rewind cut resolved without loading the timeline:
+/// everything the locked rewind needs (cut seq/timestamp for
+/// the journal and child retirement, provider target, rows
+/// removed) and, on the JSONL fallback, the bounded mirror
+/// tail + sequence floor for the rebuild.
+struct ResolvedRewindCut {
+    cut_seq: u64,
+    cut_at: DateTime<Utc>,
+    target: RewindTarget,
+    removed: usize,
+    jsonl_tail: Option<JsonlRetireTail>,
+}
+
+/// JSONL mirror rebuild inputs: retained tail rows before
+/// the cut (mirror-capped) and the pre-cut max seq the
+/// rebuilt projection's counter must not regress below.
+struct JsonlRetireTail {
+    tail: Vec<TimelineItem>,
+    floor: u64,
+}
+
 /// Journaled rewind intent (`rewind-intents/<agent>.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -9533,7 +9554,7 @@ impl AgentsCore {
         // Load rows before forking the provider session: a
         // timeline load failure must not orphan a forked
         // provider conversation with no agent record.
-        let rows = self.rewind_rows(id).await?;
+        let rows = self.fork_timeline_rows(id).await?;
         // Journal the forked id before the provider fork and
         // the timeline copy: a crash after this point leaves a
         // journal naming the unpublished timeline scope, which
@@ -9652,8 +9673,8 @@ impl AgentsCore {
             });
         }
         // Unknown target fails before interrupting anything.
-        let rows = self.rewind_rows(id).await?;
-        Self::rewind_cut(&rows, message_id)?;
+        // Targeted cut resolution only — no timeline load.
+        self.resolve_rewind_cut(id, message_id, false).await?;
         let held_before = self
             .inner
             .queues
@@ -9677,10 +9698,13 @@ impl AgentsCore {
         result
     }
 
-    /// The cut for `message_id`: row position plus the provider
-    /// target (exact user text + ordinal among user messages).
-    /// Only user rows are rewind points — providers fork before a
-    /// user message, so an assistant row cannot be cut at.
+    /// The cut for `message_id` over an in-memory row slice:
+    /// row position plus the provider target (exact user text
+    /// and ordinal among user messages). Only user rows are
+    /// rewind points — providers fork before a user message,
+    /// so an assistant row cannot be cut at. Test oracle for
+    /// the targeted resolution below.
+    #[cfg(test)]
     fn rewind_cut(rows: &[TimelineItem], message_id: &str) -> Result<(usize, RewindTarget)> {
         let mut ordinal = 0usize;
         for (pos, row) in rows.iter().enumerate() {
@@ -9707,10 +9731,185 @@ impl AgentsCore {
         })
     }
 
-    /// Authoritative active rows for a rewind: SQLite when
-    /// present (it holds pre-restart history the mirror lacks),
-    /// else the JSONL rows merged with the live mirror by seq.
-    async fn rewind_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
+    /// Resolve the rewind cut for `message_id` without
+    /// loading the timeline. SQLite: one indexed candidate
+    /// query plus ordinal/removed counts (see
+    /// `SqliteTimeline::rewind_cut`). JSONL fallback: a
+    /// streaming head scan merged with the mirror, plus —
+    /// when `want_tail` — the bounded tail window before the
+    /// cut the mirror rebuild needs. Unknown or non-user ids
+    /// answer [`AgentsError::RewindMessageNotFound`]; the
+    /// first duplicate wins on both paths.
+    async fn resolve_rewind_cut(
+        &self,
+        id: &str,
+        message_id: &str,
+        want_tail: bool,
+    ) -> Result<ResolvedRewindCut> {
+        #[cfg(feature = "sqlite")]
+        {
+            let (id_owned, message_owned) = (id.to_string(), message_id.to_string());
+            if let Some(cut) = self
+                .sqlite_blocking(move |sqlite| sqlite.rewind_cut(&id_owned, &message_owned))
+                .await
+            {
+                // A query failure is not an empty timeline:
+                // swallowing it fabricated not-found cuts.
+                let cut = cut?.ok_or_else(|| AgentsError::RewindMessageNotFound {
+                    message_id: message_id.to_string(),
+                })?;
+                return Ok(ResolvedRewindCut {
+                    cut_seq: cut.cut_seq,
+                    cut_at: cut.cut_at,
+                    target: RewindTarget {
+                        message_id: message_id.to_string(),
+                        text: cut.text,
+                        ordinal: Some(cut.ordinal),
+                    },
+                    removed: cut.removed,
+                    jsonl_tail: None,
+                });
+            }
+        }
+        let mirror = self.timeline_snapshot(id).await;
+        let tail_cap = if want_tail {
+            crate::timeline::MAX_MIRROR_ROWS
+        } else {
+            0
+        };
+        let store = self.inner.timelines.clone();
+        let (id_owned, message_owned, mirror_scan) =
+            (id.to_string(), message_id.to_string(), mirror.clone());
+        let scan = tokio::task::spawn_blocking(move || {
+            store.scan_rewind(&id_owned, &message_owned, &mirror_scan, tail_cap)
+        })
+        .await
+        .expect("jsonl rewind scan task panicked");
+        let scan = match scan {
+            Ok(Some(scan)) => scan,
+            Ok(None) => {
+                return Err(AgentsError::RewindMessageNotFound {
+                    message_id: message_id.to_string(),
+                })
+            }
+            Err(e) => {
+                // Same fallback as the merged JSONL loads: a
+                // corrupt file serves the mirror alone instead
+                // of failing the whole operation.
+                eprintln!(
+                    "warning: JSONL timeline for agent {id} could not be scanned: {e}; \
+                     resolving the rewind cut from the in-memory mirror only"
+                );
+                return Self::resolve_cut_from_rows(&mirror, message_id, tail_cap);
+            }
+        };
+        // Target row: the mirror wins a shared seq, else the
+        // on-disk window's row at the cut.
+        let target_row = mirror
+            .iter()
+            .find(|row| row.seq == scan.cut_seq)
+            .cloned()
+            .or_else(|| {
+                scan.disk_rows
+                    .iter()
+                    .find(|row| row.seq == scan.cut_seq)
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                AgentsError::storage(format!(
+                    "rewind cut seq {} for agent {id} has no target row",
+                    scan.cut_seq
+                ))
+            })?;
+        let TimelineKind::UserMessage { text, .. } = &target_row.kind else {
+            return Err(AgentsError::storage(format!(
+                "rewind cut seq {} for agent {id} is not a user message",
+                scan.cut_seq
+            )));
+        };
+        // Mirror tail before the cut: disk window merged with
+        // mirror rows (mirror wins), trimmed to the cap.
+        let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
+            std::collections::BTreeMap::new();
+        for row in scan.disk_rows {
+            if row.seq < scan.cut_seq {
+                by_seq.insert(row.seq, row);
+            }
+        }
+        for row in mirror {
+            if row.seq < scan.cut_seq {
+                by_seq.insert(row.seq, row);
+            }
+        }
+        let skip = by_seq.len().saturating_sub(tail_cap);
+        let tail: Vec<TimelineItem> = by_seq.into_values().skip(skip).collect();
+        Ok(ResolvedRewindCut {
+            cut_seq: scan.cut_seq,
+            cut_at: target_row.timestamp,
+            target: RewindTarget {
+                message_id: message_id.to_string(),
+                text: text.clone(),
+                ordinal: Some(scan.ordinal),
+            },
+            removed: scan.removed,
+            jsonl_tail: Some(JsonlRetireTail {
+                tail,
+                floor: scan.max_seq.unwrap_or(scan.cut_seq),
+            }),
+        })
+    }
+
+    /// Cut resolution over an in-memory row slice (the mirror
+    /// alone, when the JSONL file cannot be scanned): same
+    /// first-duplicate / ordinal / removed semantics as the
+    /// targeted paths.
+    fn resolve_cut_from_rows(
+        rows: &[TimelineItem],
+        message_id: &str,
+        tail_cap: usize,
+    ) -> Result<ResolvedRewindCut> {
+        let mut sorted: Vec<TimelineItem> = rows.to_vec();
+        sorted.sort_by_key(|row| row.seq);
+        let mut ordinal = 0usize;
+        for (pos, row) in sorted.iter().enumerate() {
+            if let TimelineKind::UserMessage {
+                message_id: m,
+                text,
+            } = &row.kind
+            {
+                if m == message_id {
+                    let kept = &sorted[..pos];
+                    let skip = kept.len().saturating_sub(tail_cap);
+                    return Ok(ResolvedRewindCut {
+                        cut_seq: row.seq,
+                        cut_at: row.timestamp,
+                        target: RewindTarget {
+                            message_id: message_id.to_string(),
+                            text: text.clone(),
+                            ordinal: Some(ordinal),
+                        },
+                        removed: sorted.len() - pos,
+                        jsonl_tail: Some(JsonlRetireTail {
+                            tail: kept[skip..].to_vec(),
+                            floor: sorted.iter().map(|r| r.seq).max().unwrap_or(row.seq),
+                        }),
+                    });
+                }
+                ordinal += 1;
+            }
+        }
+        Err(AgentsError::RewindMessageNotFound {
+            message_id: message_id.to_string(),
+        })
+    }
+
+    /// Authoritative active rows for a fork copy: SQLite when
+    /// present (it holds pre-restart history the mirror
+    /// lacks), else the JSONL rows merged with the live
+    /// mirror by seq. Fork copies the whole history, so this
+    /// stays a full load; rewind resolves its cut targeted
+    /// (see [`Self::resolve_rewind_cut`]) and never calls it.
+    async fn fork_timeline_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
         #[cfg(feature = "sqlite")]
         {
             let id_owned = id.to_string();
@@ -9719,8 +9918,7 @@ impl AgentsCore {
                 .await
             {
                 // A load failure is not an empty timeline:
-                // swallowing it fabricated not-found cuts and
-                // partial fork copies.
+                // swallowing it fabricated partial fork copies.
                 return loaded;
             }
         }
@@ -9875,10 +10073,40 @@ impl AgentsCore {
             })
             .await?;
         }
-        let rows = self.rewind_rows(agent_id).await?;
-        if let Some(pos) = rows.iter().position(|r| r.seq >= intent.cut_seq) {
+        // Anything left to retire? An EXISTS check on SQLite,
+        // a one-row window on the JSONL fallback — never a
+        // full timeline load.
+        #[allow(unused_mut)] // assigned only on the sqlite path
+        let mut anything_left: Option<bool> = None;
+        #[cfg(feature = "sqlite")]
+        {
+            let owned_id = agent_id.to_string();
+            let cut_seq = intent.cut_seq;
+            if let Some(exists) = self
+                .sqlite_blocking(move |sqlite| sqlite.has_active_from(&owned_id, cut_seq))
+                .await
+            {
+                anything_left = Some(exists?);
+            }
+        }
+        let anything_left = match anything_left {
+            Some(exists) => exists,
+            None => {
+                let (rows, _, _) = self
+                    .merged_jsonl_window(
+                        agent_id,
+                        crate::timeline::TimelineWindow::After {
+                            seq: intent.cut_seq.saturating_sub(1),
+                            limit: 1,
+                        },
+                    )
+                    .await;
+                !rows.is_empty()
+            }
+        };
+        if anything_left {
             let retirement_seq = self
-                .retire_rows_from(agent_id, &rows, pos, intent.cut_seq, &intent.child_ids)
+                .retire_rows_from(agent_id, intent.cut_seq, &intent.child_ids, None)
                 .await?;
             self.inner.bus.publish(CoreEvent::TimelineRetirement {
                 agent_id: agent_id.to_string(),
@@ -9942,11 +10170,9 @@ impl AgentsCore {
         // completes first; its rows are then already retired, so
         // a retry of the same cut answers not-found below.
         self.reconcile_rewind_intent(id).await?;
-        let rows = self.rewind_rows(id).await?;
-        let (pos, target) = Self::rewind_cut(&rows, message_id)?;
-        let cut_seq = rows[pos].seq;
-        let cut_at = rows[pos].timestamp;
-        let removed = rows.len() - pos;
+        let resolved = self.resolve_rewind_cut(id, message_id, true).await?;
+        let (cut_seq, cut_at, removed) = (resolved.cut_seq, resolved.cut_at, resolved.removed);
+        let target = resolved.target.clone();
         let session = self.ensure_session(id, generation).await?;
         if session.capabilities().supports_rewind_conversation != Some(true) {
             return Err(AgentsError::RewindUnsupported {
@@ -10025,7 +10251,7 @@ impl AgentsCore {
             .await?;
         }
         let retirement_seq = self
-            .retire_rows_from(id, &rows, pos, cut_seq, &child_ids)
+            .retire_rows_from(id, cut_seq, &child_ids, resolved.jsonl_tail)
             .await?;
         self.clear_rewind_intent_async(id).await;
         // The interrupted turn settled under the lock; do not
@@ -10051,19 +10277,23 @@ impl AgentsCore {
         Ok(removed)
     }
 
-    /// Retire rows from `pos`/`cut_seq` on, durably when SQLite
-    /// is present (then rebuild the mirror from what remains; a
-    /// failed retire leaves the mirror untouched). Without
-    /// SQLite the mirror is truncated in memory only — the JSONL
-    /// file is append-only, so retired rows reappear on a cold
-    /// load, the pre-existing JSONL limitation.
+    /// Retire rows from `cut_seq` on, durably when SQLite is
+    /// present, then rebuild the mirror from the remaining
+    /// tail page only (mirror-capped; a failed retire leaves
+    /// the mirror untouched). The rebuilt projection's
+    /// counter floors at the retirement seq so it never
+    /// regresses below seqs already consumed. Without SQLite
+    /// the mirror is truncated to `jsonl_tail` in memory only
+    /// — the JSONL file is append-only, so retired rows
+    /// reappear on a cold load, the pre-existing JSONL
+    /// limitation; `None` fetches the tail window here
+    /// (journal reconcile, which resolved no cut).
     async fn retire_rows_from(
         &self,
         id: &str,
-        rows: &[TimelineItem],
-        pos: usize,
         cut_seq: u64,
         child_ids: &[String],
+        jsonl_tail: Option<JsonlRetireTail>,
     ) -> Result<Option<u64>> {
         // Serialize against in-flight appends for this agent:
         // the mirror rebuild below must not be overwritten by
@@ -10076,28 +10306,53 @@ impl AgentsCore {
             if let Some(retired) = self
                 .sqlite_blocking(move |sqlite| {
                     let head = sqlite.retire_from(&id_owned, cut_seq, &child_owned)?;
-                    // Load failure after the durable retire must
-                    // not rebuild the mirror from empty (wiping
-                    // it while DB rows remain): propagate before
-                    // touching projections; the journal intent
-                    // stays provider_done for reconcile/retry.
-                    let remaining = sqlite.load_items(&id_owned)?;
+                    // Tail-load failure after the durable
+                    // retire must not rebuild the mirror from
+                    // empty (wiping it while DB rows remain):
+                    // propagate before touching projections;
+                    // the journal intent stays provider_done
+                    // for reconcile/retry.
+                    let remaining =
+                        sqlite.load_tail_items(&id_owned, crate::timeline::MAX_MIRROR_ROWS)?;
                     Ok::<_, AgentsError>((head, remaining))
                 })
                 .await
             {
                 let (head, remaining) = retired?;
+                let floor = u64::try_from(head.seq).unwrap_or(0);
                 let mut projections = self.inner.projections.lock().await;
                 projections.insert(
                     id.to_string(),
-                    TimelineProjection::from_stored_rows(remaining),
+                    TimelineProjection::from_stored_rows_with_floor(remaining, floor),
                 );
                 return Ok(u64::try_from(head.seq).ok());
             }
         }
-        let kept: Vec<TimelineItem> = rows[..pos].to_vec();
+        #[cfg(not(feature = "sqlite"))]
+        let _ = child_ids;
+        let JsonlRetireTail { tail, floor } = match jsonl_tail {
+            Some(tail) => tail,
+            None => {
+                let (rows, _, max_seq) = self
+                    .merged_jsonl_window(
+                        id,
+                        crate::timeline::TimelineWindow::Before {
+                            seq: cut_seq,
+                            limit: crate::timeline::MAX_MIRROR_ROWS,
+                        },
+                    )
+                    .await;
+                JsonlRetireTail {
+                    tail: rows,
+                    floor: max_seq.unwrap_or(cut_seq),
+                }
+            }
+        };
         let mut projections = self.inner.projections.lock().await;
-        projections.insert(id.to_string(), TimelineProjection::from_stored_rows(kept));
+        projections.insert(
+            id.to_string(),
+            TimelineProjection::from_stored_rows_with_floor(tail, floor),
+        );
         Ok(None)
     }
 
@@ -18854,6 +19109,7 @@ mod queue_track_tests {
     struct RewindProbe {
         path: Option<PathBuf>,
         phases_at_call: Vec<Option<String>>,
+        targets: Vec<(String, String, Option<usize>)>,
     }
 
     /// Fork-journal probe: the test points `home` at the core
@@ -18964,7 +19220,7 @@ mod queue_track_tests {
         }
         async fn rewind_conversation(
             &self,
-            _target: &RewindTarget,
+            target: &RewindTarget,
         ) -> Result<Option<crate::PersistenceHandle>> {
             // Record the journal exactly as it stands on disk
             // when the provider is called: the core must have
@@ -18976,6 +19232,11 @@ mod queue_track_tests {
                 .and_then(AgentsCore::read_rewind_intent_at)
                 .map(|intent| intent.phase);
             probe.phases_at_call.push(phase);
+            probe.targets.push((
+                target.message_id.clone(),
+                target.text.clone(),
+                target.ordinal,
+            ));
             Ok(Some(crate::PersistenceHandle {
                 provider: "mock".into(),
                 session_id: "rewound-session".into(),
@@ -19445,7 +19706,7 @@ mod queue_track_tests {
                 )
                 .await;
         }
-        let rows = f.core.rewind_rows(&f.agent_id).await.unwrap();
+        let rows = f.core.fork_timeline_rows(&f.agent_id).await.unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
         // Simulate a crash after the provider fork returned its
         // handle but before the record/rows moved.
@@ -19464,7 +19725,7 @@ mod queue_track_tests {
         };
         f.core.write_rewind_intent(&intent).unwrap();
         assert!(f.core.reconcile_rewind_intent(&f.agent_id).await.unwrap());
-        let rows = f.core.rewind_rows(&f.agent_id).await.unwrap();
+        let rows = f.core.fork_timeline_rows(&f.agent_id).await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         let record = f.core.snapshot(&f.agent_id).unwrap().record;
         assert_eq!(
@@ -19479,7 +19740,10 @@ mod queue_track_tests {
         prepared.handle = None;
         f.core.write_rewind_intent(&prepared).unwrap();
         assert!(!f.core.reconcile_rewind_intent(&f.agent_id).await.unwrap());
-        assert_eq!(f.core.rewind_rows(&f.agent_id).await.unwrap().len(), 1);
+        assert_eq!(
+            f.core.fork_timeline_rows(&f.agent_id).await.unwrap().len(),
+            1
+        );
         assert!(f.core.read_rewind_intent(&f.agent_id).is_none());
     }
 
@@ -19537,10 +19801,299 @@ mod queue_track_tests {
             Some("rewound-session")
         );
         assert_eq!(
-            f.core.rewind_rows(&f.agent_id).await.unwrap().len(),
+            f.core.fork_timeline_rows(&f.agent_id).await.unwrap().len(),
             2,
             "rows retired before the record move succeeded"
         );
+    }
+
+    /// Targeted cut resolution matches the full-load oracle
+    /// (`rewind_cut` over every row) for duplicate, first,
+    /// middle, and last user ids; unknown and non-user ids
+    /// answer not-found before the provider is called.
+    #[tokio::test]
+    async fn rewind_targeted_cut_equivalence_duplicate_unknown_first_last() {
+        let f = rewind_fixture().await;
+        for (kind, message_id, text) in [
+            ("user", "m1", "first"),
+            ("assistant", "a1", "hi"),
+            ("user", "m2", "second"),
+            ("user", "m1", "duplicate"),
+            ("user", "m3", "last"),
+        ] {
+            let kind = if kind == "user" {
+                TimelineKind::UserMessage {
+                    message_id: message_id.into(),
+                    text: text.into(),
+                }
+            } else {
+                TimelineKind::AssistantMessage {
+                    message_id: message_id.into(),
+                    text: text.into(),
+                }
+            };
+            f.core
+                .append_timeline_item(&f.agent_id, TimelineItem::new(None, kind))
+                .await;
+        }
+        let rows = f.core.fork_timeline_rows(&f.agent_id).await.unwrap();
+        assert_eq!(rows.len(), 5);
+        for message_id in ["m1", "m2", "m3"] {
+            let (pos, oracle) = AgentsCore::rewind_cut(&rows, message_id).unwrap();
+            let resolved = f
+                .core
+                .resolve_rewind_cut(&f.agent_id, message_id, false)
+                .await
+                .unwrap();
+            assert_eq!(resolved.cut_seq, rows[pos].seq, "{message_id}");
+            assert_eq!(resolved.cut_at, rows[pos].timestamp, "{message_id}");
+            assert_eq!(resolved.target.text, oracle.text, "{message_id}");
+            assert_eq!(resolved.target.ordinal, oracle.ordinal, "{message_id}");
+            assert_eq!(resolved.removed, rows.len() - pos, "{message_id}");
+        }
+        for message_id in ["a1", "nope"] {
+            assert!(matches!(
+                f.core.rewind_agent(&f.agent_id, message_id).await,
+                Err(AgentsError::RewindMessageNotFound { .. })
+            ));
+        }
+        assert!(
+            f.rewind_probe.lock().unwrap().targets.is_empty(),
+            "provider called for a not-found cut"
+        );
+        // Last row first, then the first duplicate: removed
+        // counts and provider targets follow the oracle.
+        assert_eq!(f.core.rewind_agent(&f.agent_id, "m3").await.unwrap(), 1);
+        assert_eq!(f.core.rewind_agent(&f.agent_id, "m1").await.unwrap(), 4);
+        assert_eq!(
+            f.rewind_probe.lock().unwrap().targets,
+            vec![
+                ("m3".to_string(), "last".to_string(), Some(3)),
+                ("m1".to_string(), "first".to_string(), Some(0)),
+            ]
+        );
+        assert!(f
+            .core
+            .fork_timeline_rows(&f.agent_id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// JSONL fallback end to end: the streaming scan cuts
+    /// pre-restart on-disk rows the mirror never held, the
+    /// mirror rebuilds from the tail before the cut, and
+    /// the next append does not reuse a retired seq.
+    #[tokio::test]
+    async fn rewind_jsonl_fallback_scan_tail_and_next_seq() {
+        let f = rewind_fixture().await;
+        #[cfg(feature = "sqlite")]
+        {
+            *f.core.inner.sqlite_timeline.lock().await = None;
+        }
+        f.core.inner.projections.lock().await.remove(&f.agent_id);
+        for (seq, kind) in [
+            (
+                1,
+                TimelineKind::UserMessage {
+                    message_id: "m1".into(),
+                    text: "first".into(),
+                },
+            ),
+            (
+                2,
+                TimelineKind::AssistantMessage {
+                    message_id: "a1".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                3,
+                TimelineKind::UserMessage {
+                    message_id: "m2".into(),
+                    text: "second".into(),
+                },
+            ),
+            (
+                4,
+                TimelineKind::UserMessage {
+                    message_id: "m1".into(),
+                    text: "duplicate".into(),
+                },
+            ),
+            (
+                5,
+                TimelineKind::UserMessage {
+                    message_id: "m3".into(),
+                    text: "last".into(),
+                },
+            ),
+        ] {
+            let mut item = TimelineItem::new(None, kind);
+            item.seq = seq;
+            f.core.inner.timelines.append(&f.agent_id, &item).unwrap();
+        }
+        assert!(matches!(
+            f.core.rewind_agent(&f.agent_id, "nope").await,
+            Err(AgentsError::RewindMessageNotFound { .. })
+        ));
+        assert_eq!(f.core.rewind_agent(&f.agent_id, "m2").await.unwrap(), 3);
+        assert_eq!(
+            f.rewind_probe.lock().unwrap().targets,
+            vec![("m2".to_string(), "second".to_string(), Some(1))]
+        );
+        let mirror = f.core.timeline_snapshot(&f.agent_id).await;
+        assert_eq!(mirror.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2]);
+        let next_seq = f
+            .core
+            .inner
+            .projections
+            .lock()
+            .await
+            .get(&f.agent_id)
+            .unwrap()
+            .next_seq();
+        assert_eq!(next_seq, 5, "counter regressed below the pre-cut max");
+        f.core
+            .append_timeline_item(
+                &f.agent_id,
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        message_id: "after".into(),
+                        text: "after".into(),
+                    },
+                ),
+            )
+            .await;
+        let mirror = f.core.timeline_snapshot(&f.agent_id).await;
+        assert_eq!(
+            mirror.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2, 6]
+        );
+    }
+
+    /// The mirror-only fallback resolution (corrupt JSONL)
+    /// follows the same duplicate/ordinal/removed/tail
+    /// semantics as the targeted paths.
+    #[test]
+    fn resolve_cut_from_rows_matches_oracle() {
+        let user = |seq: u64, id: &str, text: &str| {
+            let mut item = TimelineItem::new(
+                None,
+                TimelineKind::UserMessage {
+                    message_id: id.into(),
+                    text: text.into(),
+                },
+            );
+            item.seq = seq;
+            item
+        };
+        let rows = vec![
+            user(1, "m1", "first"),
+            user(2, "m2", "second"),
+            user(3, "m1", "duplicate"),
+            user(4, "m3", "last"),
+        ];
+        for message_id in ["m1", "m2", "m3"] {
+            let (pos, oracle) = AgentsCore::rewind_cut(&rows, message_id).unwrap();
+            let resolved = AgentsCore::resolve_cut_from_rows(&rows, message_id, 1).unwrap();
+            assert_eq!(resolved.cut_seq, rows[pos].seq);
+            assert_eq!(resolved.target.text, oracle.text);
+            assert_eq!(resolved.target.ordinal, oracle.ordinal);
+            assert_eq!(resolved.removed, rows.len() - pos);
+            let tail = resolved.jsonl_tail.unwrap();
+            assert_eq!(tail.floor, 4);
+            assert_eq!(tail.tail.len(), pos.min(1));
+        }
+        assert!(matches!(
+            AgentsCore::resolve_cut_from_rows(&rows, "nope", 1),
+            Err(AgentsError::RewindMessageNotFound { .. })
+        ));
+    }
+
+    /// Large history: the mirror rebuild after a rewind
+    /// retains only the mirror-capped tail of what remains,
+    /// and the projection counter floors at the retirement
+    /// seq — the next append continues past every retired
+    /// seq instead of reusing one.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn rewind_large_history_mirror_tail_and_next_seq() {
+        use agents_store::TimelineStore as _;
+        let f = rewind_fixture().await;
+        let total = crate::timeline::MAX_MIRROR_ROWS + 500;
+        let owned_id = f.agent_id.clone();
+        f.core
+            .sqlite_blocking(move |sqlite| {
+                sqlite
+                    .store()
+                    .create_timeline(&owned_id, agents_store::TimelineSeed::default())
+                    .unwrap();
+                let entries: Vec<agents_store::TimelineEntry> = (1..=total)
+                    .map(|i| {
+                        agents_store::TimelineEntry::with_turn(
+                            serde_json::json!({
+                                "type": "user_message",
+                                "text": format!("row {i}"),
+                                "messageId": format!("u{i}"),
+                                "clientMessageId": format!("u{i}"),
+                            }),
+                            "t1",
+                            "2026-12-11T10:00:00.000Z",
+                        )
+                    })
+                    .collect();
+                sqlite.store().append(&owned_id, &entries).unwrap();
+            })
+            .await
+            .expect("store open");
+        // Cut 11 rows from the end.
+        let cut_id = format!("u{}", total - 10);
+        assert_eq!(f.core.rewind_agent(&f.agent_id, &cut_id).await.unwrap(), 11);
+        assert_eq!(
+            f.rewind_probe.lock().unwrap().targets,
+            vec![(cut_id, format!("row {}", total - 10), Some(total - 11))]
+        );
+        let remaining = total - 11;
+        let mirror = f.core.timeline_snapshot(&f.agent_id).await;
+        assert_eq!(mirror.len(), crate::timeline::MAX_MIRROR_ROWS);
+        assert_eq!(
+            mirror.first().unwrap().seq,
+            (remaining - crate::timeline::MAX_MIRROR_ROWS + 1) as u64
+        );
+        assert_eq!(mirror.last().unwrap().seq, remaining as u64);
+        // Counter floored at the retirement seq (total + 1),
+        // not regressed to the tail's last seq.
+        let next_seq = f
+            .core
+            .inner
+            .projections
+            .lock()
+            .await
+            .get(&f.agent_id)
+            .unwrap()
+            .next_seq();
+        assert_eq!(next_seq, (total + 1) as u64);
+        // The next append lands past every retired seq.
+        f.core
+            .append_timeline_item(
+                &f.agent_id,
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        message_id: "after".into(),
+                        text: "after".into(),
+                    },
+                ),
+            )
+            .await;
+        let mirror = f.core.timeline_snapshot(&f.agent_id).await;
+        assert_eq!(mirror.len(), crate::timeline::MAX_MIRROR_ROWS);
+        assert_eq!(mirror.last().unwrap().seq, (total + 2) as u64);
+        let rows = f.core.fork_timeline_rows(&f.agent_id).await.unwrap();
+        assert_eq!(rows.len(), remaining + 1);
+        assert_eq!(rows.last().unwrap().seq, (total + 2) as u64);
     }
 
     /// Plant a fork journal plus one copied timeline row under

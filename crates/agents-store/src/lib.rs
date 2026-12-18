@@ -201,7 +201,7 @@ pub use crate::queue_store::{
     SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
 };
 pub use crate::timeline_backend::{
-    AppendResult, CommitProviderSwitchResult, RetireResult, SqliteTimelineBackend,
+    AppendResult, CommitProviderSwitchResult, RetireResult, RewindCut, SqliteTimelineBackend,
     StagedReplaceOutcome, StagedTimelineReplace, TimelineChild, TimelineEntry, TimelineError,
     TimelineHead, TimelineScope, TimelineSeed,
 };
