@@ -1444,6 +1444,59 @@ async fn password_set_evicts_others_and_remove_broadcasts() {
 }
 
 #[tokio::test]
+async fn password_set_evicts_others_with_corrupt_config() {
+    // A corrupt config.json makes the post-commit legacy
+    // cleanup fail; the rotation has still landed (hash +
+    // tombstone in the store), so the handler must report
+    // success and evict other sessions instead of returning
+    // the cleanup error with the old sessions left admitted.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let (token, _, _) = pair_via_rpc(
+        &mut owner,
+        &daemon.url,
+        json!(["daemon.read", "workspace.read"]),
+    )
+    .await;
+    let mut viewer = Client::connect(&daemon.url).await;
+    hello_credential(&mut viewer, &token).await;
+
+    std::fs::write(daemon.home.path().join("config.json"), "{not json").unwrap();
+    owner
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-set-corrupt",
+            "password": "corrupt-config-password",
+        }))
+        .await;
+    let resp = owner
+        .next_of_type("daemon.auth.password.set.response")
+        .await;
+    assert_eq!(resp["payload"]["requestId"], "r-set-corrupt");
+    assert_eq!(resp["payload"]["passwordConfigured"], true);
+    assert_eq!(resp["payload"]["disconnectedSessionCount"], 1);
+    viewer.expect_close(4401).await;
+
+    // Caller stays admitted, and the new password admits.
+    owner.send(json!({ "type": "ping" })).await;
+    owner.next_of_type("pong").await;
+    let mut by_password = Client::connect(&daemon.url).await;
+    by_password
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "password", "password": "corrupt-config-password" },
+        }))
+        .await;
+    let resp = by_password.next().await;
+    assert_eq!(resp["message"]["payload"]["passwordConfigured"], true);
+
+    by_password.close().await;
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+}
+
+#[tokio::test]
 async fn bearer_header_and_subprotocol_admit() {
     let daemon = start_daemon().await;
     let token = local_credential(&daemon.home);

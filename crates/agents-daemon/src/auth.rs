@@ -1492,6 +1492,22 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Best-effort legacy cleanup after a password rotation
+    /// has committed to the store. The tombstone landed in
+    /// the same store write, so a cleanup failure (corrupt,
+    /// oversize, or locked config.json) cannot resurrect the
+    /// legacy hash: epoch and verify honour the stored hash /
+    /// tombstone first. Reporting the rotation as failed
+    /// instead would strand callers on a rotation that did
+    /// land — the password-set handler would return without
+    /// evicting other sessions or refreshing its own epoch.
+    /// Same treatment as the migration path above.
+    fn remove_legacy_config_password_best_effort(&self) {
+        if let Err(e) = self.remove_legacy_config_password() {
+            eprintln!("daemon auth: password updated but legacy config cleanup failed: {e}");
+        }
+    }
+
     /// Env password resolution: `AGENTS_CORE_PASSWORD` wins,
     /// then legacy `PASEO_PASSWORD`, then
     /// `AGENTS_DAEMON_PASSWORD`. All spellings scrubbed after
@@ -1972,7 +1988,10 @@ impl AuthManager {
             store.legacy_password_retired = true;
             Ok(((), true))
         })?;
-        self.remove_legacy_config_password()
+        // Committed: legacy cleanup is best-effort (see
+        // `remove_legacy_config_password_best_effort`).
+        self.remove_legacy_config_password_best_effort();
+        Ok(())
     }
 
     pub fn set_password_hash(&self, hash: Option<String>) -> AuthResult<()> {
@@ -1985,8 +2004,11 @@ impl AuthManager {
             Ok(((), true))
         })?;
         // A legacy config hash must not resurrect after a
-        // password change/clear.
-        self.remove_legacy_config_password()
+        // password change/clear: the tombstone above already
+        // guarantees that, so scrubbing config.json is
+        // best-effort once the store write has committed.
+        self.remove_legacy_config_password_best_effort();
+        Ok(())
     }
 
     // -- credentials ----------------------------------------------------------
@@ -3999,6 +4021,44 @@ mod tests {
         )
         .unwrap();
         assert!(config["daemon"]["auth"].get("password").is_none());
+    }
+
+    #[test]
+    fn password_set_and_clear_succeed_with_corrupt_config() {
+        // The store write commits (hash + legacy tombstone)
+        // before config.json is scrubbed, so a corrupt config
+        // must not turn a landed rotation into an error: the
+        // password-set handler keys session eviction and its
+        // own epoch refresh off this result. Cleanup failure
+        // is logged and swallowed, as on the migration path.
+        let home = tempfile::tempdir().unwrap();
+        let auth = AuthManager::new(home.path().to_path_buf(), None);
+        std::fs::write(home.path().join("config.json"), "{not json").unwrap();
+
+        let hash1 = format!("$2b$04${}", "a".repeat(53));
+        auth.set_password_hash(Some(hash1.clone())).unwrap();
+        assert_eq!(auth.password_epoch(), Some(format!("store:{hash1}")));
+
+        // CAS rotation (the RPC path) likewise.
+        let epoch = auth.password_epoch();
+        let hash2 = format!("$2b$04${}", "b".repeat(53));
+        auth.set_password_hash_cas(&epoch, Some(hash2.clone()))
+            .unwrap();
+        assert_eq!(auth.password_epoch(), Some(format!("store:{hash2}")));
+
+        // Clear likewise, and the tombstone keeps a legacy
+        // hash that later reappears in a repaired config.json
+        // from resurrecting.
+        auth.set_password_hash(None).unwrap();
+        assert_eq!(auth.password_epoch(), None);
+        let legacy = format!("$2b$04${}", "c".repeat(53));
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": legacy}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(auth.password_epoch(), None);
+        assert!(!auth.password_configured());
     }
 
     #[tokio::test]
