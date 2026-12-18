@@ -1179,6 +1179,17 @@ pub trait AgentSession: Send + Sync {
     async fn get_runtime_info(&self) -> Result<crate::agent::RuntimeInfo>;
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>>;
     async fn get_current_mode(&self) -> Result<Option<String>>;
+    /// Apply a mode selection to this live session. A
+    /// driver whose `providerOptions` can override the
+    /// mode preset (Claude `permissionMode`, Codex
+    /// `approval_policy`/`sandbox_mode`, OpenCode `agent`)
+    /// refuses a selection the overriding option would
+    /// undo — naming the key, leaving the current mode,
+    /// runtime stamp, and any pending permissions
+    /// untouched — instead of stamping a mode (and its
+    /// catalog `isUnattended`) the session does not run
+    /// under. An option equal to the target preset is
+    /// the same effective value and passes.
     async fn set_mode(&self, mode_id: &str) -> Result<()>;
 
     /// Apply a model selection to this live session.
@@ -1625,6 +1636,28 @@ pub trait AgentClient: Send + Sync {
     /// not override this to accept more than it delivers.
     fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
         validate_provider_options(self.provider(), &self.capabilities_snapshot(), options)
+    }
+
+    /// Validate a `set_mode` selection against the merged
+    /// `providerOptions` the next session create/resume
+    /// will carry. The core calls this when no live
+    /// session is attached (a live session checks its own
+    /// stored merged options in `set_mode`, since provider
+    /// defaults edited after creation apply only at the
+    /// next launch/resume): persisting a mode that an
+    /// overriding option would undo at resume would stamp
+    /// runtime info the resumed session does not run
+    /// under. The default accepts: only a driver with a
+    /// mode-overriding option (Claude/Codex/OpenCode and
+    /// the one-shot CLI fallback) overrides this to refuse
+    /// naming the key, with an option equal to the target
+    /// preset passing as the same effective value.
+    fn validate_set_mode(
+        &self,
+        _mode_id: &str,
+        _options: Option<&HashMap<String, Value>>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Validate the composed system prompt for this client.

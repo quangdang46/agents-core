@@ -41,7 +41,10 @@
 //! fresh process with the new preset (the Claude
 //! respawn-on-mode-change pattern, using only wire shapes
 //! already proven here). `providerOptions`
-//! `sandbox_mode`/`approval_policy` still override the preset.
+//! `sandbox_mode`/`approval_policy` still override the preset
+//! at create/resume, so a live `set_mode` either option would
+//! undo refuses naming the key (an option equal to the target
+//! preset passes) instead of stamping the requested mode.
 //!
 //! This AppServer client is the registered default for `codex`
 //! (and custom providers extending it): turn, steer, interrupt and
@@ -781,6 +784,14 @@ impl AgentClient for CodexClient {
 
     fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
         crate::common::validate_provider_options("codex", &self.id, options)
+    }
+
+    fn validate_set_mode(
+        &self,
+        mode_id: &str,
+        options: Option<&HashMap<String, Value>>,
+    ) -> Result<()> {
+        crate::common::validate_set_mode_overrides(&self.id, "codex", mode_id, options)
     }
 
     fn validate_mcp_servers(
@@ -1658,6 +1669,16 @@ impl AgentSession for CodexSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
+        // `approval_policy`/`sandbox_mode` win over the
+        // mode preset on thread start/resume/fork: a
+        // selection either would undo refuses before the
+        // stamp or respawn flag moves.
+        crate::common::validate_set_mode_overrides(
+            &self.provider_id,
+            "codex",
+            mode_id,
+            self.provider_options.as_ref(),
+        )?;
         let mut mode = self.mode.lock().unwrap();
         if mode.as_str() != mode_id {
             *mode = mode_id.to_string();
@@ -2399,6 +2420,99 @@ done
         session.respawn_needed.store(false, Ordering::SeqCst);
         session.set_thinking_option(Some("high")).await.unwrap();
         assert!(!session.respawn_needed.load(Ordering::SeqCst));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_mode_refuses_approval_and_sandbox_overrides() {
+        // `approval_policy`/`sandbox_mode` win over the
+        // mode preset on thread start/resume/fork, so a
+        // live selection either would undo refuses naming
+        // each mismatching key instead of stamping the
+        // requested mode (full-access would claim
+        // isUnattended while read-only actually runs).
+        // Options equal to the target preset pass:
+        // `approval_policy: "never"` matches every mode,
+        // the sandbox half must match its mode.
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "codex-test")
+                .await
+                .unwrap();
+        let mut session = test_session(transport, incoming);
+        let options =
+            |value: Value| -> HashMap<String, Value> { serde_json::from_value(value).unwrap() };
+        session.provider_options = Some(options(json!({
+            "sandbox_mode": "read-only",
+            "approval_policy": "on-request"
+        })));
+        let err = session.set_mode("full-access").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("providerOptions.approval_policy")
+                && err.to_string().contains("providerOptions.sandbox_mode"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().mode_id.as_deref(),
+            Some("auto"),
+            "runtime stamp unchanged on refusal"
+        );
+        assert!(!session.respawn_needed.load(Ordering::SeqCst));
+        // Plan matches the sandbox half; only approval refuses.
+        let err = session.set_mode("plan").await.unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.approval_policy")
+                && !err.to_string().contains("providerOptions.sandbox_mode"),
+            "{err}"
+        );
+        // Both halves equal to plan's preset: passes.
+        session.provider_options = Some(options(json!({
+            "sandbox_mode": "read-only",
+            "approval_policy": "never"
+        })));
+        session.set_mode("plan").await.unwrap();
+        assert!(session.respawn_needed.load(Ordering::SeqCst));
+        session.respawn_needed.store(false, Ordering::SeqCst);
+        let err = session.set_mode("auto").await.unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.sandbox_mode")
+                && !err.to_string().contains("providerOptions.approval_policy"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+        assert!(!session.respawn_needed.load(Ordering::SeqCst));
+        // Approval alone at the preset value blocks nothing:
+        // the sandbox half still moves with the mode.
+        session.provider_options = Some(options(json!({ "approval_policy": "never" })));
+        session.set_mode("full-access").await.unwrap();
+        // A granular approval object equals no preset.
+        session.provider_options = Some(options(json!({
+            "approval_policy": { "granular": { "sandbox_approval": true } }
+        })));
+        assert!(session.set_mode("full-access").await.is_err());
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("full-access")
+        );
+        // Nulls are unset; the offline client check agrees.
+        session.provider_options = Some(options(json!({
+            "sandbox_mode": null,
+            "approval_policy": null
+        })));
+        session.set_mode("auto").await.unwrap();
+        let client = CodexClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let overriding = options(json!({ "sandbox_mode": "read-only" }));
+        assert!(client
+            .validate_set_mode("full-access", Some(&overriding))
+            .is_err());
+        assert!(client.validate_set_mode("plan", Some(&overriding)).is_ok());
         session.close().await.unwrap();
     }
 

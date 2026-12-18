@@ -158,6 +158,101 @@ pub(crate) fn validate_mode(
     )))
 }
 
+/// Refuse a `set_mode` that a mode-overriding
+/// `providerOptions` value would silently undo. At
+/// create/resume the option wins over the mode preset
+/// (docs/custom-providers.md): Claude `permissionMode`
+/// over `--permission-mode`, Codex `approval_policy` /
+/// `sandbox_mode` over the thread preset, OpenCode
+/// `agent` over the mode's serve/`run` agent. Stamping
+/// the requested mode anyway would report a mode (and
+/// its catalog `isUnattended`) the session does not run
+/// under, so the setter refuses before any state moves,
+/// naming each mismatching key. An option equal to the
+/// target mode's preset is the same effective value and
+/// passes: `permissionMode: "plan"` allows `plan`,
+/// `approval_policy: "never"` matches every Codex mode
+/// (its sandbox half must still match), and
+/// `agent: "build"` allows `build` and `full-access`
+/// (both run the `build` agent; `full-access` differs
+/// only in permission auto-reply / `--auto`, which the
+/// mode itself controls). A value no mode preset equals
+/// (Claude `auto`/`dontAsk`, a granular Codex
+/// `approval_policy` object, a custom OpenCode agent)
+/// refuses every mode. `null` is unset and passes.
+/// `provider` is the registered id named in the error;
+/// `base_id` selects the preset table, so custom
+/// providers extending a base inherit its rule.
+pub(crate) fn validate_set_mode_overrides(
+    provider: &str,
+    base_id: &str,
+    mode_id: &str,
+    options: Option<&ProviderOptions>,
+) -> Result<()> {
+    // (key, target mode's preset value for that key);
+    // `None` preset: no mode runs that value, so any
+    // non-null option mismatches.
+    let presets: &[(&str, Option<&str>)] = match base_id {
+        "claude" => &[(
+            "permissionMode",
+            match mode_id {
+                "default" | "plan" | "acceptEdits" | "bypassPermissions" => Some(mode_id),
+                _ => None,
+            },
+        )],
+        "codex" => &[
+            (
+                "approval_policy",
+                match mode_id {
+                    "auto" | "plan" | "full-access" => Some("never"),
+                    _ => None,
+                },
+            ),
+            (
+                "sandbox_mode",
+                match mode_id {
+                    "auto" => Some("workspace-write"),
+                    "plan" => Some("read-only"),
+                    "full-access" => Some("danger-full-access"),
+                    _ => None,
+                },
+            ),
+        ],
+        "opencode" => &[(
+            "agent",
+            match mode_id {
+                "build" | "full-access" => Some("build"),
+                "plan" => Some("plan"),
+                _ => None,
+            },
+        )],
+        _ => return Ok(()),
+    };
+    let mismatched: Vec<&str> = presets
+        .iter()
+        .filter(|(key, preset)| {
+            option_value(options, key).is_some_and(|value| value.as_str() != *preset)
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    if mismatched.is_empty() {
+        return Ok(());
+    }
+    let keys = mismatched
+        .iter()
+        .map(|key| format!("providerOptions.{key}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(AgentsError::InvalidConfig(format!(
+        "set_mode '{mode_id}' for provider '{provider}' would not take \
+         effect: {keys} overrides the mode preset (providerOptions win \
+         over the mode at create/resume); mode unchanged — choose the \
+         mode matching {keys} if one exists, or create a new agent \
+         without the overriding option (or clear the provider default) \
+         to switch modes"
+    )))
+}
+
 pub(crate) fn model(provider: &str, id: &str, label: &str) -> AgentModelDefinition {
     AgentModelDefinition {
         provider: provider.to_string(),

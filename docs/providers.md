@@ -220,7 +220,30 @@ Notes:
   `set_config_option` response must report the requested
   mode as current or the selection fails unstamped.
   Runtime and current mode report only what the agent
-  advertised (absent when it advertised none). Custom
+  advertised (absent when it advertised none). Three
+  `providerOptions` override the mode preset at
+  create/resume (Claude `permissionMode`, Codex
+  `approval_policy`/`sandbox_mode`, OpenCode `agent`;
+  [custom-providers.md](custom-providers.md)). A
+  `set_mode` selection one of them would undo rejects as
+  `invalid_request` naming the key
+  (`providerOptions.<key>`) instead of stamping the
+  requested mode and its `isUnattended`: a live session
+  checks its stored merged options, and with no live
+  session the core checks the merged options the next
+  resume carries (provider defaults included) before
+  persisting. The current mode, record config, and
+  runtime stamp stay unchanged, and a refused OpenCode
+  `full-access` auto-replies no pending permission. An
+  option equal to the target preset passes as the same
+  effective value (`permissionMode: "plan"` allows
+  `plan`; `approval_policy: "never"` matches every Codex
+  mode while `sandbox_mode` must match its mode;
+  `agent: "build"` allows `build` and `full-access`); a
+  value no preset equals (Claude `auto`/`dontAsk`, a
+  granular `approval_policy`, a custom `agent`) refuses
+  every mode, and `null` is unset. The one-shot CLI
+  fallback applies the same rule per base. Custom
   providers inherit their base driver's mode list through
   `extends`.
 - Models (`model` / `set_model`): clearing the model

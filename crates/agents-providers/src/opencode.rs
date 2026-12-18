@@ -48,7 +48,11 @@
 //! auto-replies each permission request `once` (never `always`:
 //! a persistent grant would leak into a later `build` turn).
 //! Switching to `full-access` mid-turn also answers permissions
-//! already pending. An auto-reply that fails on the wire falls
+//! already pending. `providerOptions.agent` overrides the
+//! mode's agent at create/resume, so a live `set_mode` it
+//! would undo refuses naming the key (an `agent` equal to
+//! the target mode's agent passes) instead of stamping the
+//! requested mode or auto-replying pending permissions. An auto-reply that fails on the wire falls
 //! back to surfacing the request instead of dropping it.
 //!
 //! SSE event data and HTTP response bodies charge their
@@ -1787,6 +1791,14 @@ impl AgentClient for OpenCodeClient {
         crate::common::validate_provider_options("opencode", &self.id, options)
     }
 
+    fn validate_set_mode(
+        &self,
+        mode_id: &str,
+        options: Option<&HashMap<String, Value>>,
+    ) -> Result<()> {
+        crate::common::validate_set_mode_overrides(&self.id, "opencode", mode_id, options)
+    }
+
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         crate::common::validate_provider_options(
             "opencode",
@@ -3097,6 +3109,17 @@ impl AgentSession for OpenCodeSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
+        // `agent` wins over the mode's serve agent in
+        // every prompt body: a selection it would undo
+        // refuses before the stamp moves or (for
+        // `full-access`) pending permissions auto-reply
+        // under a mode the session does not run.
+        crate::common::validate_set_mode_overrides(
+            &self.provider_id,
+            "opencode",
+            mode_id,
+            self.provider_options.as_ref(),
+        )?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         if mode_id == "full-access" {
             // Unblock a turn already waiting on surfaced
@@ -3426,6 +3449,88 @@ mod tests {
             directory: None,
             guard: None,
         }
+    }
+
+    #[tokio::test]
+    async fn set_mode_refuses_agent_override() {
+        // `agent` wins over the mode's serve agent in
+        // every prompt body, so a live selection it would
+        // undo refuses naming the key instead of stamping
+        // the requested mode — and a refused full-access
+        // must not auto-reply pending permissions under a
+        // mode the session does not run (isUnattended
+        // would claim unattended while the custom agent
+        // still asks). `agent: "build"` passes build and
+        // full-access (both run the build agent); `null`
+        // is unset.
+        let mut session = test_session(1, "build", false);
+        let options =
+            |value: Value| -> HashMap<String, Value> { serde_json::from_value(value).unwrap() };
+        session.provider_options = Some(options(json!({ "agent": "reviewer" })));
+        session
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .push(AgentPermissionRequest {
+                id: std::borrow::Cow::Borrowed("perm-1").into(),
+                provider: "opencode".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            });
+        for mode in ["full-access", "plan", "build"] {
+            let err = session.set_mode(mode).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("providerOptions.agent"),
+                "{mode}: {err:?}"
+            );
+        }
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().mode_id.as_deref(),
+            Some("build"),
+            "runtime stamp unchanged on refusal"
+        );
+        assert_eq!(
+            session.get_pending_permissions().len(),
+            1,
+            "refused full-access auto-replies nothing"
+        );
+        // Build agent: full-access passes (the pending
+        // reply fails against the dead port and re-queues,
+        // still answerable); plan refuses.
+        session.provider_options = Some(options(json!({ "agent": "build" })));
+        session.set_mode("full-access").await.unwrap();
+        assert_eq!(session.get_pending_permissions().len(), 1);
+        assert!(session.set_mode("plan").await.is_err());
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("full-access")
+        );
+        session.set_mode("build").await.unwrap();
+        // Plan agent passes only plan; null passes anything.
+        session.provider_options = Some(options(json!({ "agent": "plan" })));
+        session.set_mode("plan").await.unwrap();
+        assert!(session.set_mode("build").await.is_err());
+        session.provider_options = Some(options(json!({ "agent": null })));
+        session.set_mode("full-access").await.unwrap();
+        // The offline client check agrees.
+        let client = OpenCodeClient::for_server("127.0.0.1", 1);
+        let overriding = options(json!({ "agent": "reviewer" }));
+        assert!(client
+            .validate_set_mode("full-access", Some(&overriding))
+            .is_err());
+        let build = options(json!({ "agent": "build" }));
+        assert!(client
+            .validate_set_mode("full-access", Some(&build))
+            .is_ok());
     }
 
     #[tokio::test]

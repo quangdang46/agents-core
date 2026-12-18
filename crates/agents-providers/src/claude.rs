@@ -1364,6 +1364,13 @@ impl AgentClient for ClaudeClient {
     ) -> Result<()> {
         crate::common::validate_provider_options("claude", &self.id, options)
     }
+    fn validate_set_mode(
+        &self,
+        mode_id: &str,
+        options: Option<&HashMap<String, serde_json::Value>>,
+    ) -> Result<()> {
+        crate::common::validate_set_mode_overrides(&self.id, "claude", mode_id, options)
+    }
     fn validate_mcp_servers(
         &self,
         servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
@@ -2325,6 +2332,15 @@ impl AgentSession for ClaudeSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         crate::common::validate_mode(&self.provider_id, &self.modes, Some(mode_id))?;
+        // `permissionMode` wins over the mode preset on
+        // every (re)spawn: a selection it would undo
+        // refuses before the stamp or respawn flag moves.
+        crate::common::validate_set_mode_overrides(
+            &self.provider_id,
+            "claude",
+            mode_id,
+            self.provider_options.as_ref(),
+        )?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         // Mode is launch argv; respawn with --resume on next turn.
         if self.stdin.lock().await.is_some() {
@@ -2680,6 +2696,81 @@ mod tests {
             session.get_current_mode().await.unwrap().as_deref(),
             Some("default")
         );
+    }
+
+    #[tokio::test]
+    async fn set_mode_refuses_permission_mode_override() {
+        // `permissionMode` wins over the mode preset on
+        // every (re)spawn, so a live selection it would
+        // undo refuses naming the key instead of stamping
+        // the requested mode (bypassPermissions would
+        // claim isUnattended while plan actually runs).
+        // The matching mode is the same effective value
+        // and passes; `null` is unset.
+        let client = ClaudeClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let options = |value: serde_json::Value| -> HashMap<String, serde_json::Value> {
+            serde_json::from_value(value).unwrap()
+        };
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            mode_id: Some("default".into()),
+            provider_options: Some(options(serde_json::json!({ "permissionMode": "plan" }))),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let err = session.set_mode("bypassPermissions").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("providerOptions.permissionMode"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().mode_id.as_deref(),
+            Some("default"),
+            "runtime stamp unchanged on refusal"
+        );
+        assert!(!session.respawn_needed.load(Ordering::SeqCst));
+        // Same effective value passes, then leaving it refuses.
+        session.set_mode("plan").await.unwrap();
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+        assert!(session.set_mode("default").await.is_err());
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+        // The offline client check (no live session) agrees.
+        assert!(client
+            .validate_set_mode("bypassPermissions", config.provider_options.as_ref())
+            .is_err());
+        assert!(client
+            .validate_set_mode("plan", config.provider_options.as_ref())
+            .is_ok());
+        // A value no mode preset equals refuses every mode.
+        let auto = AgentSessionConfig {
+            provider_options: Some(options(serde_json::json!({ "permissionMode": "auto" }))),
+            ..config.clone()
+        };
+        let session = client.make_session(&auto, None).unwrap();
+        assert!(session.set_mode("default").await.is_err());
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("default")
+        );
+        // Null clears the override: any mode applies.
+        let cleared = AgentSessionConfig {
+            provider_options: Some(options(serde_json::json!({ "permissionMode": null }))),
+            ..config
+        };
+        let session = client.make_session(&cleared, None).unwrap();
+        session.set_mode("bypassPermissions").await.unwrap();
     }
 
     #[test]

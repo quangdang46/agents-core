@@ -160,7 +160,12 @@ Known keys per provider (anything else is rejected for these three; every other 
 | Claude | `ultracode` (boolean), `effort` (`low`/`medium`/`high`/`xhigh`/`max`), `permissionMode`, `allowedTools`, `disallowedTools` (string arrays), `maxTurns` (positive integer), `appendSystemPrompt`, `settings` (object or string) | Launch argv: `--effort` (explicit `effort` wins over `thinkingOptionId`, which wins over `ultracode: true` raising effort to `xhigh`), `--permission-mode` (overrides the mode preset), `--allowedTools`/`--disallowedTools`, `--max-turns`, `--append-system-prompt` (merged after the composed `systemPrompt`/`daemon.appendSystemPrompt`), `--settings` |
 | OpenCode | `agent`, `variant`, `system`, `tools` (object of booleans), `title` | Serve prompt body fields (`agent` overrides the mode's agent; `variant` is not the `thinkingOptionId` selection, which OpenCode serve rejects — providers.md; `system` merged after the composed `systemPrompt`/`daemon.appendSystemPrompt`); `title` names the session at creation. The one-shot `opencode run` fallback carries only `agent`/`variant`/`title` as argv, so non-`null` `system`/`tools` reject key-specific there |
 
-See [providers.md](providers.md) for the adapter contract.
+The mode-overriding keys (`permissionMode`,
+`approval_policy`/`sandbox_mode`, `agent`) also bound
+`set_mode`: a selection the option would undo refuses
+naming the key, and an option equal to the target preset
+passes. See the Modes note in
+[providers.md](providers.md) for the adapter contract.
 
 ---
 

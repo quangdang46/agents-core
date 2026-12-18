@@ -4537,6 +4537,38 @@ impl AgentsCore {
         )
     }
 
+    /// Refuse an offline mode selection (no live session)
+    /// that a mode-overriding `providerOptions` value
+    /// would undo at the next create/resume, where the
+    /// option wins over the mode preset: persisting it
+    /// would stamp the record/runtime mode (and its
+    /// catalog `isUnattended`) with a mode the resumed
+    /// session does not run under. Checked against the
+    /// merged options the resume will carry — provider
+    /// defaults re-merged under the agent's own — through
+    /// the provider client's `validate_set_mode`. A live
+    /// session checks its own stored merged options in
+    /// `set_mode` instead (defaults edited after creation
+    /// apply only at the next launch/resume). No client
+    /// registered: nothing can check the selection, the
+    /// same unverified persistence `set_mode` already
+    /// allows for an unknown catalog.
+    async fn validate_offline_set_mode(&self, record: &AgentRecord, mode_id: &str) -> Result<()> {
+        let Some(client) = self.inner.providers.read().await.get(&record.provider) else {
+            return Ok(());
+        };
+        let daemon = self.load_daemon_config_async().await.ok();
+        let merged = self.merged_provider_options(
+            &record.provider,
+            record
+                .config
+                .as_ref()
+                .and_then(|config| config.feature_values.as_ref()),
+            daemon.as_ref(),
+        );
+        client.validate_set_mode(mode_id, merged.as_ref())
+    }
+
     /// Creation preflight shared by plain and idempotent create:
     /// the provider must be registered, the merged
     /// `providerOptions` must pass the provider client's
@@ -7309,6 +7341,21 @@ impl AgentsCore {
                                 switch.mode_id.as_deref(),
                             )
                             .map_err(DispatchFailure::return_batch)?;
+                        }
+                        // No live session: the selection
+                        // applies at next creation/resume,
+                        // where a mode-overriding
+                        // `providerOptions` value would undo
+                        // it — refuse here instead of
+                        // stamping the record below. A live
+                        // session checks its own stored
+                        // options in `set_mode`.
+                        if session.is_none() {
+                            if let Some(mode_id) = &switch.mode_id {
+                                self.validate_offline_set_mode(record, mode_id)
+                                    .await
+                                    .map_err(DispatchFailure::return_batch)?;
+                            }
                         }
                     }
                 }
@@ -11290,6 +11337,14 @@ impl AgentsCore {
     /// When the mode catalog is known (live session modes, else a
     /// successfully fetched provider catalog with modes), a mode
     /// outside it is refused instead of persisted as fiction.
+    /// A selection a mode-overriding `providerOptions` value
+    /// would undo (Claude `permissionMode`, Codex
+    /// `approval_policy`/`sandbox_mode`, OpenCode `agent`)
+    /// refuses naming the key — live through the session's
+    /// stored merged options, offline against the merged
+    /// options the next resume carries — leaving the record
+    /// config, `last_mode_id`, and runtime stamp untouched;
+    /// an option equal to the target preset passes.
     pub async fn set_mode(&self, id: &str, mode_id: &str) -> Result<()> {
         self.require_writable("set_mode")?;
         if mode_id.trim().is_empty() {
@@ -11297,12 +11352,13 @@ impl AgentsCore {
                 "modeId must not be empty".into(),
             ));
         }
-        let provider = {
+        let record = {
             let owned_id = id.to_string();
-            self.registry_read(move |registry| registry.get(&owned_id).map(|r| r.provider.clone()))
+            self.registry_read(move |registry| registry.get(&owned_id).cloned())
                 .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
         };
+        let provider = record.provider.clone();
         let session = self.inner.sessions.lock().await.get(id).cloned();
         let known_modes: Vec<String> = match &session {
             Some(session) => session
@@ -11323,8 +11379,9 @@ impl AgentsCore {
             }
         };
         validate_known_mode(&provider, &known_modes, Some(mode_id))?;
-        if let Some(session) = session {
-            session.set_mode(mode_id).await?;
+        match session {
+            Some(session) => session.set_mode(mode_id).await?,
+            None => self.validate_offline_set_mode(&record, mode_id).await?,
         }
         let owned_id = id.to_string();
         let owned_mode = mode_id.to_string();
@@ -21626,7 +21683,35 @@ mod provider_options_tests {
             if self.flags.supports_provider_options != Some(true) {
                 return crate::provider::validate_provider_options(&self.id, &self.flags, options);
             }
-            validate_known_provider_options(&self.id, options, &["known", "nested"])
+            validate_known_provider_options(
+                &self.id,
+                options,
+                &["known", "nested", "permissionMode"],
+            )
+        }
+        fn validate_set_mode(
+            &self,
+            mode_id: &str,
+            options: Option<&HashMap<String, serde_json::Value>>,
+        ) -> Result<()> {
+            // Model Claude's `permissionMode`: it wins over
+            // the mode preset at resume, so a selection it
+            // would undo refuses naming the key; the
+            // matching mode passes.
+            match options
+                .and_then(|options| options.get("permissionMode"))
+                .filter(|value| !value.is_null())
+            {
+                Some(value) if value.as_str() != Some(mode_id) => {
+                    Err(AgentsError::InvalidConfig(format!(
+                        "set_mode '{mode_id}' for provider '{}' would not take \
+                         effect: providerOptions.permissionMode overrides the \
+                         mode preset; mode unchanged",
+                        self.id
+                    )))
+                }
+                _ => Ok(()),
+            }
         }
         async fn create_session(
             &self,
@@ -22603,6 +22688,108 @@ mod provider_options_tests {
             core.list_snapshots(true, true).is_empty(),
             "no record created"
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_set_mode_refuses_mode_overriding_option() {
+        // No live session: set_mode persists the selection
+        // for the next resume, where a mode-overriding
+        // providerOptions value wins over the preset.
+        // Persisting a selection the option would undo
+        // stamps the record/runtime mode with a mode the
+        // resumed session does not run under, so it
+        // refuses naming the key — for the agent's own
+        // option and for a provider default re-merged at
+        // resume alike — leaving config, last_mode_id,
+        // and the runtime stamp untouched. The matching
+        // mode is the same effective value and passes.
+        let home = tempfile::tempdir().unwrap();
+        // Provider default carries the override for
+        // agents created without their own option.
+        write_config(home.path(), json!({ "permissionMode": "plan" }));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        // Own option wins over the default at creation
+        // (create-time precedence), mode stamped default.
+        let own = core
+            .create_agent(AgentSessionConfig {
+                provider: "strict".into(),
+                cwd: cwd.clone(),
+                mode_id: Some("default".into()),
+                provider_options: Some(options(json!({ "permissionMode": "plan" }))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let runtime_before = core
+            .snapshot(&own.id)
+            .unwrap()
+            .record
+            .runtime_info
+            .as_ref()
+            .and_then(|i| i.mode_id.clone());
+        let err = core
+            .set_mode(&own.id, "bypassPermissions")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("providerOptions.permissionMode"),
+            "{err:?}"
+        );
+        let snap = core.snapshot(&own.id).unwrap();
+        assert_eq!(
+            snap.record
+                .config
+                .as_ref()
+                .and_then(|c| c.mode_id.as_deref()),
+            Some("default"),
+            "config mode unchanged on refusal"
+        );
+        assert_eq!(snap.record.last_mode_id.as_deref(), Some("default"));
+        assert_eq!(
+            snap.record
+                .runtime_info
+                .as_ref()
+                .and_then(|i| i.mode_id.clone()),
+            runtime_before,
+            "runtime stamp unchanged on refusal"
+        );
+        // Matching mode passes and persists.
+        core.set_mode(&own.id, "plan").await.unwrap();
+        assert_eq!(
+            core.snapshot(&own.id)
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("plan")
+        );
+        // Provider-default override alone also refuses.
+        let from_default = core
+            .create_agent(AgentSessionConfig {
+                provider: "strict".into(),
+                cwd: cwd.clone(),
+                mode_id: Some("default".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(core
+            .set_mode(&from_default.id, "bypassPermissions")
+            .await
+            .is_err());
+        assert_eq!(
+            core.snapshot(&from_default.id)
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("default")
+        );
+        core.set_mode(&from_default.id, "plan").await.unwrap();
         core.stop().await.unwrap();
     }
 
