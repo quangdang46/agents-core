@@ -98,10 +98,14 @@ impl FinishSubscription {
 }
 
 /// Live finish-subscription cap. The store byte cap alone
-/// allows tens of thousands of tiny intents, each spawning
-/// an observer task on resume; coalescing an existing
-/// caller/child/host watch always passes, only new watches
-/// past the cap refuse.
+/// allows tens of thousands of tiny intents; coalescing an
+/// existing caller/child/host watch always passes, only new
+/// watches past the cap refuse. A legacy/hand-written store
+/// can already exceed it: observer admission (agents-mcp
+/// `FinishObserverState`) then resumes up to the cap and
+/// queues the remainder FIFO, promoting as observers finish,
+/// so resume never spawns unbounded tasks and excess intent
+/// is never dropped.
 pub const MAX_FINISH_SUBSCRIPTIONS: usize = 1024;
 /// Consecutive terminal readings while the prompt is still
 /// unaccepted and the child was never seen running (the
@@ -122,7 +126,11 @@ pub fn store_path(home: &Path) -> PathBuf {
 
 /// Load the intent store. A missing file is an empty store; a
 /// corrupt file is an error, never a silent reset that would drop
-/// outstanding notifications.
+/// outstanding notifications. Returns the full store even past
+/// [`MAX_FINISH_SUBSCRIPTIONS`]: truncating here would make
+/// every load-modify-save (register/remove/mark) silently drop
+/// the excess intent. The cap is enforced at registration and
+/// at observer admission, not by hiding stored intent.
 pub fn load(home: &Path) -> Result<Vec<FinishSubscription>, String> {
     let path = store_path(home);
     let text = match agents_core::read_to_string_capped(&path, agents_core::MAX_STATE_FILE_BYTES) {

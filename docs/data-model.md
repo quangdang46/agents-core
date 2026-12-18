@@ -331,7 +331,13 @@ fingerprint (hash of its override JSON and resolved `extends`, plus resolved
 env) is compared on replace, idle sessions of a changed provider are evicted
 and respawn under the new config on the next turn, unchanged providers keep
 their sessions across the rebuild-all, and a mid-turn/permission-pending
-session is evicted once idle (docs/custom-providers.md).
+session is evicted once idle (docs/custom-providers.md). Patch and registry reload are
+one cancellation-safe unit: aborting the update handler (revoke, disconnect) while it is
+still queued behind another update cancels it before anything commits, but once the
+patch commits the reload and live-applied mark run to completion in a detached task, so
+the live registry is never left stale behind the stored config. A reload that still
+fails after bounded retries leaves the provider paths in `restartRequired` instead of
+claiming them applied.
 Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors.allowedOrigins`,
 `daemon.git.*`, `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`, known
 `plugins.<id>` fields, and unknown top-level sections — are written immediately but

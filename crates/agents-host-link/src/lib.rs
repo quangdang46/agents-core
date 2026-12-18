@@ -438,14 +438,60 @@ pub fn intersect_grants(
     effective
 }
 
+/// Outbound transport budget behind a synchronous mutex.
+/// Critical sections are a hashmap insert/remove and never
+/// await, so a std mutex cannot wedge the executor — and,
+/// unlike the previous tokio mutex, reserving/releasing has
+/// no await point at which an aborted caller could strand a
+/// reservation.
+type TransportBudget = Arc<StdMutex<agents_host::host_transport_budget::HostTransportBudget>>;
+
+/// RAII transport-budget reservation: dropping it releases
+/// the bytes, on every path — writer completion, queue-full/
+/// closed refusal (the refused frame comes back in the
+/// `try_send` error and drops), frames still queued when the
+/// writer exits, and caller abort at any await after
+/// reserving. The previous bare reservation id was released
+/// by awaiting the budget lock on each refusal path; an abort
+/// while awaiting that lock leaked the reservation for the
+/// link's lifetime, permanently shrinking the budget.
+struct BudgetReservation {
+    budget: TransportBudget,
+    id: i64,
+}
+
+impl BudgetReservation {
+    fn reserve(budget: &TransportBudget, bytes: i64) -> Result<Self, &'static str> {
+        let id = budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(bytes)?;
+        Ok(BudgetReservation {
+            budget: budget.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        // A panicked holder must not wedge release: the budget
+        // is plain counters, recovering the guard is safe.
+        self.budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(self.id);
+    }
+}
+
 /// One queued outbound frame. Data frames carry a transport-budget
-/// reservation (escaped/serialized byte length) that the writer
-/// releases after the write attempt; control frames (ping/pong/
-/// close) are exempt so keepalive and close are never starved by a
-/// full data budget.
+/// reservation (escaped/serialized byte length) released when
+/// the frame drops after the write attempt; control frames
+/// (ping/pong/close) are exempt so keepalive and close are
+/// never starved by a full data budget.
 struct QueuedFrame {
     message: Message,
-    reservation: Option<i64>,
+    reservation: Option<BudgetReservation>,
 }
 
 impl QueuedFrame {
@@ -466,8 +512,10 @@ struct Link {
     /// Outbound byte budget for queued+writing data frames
     /// (256 MiB by default, the kernel `HostTransportBudget`
     /// limit). Overflow refuses the call with `resource_limit`;
-    /// it does not kill the link.
-    budget: Arc<Mutex<agents_host::host_transport_budget::HostTransportBudget>>,
+    /// it does not kill the link. Reservations are RAII
+    /// ([`BudgetReservation`]) over a synchronous mutex, so no
+    /// abort path can leak one.
+    budget: TransportBudget,
     /// `alive`, `pending`, and the virtual-channel LRU under one
     /// synchronous lock: a call inserts its pending entry (with
     /// its channel) only while alive, and close marks dead +
@@ -1397,7 +1445,7 @@ impl HostLinkManager {
         let permissions = bounded_destination_permissions(&info);
         let multiplexing = info["features"]["hostMultiplexing"] == true;
         let (tx, mut rx) = mpsc::channel::<QueuedFrame>(MAX_QUEUED_FRAMES);
-        let budget = Arc::new(Mutex::new(
+        let budget = Arc::new(StdMutex::new(
             agents_host::host_transport_budget::HostTransportBudget::new(
                 self.transport_budget_limit,
             ),
@@ -1435,12 +1483,17 @@ impl HostLinkManager {
                         None => break,
                     },
                 };
-                let result = tokio::time::timeout(WRITE_TIMEOUT, write.send(frame.message)).await;
+                let QueuedFrame {
+                    message,
+                    reservation,
+                } = frame;
+                let result = tokio::time::timeout(WRITE_TIMEOUT, write.send(message)).await;
                 // Release after the write attempt, success or not:
                 // the bytes are no longer buffered by this link.
-                if let Some(reservation) = frame.reservation {
-                    writer_link.budget.lock().await.release(reservation);
-                }
+                // Dropping the RAII reservation is synchronous;
+                // frames still queued when this writer exits
+                // release the same way when `rx` drops.
+                drop(reservation);
                 match result {
                     Ok(Ok(())) => {}
                     _ => break,
@@ -2037,24 +2090,27 @@ impl HostLinkManager {
         // releases the reservation after the write. Overflow is a
         // `resource_limit` refusal for this call only — the link
         // stays alive for calls that fit once the queue drains.
+        // The reservation is RAII over a synchronous mutex:
+        // reserving and every refusal-path release below have
+        // no await point, so aborting this call at any later
+        // await (or while it waits for its reply) cannot leak
+        // the reservation.
         let frame_text = frame.to_string();
-        let reservation = {
-            let mut budget = link.budget.lock().await;
-            match budget.reserve(frame_text.len() as i64) {
-                Ok(id) => id,
-                Err(message) => {
-                    link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
-                    return Err(format!(
-                        "{}: {message}",
-                        agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
-                    ));
-                }
+        let reservation = match BudgetReservation::reserve(&link.budget, frame_text.len() as i64) {
+            Ok(reservation) => reservation,
+            Err(message) => {
+                link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
+                return Err(format!(
+                    "{}: {message}",
+                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                ));
             }
         };
-        // Channel may have closed while awaiting the budget
-        // lock: never queue an envelope for a failed call.
+        // Channel may have closed while the frame was built:
+        // never queue an envelope for a failed call. Dropping
+        // the reservation releases it synchronously.
         if !link.pending_contains(&request_id) {
-            link.budget.lock().await.release(reservation);
+            drop(reservation);
             link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
             return Err("host channel closed (outcome unknown)".to_string());
         }
@@ -2067,18 +2123,20 @@ impl HostLinkManager {
                     link.mark_channel_announced(channel_id, admission.channel_generation);
                 }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(frame)) => {
                 // Queue-count bound hit, same contract as the byte
-                // budget: refuse this call, keep the link.
-                link.budget.lock().await.release(reservation);
+                // budget: refuse this call, keep the link. The
+                // refused frame drops here, releasing its
+                // reservation with no await to abort at.
+                drop(frame);
                 link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
                 return Err(format!(
                     "{}: host link outbound queue full ({MAX_QUEUED_FRAMES} frames)",
                     agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
                 ));
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                link.budget.lock().await.release(reservation);
+            Err(mpsc::error::TrySendError::Closed(frame)) => {
+                drop(frame);
                 link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
                 // Writer is gone: run the single close path so
                 // every other pending call fails now too, instead
@@ -2243,7 +2301,7 @@ mod tests {
                 extra: Default::default(),
             },
             tx,
-            budget: Arc::new(Mutex::new(
+            budget: Arc::new(StdMutex::new(
                 agents_host::host_transport_budget::HostTransportBudget::new(
                     agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
                 ),
@@ -3698,6 +3756,66 @@ pump(sock, sys.stdout.buffer)
             assert_eq!(result["agents"], json!([]));
         }
         links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn budget_reservation_releases_on_abort_and_queue_refusal() {
+        // Regression: a bare reservation id was released by
+        // awaiting the tokio budget lock on each refusal path;
+        // aborting the caller at that await leaked the
+        // reservation for the link's lifetime. The RAII guard
+        // over a synchronous mutex releases on drop instead.
+        let budget: TransportBudget = Arc::new(StdMutex::new(
+            agents_host::host_transport_budget::HostTransportBudget::new(100),
+        ));
+        let buffered = |budget: &TransportBudget| budget.lock().unwrap().buffered_bytes();
+        // Overflow charges nothing.
+        assert!(BudgetReservation::reserve(&budget, 101).is_err());
+        assert_eq!(buffered(&budget), 0);
+        // Abort a task holding a reservation at an await: the
+        // guard drops with the future and releases.
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task_budget = budget.clone();
+        let task = tokio::spawn(async move {
+            let _reservation = BudgetReservation::reserve(&task_budget, 40).unwrap();
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        assert_eq!(buffered(&budget), 40);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(buffered(&budget), 0, "aborted reservation leaked");
+        // Queue-full refusal: the frame returned in the
+        // try_send error drops and releases, no await involved.
+        let (tx, mut rx) = mpsc::channel::<QueuedFrame>(1);
+        tx.try_send(QueuedFrame::control(Message::Ping(Vec::new().into())))
+            .unwrap();
+        let frame = QueuedFrame {
+            message: Message::Text("x".into()),
+            reservation: Some(BudgetReservation::reserve(&budget, 30).unwrap()),
+        };
+        assert_eq!(buffered(&budget), 30);
+        match tx.try_send(frame) {
+            Err(mpsc::error::TrySendError::Full(frame)) => drop(frame),
+            _ => panic!("expected queue-full refusal"),
+        }
+        assert_eq!(buffered(&budget), 0, "refused frame leaked its reservation");
+        // A queued frame whose writer goes away (receiver
+        // dropped with frames still queued) releases too.
+        let _ = rx.recv().await;
+        tx.try_send(QueuedFrame {
+            message: Message::Text("y".into()),
+            reservation: Some(BudgetReservation::reserve(&budget, 25).unwrap()),
+        })
+        .unwrap();
+        assert_eq!(buffered(&budget), 25);
+        drop(rx);
+        assert_eq!(buffered(&budget), 0, "queued frame leaked its reservation");
+        // And a plain drop releases exactly once: the full
+        // budget is reservable again afterwards.
+        drop(BudgetReservation::reserve(&budget, 100).unwrap());
+        assert_eq!(buffered(&budget), 0);
     }
 
     #[cfg(unix)]

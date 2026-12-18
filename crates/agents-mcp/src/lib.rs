@@ -87,6 +87,82 @@ pub trait ToolExecutor: Send + Sync {
 /// create+prompt churn spawned unbounded hanging turns.
 const MAX_DETACHED_INITIAL_TURNS: usize = 32;
 
+/// Live/deferred finish-observer admission for one executor.
+///
+/// The registration cap ([`finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS`])
+/// bounds new watches, but a legacy or hand-written store can
+/// already hold more intents than the cap: resume used to spawn
+/// an observer for every stored intent, so the byte-capped file
+/// alone allowed tens of thousands of polling tasks (each
+/// terminal reading reloading the whole store: O(N^2) work).
+/// Admission now caps live observers at the same bound and
+/// queues the remainder FIFO in memory; a finishing observer
+/// promotes the next deferred intent, so excess intent is
+/// neither dropped from the store nor observed unboundedly.
+/// Deferred entries stay in the durable store until their
+/// observer consumes them, so a restart re-queues whatever has
+/// not run yet.
+#[derive(Default)]
+struct FinishObserverState {
+    live: std::collections::HashSet<String>,
+    deferred: std::collections::VecDeque<finish_subscriptions::FinishSubscription>,
+    deferred_ids: std::collections::HashSet<String>,
+}
+
+enum FinishAdmission {
+    /// Slot available: spawn the observer now.
+    Live(finish_subscriptions::FinishSubscription),
+    /// At cap: queued behind earlier intents.
+    Deferred,
+    /// Already live or queued in this executor.
+    Duplicate,
+}
+
+impl FinishObserverState {
+    fn admit(
+        &mut self,
+        subscription: finish_subscriptions::FinishSubscription,
+        cap: usize,
+    ) -> FinishAdmission {
+        if self.live.contains(&subscription.id) || self.deferred_ids.contains(&subscription.id) {
+            return FinishAdmission::Duplicate;
+        }
+        if self.live.len() < cap {
+            self.live.insert(subscription.id.clone());
+            FinishAdmission::Live(subscription)
+        } else {
+            self.deferred_ids.insert(subscription.id.clone());
+            self.deferred.push_back(subscription);
+            FinishAdmission::Deferred
+        }
+    }
+
+    /// Take the next deferred intent into a free live slot.
+    fn take_next_deferred(
+        &mut self,
+        cap: usize,
+    ) -> Option<finish_subscriptions::FinishSubscription> {
+        if self.live.len() >= cap {
+            return None;
+        }
+        let subscription = self.deferred.pop_front()?;
+        self.deferred_ids.remove(&subscription.id);
+        self.live.insert(subscription.id.clone());
+        Some(subscription)
+    }
+
+    /// One live observer ended: free its slot and promote the
+    /// oldest deferred intent into it, if any.
+    fn finish(&mut self, id: &str, cap: usize) -> Option<finish_subscriptions::FinishSubscription> {
+        self.live.remove(id);
+        self.take_next_deferred(cap)
+    }
+
+    fn is_saturated(&self, cap: usize) -> bool {
+        self.live.len() >= cap
+    }
+}
+
 /// Production executor: catalog tools backed by `AgentsCore`.
 ///
 /// Tools that accept `serverId` route to a connected host through the
@@ -106,11 +182,12 @@ pub struct CoreToolExecutor {
     /// from the injection argv, not from model-supplied args.
     caller_agent_id: Option<String>,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
-    /// Finish-subscription ids with a live observer task, so resume
-    /// after restart spawns each watch once. Entries leave when
-    /// the observer task ends, so a watch whose intent survived
+    /// Finish-observer admission (see [`FinishObserverState`]):
+    /// live ids spawn once, excess stored intent queues FIFO
+    /// instead of spawning past the cap. Entries leave when the
+    /// observer task ends, so a watch whose intent survived
     /// (dispatch consumed elsewhere, removal failed) can respawn.
-    finish_observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    finish_observers: Arc<std::sync::Mutex<FinishObserverState>>,
     /// Last resume scan: routed calls resume on every call,
     /// but loading+parsing the whole store each time is
     /// wasted work once observers are started; throttle
@@ -340,13 +417,68 @@ async fn config_fingerprint(home: std::path::PathBuf) -> Result<u64, ToolCallErr
     Ok(hasher.finish())
 }
 
+/// Spawn one admitted live observer. On normal completion the
+/// oldest deferred intent is promoted into the freed slot, so
+/// an over-cap store drains without waiting for another routed
+/// call to re-scan. The guard clears the live mark on panic or
+/// abort; the next resume scan then promotes the queue.
+fn spawn_finish_observer_task(
+    observers: Arc<std::sync::Mutex<FinishObserverState>>,
+    core: AgentsCore,
+    host_links: Arc<agents_host_link::HostLinkManager>,
+    subscription: finish_subscriptions::FinishSubscription,
+    poll_interval: std::time::Duration,
+) {
+    tokio::spawn(async move {
+        struct ObserverGuard {
+            observers: Arc<std::sync::Mutex<FinishObserverState>>,
+            id: String,
+            promoted: bool,
+        }
+        impl Drop for ObserverGuard {
+            fn drop(&mut self) {
+                if !self.promoted {
+                    self.observers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .live
+                        .remove(&self.id);
+                }
+            }
+        }
+        let mut guard = ObserverGuard {
+            observers: observers.clone(),
+            id: subscription.id.clone(),
+            promoted: false,
+        };
+        finish_subscriptions::observe_until_settled(
+            core.clone(),
+            host_links.clone(),
+            subscription,
+            poll_interval,
+        )
+        .await;
+        // Claim the freed slot for the next deferred intent
+        // atomically with clearing this live mark; the guard
+        // must not clear it again afterwards.
+        let next = observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(&guard.id, finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS);
+        guard.promoted = true;
+        if let Some(next) = next {
+            spawn_finish_observer_task(observers, core, host_links, next, poll_interval);
+        }
+    });
+}
+
 impl CoreToolExecutor {
     pub fn new(core: AgentsCore) -> Self {
         CoreToolExecutor {
             core,
             caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
-            finish_observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            finish_observers: Arc::new(std::sync::Mutex::new(FinishObserverState::default())),
             finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
             detached_initial_turns: Arc::new(tokio::sync::Semaphore::new(
@@ -394,56 +526,88 @@ impl CoreToolExecutor {
     }
 
     fn spawn_finish_observer(&self, subscription: finish_subscriptions::FinishSubscription) {
-        // Resolve everything fallible before marking the watch
-        // started: a failed spawn must leave no mark, or resume
-        // would skip this intent forever in this process.
+        // Resolve everything fallible before admitting the
+        // watch: a failed spawn must leave no live/deferred
+        // mark, or resume would skip this intent forever in
+        // this process.
         let Ok(host_links) = self.host_links() else {
             return;
         };
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        {
-            let mut started = self.finish_observers.lock().unwrap();
-            if !started.insert(subscription.id.clone()) {
-                return;
-            }
-        }
-        let observers = self.finish_observers.clone();
-        let id = subscription.id.clone();
-        let core = self.core.clone();
-        let poll_interval = self.finish_poll_interval;
-        tokio::spawn(async move {
-            // RAII: the started-mark leaves even if the
-            // observer panics, so a later resume can respawn
-            // this watch instead of skipping it forever.
-            struct ObserverGuard {
-                observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-                id: String,
-            }
-            impl Drop for ObserverGuard {
-                fn drop(&mut self) {
-                    self.observers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.id);
-                }
-            }
-            let _guard = ObserverGuard { observers, id };
-            finish_subscriptions::observe_until_settled(
-                core,
+        let admission = self
+            .finish_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(subscription, finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS);
+        if let FinishAdmission::Live(subscription) = admission {
+            spawn_finish_observer_task(
+                self.finish_observers.clone(),
+                self.core.clone(),
                 host_links,
                 subscription,
-                poll_interval,
-            )
-            .await;
-        });
+                self.finish_poll_interval,
+            );
+        }
+        // Deferred: the intent stays in the durable store and
+        // in the FIFO queue; a finishing observer promotes it.
+        // Duplicate: already live or queued here.
+    }
+
+    /// Promote queued intents into free live slots. Normal
+    /// observer completion promotes inline (see
+    /// [`spawn_finish_observer_task`]); this covers a slot
+    /// freed by a panicked/aborted observer, whose guard only
+    /// clears the live mark.
+    fn promote_deferred_finish_observers(&self) {
+        let Ok(host_links) = self.host_links() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        loop {
+            let next = self
+                .finish_observers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_next_deferred(finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS);
+            let Some(subscription) = next else {
+                return;
+            };
+            spawn_finish_observer_task(
+                self.finish_observers.clone(),
+                self.core.clone(),
+                host_links.clone(),
+                subscription,
+                self.finish_poll_interval,
+            );
+        }
     }
 
     /// Restore durable finish-notification watches left by a previous
     /// run. Called on first tool use; each stored intent observes
-    /// once until it dispatches and is consumed.
+    /// once until it dispatches and is consumed. A store holding
+    /// more than the live cap (legacy/hand-written) resumes up
+    /// to the cap and queues the remainder FIFO for promotion
+    /// as observers finish — the excess stays in the store,
+    /// never dropped and never spawned unboundedly.
     fn resume_finish_subscriptions(&self) {
+        // Saturated: every live slot is taken and the excess is
+        // already queued (or could not spawn anyway), so
+        // re-loading and re-parsing an over-cap store on every
+        // routed call is pure O(N) waste. The scan timestamp is
+        // not advanced, so the first call after a slot frees
+        // scans immediately.
+        if self
+            .finish_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_saturated(finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS)
+        {
+            return;
+        }
         {
             let mut last = self
                 .finish_resume_last
@@ -454,10 +618,34 @@ impl CoreToolExecutor {
             }
             *last = Some(std::time::Instant::now());
         }
+        self.promote_deferred_finish_observers();
+        if self
+            .finish_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_saturated(finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS)
+        {
+            return;
+        }
         match finish_subscriptions::load(self.core.home()) {
             Ok(subscriptions) => {
+                let stored = subscriptions.len();
                 for subscription in subscriptions {
                     self.spawn_finish_observer(subscription);
+                }
+                let deferred = self
+                    .finish_observers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .deferred
+                    .len();
+                if deferred > 0 {
+                    eprintln!(
+                        "mcp: finish subscriptions over the {} live cap: \
+                         {deferred} of {stored} stored intents deferred, \
+                         promoted as observers finish",
+                        finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS
+                    );
                 }
             }
             Err(e) => eprintln!("mcp: finish subscriptions not resumed: {e}"),
@@ -5362,23 +5550,137 @@ mod tests {
         };
         executor.spawn_finish_observer(subscription.clone());
         assert!(
-            executor.finish_observers.lock().unwrap().is_empty(),
+            executor.finish_observers.lock().unwrap().live.is_empty(),
             "failed spawn marked the watch started"
         );
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             executor.spawn_finish_observer(subscription);
-            assert_eq!(executor.finish_observers.lock().unwrap().len(), 1);
+            assert_eq!(executor.finish_observers.lock().unwrap().live.len(), 1);
             // Unknown host + missing caller: the observer
             // settles and its started mark is cleaned up.
             for _ in 0..100 {
-                if executor.finish_observers.lock().unwrap().is_empty() {
+                if executor.finish_observers.lock().unwrap().live.is_empty() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            assert!(executor.finish_observers.lock().unwrap().is_empty());
+            assert!(executor.finish_observers.lock().unwrap().live.is_empty());
         });
+    }
+
+    #[test]
+    fn finish_observer_admission_caps_live_and_promotes_fifo() {
+        fn sub(id: &str) -> finish_subscriptions::FinishSubscription {
+            finish_subscriptions::FinishSubscription {
+                id: id.to_string(),
+                caller_agent_id: "parent".into(),
+                child_agent_id: format!("child-{id}"),
+                server_id: "dest".into(),
+                accepted: true,
+                extra: Default::default(),
+            }
+        }
+        let mut state = FinishObserverState::default();
+        // Cap 2: first two live, the rest queue FIFO, and
+        // re-admitting a live or queued id is a duplicate,
+        // never a second observer or queue entry.
+        assert!(matches!(state.admit(sub("a"), 2), FinishAdmission::Live(_)));
+        assert!(matches!(state.admit(sub("b"), 2), FinishAdmission::Live(_)));
+        assert!(matches!(
+            state.admit(sub("c"), 2),
+            FinishAdmission::Deferred
+        ));
+        assert!(matches!(
+            state.admit(sub("d"), 2),
+            FinishAdmission::Deferred
+        ));
+        assert!(matches!(
+            state.admit(sub("a"), 2),
+            FinishAdmission::Duplicate
+        ));
+        assert!(matches!(
+            state.admit(sub("c"), 2),
+            FinishAdmission::Duplicate
+        ));
+        assert_eq!(state.live.len(), 2);
+        assert_eq!(state.deferred.len(), 2);
+        assert!(state.is_saturated(2));
+        // Finishing promotes the oldest deferred intent into
+        // the freed slot; live count never exceeds the cap.
+        assert_eq!(state.finish("a", 2).unwrap().id, "c");
+        assert_eq!(state.live.len(), 2);
+        assert_eq!(state.finish("b", 2).unwrap().id, "d");
+        assert!(state.finish("c", 2).is_none());
+        assert_eq!(state.live.len(), 1);
+        assert!(state.deferred.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_over_cap_store_spawns_at_most_cap_and_keeps_excess() {
+        // Legacy/hand-written store past the registration cap:
+        // resume must not spawn an observer per stored intent,
+        // and the excess must stay stored + queued, not dropped.
+        let home = tempfile::tempdir().unwrap();
+        let excess = 5;
+        let stored: Vec<Value> = (0..finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS + excess)
+            .map(|i| {
+                json!({
+                    "id": format!("fin-legacy-{i}"),
+                    "callerAgentId": "parent",
+                    "childAgentId": format!("child-{i}"),
+                    "serverId": "dest-server",
+                    "accepted": true,
+                })
+            })
+            .collect();
+        std::fs::write(
+            finish_subscriptions::store_path(home.path()),
+            Value::Array(stored).to_string(),
+        )
+        .unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        // Long poll interval: admitted observers sleep before
+        // their first poll, so live/deferred counts are stable.
+        let executor = CoreToolExecutor::new(core)
+            .with_finish_poll_interval(std::time::Duration::from_secs(60));
+        executor.resume_finish_subscriptions();
+        {
+            let state = executor.finish_observers.lock().unwrap();
+            assert_eq!(
+                state.live.len(),
+                finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS
+            );
+            assert_eq!(state.deferred.len(), excess);
+            // FIFO: the first stored intents run first.
+            assert_eq!(
+                state.deferred.front().unwrap().id,
+                format!(
+                    "fin-legacy-{}",
+                    finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS
+                )
+            );
+        }
+        // Nothing was dropped from the durable store, and a
+        // load-modify-save (remove one) preserves the excess.
+        assert_eq!(
+            finish_subscriptions::load(home.path()).unwrap().len(),
+            finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS + excess
+        );
+        finish_subscriptions::remove(home.path(), "fin-legacy-0").unwrap();
+        assert_eq!(
+            finish_subscriptions::load(home.path()).unwrap().len(),
+            finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS + excess - 1
+        );
+        // A second resume scan while saturated neither spawns
+        // nor queues duplicates.
+        executor.resume_finish_subscriptions();
+        let state = executor.finish_observers.lock().unwrap();
+        assert_eq!(
+            state.live.len(),
+            finish_subscriptions::MAX_FINISH_SUBSCRIPTIONS
+        );
+        assert_eq!(state.deferred.len(), excess);
     }
 
     #[tokio::test]
