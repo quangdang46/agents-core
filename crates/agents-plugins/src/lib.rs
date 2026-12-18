@@ -1240,17 +1240,34 @@ where
 
 /// RAII for one reserved (not yet live) tunnel exposure:
 /// dropping it before [`Self::disarm`] releases the slot
-/// synchronously. The old code removed the reservation only
-/// on the request/stamp error paths, so aborting (or timing
-/// out and dropping) a `tunnel_open` future while the plugin
-/// request was in flight leaked the slot against
+/// synchronously and sends a detached close for the exposure
+/// id. The old code removed the reservation only on the
+/// request/stamp error paths, so aborting (or timing out and
+/// dropping) a `tunnel_open` future while the plugin request
+/// was in flight leaked the slot against
 /// [`MAX_TUNNEL_EXPOSURES`] forever — 64 aborted opens
-/// permanently refused every later open. `exposures` is a
-/// std mutex precisely so this removal needs no runtime and
-/// cannot panic during runtime shutdown.
+/// permanently refused every later open. Releasing the slot
+/// alone still leaked the exposure itself: the plugin may
+/// have opened it (a live public URL) before the abort, and
+/// nothing tracked the id any more. The detached close is
+/// queued on the same stdio stream after the open, so the
+/// plugin processes open-then-close in order; a plugin that
+/// never opened (or refused) answers unknown-exposure and
+/// the result is ignored. It goes through `request_process`
+/// directly, never `ensure_running`, so it cannot respawn a
+/// stopped plugin to close an exposure its dead generation
+/// owned. `exposures` is a std mutex precisely so the slot
+/// release needs no runtime; the runtime handle is captured
+/// at construction for the detached close (no handle, no
+/// close — the slot still releases).
 struct TunnelReservationGuard {
     exposures: Arc<StdMutex<HashMap<String, TunnelExposure>>>,
     exposure_id: String,
+    process: Arc<PluginProcess>,
+    provider_id: String,
+    request_timeout: Duration,
+    write_timeout: Duration,
+    handle: Option<tokio::runtime::Handle>,
     armed: bool,
 }
 
@@ -1266,20 +1283,104 @@ impl Drop for TunnelReservationGuard {
         if !self.armed {
             return;
         }
+        let should_close = {
+            let mut exposures = self
+                .exposures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Only ever release our own still-reserved entry:
+            // a live entry is owned by the settled open (and
+            // must not be closed under it), and an absent one
+            // was already cleared by stop/restart/shutdown —
+            // the plugin may still hold that exposure, so the
+            // detached close still goes out. Exposure ids are
+            // never reused, so this cannot name a successor's
+            // slot.
+            match exposures.get(&self.exposure_id) {
+                Some(exposure) if exposure.live => false,
+                Some(_) => {
+                    exposures.remove(&self.exposure_id);
+                    true
+                }
+                None => true,
+            }
+        };
+        if !should_close {
+            return;
+        }
+        if let Some(handle) = &self.handle {
+            let process = self.process.clone();
+            let provider_id = self.provider_id.clone();
+            let exposure_id = self.exposure_id.clone();
+            let request_timeout = self.request_timeout;
+            let write_timeout = self.write_timeout;
+            handle.spawn(async move {
+                let _ = request_process(
+                    &process,
+                    "plugin.tunnel.close",
+                    json!({ "providerId": provider_id, "exposureId": exposure_id }),
+                    request_timeout,
+                    write_timeout,
+                    None,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// RAII for one claimed tunnel close: `tunnel_close` marks
+/// the live entry `closing` with a unique token before any
+/// await, so the entry stays tracked (and counted against
+/// the cap, and cleared by stop/restart/shutdown) while the
+/// close is in flight instead of being removed only after
+/// the plugin answered — aborting in that window used to
+/// leave a live entry for an exposure the plugin had
+/// already closed. Dropping the guard (abort, or an error
+/// that does not settle the exposure) restores the entry to
+/// plain live, but only while it still carries this claim's
+/// token: a clear that removed it, or a successor claim,
+/// is never overwritten. Success — or a plugin answer that
+/// the exposure is unknown / the generation is gone —
+/// settles through [`Self::settle_remove`].
+struct TunnelCloseGuard {
+    exposures: Arc<StdMutex<HashMap<String, TunnelExposure>>>,
+    exposure_id: String,
+    token: u64,
+    armed: bool,
+}
+
+impl TunnelCloseGuard {
+    /// The exposure is closed (or known gone): remove the
+    /// entry if it still carries this claim's token.
+    fn settle_remove(&mut self) {
         let mut exposures = self
             .exposures
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Only ever release our own still-reserved entry: a
-        // live entry is owned by the settled open, and an
-        // absent one was already cleared by stop/restart/
-        // shutdown. Exposure ids are never reused, so this
-        // cannot name a successor's slot.
         if exposures
             .get(&self.exposure_id)
-            .is_some_and(|exposure| !exposure.live)
+            .is_some_and(|exposure| exposure.closing == Some(self.token))
         {
             exposures.remove(&self.exposure_id);
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for TunnelCloseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut exposures = self
+            .exposures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(exposure) = exposures.get_mut(&self.exposure_id) {
+            if exposure.closing == Some(self.token) {
+                exposure.closing = None;
+            }
         }
     }
 }
@@ -1289,11 +1390,15 @@ impl Drop for TunnelReservationGuard {
 /// (it counts against [`MAX_TUNNEL_EXPOSURES`]) before the
 /// request is sent, so concurrent opens cannot all pass the
 /// cap check and then insert past it, but a reserved exposure
-/// cannot be closed until the open settles.
+/// cannot be closed until the open settles. `closing` holds
+/// the claim token of an in-flight close (see
+/// [`TunnelCloseGuard`]); a claimed exposure refuses a
+/// second concurrent close.
 struct TunnelExposure {
     plugin_id: String,
     provider_id: String,
     live: bool,
+    closing: Option<u64>,
 }
 
 struct Pending {
@@ -2054,6 +2159,11 @@ impl PluginManager {
             }
         };
         let pid = child.id();
+        // Armed until publish below: aborting across the
+        // `inner`/`stdin` lock awaits must group-kill this
+        // child (grandchildren included), not just drop the
+        // leader handle into `kill_on_drop`.
+        let mut spawn_guard = SpawnPublishGuard::new(pid);
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -2072,6 +2182,11 @@ impl PluginManager {
             inner.child = Some(child);
             inner.pid = pid;
             *stdin_guard = Some((generation, pid, stdin));
+            // Ownership published under both locks, no await
+            // since they were taken: disarm here so an abort
+            // from here on is the initialize guard's settle,
+            // never a second group-kill of a live generation.
+            spawn_guard.disarm();
             // No write-poison reset: it is generation-scoped,
             // so the previous generation's poison cannot refuse
             // writes to this one.
@@ -2985,9 +3100,11 @@ impl PluginManager {
         // cap. The guard releases the reservation on every
         // exit below — request error, stamp-validation
         // failure, and this future being dropped/aborted
-        // while the request is in flight — so a failed or
-        // cancelled open never leaks cap. It is disarmed
-        // only once the reservation is promoted to live.
+        // while the request is in flight — and sends a
+        // detached close by exposure id, so a failed or
+        // cancelled open leaks neither cap nor a plugin-side
+        // exposure nothing tracks. It is disarmed only once
+        // the reservation is promoted to live.
         let mut reservation = {
             let mut exposures = self.lock_exposures();
             if exposures.len() >= MAX_TUNNEL_EXPOSURES {
@@ -2999,11 +3116,17 @@ impl PluginManager {
                     plugin_id: plugin_id.to_string(),
                     provider_id: provider_id.to_string(),
                     live: false,
+                    closing: None,
                 },
             );
             TunnelReservationGuard {
                 exposures: self.exposures.clone(),
                 exposure_id: exposure_id.clone(),
+                process: process.clone(),
+                provider_id: provider_id.to_string(),
+                request_timeout: self.request_timeout,
+                write_timeout: self.write_timeout,
+                handle: tokio::runtime::Handle::try_current().ok(),
                 armed: true,
             }
         };
@@ -3056,13 +3179,33 @@ impl PluginManager {
         Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
         Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
         Self::validate_contribution_id(plugin_id, "exposureId", exposure_id)?;
-        {
-            let exposures = self.lock_exposures();
-            match exposures.get(exposure_id) {
+        // Claim the entry before any await (see
+        // `TunnelCloseGuard`): removing it only after the
+        // plugin answered left a live entry behind when this
+        // future was aborted after the plugin had already
+        // closed the exposure. The claim keeps it tracked
+        // and cap-counted, refuses a concurrent second close,
+        // and restores to plain live on abort/error — a
+        // retry then either closes it or learns from the
+        // plugin that it is unknown, which settles removal.
+        let mut claim = {
+            let mut exposures = self.lock_exposures();
+            match exposures.get_mut(exposure_id) {
                 Some(exposure)
                     if exposure.live
+                        && exposure.closing.is_none()
                         && exposure.plugin_id == plugin_id
-                        && exposure.provider_id == provider_id => {}
+                        && exposure.provider_id == provider_id =>
+                {
+                    let token = self.next_exposure.fetch_add(1, Ordering::SeqCst);
+                    exposure.closing = Some(token);
+                    TunnelCloseGuard {
+                        exposures: self.exposures.clone(),
+                        exposure_id: exposure_id.to_string(),
+                        token,
+                        armed: true,
+                    }
+                }
                 _ => {
                     return Err(PluginError::Rpc {
                         plugin: plugin_id.to_string(),
@@ -3073,10 +3216,24 @@ impl PluginManager {
                     });
                 }
             }
-        }
-        let (process, _provider) = self
+        };
+        let (process, _provider) = match self
             .tunnel_provider(plugin_id, provider_id, caller_permissions)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                // The generation is gone: its exposures died
+                // with it, so the entry settles instead of
+                // restoring against a successor. Any other
+                // refusal (permissions, unknown provider)
+                // restores via the guard drop for a retry.
+                if matches!(error, PluginError::NotRunning { .. }) {
+                    claim.settle_remove();
+                }
+                return Err(error);
+            }
+        };
         let result = self
             .request(
                 &process,
@@ -3084,9 +3241,47 @@ impl PluginManager {
                 json!({ "providerId": provider_id, "exposureId": exposure_id }),
                 self.request_timeout,
             )
-            .await?;
-        self.lock_exposures().remove(exposure_id);
-        Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
+            .await;
+        match result {
+            Ok(result) => {
+                // Closed plugin-side even if stamping the
+                // result then fails: remove before stamping.
+                claim.settle_remove();
+                Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
+            }
+            Err(error) => {
+                // Plugin-unknown (an earlier aborted close
+                // already landed, or a respawned generation
+                // never owned it) and generation-gone both
+                // mean the exposure is closed: settle removal
+                // instead of restoring a live entry nothing
+                // can ever close. The error still surfaces.
+                if matches!(error, PluginError::NotRunning { .. })
+                    || Self::tunnel_close_unknown(&error, exposure_id)
+                {
+                    claim.settle_remove();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether a close error says the plugin does not know
+    /// this exposure: the invalid-params code this manager
+    /// itself uses for unknown exposures, or an
+    /// unknown-exposure message naming the id. Either way
+    /// the exposure is not open plugin-side.
+    fn tunnel_close_unknown(error: &PluginError, exposure_id: &str) -> bool {
+        match error {
+            PluginError::Rpc { code, message, .. } => {
+                let message = message.to_ascii_lowercase();
+                *code == -32602
+                    || (message.contains("unknown")
+                        && (message.contains(&exposure_id.to_ascii_lowercase())
+                            || message.contains("exposure")))
+            }
+            _ => false,
+        }
     }
 
     async fn provider_contribution(
@@ -3946,6 +4141,42 @@ struct ShutdownActiveGuard<'a>(&'a AtomicUsize);
 impl Drop for ShutdownActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII for a spawned-but-unpublished child: armed the
+/// moment spawn returns, disarmed under the `inner`/`stdin`
+/// hold that publishes child/pid/stdin. Between spawn and
+/// publish the caller awaits those locks; aborting there
+/// dropped the local `Child`, whose `kill_on_drop` reaches
+/// only the leader — a grandchild the plugin already forked
+/// survived in its process group, and shutdown saw no pid
+/// to group-kill. Dropping an armed guard group-kills the
+/// captured pid while the caller still holds the child
+/// handle (guard declared after `child`, so it drops first
+/// and the pid cannot have been reused). No runtime needed.
+struct SpawnPublishGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl SpawnPublishGuard {
+    fn new(pid: Option<u32>) -> Self {
+        SpawnPublishGuard { pid, armed: true }
+    }
+
+    /// Ownership published to `inner`/`stdin`; the
+    /// generation's own guards own teardown from here.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpawnPublishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pid);
+        }
     }
 }
 
@@ -5963,6 +6194,8 @@ for line in sys.stdin:
     elif method == "plugin.tunnel.status":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.tunnel.open":
+        with open("tunnel-opened", "a") as f:
+            f.write(msg["params"]["exposureId"] + "\n")
         if mode == "tunnel-slow":
             time.sleep(0.5)
         if mode == "tunnel-flaky":
@@ -5978,6 +6211,13 @@ for line in sys.stdin:
         t = msg["params"]["target"]
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
     elif method == "plugin.tunnel.close":
+        with open("tunnel-closed", "a") as f:
+            f.write(msg["params"]["exposureId"] + "\n")
+        if mode == "tunnel-close-unknown":
+            send({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32602,"message":"unknown tunnel exposure " + msg["params"]["exposureId"]}})
+            continue
+        if mode == "tunnel-close-slow":
+            time.sleep(0.5)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":os.getcwd()}})
@@ -6766,6 +7006,7 @@ for line in sys.stdin:
                     plugin_id: "test-plugin".to_string(),
                     provider_id: "edge".to_string(),
                     live: true,
+                    closing: None,
                 },
             );
         }
@@ -6942,6 +7183,147 @@ for line in sys.stdin:
         assert_eq!(manager.lock_exposures().len(), MAX_TUNNEL_EXPOSURES);
         manager.shutdown_all().await;
         assert!(manager.lock_exposures().is_empty());
+    }
+
+    async fn wait_for_file_line(path: &std::path::Path, needle: &str) {
+        let wait_started = Instant::now();
+        loop {
+            if std::fs::read_to_string(path)
+                .is_ok_and(|text| text.lines().any(|line| line == needle))
+            {
+                return;
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(10),
+                "{needle} never appeared in {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_open_abort_after_plugin_opened_sends_detached_close() {
+        // The plugin recorded the open and is still settling
+        // it when the caller aborts: releasing the reservation
+        // alone would leak a live plugin-side exposure nothing
+        // tracks. The guard must send a detached close by
+        // exposure id (queued after the open on the same
+        // stream), and the slot must be free.
+        let dir = write_plugin("tunnel-slow", &["daemon.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let opening = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .tunnel_open(
+                        "test-plugin",
+                        "edge",
+                        tunnel_target(),
+                        &perms(&["daemon.read"]),
+                    )
+                    .await
+            })
+        };
+        // Wait until the plugin actually received the open
+        // (it sleeps 0.5s before answering), then abort.
+        let wait_started = Instant::now();
+        let exposure_id = loop {
+            if let Ok(text) = std::fs::read_to_string(dir.path().join("tunnel-opened")) {
+                if let Some(line) = text.lines().next() {
+                    break line.to_string();
+                }
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(10),
+                "plugin never received the open"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert!(
+            manager.lock_exposures().is_empty(),
+            "aborted open leaked its reservation"
+        );
+        wait_for_file_line(&dir.path().join("tunnel-closed"), &exposure_id).await;
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_close_abort_restores_live_entry_and_retry_settles() {
+        // Claim-before-await: aborting a close the plugin is
+        // still settling restores the entry to plain live
+        // (not removed, not stuck claimed), a concurrent
+        // second close during the claim refuses, and a retry
+        // settles removal.
+        let dir = write_plugin("tunnel-close-slow", &["daemon.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let exposure = open_exposure(&manager).await;
+        let closing = {
+            let manager = manager.clone();
+            let exposure = exposure.clone();
+            tokio::spawn(async move {
+                manager
+                    .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+                    .await
+            })
+        };
+        // Wait until the plugin received the close (it sleeps
+        // 0.5s before answering); the entry is claimed meanwhile.
+        wait_for_file_line(&dir.path().join("tunnel-closed"), &exposure).await;
+        {
+            let exposures = manager.lock_exposures();
+            let entry = exposures.get(&exposure).expect("claimed entry tracked");
+            assert!(entry.live && entry.closing.is_some(), "entry not claimed");
+        }
+        assert!(
+            manager
+                .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+                .await
+                .is_err(),
+            "concurrent second close accepted during claim"
+        );
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        {
+            let exposures = manager.lock_exposures();
+            let entry = exposures.get(&exposure).expect("entry restored");
+            assert!(entry.live && entry.closing.is_none(), "claim not restored");
+        }
+        // Retry settles: queued behind the aborted close in
+        // the plugin, then removes the entry.
+        let closed = manager
+            .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+            .await
+            .unwrap();
+        assert_eq!(closed["status"], "closed");
+        assert!(manager.lock_exposures().is_empty());
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_close_plugin_unknown_settles_removal() {
+        // The plugin answers unknown-exposure (an earlier
+        // aborted close already landed plugin-side): the
+        // error surfaces, but the entry must not stay live
+        // forever consuming the cap.
+        let dir = write_plugin("tunnel-close-unknown", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let exposure = open_exposure(&manager).await;
+        let err = manager
+            .tunnel_close("test-plugin", "edge", &exposure, &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown tunnel exposure"), "{err}");
+        assert!(
+            manager.lock_exposures().is_empty(),
+            "plugin-unknown close left a live entry"
+        );
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]
@@ -8331,6 +8713,82 @@ for line in sys.stdin:
             !dir.path().join("grandchild-marker").exists(),
             "grandchild survived shutdown group kill"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_publish_guard_group_kills_unpublished_grandchild() {
+        // Planted assembled fake for the spawn->publish
+        // window: a child that already forked a grandchild,
+        // dropped before ownership published (the abort
+        // across the inner/stdin lock awaits). The armed
+        // guard must group-kill; `kill_on_drop` alone would
+        // orphan the grandchild and shutdown would see no
+        // pid. A disarmed guard (published) must not kill.
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild-pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; wait",
+            "sh",
+            pidfile.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+        let child = cmd.spawn().unwrap();
+        let guard = SpawnPublishGuard::new(child.id());
+        let wait_started = Instant::now();
+        let grandchild_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "grandchild never reported its pid"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        // Abort shape: guard drops first (declared after the
+        // child in the spawn path), then the child handle.
+        drop(guard);
+        drop(child);
+        let wait_started = Instant::now();
+        loop {
+            // SAFETY: signal 0 only probes existence.
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+                break;
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "grandchild {grandchild_pid} survived the spawn guard"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Disarmed (published ownership): dropping the guard
+        // leaves the process alone.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut guard = SpawnPublishGuard::new(child.id());
+        guard.disarm();
+        drop(guard);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "disarmed guard killed a published child"
+        );
+        kill_process_group(child.id());
+        let _ = child.wait().await;
     }
 
     #[tokio::test]
