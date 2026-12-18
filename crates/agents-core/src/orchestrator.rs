@@ -1169,12 +1169,73 @@ enum IdleEligibility {
 /// waits and then stops (ends `Stopped`). `stop` flips to
 /// `Stopping` before any teardown, so `is_started` /
 /// `require_started` refuse new work while sessions close.
+///
+/// Cancellation: dropping (aborting/timing out) a start or
+/// stop future mid-flight leaves the phase at `Starting` /
+/// `Stopping` — an incomplete marker, never `Started`
+/// or `Stopped` — with the generation bumped and the workers
+/// signalled (see [`LifecycleAbortGuard`]). Observing
+/// `Starting`/`Stopping` while holding the lifecycle lock
+/// therefore proves the previous attempt was abandoned, so
+/// the next `stop` resumes the teardown instead of returning
+/// an `Ok` no-op over half-torn-down state, and the next
+/// `start` finishes that teardown before starting fresh
+/// instead of starting on top of it. The daemon's bounded
+/// `timeout(30s, core.stop())` shutdown relies on this: a
+/// timed-out stop is `Stopping`, and a retry really stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoreLifecycle {
     Stopped,
     Starting,
     Started,
     Stopping,
+}
+
+/// RAII marker for one start/stop attempt, armed for the
+/// whole attempt and disarmed only when it settles. If the
+/// attempt's future is dropped first (abort, caller timeout,
+/// panic), drop bumps the generation (work the attempt
+/// spawned fails its next recheck), signals the periodic
+/// workers, and pins the phase to the attempt's incomplete
+/// phase — `Starting` even when the abort landed after
+/// `start_locked`'s mid-start flip to `Started` but before
+/// its tickers/recovery were spawned, so a later start can
+/// never no-op over that half-started core. Teardown itself
+/// is not run from drop (it must await); the pinned phase is
+/// what makes the next `start`/`stop` resume it (see
+/// [`CoreLifecycle`]).
+struct LifecycleAbortGuard {
+    core: AgentsCore,
+    incomplete_phase: CoreLifecycle,
+    armed: bool,
+}
+
+impl LifecycleAbortGuard {
+    fn new(core: &AgentsCore, incomplete_phase: CoreLifecycle) -> Self {
+        LifecycleAbortGuard {
+            core: core.clone(),
+            incomplete_phase,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LifecycleAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut state = self.core.inner.lifecycle.lock().expect("lifecycle lock");
+            state.phase = self.incomplete_phase;
+            state.generation = state.generation.wrapping_add(1);
+        }
+        self.core.signal_workers();
+    }
 }
 
 struct LifecycleState {
@@ -2267,6 +2328,20 @@ struct Inner {
     timeline_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
+    /// Sessions a stop drained from `sessions` but has not
+    /// finished closing. Kept here (not in the stop future's
+    /// locals) so aborting/timing out that stop does not lose
+    /// them: the resumed stop closes them again (`close` is
+    /// re-entrant after an aborted close, like provider
+    /// `shutdown`). Cleared only once the parallel close
+    /// settles.
+    pending_stop_sessions: Mutex<Vec<Arc<dyn AgentSession>>>,
+    /// Observations a stop drained but has not finished
+    /// unsubscribing, for the same resume reason as
+    /// `pending_stop_sessions`: dropping one only signals its
+    /// task, so an aborted stop must not drop the rest and
+    /// then let a resumed stop report the barrier reached.
+    pending_stop_observations: Mutex<Vec<crate::file_observer::WorkspaceObservation>>,
     /// Client instance that created each live session, by
     /// agent id: retired-client pruning is per instance, not
     /// per provider id — a long-lived session from the newest
@@ -2696,6 +2771,8 @@ impl AgentsCore {
                 timeline_locks: Mutex::new(HashMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                pending_stop_sessions: Mutex::new(Vec::new()),
+                pending_stop_observations: Mutex::new(Vec::new()),
                 session_clients: Mutex::new(HashMap::new()),
                 session_fingerprints: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
@@ -3591,7 +3668,11 @@ impl AgentsCore {
     /// serialize on the lifecycle lock (see [`CoreLifecycle`]):
     /// a start during stop waits for the stop, then starts; a
     /// second concurrent start no-ops instead of duplicating
-    /// tickers and resume turns.
+    /// tickers and resume turns. A start whose future was
+    /// dropped mid-flight (or that failed) leaves the phase
+    /// `Starting`; the next start first finishes tearing that
+    /// half-started state down, then starts fresh (see
+    /// [`CoreLifecycle`]).
     pub async fn start_with_mode(&self, mode: StartMode) -> Result<()> {
         let _lifecycle = self.inner.lifecycle_lock.lock().await;
         if let Some(current) = self.start_mode() {
@@ -3602,23 +3683,44 @@ impl AgentsCore {
                 return Ok(());
             }
         }
+        // `Starting`/`Stopping` under the lifecycle lock can
+        // only be an abandoned attempt (a live one would hold
+        // the lock): finish its teardown before starting, so
+        // this start never layers tickers/recovery/sessions
+        // over half-started or half-stopped state.
+        if matches!(
+            self.lifecycle_phase(),
+            CoreLifecycle::Starting | CoreLifecycle::Stopping
+        ) {
+            self.teardown_locked().await?;
+        }
         let generation = {
             let mut state = self.inner.lifecycle.lock().expect("lifecycle lock");
             state.phase = CoreLifecycle::Starting;
-            state.generation += 1;
+            state.generation = state.generation.wrapping_add(1);
             state.generation
         };
+        // Armed until the attempt settles: dropping this
+        // future mid-start pins the phase back to `Starting`
+        // (even past `start_locked`'s flip to `Started`),
+        // bumps the generation, and signals the workers.
+        let mut guard = LifecycleAbortGuard::new(self, CoreLifecycle::Starting);
         match self.start_locked(mode, generation).await {
             Ok(()) => {
                 self.set_lifecycle_phase(CoreLifecycle::Started);
+                guard.disarm();
                 Ok(())
             }
             Err(e) => {
                 // Workers spawned before the failure (the WAL
                 // checkpoint worker starts early) exit now, not
-                // at their next interval.
+                // at their next interval. The phase stays
+                // `Starting`, not `Stopped`: observations /
+                // sessions / clients the partial start touched
+                // still need teardown, which the next `stop`
+                // (or start) resumes instead of no-oping over.
                 self.signal_workers();
-                self.set_lifecycle_phase(CoreLifecycle::Stopped);
+                guard.disarm();
                 Err(e)
             }
         }
@@ -4355,11 +4457,28 @@ impl AgentsCore {
     /// lifecycle lock and flips to `Stopping` first, so new
     /// work is refused (`require_started`) while teardown runs
     /// and a start issued meanwhile waits, then starts.
+    ///
+    /// Only a cleanly `Stopped` core no-ops. A core left
+    /// `Starting`/`Stopping` by a dropped or failed start, or
+    /// by a dropped/timed-out stop (the daemon's bounded
+    /// shutdown), is torn down for real here — returning `Ok`
+    /// over its live sessions/clients would misreport it as stopped.
     pub async fn stop(&self) -> Result<()> {
         let _lifecycle = self.inner.lifecycle_lock.lock().await;
-        if self.lifecycle_phase() != CoreLifecycle::Started {
+        if self.lifecycle_phase() == CoreLifecycle::Stopped {
             return Ok(());
         }
+        self.teardown_locked().await
+    }
+
+    /// Teardown body shared by `stop` and by a `start` that
+    /// found an abandoned attempt: run under the lifecycle
+    /// lock, ends `Stopped`. Dropping the caller's future
+    /// mid-teardown leaves the phase `Stopping` (guard), so
+    /// the next `stop`/`start` resumes from the pending
+    /// session/observation stashes instead of assuming the
+    /// drained state was finished.
+    async fn teardown_locked(&self) -> Result<()> {
         {
             // Invalidate the live epoch first: in-flight work
             // holding the captured generation fails its next
@@ -4374,20 +4493,36 @@ impl AgentsCore {
         // under its generation rechecks, as before. A restart
         // mints a fresh token, so this cannot kill its workers.
         self.signal_workers();
+        let mut guard = LifecycleAbortGuard::new(self, CoreLifecycle::Stopping);
         let result = self.stop_locked().await;
         self.set_lifecycle_phase(CoreLifecycle::Stopped);
+        guard.disarm();
         result
     }
 
     /// Stop body, run under the lifecycle lock in `Stopping`.
     async fn stop_locked(&self) -> Result<()> {
         // Observation teardown is an awaited barrier: no workspace
-        // event can publish after stop resolves.
-        let observations: Vec<_> = {
-            let mut map = self.inner.observations.lock().await;
-            map.drain().map(|(_, o)| o).collect()
-        };
-        for observation in observations {
+        // event can publish after stop resolves. Drained
+        // observations move to the pending stash and leave it
+        // one at a time, so an aborted stop keeps the rest for
+        // the resumed stop instead of dropping them unsignalled-
+        // barrier-free (see `Inner::pending_stop_observations`).
+        {
+            let drained: Vec<_> = {
+                let mut map = self.inner.observations.lock().await;
+                map.drain().map(|(_, o)| o).collect()
+            };
+            self.inner
+                .pending_stop_observations
+                .lock()
+                .await
+                .extend(drained);
+        }
+        loop {
+            let Some(observation) = self.inner.pending_stop_observations.lock().await.pop() else {
+                break;
+            };
             if tokio::time::timeout(STOP_TASK_DEADLINE, observation.unsubscribe())
                 .await
                 .is_err()
@@ -4395,10 +4530,24 @@ impl AgentsCore {
                 eprintln!("warning: observation unsubscribe timed out during stop");
             }
         }
-        let sessions: Vec<Arc<dyn AgentSession>> = {
-            let mut map = self.inner.sessions.lock().await;
-            map.drain().map(|(_, s)| s).collect()
-        };
+        // Same stash discipline for sessions: drained into
+        // `pending_stop_sessions`, closed from a snapshot, and
+        // only removed once the parallel close settles, so an
+        // aborted close is retried by the resumed stop.
+        {
+            let drained: Vec<Arc<dyn AgentSession>> = {
+                let mut map = self.inner.sessions.lock().await;
+                map.drain().map(|(_, s)| s).collect()
+            };
+            let mut pending = self.inner.pending_stop_sessions.lock().await;
+            for session in drained {
+                if !pending.iter().any(|p| Arc::ptr_eq(p, &session)) {
+                    pending.push(session);
+                }
+            }
+        }
+        let sessions: Vec<Arc<dyn AgentSession>> =
+            self.inner.pending_stop_sessions.lock().await.clone();
         // Pending permissions die with their sessions; a
         // restart in this process must not resurrect them as
         // answerable prompts or an idle-collection veto.
@@ -4416,7 +4565,12 @@ impl AgentsCore {
         }
         // Parallel: one hung provider close must not serialize
         // stop behind every other session.
-        close_sessions_parallel(sessions).await;
+        close_sessions_parallel(sessions.clone()).await;
+        self.inner
+            .pending_stop_sessions
+            .lock()
+            .await
+            .retain(|s| !sessions.iter().any(|closed| Arc::ptr_eq(closed, s)));
         // Provider-level shared resources (OpenCode's serve
         // child) outlive individual sessions; without this the
         // serve process orphans on daemon shutdown, holding its
@@ -4433,12 +4587,24 @@ impl AgentsCore {
         // Retired clients (registry replace) shut down here
         // too, once each even if a reload retired the same
         // instance repeatedly or it is somehow current again.
-        for client in self.inner.retired_clients.lock().await.drain(..) {
-            if !clients.iter().any(|c| Arc::ptr_eq(c, &client)) {
-                clients.push(client);
+        // Retired clients are snapshotted, not drained: an
+        // aborted shutdown must leave them listed so the
+        // resumed stop shuts them down too. They leave the
+        // list only once the parallel shutdown settles (and
+        // only the snapshotted instances — one retired
+        // concurrently during shutdown stays for next time).
+        let retired: Vec<Arc<dyn AgentClient>> = self.inner.retired_clients.lock().await.clone();
+        for client in &retired {
+            if !clients.iter().any(|c| Arc::ptr_eq(c, client)) {
+                clients.push(client.clone());
             }
         }
         shutdown_clients_parallel(clients).await;
+        self.inner
+            .retired_clients
+            .lock()
+            .await
+            .retain(|c| !retired.iter().any(|done| Arc::ptr_eq(done, c)));
         // Final passive checkpoint so a clean stop leaves a
         // folded WAL (the periodic worker is generation-dead
         // by now). Writable cores only: checkpointing writes.
@@ -17887,6 +18053,7 @@ mod start_mode_tests {
         /// `shutdown_started` and waits until `shutdown_release`.
         shutdown_started: Arc<AtomicBool>,
         shutdown_release: Arc<AtomicBool>,
+        shutdowns: Arc<AtomicUsize>,
         /// Resume failure mode: 0 = resume ok, 1 = typed stale
         /// handle, 2 = auth/config provider error.
         resume_failure: Arc<AtomicUsize>,
@@ -18048,6 +18215,7 @@ mod start_mode_tests {
             true
         }
         async fn shutdown(&self) -> Result<()> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
             self.shutdown_started.store(true, Ordering::SeqCst);
             while !self.shutdown_release.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -18143,6 +18311,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
@@ -18150,6 +18319,38 @@ mod start_mode_tests {
         }))
         .await;
         (core, sessions, turns)
+    }
+
+    /// Core whose mock session close and client shutdown are
+    /// gated by the given release flags and counted, for
+    /// aborting a stop mid-teardown deterministically.
+    #[allow(clippy::too_many_arguments)]
+    async fn gated_counting_core(
+        home: &std::path::Path,
+        shutdown_started: Arc<AtomicBool>,
+        shutdown_release: Arc<AtomicBool>,
+        shutdowns: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+        close_release: Arc<AtomicBool>,
+    ) -> AgentsCore {
+        let core = AgentsCore::new(CoreConfig::new(home.to_path_buf()));
+        core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
+            sessions: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::new(AtomicUsize::new(0)),
+            flags: Default::default(),
+            dead_first: false,
+            shutdown_started,
+            shutdown_release,
+            shutdowns,
+            resume_failure: Arc::new(AtomicUsize::new(0)),
+            closes,
+            active: Arc::new(AtomicBool::new(false)),
+            close_release,
+        }))
+        .await;
+        core
     }
 
     fn assert_seeded_untouched(seeded: &Seeded) {
@@ -18965,6 +19166,7 @@ mod start_mode_tests {
             dead_first: true,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
@@ -19009,6 +19211,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: resume_failure.clone(),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
@@ -19069,6 +19272,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             // Auth/config resume failure at session open.
             resume_failure: Arc::new(AtomicUsize::new(2)),
             closes: Arc::new(AtomicUsize::new(0)),
@@ -19134,6 +19338,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: shutdown_started.clone(),
             shutdown_release: Arc::new(AtomicBool::new(true)),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: closes.clone(),
             active: active.clone(),
@@ -19210,6 +19415,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started,
             shutdown_release,
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes,
             active,
@@ -21218,6 +21424,7 @@ mod start_mode_tests {
             dead_first: false,
             shutdown_started: shutdown_started.clone(),
             shutdown_release: shutdown_release.clone(),
+            shutdowns: Arc::new(AtomicUsize::new(0)),
             resume_failure: Arc::new(AtomicUsize::new(0)),
             closes: Arc::new(AtomicUsize::new(0)),
             active: Arc::new(AtomicBool::new(false)),
@@ -21258,6 +21465,183 @@ mod start_mode_tests {
         assert!(core.is_started(), "start during stop ends started");
         core.stop().await.unwrap();
         assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+    }
+
+    #[tokio::test]
+    async fn aborted_stop_resumes_teardown_instead_of_ok_noop() {
+        // Slow mock: session close gated, then client shutdown
+        // gated. Aborting stop at each gate (the daemon's
+        // `timeout(30s, core.stop())` drop is the same future
+        // drop) must leave `Stopping`, and the next stop/start
+        // must finish the teardown — retrying the drained
+        // session's close — instead of returning `Ok` over live
+        // state or starting on top of it.
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let shutdown_release = Arc::new(AtomicBool::new(true));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let close_release = Arc::new(AtomicBool::new(false));
+        let core = gated_counting_core(
+            home.path(),
+            shutdown_started.clone(),
+            shutdown_release.clone(),
+            shutdowns.clone(),
+            closes.clone(),
+            close_release.clone(),
+        )
+        .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+
+        // Abort stop inside the gated session close.
+        let stopping = {
+            let core = core.clone();
+            tokio::spawn(async move { core.stop().await })
+        };
+        for _ in 0..200 {
+            if closes.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closes.load(Ordering::SeqCst), 1, "stop in session close");
+        stopping.abort();
+        assert!(stopping.await.unwrap_err().is_cancelled());
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopping);
+        assert!(!core.is_started());
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+
+        // Resume stop: the drained session's close is retried,
+        // then abort again inside the gated client shutdown.
+        close_release.store(true, Ordering::SeqCst);
+        shutdown_release.store(false, Ordering::SeqCst);
+        let stopping = {
+            let core = core.clone();
+            tokio::spawn(async move { core.stop().await })
+        };
+        for _ in 0..200 {
+            if shutdown_started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            shutdown_started.load(Ordering::SeqCst),
+            "resumed stop in shutdown"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 2, "aborted close retried");
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        stopping.abort();
+        assert!(stopping.await.unwrap_err().is_cancelled());
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopping);
+
+        // Start finishes the abandoned teardown first (client
+        // shutdown retried), then starts fresh.
+        shutdown_release.store(true, Ordering::SeqCst);
+        core.start().await.unwrap();
+        assert_eq!(
+            shutdowns.load(Ordering::SeqCst),
+            2,
+            "teardown resumed by start"
+        );
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Started);
+        assert!(core.is_started());
+
+        // A clean stop, then a genuinely clean no-op stop.
+        core.stop().await.unwrap();
+        assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 3);
+        core.stop().await.unwrap();
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 3, "clean stop no-ops");
+    }
+
+    #[tokio::test]
+    async fn aborted_start_is_torn_down_by_next_stop_or_start() {
+        // Start blocked mid-flight (schedule load held, after
+        // workspace observation already started) and aborted:
+        // phase stays `Starting` with the observation live, and
+        // the next stop tears it down for real instead of
+        // `Ok`-no-oping; a second aborted start is likewise
+        // torn down by the next start before it starts fresh.
+        let home = tempfile::tempdir().unwrap();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let core = gated_counting_core(
+            home.path(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            shutdowns.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await;
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        core.create_workspace(&project.project_id, cwd, WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        core.stop().await.unwrap();
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+        assert!(core.inner.observations.lock().await.is_empty());
+
+        for resume_with_start in [false, true] {
+            let schedules_io = core.inner.schedules_io.lock().await;
+            let starting = {
+                let core = core.clone();
+                tokio::spawn(async move { core.start().await })
+            };
+            // Wait until the partial start is observable:
+            // `Starting` with the workspace observation live,
+            // blocked on the held schedule load.
+            for _ in 0..400 {
+                if core.lifecycle_phase() == CoreLifecycle::Starting
+                    && !core.inner.observations.lock().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(core.lifecycle_phase(), CoreLifecycle::Starting);
+            assert_eq!(core.inner.observations.lock().await.len(), 1);
+            starting.abort();
+            assert!(starting.await.unwrap_err().is_cancelled());
+            drop(schedules_io);
+            // Abandoned, not started and not stopped.
+            assert_eq!(core.lifecycle_phase(), CoreLifecycle::Starting);
+            assert!(!core.is_started());
+            assert_eq!(core.inner.observations.lock().await.len(), 1);
+
+            let before = shutdowns.load(Ordering::SeqCst);
+            if resume_with_start {
+                core.start().await.unwrap();
+                assert_eq!(core.lifecycle_phase(), CoreLifecycle::Started);
+                assert!(core.is_started());
+                assert_eq!(core.inner.observations.lock().await.len(), 1);
+            } else {
+                core.stop().await.unwrap();
+                assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+                assert!(core.inner.observations.lock().await.is_empty());
+                assert!(core.inner.pending_stop_observations.lock().await.is_empty());
+            }
+            assert_eq!(
+                shutdowns.load(Ordering::SeqCst),
+                before + 1,
+                "half-started teardown ran exactly once"
+            );
+            if resume_with_start {
+                core.stop().await.unwrap();
+                assert_eq!(core.lifecycle_phase(), CoreLifecycle::Stopped);
+            }
+        }
     }
 
     #[tokio::test]

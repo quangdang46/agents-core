@@ -937,6 +937,10 @@ impl Daemon {
         {
             eprintln!("daemon: host-link disconnect timed out during shutdown; abandoning");
         }
+        // A timed-out stop drops the stop future mid-teardown:
+        // the core stays `Stopping` (not stopped), and a later
+        // `stop`/`start` would resume the teardown. Shutdown
+        // abandons it here only because the process is exiting.
         if tokio::time::timeout(Duration::from_secs(30), self.core.stop())
             .await
             .is_err()
