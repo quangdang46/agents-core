@@ -166,6 +166,17 @@ pub struct CommitProviderSwitchResult {
     pub head: TimelineHead,
 }
 
+/// A targeted rewind cut: the first active user row carrying
+/// the message id (its full projected row), how many active
+/// user rows precede it (the provider ordinal), and how many
+/// active typed rows retire at/after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RewindCut {
+    pub row: Value,
+    pub ordinal: i64,
+    pub removed: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetireResult {
     pub retirement: Value,
@@ -865,6 +876,192 @@ impl SqliteTimelineBackend {
     pub fn read_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
         let record = require_scope(&self.conn, scope)?;
         read_active_rows(&self.conn, record.id, None, None)
+    }
+
+    /// Targeted rewind cut for `message_id` without loading
+    /// the timeline: candidates come from the
+    /// `timeline_rows_client_message` index, plus — for
+    /// foreign rows whose writer never populated that column
+    /// (only `messageId`/`message_id` inside the item) — a
+    /// `json_extract` match over the null-column user rows
+    /// (the type index bounds that scan to user rows).
+    /// Candidates are verified in seq order against the typed
+    /// id precedence (`message_id`, then `messageId`, then
+    /// `clientMessageId` — the order the typed reader
+    /// resolves), so a column match whose item id resolves
+    /// elsewhere is skipped and the first true duplicate
+    /// wins. `ordinal` counts active user rows before the
+    /// cut; `removed` counts active rows at/after it whose
+    /// type is in `known_item_types` (unknown foreign rows
+    /// are not typed rows and never counted, matching the
+    /// typed full load this replaces). `Ok(None)` when no
+    /// active user row carries the id — an assistant row
+    /// with the same id is not a rewind point.
+    pub fn rewind_cut(
+        &self,
+        scope: &TimelineScope,
+        message_id: &str,
+        known_item_types: &[&str],
+    ) -> Result<Option<RewindCut>> {
+        let record = require_scope(&self.conn, scope)?;
+        // Indexed candidates first; the foreign-row fallback
+        // then only needs rows before the first verified
+        // indexed candidate (an earlier foreign duplicate
+        // would win), so its scan is bounded by the cut.
+        // Candidates stream in seq order and verification
+        // stops at the first true match.
+        let find_verified =
+            |sql: &str, binds: &[rusqlite::types::Value]| -> Result<Option<(i64, Value)>> {
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter().cloned()))?;
+                while let Some(row) = rows.next()? {
+                    let seq_start: i64 = row.get(0)?;
+                    let row_json: String = row.get(1)?;
+                    let parsed = parse_row_json(&row_json)?;
+                    let item = parsed.get("item");
+                    let typed_id = item
+                        .and_then(|item| {
+                            item.get("message_id")
+                                .or_else(|| item.get("messageId"))
+                                .or_else(|| item.get("clientMessageId"))
+                        })
+                        .and_then(Value::as_str);
+                    if typed_id == Some(message_id) {
+                        return Ok(Some((seq_start, parsed)));
+                    }
+                }
+                Ok(None)
+            };
+        let indexed_cut = find_verified(
+            "SELECT seq_start, row FROM timeline_rows \
+             WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'user_message' \
+             AND client_message_id = ? ORDER BY seq_start",
+            &[record.id.into(), message_id.to_string().into()],
+        )?;
+        let before = indexed_cut.as_ref().map_or(i64::MAX, |(seq, _)| *seq);
+        let foreign_cut = find_verified(
+            "SELECT seq_start, row FROM timeline_rows \
+             WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'user_message' \
+             AND client_message_id IS NULL AND seq_start < ? \
+             AND COALESCE(json_extract(row, '$.item.message_id'), \
+                          json_extract(row, '$.item.messageId'), \
+                          json_extract(row, '$.item.clientMessageId')) = ? \
+             ORDER BY seq_start",
+            &[
+                record.id.into(),
+                before.into(),
+                message_id.to_string().into(),
+            ],
+        )?;
+        let cut = foreign_cut.or(indexed_cut);
+        let Some((cut_seq, row)) = cut else {
+            return Ok(None);
+        };
+        let ordinal: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL \
+             AND item_type = 'user_message' AND seq_start < ?2",
+            params![record.id, cut_seq],
+            |row| row.get(0),
+        )?;
+        let removed = self.count_active_known_from(record.id, cut_seq, known_item_types)?;
+        Ok(Some(RewindCut {
+            row,
+            ordinal,
+            removed,
+        }))
+    }
+
+    fn count_active_known_from(
+        &self,
+        scope_id: i64,
+        from_seq: i64,
+        known_item_types: &[&str],
+    ) -> Result<i64> {
+        if known_item_types.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; known_item_types.len()].join(",");
+        let sql = format!(
+            "SELECT COUNT(*) FROM timeline_rows \
+             WHERE scope_id = ? AND retired_by IS NULL AND seq_start >= ? \
+             AND item_type IN ({placeholders})"
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![scope_id.into(), from_seq.into()];
+        binds.extend(
+            known_item_types
+                .iter()
+                .map(|t| rusqlite::types::Value::Text((*t).to_string())),
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?)
+    }
+
+    /// Whether any active typed row sits at/after `from_seq`
+    /// (journal reconcile: is there anything left to retire?).
+    /// Unknown foreign rows do not count, matching the typed
+    /// load the reconcile used to scan.
+    pub fn has_active_from(
+        &self,
+        scope: &TimelineScope,
+        from_seq: i64,
+        known_item_types: &[&str],
+    ) -> Result<bool> {
+        let record = require_scope(&self.conn, scope)?;
+        if known_item_types.is_empty() {
+            return Ok(false);
+        }
+        let placeholders = vec!["?"; known_item_types.len()].join(",");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM timeline_rows \
+             WHERE scope_id = ? AND retired_by IS NULL AND seq_start >= ? \
+             AND item_type IN ({placeholders}))"
+        );
+        let mut binds: Vec<rusqlite::types::Value> = vec![record.id.into(), from_seq.into()];
+        binds.extend(
+            known_item_types
+                .iter()
+                .map(|t| rusqlite::types::Value::Text((*t).to_string())),
+        );
+        let exists: i64 = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?;
+        Ok(exists != 0)
+    }
+
+    /// One page of the active tail: the `limit` newest active
+    /// rows after skipping `offset` newest, returned
+    /// oldest-first with streamed text folded in (the mirror
+    /// rebuild after a retire). Callers page with a growing
+    /// offset when unknown foreign rows in a page leave the
+    /// typed tail short of its cap.
+    pub fn read_rows_tail_page(
+        &self,
+        scope: &TimelineScope,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>> {
+        let record = require_scope(&self.conn, scope)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT row FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL \
+             ORDER BY seq_start DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let records = stmt.query_map(
+            params![
+                record.id,
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(offset).unwrap_or(i64::MAX)
+            ],
+            read_row_record,
+        )?;
+        let mut out = Vec::new();
+        for r in records {
+            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
+        }
+        out.reverse();
+        Ok(out)
     }
 
     pub fn last_item(&self, scope: &TimelineScope) -> Result<Option<Value>> {
