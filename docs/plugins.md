@@ -261,9 +261,14 @@ check, and no liveness signal should be built on it.
   "protocolVersion": 1,
   "capabilities": ["tools", "hooks"],
   "tools": [{
-    "name": "echo",
-    "description": "Return the arguments unchanged.",
-    "inputSchema": { "type": "object" },
+    "name": "send-message",
+    "description": "Send a message.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "message": { "type": "string" } },
+      "required": ["message"],
+      "additionalProperties": false
+    },
     "requiredPermissions": ["workspace.read"]
   }],
   "hooks": ["agent.state"]
@@ -279,7 +284,10 @@ present-but-invalid one fails startup — nothing is dropped,
 defaulted, deduplicated, or truncated. That covers
 `capabilities`, `tools`, `hooks`, `usageSources`,
 `tunnelProviders`, `providers`, and `worktreeManager` (whose
-`null` stays the explicit "none"):
+`null` stays the explicit "none"). Unknown top-level keys
+fail startup too, so a typo'd collection name (`toolz`)
+cannot silently declare nothing. The only top-level keys
+are `protocolVersion` and the seven declaration fields:
 
 - Collections must be arrays of objects (name lists for
   `capabilities`/`hooks`); unknown fields on a declaration
@@ -288,11 +296,46 @@ defaulted, deduplicated, or truncated. That covers
 - Caps: 128 tools, 64 hooks, 64 capabilities, 32 usage sources,
   32 tunnel providers, 32 providers, 1 MiB total serialized
   declarations, 64 KiB per tool `inputSchema`.
+- Hook names must be ones the daemon emits: `agent.state`,
+  `agent.removed`, `agent.attention` (payloads under
+  Lifecycle). Any other name, such as `agent.created`,
+  fails startup instead of registering a hook that never
+  fires.
+- `capabilities` names must be known — `tools`, `hooks`,
+  `usage`, `tunnel`, `worktree`, `provider`, one per
+  declaration collection (`usageSources`, `tunnelProviders`,
+  `worktreeManager`, `providers` for the last four) — and
+  the declared set must exactly match the non-empty
+  collections. A capability with no collection behind it, a
+  collection with no capability naming it, and an unknown
+  capability all fail startup. Absent `capabilities` is the
+  empty set, so a plugin declaring anything must name it;
+  empty collections need no capability.
 - A tool `inputSchema`, when present, must be a JSON object
   with `"type": "object"`: tool arguments are an object, and
   consumers (MCP clients) require an object schema. A
   string/array schema, a missing `type`, or another `type`
   fails startup; omit `inputSchema` for an undeclared schema.
+  The host enforces a minimal subset at call time, before
+  the call reaches the plugin: every `required` key must be
+  present, unknown argument keys are rejected when
+  `additionalProperties` is `false`, and top-level
+  `properties` `type`s are checked (`string`, `integer`,
+  `number`, `boolean`, `object`, `array`, `null`, or an
+  array of those). A rejection is `-32602` naming the tool
+  and the argument. The enforced keywords must be
+  well-formed at startup — `required` an array of unique
+  non-empty strings, `properties` an object of schema
+  objects with known `type`s, `additionalProperties` a
+  boolean, and no `required` key that
+  `additionalProperties: false` would forbid — or startup
+  fails instead of the keyword being silently unenforced.
+  Other JSON Schema keywords are not host-enforced; richer
+  validation stays the plugin's job. A tool with no schema
+  accepts any argument object. The shipped examples declare
+  `additionalProperties: false` and reject unknown argument
+  keys plugin-side too, except the echo tools, whose
+  arguments are the payload returned unchanged.
 - Tool names, hook names, capabilities, and contribution ids
   are unique within their collection, 1–128 chars of
   `[A-Za-z0-9._-]` starting alphanumeric. `description` and

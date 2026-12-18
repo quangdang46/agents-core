@@ -37,9 +37,15 @@
 //! bounded worker queue (see `PluginManager::dispatch_hook`).
 //! `initialize` declarations are parsed strictly
 //! (`parse_initialize_declarations`): a present-but-invalid
-//! collection, entry, or field fails startup, and every
-//! `requiredPermissions` entry must be a known daemon
-//! permission the manifest requested.
+//! collection, entry, or field fails startup, unknown
+//! top-level keys, hook names, and capabilities fail startup,
+//! `capabilities` must exactly match the non-empty declared
+//! collections, and every `requiredPermissions` entry must be
+//! a known daemon permission the manifest requested. Tool
+//! arguments are checked host-side against the declared
+//! `inputSchema` subset (`validate_tool_arguments`):
+//! `required`, `additionalProperties: false`, and top-level
+//! property `type`s.
 //!
 //! The old TypeScript plugin API is deliberately incompatible.
 
@@ -2573,7 +2579,12 @@ impl PluginManager {
                 &definition.required_permissions,
                 caller_permissions,
                 &format!("tool '{tool}'"),
-            )
+            )?;
+            // Schema check inside authorize: against the
+            // last-known declarations it rejects bad arguments
+            // before any respawn, and after `ensure_running`
+            // the new generation's schema is authoritative.
+            validate_tool_arguments(plugin_id, definition, &arguments)
         };
         let (authoritative, snapshot) = Self::declaration_snapshot(&process).await;
         if authoritative {
@@ -4291,10 +4302,23 @@ const MAX_DECLARED_DOCS_URL_CHARS: usize = 2048;
 const MAX_TOOL_INPUT_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_DECLARATIONS_BYTES: usize = 1024 * 1024;
 
+/// Hook names the daemon actually emits (docs/plugins.md).
+/// Declaring any other name (e.g. `agent.created`) fails
+/// startup instead of registering a hook that never fires.
+const KNOWN_HOOKS: [&str; 3] = ["agent.state", "agent.removed", "agent.attention"];
+
+/// Capability names a plugin may declare, one per declaration
+/// collection: `tools`, `hooks`, `usage` (`usageSources`),
+/// `tunnel` (`tunnelProviders`), `worktree`
+/// (`worktreeManager`), `provider` (`providers`). The declared
+/// set must exactly match the non-empty collections.
+const KNOWN_CAPABILITIES: [&str; 6] = ["tools", "hooks", "usage", "tunnel", "worktree", "provider"];
+
 /// The validated declaration set from one `initialize` result.
-/// `capabilities` is validated but not retained: nothing in the
-/// runtime gates on the plugin's self-reported list, the
-/// collections themselves are the declaration.
+/// `capabilities` is validated against the collections but not
+/// retained: nothing in the runtime gates on the plugin's
+/// self-reported list, the collections themselves are the
+/// declaration.
 struct InitializeDeclarations {
     tools: Vec<PluginToolDefinition>,
     hooks: Vec<String>,
@@ -4575,10 +4599,259 @@ fn check_unique_ids<'a>(
     Ok(())
 }
 
+/// JSON Schema `type` names the host understands in a tool
+/// `inputSchema` property.
+const KNOWN_JSON_TYPES: [&str; 7] = [
+    "string", "integer", "number", "boolean", "object", "array", "null",
+];
+
+/// The `type` names in one property schema: a single name or a
+/// union array of names. `None` for any other shape.
+fn schema_type_names(value: &Value) -> Option<Vec<&str>> {
+    match value {
+        Value::String(name) => Some(vec![name.as_str()]),
+        Value::Array(items) => items.iter().map(Value::as_str).collect(),
+        _ => None,
+    }
+}
+
+/// Validate the `inputSchema` subset the host enforces at call
+/// time (`validate_tool_arguments`): `properties`, `required`,
+/// `additionalProperties`, and top-level property `type`s. A
+/// malformed form of an enforced keyword fails startup rather
+/// than being silently unenforced; other JSON Schema keywords
+/// are the plugin's own contract and pass through unchecked.
+fn validate_tool_input_schema(plugin_id: &str, field: &str, schema: &Value) -> Result<()> {
+    // Tool arguments are an object (plugin.tool.call
+    // `arguments`), and consumers (MCP clients) require an
+    // object schema: a string/array schema, or `type` other
+    // than "object", is a declaration bug that must fail
+    // startup, not reach a client.
+    let Some(object) = schema.as_object() else {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field}.inputSchema must be an object with \"type\": \"object\""),
+        ));
+    };
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!("{field}.inputSchema must be an object with \"type\": \"object\""),
+        ));
+    }
+    let additional = match object.get("additionalProperties") {
+        None => None,
+        Some(Value::Bool(allowed)) => Some(*allowed),
+        Some(_) => {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.inputSchema.additionalProperties must be a boolean"),
+            ))
+        }
+    };
+    let properties = match object.get("properties") {
+        None => None,
+        Some(Value::Object(properties)) => Some(properties),
+        Some(_) => {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.inputSchema.properties must be an object"),
+            ))
+        }
+    };
+    if let Some(properties) = properties {
+        for (name, property) in properties {
+            let Some(property) = property.as_object() else {
+                return Err(invalid_declaration(
+                    plugin_id,
+                    format!("{field}.inputSchema.properties.'{name}' must be an object"),
+                ));
+            };
+            if let Some(declared) = property.get("type") {
+                let names = schema_type_names(declared).unwrap_or_default();
+                let mut seen = HashSet::new();
+                if names.is_empty()
+                    || names
+                        .iter()
+                        .any(|name| !KNOWN_JSON_TYPES.contains(name) || !seen.insert(name))
+                {
+                    return Err(invalid_declaration(
+                        plugin_id,
+                        format!(
+                            "{field}.inputSchema.properties.'{name}'.type must be one of {} (or an array of them, listed once)",
+                            KNOWN_JSON_TYPES.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let required = match object.get("required") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut seen = HashSet::new();
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(name) = item.as_str().filter(|name| !name.is_empty()) else {
+                    return Err(invalid_declaration(
+                        plugin_id,
+                        format!(
+                            "{field}.inputSchema.required must be an array of non-empty strings"
+                        ),
+                    ));
+                };
+                if !seen.insert(name) {
+                    return Err(invalid_declaration(
+                        plugin_id,
+                        format!("{field}.inputSchema.required lists '{name}' twice"),
+                    ));
+                }
+                names.push(name);
+            }
+            names
+        }
+        Some(_) => {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("{field}.inputSchema.required must be an array of non-empty strings"),
+            ))
+        }
+    };
+    // A required argument the schema also forbids can never be
+    // satisfied; surface the contradiction at startup.
+    if additional == Some(false) {
+        for name in required {
+            if !properties.is_some_and(|properties| properties.contains_key(name)) {
+                return Err(invalid_declaration(
+                    plugin_id,
+                    format!(
+                        "{field}.inputSchema.required '{name}' is not in properties but additionalProperties is false"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn json_type_matches(value: &Value, name: &str) -> bool {
+    match name {
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+/// Host-side check of one tool call's arguments against the
+/// declared `inputSchema` subset: every `required` key
+/// present, no unknown keys when `additionalProperties` is
+/// `false`, and top-level property `type`s. A tool with no
+/// schema (or a schema without those keywords) accepts any
+/// argument object; richer validation stays the plugin's job.
+/// Rejection is `-32602` before the call reaches the plugin.
+fn validate_tool_arguments(
+    plugin_id: &str,
+    tool: &PluginToolDefinition,
+    arguments: &Value,
+) -> Result<()> {
+    let Some(schema) = &tool.input_schema else {
+        return Ok(());
+    };
+    let invalid = |message: String| PluginError::Rpc {
+        plugin: plugin_id.to_string(),
+        code: -32602,
+        message,
+    };
+    let Some(arguments) = arguments.as_object() else {
+        return Err(invalid("tool arguments must be a JSON object".to_string()));
+    };
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if !arguments.contains_key(name) {
+                return Err(invalid(format!(
+                    "tool '{}' requires argument '{name}'",
+                    tool.name
+                )));
+            }
+        }
+    }
+    let properties = schema.get("properties").and_then(Value::as_object);
+    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+        let mut unknown: Vec<&str> = arguments
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !properties.is_some_and(|properties| properties.contains_key(*name)))
+            .collect();
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            let known = match properties {
+                Some(properties) if !properties.is_empty() => {
+                    let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+                    names.sort_unstable();
+                    names.join(", ")
+                }
+                _ => "none".to_string(),
+            };
+            return Err(invalid(format!(
+                "unknown argument(s) for tool '{}': {} (known: {known})",
+                tool.name,
+                unknown.join(", ")
+            )));
+        }
+    }
+    if let Some(properties) = properties {
+        for (name, value) in arguments {
+            let Some(declared) = properties
+                .get(name)
+                .and_then(Value::as_object)
+                .and_then(|property| property.get("type"))
+            else {
+                continue;
+            };
+            let names = schema_type_names(declared).unwrap_or_default();
+            if !names
+                .iter()
+                .any(|expected| json_type_matches(value, expected))
+            {
+                return Err(invalid(format!(
+                    "argument '{name}' for tool '{}' must be {}, got {}",
+                    tool.name,
+                    names.join(" or "),
+                    json_type_name(value)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strictly parse and validate every declaration in an
 /// `initialize` result. Absent collections mean none; a present
 /// but invalid collection, entry, or field fails startup rather
-/// than being dropped, defaulted, or truncated. The total
+/// than being dropped, defaulted, or truncated. Unknown
+/// top-level keys, hook names, and capabilities fail startup,
+/// and `capabilities` must exactly match the non-empty
+/// collections (absent means the empty set). The total
 /// serialized size of all declaration fields is capped before
 /// any entry is parsed.
 fn parse_initialize_declarations(
@@ -4586,11 +4859,33 @@ fn parse_initialize_declarations(
     value: &Value,
     requested: &HashSet<String>,
 ) -> Result<InitializeDeclarations> {
-    if !value.is_object() {
+    let Some(object) = value.as_object() else {
         return Err(invalid_declaration(
             plugin_id,
             "result must be an object".to_string(),
         ));
+    };
+    // Unknown top-level keys fail startup: a typo'd collection
+    // name (`toolz`, `usageSource`) must not silently declare
+    // nothing. Checked before the size cap so the error names
+    // the key however large its value is.
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "protocolVersion"
+                | "capabilities"
+                | "tools"
+                | "hooks"
+                | "usageSources"
+                | "tunnelProviders"
+                | "providers"
+                | "worktreeManager"
+        ) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!("unknown top-level key '{key}' in initialize result"),
+            ));
+        }
     }
     let total: usize = [
         "capabilities",
@@ -4614,10 +4909,31 @@ fn parse_initialize_declarations(
         ));
     }
 
-    // Validated for shape only; see InitializeDeclarations.
-    let _capabilities =
+    let capabilities =
         parse_name_list(plugin_id, value, "capabilities", MAX_DECLARED_CAPABILITIES)?;
+    for capability in &capabilities {
+        if !KNOWN_CAPABILITIES.contains(&capability.as_str()) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!(
+                    "capabilities names unknown capability '{capability}' (known: {})",
+                    KNOWN_CAPABILITIES.join(", ")
+                ),
+            ));
+        }
+    }
     let hooks = parse_name_list(plugin_id, value, "hooks", MAX_DECLARED_HOOKS)?;
+    for hook in &hooks {
+        if !KNOWN_HOOKS.contains(&hook.as_str()) {
+            return Err(invalid_declaration(
+                plugin_id,
+                format!(
+                    "hooks names unknown hook '{hook}' (known: {})",
+                    KNOWN_HOOKS.join(", ")
+                ),
+            ));
+        }
+    }
 
     let tools: Vec<PluginToolDefinition> =
         parse_declaration_collection(plugin_id, value, "tools", MAX_DECLARED_TOOLS)?;
@@ -4632,17 +4948,7 @@ fn parse_initialize_declarations(
             false,
         )?;
         if let Some(schema) = &tool.input_schema {
-            // Tool arguments are an object (plugin.tool.call
-            // `arguments`), and consumers (MCP clients) require
-            // an object schema: a string/array schema, or
-            // `type` other than "object", is a declaration bug
-            // that must fail startup, not reach a client.
-            if schema.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(invalid_declaration(
-                    plugin_id,
-                    format!("{field}.inputSchema must be an object with \"type\": \"object\""),
-                ));
-            }
+            validate_tool_input_schema(plugin_id, &field, schema)?;
             let bytes = json_serialized_len(schema);
             if bytes > MAX_TOOL_INPUT_SCHEMA_BYTES {
                 return Err(invalid_declaration(
@@ -4774,6 +5080,42 @@ fn parse_initialize_declarations(
             Some(manager)
         }
     };
+
+    // `capabilities` is the summary of the collections, so it
+    // must match them exactly: a capability with no collection
+    // behind it, and a collection with no capability naming
+    // it, are both declaration bugs. Checked last so a
+    // malformed collection reports its own error first.
+    // Absent `capabilities` is the empty set, so a plugin
+    // declaring anything must name it.
+    let mut expected: Vec<&str> = Vec::new();
+    if !tools.is_empty() {
+        expected.push("tools");
+    }
+    if !hooks.is_empty() {
+        expected.push("hooks");
+    }
+    if !usage_sources.is_empty() {
+        expected.push("usage");
+    }
+    if !tunnel_providers.is_empty() {
+        expected.push("tunnel");
+    }
+    if worktree_manager.is_some() {
+        expected.push("worktree");
+    }
+    if !providers.is_empty() {
+        expected.push("provider");
+    }
+    let declared: HashSet<&str> = capabilities.iter().map(String::as_str).collect();
+    if declared != expected.iter().copied().collect::<HashSet<_>>() {
+        return Err(invalid_declaration(
+            plugin_id,
+            format!(
+                "capabilities {capabilities:?} do not match the declared collections {expected:?}"
+            ),
+        ));
+    }
 
     Ok(InitializeDeclarations {
         tools,
@@ -5511,16 +5853,20 @@ for line in sys.stdin:
             continue
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
-        result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
+        result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.state"]}
         if mode in ("usage", "usage-crash-initfail", "usage-slow"):
+            result["capabilities"].append("usage")
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
         if mode == "usage-slow-many":
             # Declared out of order on purpose: reports must
             # come back sorted by source id.
+            result["capabilities"].append("usage")
             result["usageSources"] = [{"id":sid,"name":sid,"requiredPermissions":["daemon.read"]} for sid in ("s2","s0","s3","s1")]
         if mode.startswith("tunnel"):
+            result["capabilities"].append("tunnel")
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         if mode == "provider":
+            result["capabilities"].append("provider")
             result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"hasSession":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
         if mode == "slow-hook":
             result["hooks"] = ["agent.state"]
@@ -5532,6 +5878,16 @@ for line in sys.stdin:
             result["hooks"] = [42]
         if mode == "bad-hooks-nonarray":
             result["hooks"] = "agent.state"
+        if mode == "bad-hooks-unknown":
+            result["hooks"] = ["agent.created"]
+        if mode == "bad-top-level-key":
+            result["toolz"] = []
+        if mode == "bad-capability-unknown":
+            result["capabilities"].append("bogus")
+        if mode == "bad-capability-mismatch":
+            result["capabilities"] = ["tools"]
+        if mode == "schema-tool":
+            result["tools"][0]["inputSchema"] = {"type":"object","properties":{"cwd":{"type":"string"},"limit":{"type":"integer"}},"required":["cwd"],"additionalProperties":False}
         if mode == "bad-capabilities":
             result["capabilities"] = "tools"
         if mode == "bad-tools-nonarray":
@@ -5547,6 +5903,7 @@ for line in sys.stdin:
         if mode == "grandchild":
             subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
         if mode == "worktree":
+            result["capabilities"].append("worktree")
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         if mode == "slow-init-v2" and spawn_no >= 2:
             result["tools"] = [{"name":"echo2","description":"echo2","requiredPermissions":["workspace.read"]}]
@@ -5716,9 +6073,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(result["echo"]["hello"], "world");
-        let hooks = manager
-            .emit_hook("agent.created", json!({"id": "a1"}))
-            .await;
+        let hooks = manager.emit_hook("agent.state", json!({"id": "a1"})).await;
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks[0].1.as_ref().unwrap()["payload"]["id"], "a1");
         manager.shutdown_all().await;
@@ -7314,17 +7669,15 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn ungranted_plugin_receives_no_hook() {
-        // Declares agent.created and requests workspace.read, but
+        // Declares agent.state and requests workspace.read, but
         // the operator grants nothing: hook delivery requires the
         // workspace.read grant, so it is never invoked.
         let dir = write_plugin("echo", &["workspace.read"]);
         let manager = PluginManager::new(None, None);
         let info = manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
-        assert_eq!(info.hooks, vec!["agent.created".to_string()]);
+        assert_eq!(info.hooks, vec!["agent.state".to_string()]);
         assert!(info.granted_permissions.is_empty());
-        let results = manager
-            .emit_hook("agent.created", json!({"id": "a1"}))
-            .await;
+        let results = manager.emit_hook("agent.state", json!({"id": "a1"})).await;
         assert!(results.is_empty(), "{results:?}");
         manager.shutdown_all().await;
     }
@@ -7336,6 +7689,7 @@ for line in sys.stdin:
             "bad-hooks-empty",
             "bad-hooks-nonstring",
             "bad-hooks-nonarray",
+            "bad-hooks-unknown",
         ] {
             let dir = write_plugin(mode, &["workspace.read"]);
             let manager = PluginManager::new(None, None);
@@ -7353,6 +7707,9 @@ for line in sys.stdin:
     async fn invalid_initialize_declarations_fail_startup() {
         for mode in [
             "bad-capabilities",
+            "bad-top-level-key",
+            "bad-capability-unknown",
+            "bad-capability-mismatch",
             "bad-tools-nonarray",
             "bad-tool-unknown-field",
             "bad-required-permission",
@@ -7559,8 +7916,10 @@ for line in sys.stdin:
         assert!(parsed.usage_sources.is_empty() && parsed.tunnel_providers.is_empty());
         assert!(parsed.providers.is_empty() && parsed.worktree_manager.is_none());
 
-        // Every collection exactly at its cap, name/text/docsUrl
-        // exactly at theirs, inputSchema exactly 64 KiB.
+        // Every collection exactly at its cap (hooks and
+        // capabilities are bounded tighter by their known
+        // sets, so all of those), name/text/docsUrl exactly at
+        // theirs, inputSchema exactly 64 KiB.
         let docs_url = format!(
             "https://example.test/{}",
             "a".repeat(MAX_DECLARED_DOCS_URL_CHARS - "https://example.test/".len())
@@ -7583,11 +7942,9 @@ for line in sys.stdin:
         });
         let at_caps = json!({
             "protocolVersion": 1,
-            "capabilities": (0..MAX_DECLARED_CAPABILITIES)
-                .map(|i| format!("cap-{i}")).collect::<Vec<_>>(),
+            "capabilities": KNOWN_CAPABILITIES,
             "tools": tools,
-            "hooks": (0..MAX_DECLARED_HOOKS)
-                .map(|i| format!("hook-{i}")).collect::<Vec<_>>(),
+            "hooks": KNOWN_HOOKS,
             "usageSources": (0..MAX_DECLARED_USAGE_SOURCES)
                 .map(|i| json!({"id": format!("usage-{i}"), "requiredPermissions": []}))
                 .collect::<Vec<_>>(),
@@ -7600,10 +7957,11 @@ for line in sys.stdin:
                 "docsUrl": docs_url,
                 "requiredPermissions": []
             }],
+            "worktreeManager": {"requiredPermissions": []},
         });
         let parsed = parse_declared(&at_caps).unwrap();
         assert_eq!(parsed.tools.len(), MAX_DECLARED_TOOLS);
-        assert_eq!(parsed.hooks.len(), MAX_DECLARED_HOOKS);
+        assert_eq!(parsed.hooks.len(), KNOWN_HOOKS.len());
         assert_eq!(parsed.usage_sources.len(), MAX_DECLARED_USAGE_SOURCES);
         assert_eq!(parsed.tunnel_providers.len(), MAX_DECLARED_TUNNEL_PROVIDERS);
     }
@@ -7654,6 +8012,27 @@ for line in sys.stdin:
             v["hooks"] = json!((0..=MAX_DECLARED_HOOKS)
                 .map(|i| format!("hook-{i}"))
                 .collect::<Vec<_>>())
+        });
+        // Unknown names/keys and capability/collection mismatch
+        case("unknown top-level key", &|v| v["toolz"] = json!([]));
+        case("hooks unknown name", &|v| {
+            v["hooks"] = json!(["agent.created"])
+        });
+        case("capabilities unknown name", &|v| {
+            v["capabilities"] =
+                json!(["tools", "hooks", "usage", "tunnel", "worktree", "provider", "bogus"])
+        });
+        case("capabilities missing a collection", &|v| {
+            v["capabilities"] = json!(["tools", "hooks", "tunnel", "worktree", "provider"])
+        });
+        case("capabilities without a collection", &|v| {
+            v["usageSources"] = json!([])
+        });
+        case("capabilities absent with collections", &|v| {
+            v.as_object_mut().unwrap().remove("capabilities");
+        });
+        case("capabilities empty with collections", &|v| {
+            v["capabilities"] = json!([])
         });
 
         // tools
@@ -7712,6 +8091,62 @@ for line in sys.stdin:
         case("tool inputSchema type non-string", &|v| {
             v["tools"][0]["inputSchema"] = json!({"type": ["object"]})
         });
+        // The enforced schema subset must be well-formed, or
+        // it would be silently unenforced at call time.
+        case("tool inputSchema required non-array", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "object", "required": "cwd"})
+        });
+        case("tool inputSchema required non-string", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "object", "required": [42]})
+        });
+        case("tool inputSchema required empty name", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "object", "required": [""]})
+        });
+        case("tool inputSchema required duplicate", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "object", "required": ["cwd", "cwd"]})
+        });
+        case("tool inputSchema properties non-object", &|v| {
+            v["tools"][0]["inputSchema"] = json!({"type": "object", "properties": ["cwd"]})
+        });
+        case("tool inputSchema property non-object", &|v| {
+            v["tools"][0]["inputSchema"] =
+                json!({"type": "object", "properties": {"cwd": "string"}})
+        });
+        case("tool inputSchema property type unknown", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "properties": {"cwd": {"type": "str"}}
+            })
+        });
+        case("tool inputSchema property type union unknown", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "properties": {"cwd": {"type": ["string", "str"]}}
+            })
+        });
+        case("tool inputSchema property type empty union", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "properties": {"cwd": {"type": []}}
+            })
+        });
+        case("tool inputSchema additionalProperties non-bool", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "additionalProperties": {"type": "string"}
+            })
+        });
+        case(
+            "tool inputSchema required forbidden by additionalProperties",
+            &|v| {
+                v["tools"][0]["inputSchema"] = json!({
+                    "type": "object",
+                    "properties": {"cwd": {"type": "string"}},
+                    "required": ["limit"],
+                    "additionalProperties": false
+                })
+            },
+        );
         case("tools over cap", &|v| {
             v["tools"] = json!((0..=MAX_DECLARED_TOOLS)
                 .map(|i| json!({"name": format!("tool-{i}")}))
@@ -8299,6 +8734,120 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(rate_limited > 200, "only {rate_limited} rate_limited");
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn tool_arguments_checked_against_declared_schema() {
+        let tool = |schema: Option<Value>| PluginToolDefinition {
+            name: "echo".to_string(),
+            description: String::new(),
+            input_schema: schema,
+            required_permissions: Vec::new(),
+        };
+        let strict = tool(Some(json!({
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string"},
+                "limit": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "flag": {"type": "boolean"},
+                "maybe": {"type": ["string", "null"]}
+            },
+            "required": ["cwd"],
+            "additionalProperties": false
+        })));
+        let check = |tool: &PluginToolDefinition, args: Value| {
+            validate_tool_arguments("test-plugin", tool, &args)
+        };
+        assert!(check(&strict, json!({"cwd": "/tmp"})).is_ok());
+        assert!(check(
+            &strict,
+            json!({"cwd": "/tmp", "limit": 3, "ratio": 1.5, "flag": true, "maybe": null})
+        )
+        .is_ok());
+        assert!(check(&strict, json!({"cwd": "/tmp", "maybe": "x"})).is_ok());
+        for (label, args) in [
+            ("missing required", json!({})),
+            ("unknown key", json!({"cwd": "/tmp", "bogus": 1})),
+            ("string as integer", json!({"cwd": "/tmp", "limit": "3"})),
+            ("float as integer", json!({"cwd": "/tmp", "limit": 1.5})),
+            ("bool as integer", json!({"cwd": "/tmp", "limit": true})),
+            ("integer as string", json!({"cwd": 42})),
+            ("string as boolean", json!({"cwd": "/tmp", "flag": "true"})),
+            ("number as union", json!({"cwd": "/tmp", "maybe": 1})),
+        ] {
+            let err = check(&strict, args).unwrap_err();
+            assert!(
+                matches!(err, PluginError::Rpc { code: -32602, .. }),
+                "{label}: {err:?}"
+            );
+        }
+        let err = check(&strict, json!({"cwd": "/tmp", "bogus": 1})).unwrap_err();
+        assert!(err.to_string().contains("unknown argument"), "{err}");
+        assert!(err.to_string().contains("bogus"), "{err}");
+        // No schema, an open schema, and additionalProperties
+        // true all accept unknown keys; required still applies
+        // without additionalProperties.
+        assert!(check(&tool(None), json!({"anything": 1})).is_ok());
+        assert!(check(
+            &tool(Some(json!({"type": "object"}))),
+            json!({"anything": 1})
+        )
+        .is_ok());
+        let open = tool(Some(json!({
+            "type": "object",
+            "properties": {"cwd": {"type": "string"}},
+            "required": ["cwd"],
+            "additionalProperties": true
+        })));
+        assert!(check(&open, json!({"cwd": "/tmp", "extra": 1})).is_ok());
+        assert!(check(&open, json!({"extra": 1})).is_err());
+        // additionalProperties false with no properties forbids
+        // every key.
+        let empty = tool(Some(json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        })));
+        assert!(check(&empty, json!({})).is_ok());
+        assert!(check(&empty, json!({"bogus": 1})).is_err());
+    }
+
+    #[tokio::test]
+    async fn call_tool_enforces_input_schema_host_side() {
+        // The fixture plugin itself accepts anything, so a
+        // rejection here is the host's schema check, before
+        // the call reaches the plugin.
+        let dir = write_plugin("schema-tool", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let caller = perms(&["workspace.read"]);
+        let result = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"cwd": "/tmp", "limit": 2}),
+                &caller,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["cwd"], "/tmp");
+        for args in [
+            json!({}),
+            json!({"cwd": "/tmp", "bogus": 1}),
+            json!({"cwd": 42}),
+            json!({"cwd": "/tmp", "limit": "2"}),
+        ] {
+            let err = manager
+                .call_tool("test-plugin", "echo", args.clone(), &caller)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, PluginError::Rpc { code: -32602, .. }),
+                "{args}: {err:?}"
+            );
+        }
         manager.shutdown_all().await;
     }
 

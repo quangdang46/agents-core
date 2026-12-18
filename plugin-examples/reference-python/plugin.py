@@ -41,6 +41,23 @@ class PluginError(Exception):
         self.message = message
 
 
+# Tool argument keys are checked per tool, the same fail-closed
+# rule as settings keys: an unknown key is a typo the tool would
+# otherwise silently ignore. The host also enforces the declared
+# inputSchema (additionalProperties: false); this keeps the
+# plugin honest when called without that check.
+def check_arguments(tool, arguments, allowed):
+    if not isinstance(arguments, dict):
+        raise PluginError(-32602, f"{tool} arguments must be an object")
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        raise PluginError(
+            -32602,
+            f"unknown argument(s) for {tool}: " + ", ".join(unknown)
+            + " (known: " + (", ".join(sorted(allowed)) or "none") + ")")
+    return arguments
+
+
 class Plugin:
     def __init__(self):
         self._write_lock = threading.Lock()
@@ -215,7 +232,11 @@ class Plugin:
                     {
                         "name": "daemon-info",
                         "description": "host.daemon.info via a host call.",
-                        "inputSchema": {"type": "object"},
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        },
                         "requiredPermissions": ["daemon.read"],
                     },
                     {
@@ -226,6 +247,7 @@ class Plugin:
                             "properties": {
                                 "includeArchived": {"type": "boolean"},
                             },
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["workspace.read"],
                     },
@@ -243,13 +265,18 @@ class Plugin:
                                 },
                             },
                             "required": ["title"],
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["daemon.manage"],
                     },
                     {
                         "name": "settings-get",
                         "description": "Read this plugin's settings.",
-                        "inputSchema": {"type": "object"},
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        },
                         "requiredPermissions": ["daemon.read"],
                     },
                     {
@@ -262,6 +289,7 @@ class Plugin:
                                 "values": {"type": "object"},
                             },
                             "required": ["values"],
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["daemon.manage"],
                     },
@@ -278,11 +306,16 @@ class Plugin:
         raise PluginError(-32601, f"unknown method {method}")
 
     def call_tool(self, name, arguments):
+        # echo is the deliberate exemption: its arguments are
+        # the payload, returned unchanged. Every other tool
+        # rejects unknown argument keys.
         if name == "echo":
             return {"echo": arguments}
         if name == "daemon-info":
+            check_arguments(name, arguments, set())
             return self.host_call("host.daemon.info", {})
         if name == "list-agents":
+            check_arguments(name, arguments, {"includeArchived"})
             include_archived = arguments.get("includeArchived", False)
             if not isinstance(include_archived, bool):
                 raise PluginError(
@@ -293,6 +326,7 @@ class Plugin:
             agents = (result or {}).get("agents", [])
             return {"count": len(agents), "agents": agents}
         if name == "notify":
+            check_arguments(name, arguments, {"title", "body", "level"})
             title = str(arguments.get("title") or "").strip()
             if not title:
                 raise PluginError(-32602, "notify requires 'title'")
@@ -302,8 +336,10 @@ class Plugin:
                 "level": arguments.get("level") or "info",
             })
         if name == "settings-get":
+            check_arguments(name, arguments, set())
             return {"settings": self.refresh_settings()}
         if name == "settings-set":
+            check_arguments(name, arguments, {"values"})
             values = arguments.get("values")
             if not isinstance(values, dict):
                 raise PluginError(-32602,

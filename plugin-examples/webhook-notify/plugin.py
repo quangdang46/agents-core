@@ -50,6 +50,23 @@ def check_settings(settings):
     return settings
 
 
+# Tool argument keys are checked per tool, the same fail-closed
+# rule as settings keys: an unknown key is a typo the tool would
+# otherwise silently ignore. The host also enforces the declared
+# inputSchema (additionalProperties: false); this keeps the
+# plugin honest when called without that check.
+def check_arguments(tool, arguments, allowed):
+    if not isinstance(arguments, dict):
+        raise PluginError(-32602, f"{tool} arguments must be an object")
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        raise PluginError(
+            -32602,
+            f"unknown argument(s) for {tool}: " + ", ".join(unknown)
+            + " (known: " + (", ".join(sorted(allowed)) or "none") + ")")
+    return arguments
+
+
 class Plugin:
     """Reader thread + pending host-call correlation.
 
@@ -183,6 +200,7 @@ class WebhookNotify(Plugin):
                     "inputSchema": {
                         "type": "object",
                         "properties": {"message": {"type": "string"}},
+                        "additionalProperties": False,
                     },
                     "requiredPermissions": ["daemon.read"],
                 }],
@@ -194,6 +212,7 @@ class WebhookNotify(Plugin):
                 raise PluginError(-32601,
                                   f"unknown tool {params.get('name')}")
             arguments = params.get("arguments") or {}
+            check_arguments("send-test", arguments, {"message"})
             return self.deliver({
                 "event": "test",
                 "message": str(arguments.get("message") or "hello"),

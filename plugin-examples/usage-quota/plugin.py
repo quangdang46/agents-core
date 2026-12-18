@@ -43,6 +43,23 @@ def check_settings(settings):
     return settings
 
 
+# Tool argument keys are checked per tool, the same fail-closed
+# rule as settings keys: an unknown key is a typo the tool would
+# otherwise silently ignore. The host also enforces the declared
+# inputSchema (additionalProperties: false); this keeps the
+# plugin honest when called without that check.
+def check_arguments(tool, arguments, allowed):
+    if not isinstance(arguments, dict):
+        raise PluginError(-32602, f"{tool} arguments must be an object")
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        raise PluginError(
+            -32602,
+            f"unknown argument(s) for {tool}: " + ", ".join(unknown)
+            + " (known: " + (", ".join(sorted(allowed)) or "none") + ")")
+    return arguments
+
+
 class Plugin:
     """Reader thread + pending host-call correlation.
 
@@ -201,7 +218,11 @@ class UsageQuota(Plugin):
                     {
                         "name": "quota-status",
                         "description": "Current quota report.",
-                        "inputSchema": {"type": "object"},
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        },
                         "requiredPermissions": ["daemon.read"],
                     },
                     {
@@ -213,6 +234,7 @@ class UsageQuota(Plugin):
                                 "amount": {"type": "number"},
                             },
                             "required": ["amount"],
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["daemon.manage"],
                     },
@@ -223,6 +245,7 @@ class UsageQuota(Plugin):
                         "inputSchema": {
                             "type": "object",
                             "properties": {"used": {"type": "number"}},
+                            "additionalProperties": False,
                         },
                         "requiredPermissions": ["daemon.manage"],
                     },
@@ -268,8 +291,10 @@ class UsageQuota(Plugin):
 
     def call_tool(self, name, arguments):
         if name == "quota-status":
+            check_arguments(name, arguments, set())
             return self.report()
         if name == "record-usage":
+            check_arguments(name, arguments, {"amount"})
             amount = arguments.get("amount")
             if isinstance(amount, bool) \
                     or not isinstance(amount, (int, float)) \
@@ -285,6 +310,7 @@ class UsageQuota(Plugin):
                 self.save_settings(settings)
             return self.report()
         if name == "reset-usage":
+            check_arguments(name, arguments, {"used"})
             used = arguments.get("used", 0)
             if isinstance(used, bool) \
                     or not isinstance(used, (int, float)) \
