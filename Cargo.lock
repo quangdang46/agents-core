@@ -89,6 +89,7 @@ name = "agents-core"
 version = "0.1.0"
 dependencies = [
  "agents-activity",
+ "agents-agent-model",
  "agents-checkout",
  "agents-config",
  "agents-forge",

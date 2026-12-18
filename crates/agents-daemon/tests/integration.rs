@@ -5350,6 +5350,13 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     let steered = prompt_frame(&mut client, send("run-3", "steer text", "steer-1", "steer")).await;
     assert_eq!(steered["payload"]["status"], "dispatched", "{steered}");
     assert_eq!(steered["payload"]["behavior"], "steer");
+    // Admission guidance relays on the receipt (mock can steer).
+    assert!(
+        steered["payload"]["guidance"]
+            .as_str()
+            .is_some_and(|g| g.contains("Steering the running turn")),
+        "{steered}"
+    );
     let duplicate =
         prompt_frame(&mut client, send("run-4", "steer text", "steer-1", "steer")).await;
     assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
@@ -5361,12 +5368,24 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     )
     .await;
     assert_eq!(queued["payload"]["status"], "queued", "{queued}");
+    assert!(
+        queued["payload"]["guidance"].as_str().is_some_and(|g| {
+            g.contains("Queued, not delivered yet") && g.contains("do not send this message again")
+        }),
+        "{queued}"
+    );
     let duplicate = prompt_frame(
         &mut client,
         send("run-6", "queued text", "queue-1", "queue"),
     )
     .await;
     assert_eq!(duplicate["payload"]["status"], "duplicate", "{duplicate}");
+    assert!(
+        duplicate["payload"]["guidance"]
+            .as_str()
+            .is_some_and(|g| g.contains("Already admitted")),
+        "{duplicate}"
+    );
 
     // Interrupt replaces the running turn.
     let interrupted = prompt_frame(

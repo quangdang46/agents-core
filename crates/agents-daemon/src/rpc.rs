@@ -5764,8 +5764,10 @@ async fn dispatch_admitted_inner(
             // stays silent for later prompts that omit it and
             // `true` re-enables. The response carries `messageId`
             // (the client's, or the generated queue id),
-            // `status` (`queued`|`dispatched`|`duplicate`), and
-            // the effective `behavior`. Creation idempotency keys
+            // `status` (`queued`|`dispatched`|`duplicate`), the
+            // effective `behavior`, and the admission `guidance`
+            // text (docs/agent-lifecycle.md; host-link forwarding
+            // relays the payload verbatim). Creation idempotency keys
             // are covered too (`agent.create.request`
             // `idempotencyKey`), so `agentRequestReceipts` is
             // advertised in server_info.
@@ -5958,6 +5960,7 @@ async fn dispatch_admitted_inner(
                                 "messageId": receipt.message_id,
                                 "status": receipt.status.as_str(),
                                 "behavior": receipt.behavior.as_str(),
+                                "guidance": receipt.guidance,
                             }),
                         ),
                     );

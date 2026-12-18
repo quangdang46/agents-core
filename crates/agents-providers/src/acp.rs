@@ -2189,6 +2189,10 @@ impl AgentSession for AcpSession {
         Ok(false) // ACP prompt is one-shot per turn in v1
     }
 
+    fn can_steer_active_turn(&self) -> bool {
+        false
+    }
+
     async fn interrupt(&self) -> Result<()> {
         self.cancelled.store(true, Ordering::SeqCst);
         // Answer outstanding permission requests as cancelled, then

@@ -1196,6 +1196,15 @@ pub trait AgentSession: Send + Sync {
     /// steer (caller should queue instead).
     async fn steer_active_turn(&self, prompt: &str, expected_turn_id: &str) -> Result<bool>;
 
+    /// Whether this session's provider can steer a running
+    /// turn at all (the admission-guidance fact; a steer
+    /// attempt can still miss a race and queue). Drivers
+    /// whose `steer_active_turn` always refuses override
+    /// with `false`.
+    fn can_steer_active_turn(&self) -> bool {
+        true
+    }
+
     async fn interrupt(&self) -> Result<()>;
     async fn close(&self) -> Result<()>;
 
