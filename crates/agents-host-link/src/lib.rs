@@ -1031,10 +1031,14 @@ struct ConnectRegistrationGate {
 pub struct HostLinkManager {
     registry: Arc<HostRegistry>,
     self_server_id: String,
-    links: Mutex<HashMap<String, Arc<Link>>>,
+    /// Std mutexes, never held across an await: `invalidate`
+    /// must remove + close a link synchronously, with no
+    /// await point an abort can land on between the registry
+    /// commit that triggered it and the link actually dying.
+    links: StdMutex<HashMap<String, Arc<Link>>>,
     /// One connect gate per registration so concurrent callers share
     /// a single physical link instead of racing duplicate connects.
-    connect_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    connect_gates: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     policy: ReconnectPolicy,
     /// OpenSSH program for `ssh` targets. A field (not a shell
     /// string) so tests can substitute a fake transport process.
@@ -1065,8 +1069,8 @@ impl HostLinkManager {
         HostLinkManager {
             registry,
             self_server_id,
-            links: Mutex::new(HashMap::new()),
-            connect_gates: Mutex::new(HashMap::new()),
+            links: StdMutex::new(HashMap::new()),
+            connect_gates: StdMutex::new(HashMap::new()),
             policy,
             ssh_program: "ssh".to_string(),
             transport_budget_limit:
@@ -1700,11 +1704,28 @@ impl HostLinkManager {
     /// call reconnects from the saved registration — or fails if
     /// it is gone/disabled. Also drops the connect gate when the
     /// map holds its sole strong reference.
+    ///
+    /// Abort-safe: the body has no await point. Removal,
+    /// close-state (dead + pending drain), close signal, and
+    /// the synchronous transport group-kill all happen before
+    /// this future can be dropped at an await, so an aborted
+    /// caller cannot leave the link up or its transport
+    /// orphaned. (The async close path additionally awaited
+    /// the transport reap; here the group-kill is synchronous
+    /// and tokio's orphan queue reaps the child.)
     pub async fn invalidate(&self, registration_id: &str) {
-        if let Some(link) = self.links.lock().await.remove(registration_id) {
-            Self::close_link(&link, "host registration changed (outcome unknown)").await;
+        let link = self
+            .links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(registration_id);
+        if let Some(link) = link {
+            link.close_sync("host registration changed (outcome unknown)");
         }
-        let mut gates = self.connect_gates.lock().await;
+        let mut gates = self
+            .connect_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(gate) = gates.get(registration_id) {
             // Prune only when the map holds the sole strong ref.
             // `try_lock` succeeding is not enough: a caller may
@@ -1747,7 +1768,12 @@ impl HostLinkManager {
     /// A registration edited behind this manager's back (CLI,
     /// another process) therefore never rides a stale link.
     async fn cached_link(&self, registration_id: &str) -> Option<Arc<Link>> {
-        let link = self.links.lock().await.get(registration_id).cloned()?;
+        let link = self
+            .links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(registration_id)
+            .cloned()?;
         if !link.is_alive() {
             return None;
         }
@@ -1797,7 +1823,10 @@ impl HostLinkManager {
             .map(|hosts| hosts.into_iter().map(|h| h.registration_id).collect())
             .unwrap_or_default();
         let gate = {
-            let mut gates = self.connect_gates.lock().await;
+            let mut gates = self
+                .connect_gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !gates.contains_key(registration_id)
                 && gates.len() >= agents_core::MAX_HOST_REGISTRATIONS
             {
@@ -1817,7 +1846,12 @@ impl HostLinkManager {
         if let Some(link) = self.cached_link(registration_id).await {
             return Ok(link);
         }
-        if let Some(stale) = self.links.lock().await.remove(registration_id) {
+        let stale = self
+            .links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(registration_id);
+        if let Some(stale) = stale {
             Self::close_link(&stale, "host link replaced (outcome unknown)").await;
         }
         // Re-read under the gate: the registration may have been
@@ -1869,7 +1903,7 @@ impl HostLinkManager {
                         {
                             self.links
                                 .lock()
-                                .await
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .insert(registration_id.to_string(), link.clone());
                             connect_guard.disarm();
                             return Ok(link);
@@ -2169,7 +2203,13 @@ impl HostLinkManager {
     pub async fn disconnect_all(&self) {
         self.disconnect_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let links: Vec<Arc<Link>> = self.links.lock().await.drain().map(|(_, l)| l).collect();
+        let links: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .map(|(_, l)| l)
+            .collect();
         for link in links {
             Self::close_link(&link, "host link disconnected (outcome unknown)").await;
         }
@@ -2838,10 +2878,10 @@ mod tests {
             assert!(links.probe(&format!("missing-{i}")).await.is_err());
         }
         assert!(
-            links.connect_gates.lock().await.is_empty(),
+            links.connect_gates.lock().unwrap().is_empty(),
             "unknown ids must not create gates"
         );
-        assert!(links.links.lock().await.is_empty());
+        assert!(links.links.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2852,15 +2892,65 @@ mod tests {
         links
             .connect_gates
             .lock()
-            .await
+            .unwrap()
             .insert("reg".to_string(), gate.clone());
         // A caller holds a clone (about to lock): pruning now
         // would let the next caller mint a second gate.
         links.invalidate("reg").await;
-        assert!(links.connect_gates.lock().await.contains_key("reg"));
+        assert!(links.connect_gates.lock().unwrap().contains_key("reg"));
         drop(gate);
         links.invalidate("reg").await;
-        assert!(!links.connect_gates.lock().await.contains_key("reg"));
+        assert!(!links.connect_gates.lock().unwrap().contains_key("reg"));
+    }
+
+    /// Invalidate has no await point: aborting its task while
+    /// it waits on the links map lock cannot leave the link
+    /// up, its pending calls hanging, or its transport
+    /// orphaned — once the lock frees it closes synchronously.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidate_abort_while_lock_contended_still_closes_link_and_transport() {
+        let home = tempfile::tempdir().unwrap();
+        let links = Arc::new(manager(home.path()));
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = Arc::new(Mutex::new(Some(command.spawn().unwrap())));
+        let mut link = test_link();
+        Arc::get_mut(&mut link).unwrap().transport_child = child.clone();
+        let (tx, rx) = oneshot::channel();
+        assert!(link.insert_pending("req-1".to_string(), tx).is_ok());
+        links
+            .links
+            .lock()
+            .unwrap()
+            .insert("reg".to_string(), link.clone());
+        // Contend the links lock so invalidate blocks inside
+        // its first poll, then abort it there.
+        let guard = links.links.lock().unwrap();
+        let task = {
+            let links = links.clone();
+            tokio::spawn(async move { links.invalidate("reg").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        drop(guard);
+        let _ = task.await;
+        assert!(!link.is_alive(), "aborted invalidate left the link up");
+        assert!(links.links.lock().unwrap().is_empty());
+        assert_eq!(
+            rx.await.unwrap().unwrap_err(),
+            "host registration changed (outcome unknown)"
+        );
+        assert!(
+            child.lock().await.is_none(),
+            "aborted invalidate orphaned the transport child"
+        );
     }
 
     #[test]
@@ -2954,7 +3044,7 @@ mod tests {
                 break;
             }
         }
-        assert!(links.links.lock().await.is_empty());
+        assert!(links.links.lock().unwrap().is_empty());
         probe.abort();
         assert!(probe.await.unwrap_err().is_cancelled());
         *links.connect_registration_gate.lock().unwrap() = None;
@@ -2970,7 +3060,7 @@ mod tests {
                 break;
             }
         }
-        assert!(links.links.lock().await.is_empty());
+        assert!(links.links.lock().unwrap().is_empty());
         // Keepalive stopped: no further frames from the
         // aborted link (interval is 20ms in fast_manager).
         assert!(
@@ -3244,7 +3334,7 @@ pump(sock, sys.stdout.buffer)
         };
         let mut link = None;
         for _ in 0..100 {
-            if let Some(found) = links.links.lock().await.get(&registration_id).cloned() {
+            if let Some(found) = links.links.lock().unwrap().get(&registration_id).cloned() {
                 if !found.lock_state().pending.is_empty() {
                     link = Some(found);
                     break;

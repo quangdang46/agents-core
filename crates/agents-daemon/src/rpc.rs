@@ -5425,40 +5425,64 @@ async fn dispatch_admitted_inner(
                     Some((permits, inbound_guard))
                 }
             };
-            let created = match &idempotency_key {
-                Some(key) => ctx
-                    .core
-                    .create_agent_idempotent(config, key)
-                    .await
-                    .map(|(record, _duplicate)| record),
-                None => ctx.core.agents().create(config).await,
-            };
+            // Create + initial-turn registration as one
+            // detached unit, gate claimed before creating:
+            // aborting the handler after the agent committed
+            // but before `spawn_long_rpc` registered the
+            // prompt used to lose the prompt (a retry then
+            // duplicated the agent). Abort before the claim
+            // creates nothing; abort after it still registers
+            // the turn, whose own admission-generation check
+            // in `spawn_long_rpc` refuses it if the session
+            // was evicted meanwhile.
+            let detached_ctx = ctx.clone();
+            let detached_session = session.clone();
+            let created = run_detached_commit(move |gate| async move {
+                if !gate.claim() {
+                    return Err(agents_core::AgentsError::Other(
+                        "agent.create cancelled before create commit".to_string(),
+                    ));
+                }
+                let record = match &idempotency_key {
+                    Some(key) => detached_ctx
+                        .core
+                        .create_agent_idempotent(config, key)
+                        .await
+                        .map(|(record, _duplicate)| record)?,
+                    None => detached_ctx.core.agents().create(config).await?,
+                };
+                let agent_id = record.id.clone();
+                if let (Some(prompt), Some((permits, inbound_guard))) = (prompt, detached_admission)
+                {
+                    let core = detached_ctx.core.clone();
+                    let run_id = agent_id.clone();
+                    // Registered like every long RPC:
+                    // eviction/attenuation aborts the
+                    // initial turn mid-flight (the core's
+                    // turn-abort guard settles the agent),
+                    // and the permits/inbound charge release
+                    // when the turn finishes or is aborted.
+                    spawn_long_rpc(&detached_session, async move {
+                        let _permits = permits;
+                        let _inbound_guard = inbound_guard;
+                        let _ = core.run_agent(&run_id, &prompt).await;
+                    })
+                    .await;
+                }
+                let snapshot = detached_ctx.core.snapshot_async(&agent_id).await;
+                Ok(match snapshot {
+                    Some(s) => json!({ "agent": agent_json(&s) }),
+                    None => json!({ "agentId": agent_id }),
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.create task failed".to_string(),
+                ))
+            });
             match created {
-                Ok(record) => {
-                    let agent_id = record.id.clone();
-                    if let (Some(prompt), Some((permits, inbound_guard))) =
-                        (prompt, detached_admission)
-                    {
-                        let core = ctx.core.clone();
-                        let run_id = agent_id.clone();
-                        // Registered like every long RPC:
-                        // eviction/attenuation aborts the
-                        // initial turn mid-flight (the core's
-                        // turn-abort guard settles the agent),
-                        // and the permits/inbound charge release
-                        // when the turn finishes or is aborted.
-                        spawn_long_rpc(session, async move {
-                            let _permits = permits;
-                            let _inbound_guard = inbound_guard;
-                            let _ = core.run_agent(&run_id, &prompt).await;
-                        })
-                        .await;
-                    }
-                    let snapshot = ctx.core.snapshot_async(&agent_id).await;
-                    let payload = match snapshot {
-                        Some(s) => json!({ "agent": agent_json(&s) }),
-                        None => json!({ "agentId": agent_id }),
-                    };
+                Ok(payload) => {
                     send(out, rpc_response("agent.create", request_id, payload));
                 }
                 Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
@@ -8420,20 +8444,41 @@ async fn dispatch_admitted_inner(
                 auth_kind,
                 extra: Default::default(),
             };
-            match ctx
-                .hosts
-                .add_async(producer, source_key, label, target, update)
-                .await
-            {
-                Ok(host) => {
-                    // An update may have retargeted the
-                    // registration: never ride the old link.
-                    ctx.host_links.invalidate(&host.registration_id).await;
-                    send(
-                        out,
-                        rpc_response("host.add", request_id, json!({ "host": host })),
-                    )
+            // Registry commit + link invalidate as one
+            // detached unit: aborting the handler after the
+            // registry write (which abort cannot recall from
+            // the blocking pool) used to leave the old link
+            // riding a retargeted registration.
+            let detached_ctx = ctx.clone();
+            let outcome = run_detached_commit(move |gate| async move {
+                if !gate.claim() {
+                    return Err(agents_core::AgentsError::Other(
+                        "host.add cancelled before registry commit".to_string(),
+                    ));
                 }
+                let host = detached_ctx
+                    .hosts
+                    .add_async(producer, source_key, label, target, update)
+                    .await?;
+                // An update may have retargeted the
+                // registration: never ride the old link.
+                detached_ctx
+                    .host_links
+                    .invalidate(&host.registration_id)
+                    .await;
+                Ok(host)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "host.add task failed".to_string(),
+                ))
+            });
+            match outcome {
+                Ok(host) => send(
+                    out,
+                    rpc_response("host.add", request_id, json!({ "host": host })),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
@@ -8491,21 +8536,38 @@ async fn dispatch_admitted_inner(
                     }
                 },
             };
-            match ctx
-                .hosts
-                .update_async(registration_id.clone(), label, enabled, replace_identity)
-                .await
-            {
-                Ok(host) => {
-                    // Update/disable invalidates the cached link;
-                    // the next call reconnects (or refuses when
-                    // disabled) from the saved registration.
-                    ctx.host_links.invalidate(&registration_id).await;
-                    send(
-                        out,
-                        rpc_response("host.update", request_id, json!({ "host": host })),
-                    )
+            // Registry commit + invalidate detached (see
+            // host.add): an abort between them left a disabled
+            // or retargeted registration's link live.
+            let detached_ctx = ctx.clone();
+            let detached_id = registration_id.clone();
+            let outcome = run_detached_commit(move |gate| async move {
+                if !gate.claim() {
+                    return Err(agents_core::AgentsError::Other(
+                        "host.update cancelled before registry commit".to_string(),
+                    ));
                 }
+                let host = detached_ctx
+                    .hosts
+                    .update_async(detached_id.clone(), label, enabled, replace_identity)
+                    .await?;
+                // Update/disable invalidates the cached link;
+                // the next call reconnects (or refuses when
+                // disabled) from the saved registration.
+                detached_ctx.host_links.invalidate(&detached_id).await;
+                Ok(host)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "host.update task failed".to_string(),
+                ))
+            });
+            match outcome {
+                Ok(host) => send(
+                    out,
+                    rpc_response("host.update", request_id, json!({ "host": host })),
+                ),
                 // Not-found keeps its own wire code so routed
                 // CLI callers map it to exit 3 (`host_not_found`),
                 // matching the secondary/local path.
@@ -8533,18 +8595,36 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.hosts.remove_async(registration_id.clone()).await {
-                Ok(removed) => {
-                    ctx.host_links.invalidate(&registration_id).await;
-                    send(
-                        out,
-                        rpc_response(
-                            "host.remove",
-                            request_id,
-                            json!({ "registrationId": registration_id, "removed": removed }),
-                        ),
-                    )
+            // Registry commit + invalidate detached (see
+            // host.add): an abort between them left a removed
+            // registration's link live.
+            let detached_ctx = ctx.clone();
+            let detached_id = registration_id.clone();
+            let outcome = run_detached_commit(move |gate| async move {
+                if !gate.claim() {
+                    return Err(agents_core::AgentsError::Other(
+                        "host.remove cancelled before registry commit".to_string(),
+                    ));
                 }
+                let removed = detached_ctx.hosts.remove_async(detached_id.clone()).await?;
+                detached_ctx.host_links.invalidate(&detached_id).await;
+                Ok(removed)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "host.remove task failed".to_string(),
+                ))
+            });
+            match outcome {
+                Ok(removed) => send(
+                    out,
+                    rpc_response(
+                        "host.remove",
+                        request_id,
+                        json!({ "registrationId": registration_id, "removed": removed }),
+                    ),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
@@ -11575,6 +11655,139 @@ mod bounds_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort host.remove while its registry commit queues on
+    /// the hosts flock: the detached registry+invalidate unit
+    /// still removes the registration (and invalidates the
+    /// link) instead of stranding it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_remove_abort_during_registry_flock_hold_still_removes() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let host = ctx
+            .hosts
+            .add_async(
+                "local".to_string(),
+                "dest".to_string(),
+                None,
+                agents_core::HostTarget {
+                    kind: "direct".to_string(),
+                    url: "ws://127.0.0.1:9".to_string(),
+                    credential: None,
+                    auth_kind: None,
+                    extra: Default::default(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [PERM_TUNNEL_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let lock_path = agents_fs::file_lock::lock_path_for(&home.path().join("hosts.json"));
+        let held =
+            agents_fs::file_lock::FileLock::acquire(&lock_path, std::time::Duration::from_secs(1))
+                .unwrap();
+        let handler = {
+            let (ctx, session) = (ctx.clone(), session.clone());
+            let out = Out::channel(1 << 20).out;
+            let registration_id = host.registration_id.clone();
+            tokio::spawn(async move {
+                dispatch_admitted_inner(
+                    &ctx,
+                    &session,
+                    &out,
+                    "host.remove.request",
+                    Some("r-host-remove"),
+                    &json!({ "registrationId": registration_id }),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        for _ in 0..200 {
+            if ctx.hosts.list_async().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            ctx.hosts.list_async().await.unwrap().is_empty(),
+            "aborted host.remove left the registration behind"
+        );
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort agent.create+prompt after the agent commits:
+    /// the detached create+register unit still registers the
+    /// initial turn instead of losing the prompt.
+    #[tokio::test]
+    async fn agent_create_abort_after_commit_still_registers_initial_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::from_secs(60)).await;
+        let session = create_prompt_session();
+        let handler = {
+            let (ctx, session) = (ctx.clone(), session.clone());
+            let out = Out::channel(1 << 20).out;
+            let cwd = home.path().to_string_lossy().into_owned();
+            tokio::spawn(async move {
+                dispatch_admitted_inner(
+                    &ctx,
+                    &session,
+                    &out,
+                    "agent.create.request",
+                    Some("r-create-abort"),
+                    &json!({
+                        "provider": "mock",
+                        "cwd": cwd,
+                        "prompt": "initial prompt",
+                    }),
+                )
+                .await
+            })
+        };
+        // Wait for the agent record to commit, then grab the
+        // session lock so turn registration (spawn_long_rpc)
+        // blocks if it has not happened yet, and abort.
+        let mut agent_id = None;
+        for _ in 0..500 {
+            let agents = ctx.core.list_snapshots_async(true, true).await;
+            if let Some(agent) = agents.first() {
+                agent_id = Some(agent.record.id.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let agent_id = agent_id.expect("agent committed");
+        let session_guard = session.lock().await;
+        handler.abort();
+        let _ = handler.await;
+        drop(session_guard);
+        // Exactly one agent, and its initial turn reaches
+        // running (the mock delay holds it there).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
+            if agents_core::agent_status_wire(snapshot.record.last_status) == "running" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial turn never registered/ran after abort: {:?}",
+                snapshot.record.last_status
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(ctx.core.list_snapshots_async(true, true).await.len(), 1);
+        evict_session_state(&session).await;
         let _ = ctx.core.stop().await;
     }
 
