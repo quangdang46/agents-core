@@ -769,7 +769,10 @@ impl Daemon {
             global_outbound: crate::rpc::GlobalOutbound::new(
                 crate::rpc::MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,
             ),
-            global_inbound: crate::rpc::GlobalInbound::new(crate::rpc::MAX_GLOBAL_INBOUND_BYTES),
+            // The process-wide parse account, shared with
+            // host-link and plugin readers so JSON expansion
+            // is bounded in total, not per surface.
+            global_inbound: agents_core::parse_budget::shared_parse_budget(),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.

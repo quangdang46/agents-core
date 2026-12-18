@@ -90,11 +90,48 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Inbound flood bounds: before `server_info` a destination
 /// may send only a handful of small frames; after hello,
 /// unsolicited text (no pending request matches) is budgeted
-/// per minute window — legitimate replies are correlated and
-/// never charged, notifications are small.
+/// per minute window. Correlated replies are exempt from that
+/// window but every text frame — solicited or not — charges
+/// its estimated parse expansion to the shared parse budget
+/// before parsing (see [`charge_host_frame_parse`]): the
+/// unsolicited window alone left a solicited 100 MiB
+/// number-dense reply expanding past 1 GiB uncharged, times
+/// every link reader.
 const MAX_PRE_HELLO_FRAMES: u32 = 16;
 const MAX_PRE_HELLO_BYTES: usize = 1024 * 1024;
 const MAX_UNSOLICITED_BYTES_PER_MIN: usize = 16 * 1024 * 1024;
+
+/// Charge one inbound text frame's parse expansion against
+/// `budget` before parsing it. `None` = refused; the reader
+/// drops the link (pending calls fail outcome-unknown, the
+/// next call reconnects) rather than parse unbounded.
+fn charge_host_frame_parse(
+    budget: &Arc<agents_core::parse_budget::ParseBudget>,
+    text: &str,
+) -> Option<agents_core::parse_budget::ParseGuard> {
+    budget.try_acquire_json(text.as_bytes())
+}
+
+/// Move the `payload` out of a correlated reply (unwrapping a
+/// session envelope by value) instead of cloning it: a
+/// maximum-size reply otherwise retained the raw text, the
+/// parsed tree, and a second payload tree at once. Missing /
+/// non-object payloads yield `Null`, as indexing did.
+fn take_reply_payload(value: Value) -> Value {
+    let inner = match value {
+        Value::Object(mut map)
+            if map.get("type").and_then(Value::as_str) == Some("session")
+                && map.contains_key("message") =>
+        {
+            map.remove("message").unwrap_or(Value::Null)
+        }
+        other => other,
+    };
+    match inner {
+        Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
 
 #[derive(Default)]
 struct UnsolicitedWindow {
@@ -1268,6 +1305,7 @@ impl HostLinkManager {
         });
         let reader_link = link.clone();
         let keepalive_timeout = self.policy.keepalive_timeout;
+        let parse_budget = agents_core::parse_budget::shared_parse_budget();
         tokio::spawn(async move {
             let mut unsolicited = UnsolicitedWindow::default();
             loop {
@@ -1280,6 +1318,16 @@ impl HostLinkManager {
                 match frame {
                     Message::Text(text) => {
                         let text_len = text.len();
+                        // Charge parse expansion before parsing,
+                        // solicited replies included; refusal
+                        // drops the link outcome-unknown rather
+                        // than expand past the shared budget.
+                        // The guard releases after the payload
+                        // is handed to its waiter below.
+                        let Some(_parse_guard) = charge_host_frame_parse(&parse_budget, &text)
+                        else {
+                            break;
+                        };
                         let Ok(value) = serde_json::from_str::<Value>(&text) else {
                             if !unsolicited.charge(text_len, std::time::Instant::now()) {
                                 break;
@@ -1324,50 +1372,66 @@ impl HostLinkManager {
                         // Virtual-session channel envelope: the
                         // correlated reply is the inner message.
                         // Borrow it and check the pending map
-                        // before cloning anything: an unsolicited
+                        // before moving anything: an unsolicited
                         // or duplicate destination frame (up to
                         // the 100 MiB frame limit) must not make
-                        // the reader clone a payload nobody waits
-                        // for.
-                        let envelope_channel = if value["type"] == "session" {
-                            value["channelId"].as_str()
-                        } else {
-                            None
-                        };
-                        let value = if value["type"] == "session" && value.get("message").is_some()
-                        {
-                            &value["message"]
-                        } else {
-                            &value
-                        };
-                        let Some(request_id) = value["requestId"].as_str() else {
-                            if !unsolicited.charge(text_len, std::time::Instant::now()) {
-                                break;
+                        // the reader retain a payload nobody waits
+                        // for. The borrow ends before the payload
+                        // is moved out by value (no clone).
+                        let pending = {
+                            let envelope_channel = if value["type"] == "session" {
+                                value["channelId"].as_str()
+                            } else {
+                                None
+                            };
+                            let inner =
+                                if value["type"] == "session" && value.get("message").is_some() {
+                                    &value["message"]
+                                } else {
+                                    &value
+                                };
+                            let Some(request_id) = inner["requestId"].as_str() else {
+                                if !unsolicited.charge(text_len, std::time::Instant::now()) {
+                                    break;
+                                }
+                                continue;
+                            };
+                            match reader_link.take_pending_for_channel(request_id, envelope_channel)
+                            {
+                                None => None,
+                                Some(tx) => {
+                                    let rpc_error = if inner["type"] == "rpc_error" {
+                                        Some(format!(
+                                            "{}: {}",
+                                            bounded_destination_string(
+                                                inner["error"]["code"]
+                                                    .as_str()
+                                                    .unwrap_or("rpc_error"),
+                                                MAX_DESTINATION_ERROR_CODE_BYTES,
+                                            ),
+                                            bounded_destination_string(
+                                                inner["error"]["message"].as_str().unwrap_or(""),
+                                                MAX_DESTINATION_ERROR_MESSAGE_BYTES,
+                                            )
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    Some((tx, rpc_error))
+                                }
                             }
-                            continue;
                         };
-                        match reader_link.take_pending_for_channel(request_id, envelope_channel) {
+                        match pending {
                             None => {
                                 if !unsolicited.charge(text_len, std::time::Instant::now()) {
                                     break;
                                 }
                             }
-                            Some(tx) => {
-                                if value["type"] == "rpc_error" {
-                                    let _ = tx.send(Err(format!(
-                                        "{}: {}",
-                                        bounded_destination_string(
-                                            value["error"]["code"].as_str().unwrap_or("rpc_error"),
-                                            MAX_DESTINATION_ERROR_CODE_BYTES,
-                                        ),
-                                        bounded_destination_string(
-                                            value["error"]["message"].as_str().unwrap_or(""),
-                                            MAX_DESTINATION_ERROR_MESSAGE_BYTES,
-                                        )
-                                    )));
-                                } else {
-                                    let _ = tx.send(Ok(value["payload"].clone()));
-                                }
+                            Some((tx, Some(error))) => {
+                                let _ = tx.send(Err(error));
+                            }
+                            Some((tx, None)) => {
+                                let _ = tx.send(Ok(take_reply_payload(value)));
                             }
                         }
                     }
@@ -2147,6 +2211,57 @@ mod tests {
             Some(agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES)
         );
         assert_eq!((MAX_QUEUED_FRAMES, MAX_PENDING_CALLS), (64, 256));
+    }
+
+    #[test]
+    fn solicited_reply_parse_charge_counts_expansion() {
+        // A correlated reply is charged like any frame: a
+        // number-dense payload charges its expansion and a
+        // second concurrent one is refused (reader drops the
+        // link), while a string-heavy reply of the same raw
+        // size charges ~2x raw and fits.
+        let budget = agents_core::parse_budget::ParseBudget::new(16 * 1024 * 1024);
+        let mut dense = String::from("{\"requestId\":\"r1\",\"payload\":[");
+        while dense.len() < 256 * 1024 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]}");
+        let first = charge_host_frame_parse(&budget, &dense).expect("first reply fits");
+        assert!(first.charged_bytes() > dense.len() * 16);
+        assert!(
+            charge_host_frame_parse(&budget, &dense).is_none(),
+            "second concurrent dense reply refused"
+        );
+        let text = format!(
+            "{{\"requestId\":\"r2\",\"payload\":\"{}\"}}",
+            "x".repeat(dense.len())
+        );
+        let text_guard =
+            charge_host_frame_parse(&budget, &text).expect("string-heavy reply fits beside");
+        assert!(text_guard.charged_bytes() < text.len() * 3);
+        drop(text_guard);
+        drop(first);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn reply_payload_moves_out_of_envelope_and_plain_frames() {
+        assert_eq!(
+            take_reply_payload(json!({
+                "type": "session",
+                "channelId": "c1",
+                "message": { "requestId": "r1", "payload": { "ok": true } }
+            })),
+            json!({ "ok": true })
+        );
+        assert_eq!(
+            take_reply_payload(json!({ "requestId": "r1", "payload": [1, 2] })),
+            json!([1, 2])
+        );
+        assert_eq!(
+            take_reply_payload(json!({ "requestId": "r1" })),
+            Value::Null
+        );
     }
 
     #[test]
