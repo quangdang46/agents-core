@@ -1130,6 +1130,122 @@ fn host_method_permission(method: &str) -> Option<&'static str> {
 
 const MAX_PENDING_REQUESTS: usize = 256;
 const MAX_TUNNEL_EXPOSURES: usize = 64;
+/// Usage checks in flight at once during
+/// [`PluginManager::list_usage_reports`]. Each check may wait
+/// out the full per-request timeout (30s by default) and a
+/// plugin may declare 32 sources, so checking sequentially
+/// let one listing run for many minutes; checking unbounded
+/// would instead let every declared source across every
+/// plugin respawn/write at once.
+const MAX_CONCURRENT_USAGE_CHECKS: usize = 8;
+/// Default total budget for one `list_usage_reports` call.
+/// Sources still unfinished at the deadline (in flight or
+/// not yet started) yield an error entry instead of holding
+/// the listing open; finished reports keep their order.
+const DEFAULT_USAGE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `futures` with at most `concurrency` polled at a time
+/// until all finish or `deadline` passes, returning one slot
+/// per input in input order (`None` = unfinished at the
+/// deadline; its future is dropped, never polled again).
+/// Futures are only polled once a slot frees, so a queued
+/// future's side effects (respawn, request write) do not
+/// start early. Polling in place — rather than spawning —
+/// keeps the futures free to borrow the manager.
+async fn run_bounded_until<Fut, T>(
+    futures: Vec<Fut>,
+    concurrency: usize,
+    deadline: tokio::time::Instant,
+) -> Vec<Option<T>>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let mut results: Vec<Option<T>> = (0..futures.len()).map(|_| None).collect();
+    let mut queued: VecDeque<(usize, std::pin::Pin<Box<Fut>>)> = futures
+        .into_iter()
+        .enumerate()
+        .map(|(index, future)| (index, Box::pin(future)))
+        .collect();
+    let mut active: Vec<(usize, std::pin::Pin<Box<Fut>>)> = Vec::new();
+    let run = std::future::poll_fn(|cx| {
+        loop {
+            while active.len() < concurrency.max(1) {
+                match queued.pop_front() {
+                    Some(item) => active.push(item),
+                    None => break,
+                }
+            }
+            if active.is_empty() {
+                return std::task::Poll::Ready(());
+            }
+            let mut progressed = false;
+            let mut index = 0;
+            while index < active.len() {
+                match active[index].1.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => {
+                        let (slot, _) = active.remove(index);
+                        results[slot] = Some(value);
+                        progressed = true;
+                    }
+                    std::task::Poll::Pending => index += 1,
+                }
+            }
+            if !progressed {
+                // Every active future registered this waker;
+                // the deadline timer wakes us regardless.
+                return std::task::Poll::Pending;
+            }
+        }
+    });
+    let _ = tokio::time::timeout_at(deadline, run).await;
+    results
+}
+
+/// RAII for one reserved (not yet live) tunnel exposure:
+/// dropping it before [`Self::disarm`] releases the slot
+/// synchronously. The old code removed the reservation only
+/// on the request/stamp error paths, so aborting (or timing
+/// out and dropping) a `tunnel_open` future while the plugin
+/// request was in flight leaked the slot against
+/// [`MAX_TUNNEL_EXPOSURES`] forever — 64 aborted opens
+/// permanently refused every later open. `exposures` is a
+/// std mutex precisely so this removal needs no runtime and
+/// cannot panic during runtime shutdown.
+struct TunnelReservationGuard {
+    exposures: Arc<StdMutex<HashMap<String, TunnelExposure>>>,
+    exposure_id: String,
+    armed: bool,
+}
+
+impl TunnelReservationGuard {
+    /// The reservation was promoted to live; keep it.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TunnelReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut exposures = self
+            .exposures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Only ever release our own still-reserved entry: a
+        // live entry is owned by the settled open, and an
+        // absent one was already cleared by stop/restart/
+        // shutdown. Exposure ids are never reused, so this
+        // cannot name a successor's slot.
+        if exposures
+            .get(&self.exposure_id)
+            .is_some_and(|exposure| !exposure.live)
+        {
+            exposures.remove(&self.exposure_id);
+        }
+    }
+}
 
 /// One tracked tunnel exposure. `live` is false while the
 /// opening request is still in flight: the slot is reserved
@@ -1418,6 +1534,9 @@ pub struct PluginManager {
     settings: Option<PluginSettingsStore>,
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
+    /// Total deadline for one [`Self::list_usage_reports`]
+    /// call (see `DEFAULT_USAGE_LIST_TIMEOUT`).
+    pub usage_list_timeout: Duration,
     /// Deadline for writing one line to plugin stdin; a plugin
     /// that stops reading must not wedge every caller behind the
     /// stdin lock.
@@ -1432,7 +1551,10 @@ pub struct PluginManager {
     /// of them on `shutdown_all`: the generation that owned
     /// the exposure is gone, so the id must not stay closable
     /// (or keep consuming the cap) against a new generation.
-    exposures: Mutex<HashMap<String, TunnelExposure>>,
+    /// A std mutex (never held across an await) so the
+    /// reservation guard can release a slot synchronously
+    /// when an opening future is dropped.
+    exposures: Arc<StdMutex<HashMap<String, TunnelExposure>>>,
     /// Bumped when `shutdown_all` begins; a start that entered
     /// before the bump aborts instead of registering a plugin
     /// the shutdown snapshot never saw. A start issued after
@@ -1468,10 +1590,11 @@ impl PluginManager {
             settings,
             initialize_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
+            usage_list_timeout: DEFAULT_USAGE_LIST_TIMEOUT,
             write_timeout: Duration::from_secs(10),
             auto_restart: true,
             next_exposure: AtomicU64::new(1),
-            exposures: Mutex::new(HashMap::new()),
+            exposures: Arc::new(StdMutex::new(HashMap::new())),
             shutdown_epoch: AtomicU64::new(0),
             shutdown_active: AtomicUsize::new(0),
             registration_gates: Mutex::new(HashMap::new()),
@@ -1480,6 +1603,12 @@ impl PluginManager {
             restart_backoff_base: DEFAULT_RESTART_BACKOFF_BASE,
             restart_backoff_cap: DEFAULT_RESTART_BACKOFF_CAP,
         }
+    }
+
+    fn lock_exposures(&self) -> std::sync::MutexGuard<'_, HashMap<String, TunnelExposure>> {
+        self.exposures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Load + start one plugin directory. `operator_grant` is the config
@@ -2473,14 +2602,23 @@ impl PluginManager {
     /// as is a failed entry that never initialized (no last-known
     /// sources to authorize against). One source failing yields an
     /// error entry for that source and does not stop the others;
-    /// an empty result is an empty list.
+    /// an empty result is an empty list. Checks run with
+    /// bounded concurrency under one total deadline
+    /// ([`Self::usage_list_timeout`]): a source still
+    /// unfinished at the deadline yields a deadline error
+    /// entry in its ordered slot instead of extending the
+    /// listing by another per-request timeout.
     pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
+        // One total deadline for the whole listing: per-source
+        // request timeouts alone let 32 slow sources per
+        // plugin serialize into many minutes.
+        let deadline = tokio::time::Instant::now() + self.usage_list_timeout;
         // Deterministic report order — plugin id, then source id
         // (below) — instead of HashMap iteration order, which
         // reshuffled reports (and check side effects) per process.
         let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
         processes.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut reports = Vec::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
         for process in processes {
             // Reap-check first: a leader that exited while a
             // grandchild holds stdout open still reads `Running`
@@ -2504,30 +2642,57 @@ impl PluginManager {
             };
             sources.sort_by(|a, b| a.id.cmp(&b.id));
             for source in sources {
-                match self
-                    .check_usage(&process.id, &source.id, caller_permissions)
-                    .await
-                {
-                    Ok(report) => reports.push(report),
-                    Err(e) => reports.push(json!({
-                        "pluginId": process.id,
-                        "sourceId": source.id,
-                        "error": e.to_string(),
-                    })),
-                }
+                targets.push((process.id.clone(), source.id));
             }
         }
-        reports
+        // Bounded concurrency, order preserved by slot. Each
+        // future owns its ids; it is not polled (so it cannot
+        // authorize, respawn, or write) until a slot frees.
+        let checks: Vec<_> = targets
+            .iter()
+            .map(|(plugin_id, source_id)| {
+                let plugin_id = plugin_id.clone();
+                let source_id = source_id.clone();
+                async move {
+                    match self
+                        .check_usage(&plugin_id, &source_id, caller_permissions)
+                        .await
+                    {
+                        Ok(report) => report,
+                        Err(e) => json!({
+                            "pluginId": plugin_id,
+                            "sourceId": source_id,
+                            "error": e.to_string(),
+                        }),
+                    }
+                }
+            })
+            .collect();
+        let results = run_bounded_until(checks, MAX_CONCURRENT_USAGE_CHECKS, deadline).await;
+        targets
+            .into_iter()
+            .zip(results)
+            .map(|((plugin_id, source_id), result)| {
+                result.unwrap_or_else(|| {
+                    json!({
+                        "pluginId": plugin_id,
+                        "sourceId": source_id,
+                        "error": format!(
+                            "usage check timed out: list deadline ({}ms) exceeded",
+                            self.usage_list_timeout.as_millis()
+                        ),
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Drop every exposure (reserved or live) owned by one
     /// plugin: its generation is stopping, restarting, or
     /// being replaced, so none of its exposure ids may stay
     /// closable against whatever generation comes next.
-    async fn clear_exposures_for(&self, plugin_id: &str) {
-        self.exposures
-            .lock()
-            .await
+    fn clear_exposures_for(&self, plugin_id: &str) {
+        self.lock_exposures()
             .retain(|_, exposure| exposure.plugin_id != plugin_id);
     }
 
@@ -2666,7 +2831,7 @@ impl PluginManager {
         // Fast fail before authorizing (which may respawn a
         // crashed plugin); the reservation below re-checks
         // atomically and is the authoritative cap gate.
-        if self.exposures.lock().await.len() >= MAX_TUNNEL_EXPOSURES {
+        if self.lock_exposures().len() >= MAX_TUNNEL_EXPOSURES {
             return Err(cap_error());
         }
         let (process, _provider) = self
@@ -2677,11 +2842,14 @@ impl PluginManager {
         // before the request: checking the length, awaiting
         // the plugin, and only then inserting let every
         // concurrent open pass the check and insert past the
-        // cap. The reservation is released on every failure
-        // below, including a result that fails stamp
-        // validation, so a failed open never leaks cap.
-        {
-            let mut exposures = self.exposures.lock().await;
+        // cap. The guard releases the reservation on every
+        // exit below — request error, stamp-validation
+        // failure, and this future being dropped/aborted
+        // while the request is in flight — so a failed or
+        // cancelled open never leaks cap. It is disarmed
+        // only once the reservation is promoted to live.
+        let mut reservation = {
+            let mut exposures = self.lock_exposures();
             if exposures.len() >= MAX_TUNNEL_EXPOSURES {
                 return Err(cap_error());
             }
@@ -2693,8 +2861,13 @@ impl PluginManager {
                     live: false,
                 },
             );
-        }
-        let result = match self
+            TunnelReservationGuard {
+                exposures: self.exposures.clone(),
+                exposure_id: exposure_id.clone(),
+                armed: true,
+            }
+        };
+        let result = self
             .request(
                 &process,
                 "plugin.tunnel.open",
@@ -2705,29 +2878,18 @@ impl PluginManager {
                 }),
                 self.request_timeout,
             )
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                self.exposures.lock().await.remove(&exposure_id);
-                return Err(e);
-            }
-        };
+            .await?;
         let stamped =
-            match Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result) {
-                Ok(stamped) => stamped,
-                Err(e) => {
-                    self.exposures.lock().await.remove(&exposure_id);
-                    return Err(e);
-                }
-            };
+            Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)?;
         // Promote the reservation to live. If it is gone, a
         // stop/restart/replace/shutdown cleared it while the
         // request was in flight: the owning generation is
         // gone, so report the failure instead of handing out
-        // an exposure id nothing tracks any more.
+        // an exposure id nothing tracks any more. No await
+        // separates promotion from disarming the guard, so a
+        // cancellation cannot land between them.
         {
-            let mut exposures = self.exposures.lock().await;
+            let mut exposures = self.lock_exposures();
             match exposures.get_mut(&exposure_id) {
                 Some(exposure) => exposure.live = true,
                 None => {
@@ -2738,6 +2900,7 @@ impl PluginManager {
                 }
             }
         }
+        reservation.disarm();
         Ok(stamped)
     }
 
@@ -2758,7 +2921,7 @@ impl PluginManager {
             });
         }
         {
-            let exposures = self.exposures.lock().await;
+            let exposures = self.lock_exposures();
             match exposures.get(exposure_id) {
                 Some(exposure)
                     if exposure.live
@@ -2786,7 +2949,7 @@ impl PluginManager {
                 self.request_timeout,
             )
             .await?;
-        self.exposures.lock().await.remove(exposure_id);
+        self.lock_exposures().remove(exposure_id);
         Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
     }
 
@@ -3290,7 +3453,7 @@ impl PluginManager {
         // The old generation's exposures die with it; clear
         // before teardown so an in-flight open cannot promote
         // its reservation into the new generation.
-        self.clear_exposures_for(&process.id).await;
+        self.clear_exposures_for(&process.id);
         shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         // A settings-seed failure is retryable here too.
         if let Err(e) = self.seed_initial_settings(&process).await {
@@ -3444,12 +3607,12 @@ impl PluginManager {
         };
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
-            self.clear_exposures_for(expected_id).await;
+            self.clear_exposures_for(expected_id);
             shutdown_process_inner_locked(old.clone(), self.write_timeout, true).await;
         } else {
             // No registration to stop, but stale exposures for
             // this id (if any) must not carry into the new one.
-            self.clear_exposures_for(expected_id).await;
+            self.clear_exposures_for(expected_id);
         }
         let process = Arc::new(PluginProcess {
             id: manifest.id.clone(),
@@ -3544,7 +3707,7 @@ impl PluginManager {
     pub async fn stop(&self, id: &str) -> Result<PluginInfo> {
         let process = self.get(id).await?;
         let _lifecycle = process.lifecycle.lock().await;
-        self.clear_exposures_for(&process.id).await;
+        self.clear_exposures_for(&process.id);
         shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
         Ok(process.info().await)
     }
@@ -3564,7 +3727,7 @@ impl PluginManager {
         // Clear up front so in-flight opens cannot promote,
         // and again at the end for any reservation made
         // while the shutdown was draining.
-        self.exposures.lock().await.clear();
+        self.lock_exposures().clear();
         // Close + abort the hook worker first so no new hook
         // starts against stopping plugins; queued hooks drop.
         *self.hook_tx.lock().unwrap() = None;
@@ -3581,7 +3744,7 @@ impl PluginManager {
             });
         }
         while set.join_next().await.is_some() {}
-        self.exposures.lock().await.clear();
+        self.lock_exposures().clear();
         self.shutdown_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -5053,8 +5216,12 @@ for line in sys.stdin:
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.created"]}
-        if mode in ("usage", "usage-crash-initfail"):
+        if mode in ("usage", "usage-crash-initfail", "usage-slow"):
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
+        if mode == "usage-slow-many":
+            # Declared out of order on purpose: reports must
+            # come back sorted by source id.
+            result["usageSources"] = [{"id":sid,"name":sid,"requiredPermissions":["daemon.read"]} for sid in ("s2","s0","s3","s1")]
         if mode.startswith("tunnel"):
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
         if mode == "provider":
@@ -5168,6 +5335,8 @@ for line in sys.stdin:
     elif method == "plugin.provider.session.run":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
     elif method == "plugin.usage.check":
+        if mode.startswith("usage-slow"):
+            time.sleep(0.6)
         if mode == "usage-crash-initfail" and not os.path.exists("usage-crashed"):
             open("usage-crashed", "w").write("1")
             os._exit(3)
@@ -5651,6 +5820,149 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn run_bounded_until_caps_concurrency_and_preserves_order() {
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // Later items finish first once started, so completion
+        // order differs from slot order.
+        let futures: Vec<_> = (0..20usize)
+            .map(|index| {
+                let current = current.clone();
+                let peak = peak.clone();
+                async move {
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10 + (20 - index) as u64)).await;
+                    current.fetch_sub(1, Ordering::SeqCst);
+                    index
+                }
+            })
+            .collect();
+        let results = run_bounded_until(
+            futures,
+            MAX_CONCURRENT_USAGE_CHECKS,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            results,
+            (0..20usize).map(Some).collect::<Vec<_>>(),
+            "slot order not preserved"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MAX_CONCURRENT_USAGE_CHECKS,
+            "concurrency cap not reached or exceeded"
+        );
+
+        // Deadline: finished slots keep their value, in-flight
+        // and never-started slots come back empty instead of
+        // extending the run.
+        let started = Instant::now();
+        let futures: Vec<_> = (0..5usize)
+            .map(|index| async move {
+                if index == 0 {
+                    index
+                } else {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    index
+                }
+            })
+            .collect();
+        let results = run_bounded_until(
+            futures,
+            2,
+            tokio::time::Instant::now() + Duration::from_millis(150),
+        )
+        .await;
+        assert_eq!(results, vec![Some(0), None, None, None, None]);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deadline did not bound the run: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_usage_reports_slow_sources_hit_total_deadline_in_order() {
+        // Four sources that each sleep 0.6s in the plugin,
+        // checked under a 250ms total deadline: every source
+        // gets a deadline error entry in sorted order and the
+        // listing returns near the deadline, not after
+        // 4 x per-request timeouts.
+        let dir = write_plugin("usage-slow-many", &["daemon.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.usage_list_timeout = Duration::from_millis(250);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let started = Instant::now();
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        let elapsed = started.elapsed();
+        let source_ids: Vec<&str> = reports
+            .iter()
+            .map(|r| r["sourceId"].as_str().unwrap())
+            .collect();
+        assert_eq!(source_ids, vec!["s0", "s1", "s2", "s3"], "{reports:?}");
+        assert!(
+            reports.iter().all(|r| {
+                r["pluginId"] == "test-plugin"
+                    && r["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("list deadline"))
+            }),
+            "{reports:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "listing ignored its total deadline: {elapsed:?}"
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn list_usage_reports_checks_slow_plugins_concurrently() {
+        // Six plugins whose one source each sleeps 0.6s:
+        // sequential checking would take ~3.6s; bounded
+        // concurrency overlaps them and keeps id order.
+        let dirs: Vec<_> = (0..6)
+            .map(|i| {
+                write_plugin_with_id("usage-slow", &["daemon.read"], &format!("slow-{i}-plugin"))
+            })
+            .collect();
+        let manager = PluginManager::new(None, None);
+        for dir in &dirs {
+            manager.start_plugin(dir.path(), None).await.unwrap();
+        }
+        let started = Instant::now();
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        let elapsed = started.elapsed();
+        assert_eq!(reports.len(), 6, "{reports:?}");
+        assert!(
+            reports
+                .iter()
+                .all(|r| r["usedPercent"] == 42 && r["sourceId"] == "quota"),
+            "{reports:?}"
+        );
+        let reported: Vec<&str> = reports
+            .iter()
+            .map(|r| r["pluginId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reported,
+            (0..6)
+                .map(|i| format!("slow-{i}-plugin"))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow sources were checked sequentially: {elapsed:?}"
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn tunnel_provider_contribution_status_open_close() {
         let dir = write_plugin("tunnel", &["daemon.read"]);
         let manager = PluginManager::new(None, None);
@@ -5745,7 +6057,7 @@ for line in sys.stdin:
     }
 
     async fn fill_exposures(manager: &PluginManager, count: usize) {
-        let mut exposures = manager.exposures.lock().await;
+        let mut exposures = manager.lock_exposures();
         for i in 0..count {
             exposures.insert(
                 format!("exp-dummy-{i}"),
@@ -5810,9 +6122,9 @@ for line in sys.stdin:
         }
         assert_eq!(succeeded, 1);
         assert_eq!(capped, 3);
-        assert_eq!(manager.exposures.lock().await.len(), MAX_TUNNEL_EXPOSURES);
+        assert_eq!(manager.lock_exposures().len(), MAX_TUNNEL_EXPOSURES);
         manager.shutdown_all().await;
-        assert!(manager.exposures.lock().await.is_empty());
+        assert!(manager.lock_exposures().is_empty());
     }
 
     #[tokio::test]
@@ -5836,7 +6148,7 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(err.to_string().contains("open boom"), "{err}");
         assert_eq!(
-            manager.exposures.lock().await.len(),
+            manager.lock_exposures().len(),
             MAX_TUNNEL_EXPOSURES - 1,
             "plugin error leaked the reservation"
         );
@@ -5851,7 +6163,7 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(err.to_string().contains("non-object"), "{err}");
         assert_eq!(
-            manager.exposures.lock().await.len(),
+            manager.lock_exposures().len(),
             MAX_TUNNEL_EXPOSURES - 1,
             "stamp failure leaked the reservation"
         );
@@ -5864,7 +6176,7 @@ for line in sys.stdin:
             )
             .await
             .unwrap();
-        assert_eq!(manager.exposures.lock().await.len(), MAX_TUNNEL_EXPOSURES);
+        assert_eq!(manager.lock_exposures().len(), MAX_TUNNEL_EXPOSURES);
         let err = manager
             .tunnel_open(
                 "test-plugin",
@@ -5879,6 +6191,59 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn tunnel_open_reservation_released_when_caller_aborts() {
+        // Aborting the open future while the plugin request
+        // is in flight must release the reserved slot
+        // synchronously, every time: repeated aborts cannot
+        // eat the cap, and a later open still succeeds.
+        let dir = write_plugin("tunnel-slow", &["daemon.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        for attempt in 0..3 {
+            let opening = {
+                let manager = manager.clone();
+                tokio::spawn(async move {
+                    manager
+                        .tunnel_open(
+                            "test-plugin",
+                            "edge",
+                            tunnel_target(),
+                            &perms(&["daemon.read"]),
+                        )
+                        .await
+                })
+            };
+            // Wait until the reservation is actually held,
+            // then abort mid-request (the plugin sleeps 0.5s).
+            let wait_started = Instant::now();
+            while manager.lock_exposures().is_empty() {
+                assert!(
+                    wait_started.elapsed() < Duration::from_secs(5),
+                    "attempt {attempt}: reservation never appeared"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            opening.abort();
+            assert!(
+                opening.await.unwrap_err().is_cancelled(),
+                "attempt {attempt}: open task was not cancelled"
+            );
+            assert!(
+                manager.lock_exposures().is_empty(),
+                "attempt {attempt}: aborted open leaked its reservation"
+            );
+        }
+        // The cap is fully restored: with all but one slot
+        // filled, one more open (queued behind the aborted
+        // requests in the plugin) still gets the last slot.
+        fill_exposures(&manager, MAX_TUNNEL_EXPOSURES - 1).await;
+        open_exposure(&manager).await;
+        assert_eq!(manager.lock_exposures().len(), MAX_TUNNEL_EXPOSURES);
+        manager.shutdown_all().await;
+        assert!(manager.lock_exposures().is_empty());
+    }
+
+    #[tokio::test]
     async fn tunnel_exposures_cleared_on_stop_restart_replace_and_shutdown() {
         let dir = write_plugin("tunnel", &["daemon.read"]);
         let manager = PluginManager::new(None, None);
@@ -5887,10 +6252,7 @@ for line in sys.stdin:
         // a restart revives the plugin with a clean slate.
         let exposure = open_exposure(&manager).await;
         manager.stop("test-plugin").await.unwrap();
-        assert!(
-            manager.exposures.lock().await.is_empty(),
-            "stop kept exposures"
-        );
+        assert!(manager.lock_exposures().is_empty(), "stop kept exposures");
         manager.restart("test-plugin").await.unwrap();
         assert!(
             manager
@@ -5903,7 +6265,7 @@ for line in sys.stdin:
         let exposure = open_exposure(&manager).await;
         manager.restart("test-plugin").await.unwrap();
         assert!(
-            manager.exposures.lock().await.is_empty(),
+            manager.lock_exposures().is_empty(),
             "restart kept exposures"
         );
         assert!(
@@ -5920,7 +6282,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert!(
-            manager.exposures.lock().await.is_empty(),
+            manager.lock_exposures().is_empty(),
             "replace_registration kept exposures"
         );
         assert!(
@@ -5932,10 +6294,10 @@ for line in sys.stdin:
         );
         // Shutdown clears everything.
         open_exposure(&manager).await;
-        assert_eq!(manager.exposures.lock().await.len(), 1);
+        assert_eq!(manager.lock_exposures().len(), 1);
         manager.shutdown_all().await;
         assert!(
-            manager.exposures.lock().await.is_empty(),
+            manager.lock_exposures().is_empty(),
             "shutdown kept exposures"
         );
     }

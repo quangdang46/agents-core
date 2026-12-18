@@ -867,34 +867,27 @@ async fn read_http_response(
 /// the returned handle; dropping it kills the server process group
 /// (the TS manager refcounts a shared server instead — that
 /// ownership lives with the daemon milestone).
-/// Per-spawn server password: 32 random bytes hex. Never logged;
-/// only the child env and this process's HTTP client hold it.
+/// Per-spawn server password: two UUIDv4 values as 64 hex
+/// chars (244 bits of OS randomness). Never logged; only the
+/// child env and this process's HTTP client hold it.
+///
+/// There is deliberately no fallback entropy: the old code
+/// read `/dev/urandom` and, when that failed, derived the
+/// password from pid + wall-clock time — a seed a local
+/// attacker can brute-force against the loopback server this
+/// password exists to protect (and `/dev/urandom` does not
+/// exist at all on some platforms). `Uuid::new_v4` draws
+/// from the OS RNG on every platform and fails closed
+/// (panics) rather than minting a predictable password when
+/// the OS RNG is unavailable, so a spawn that cannot get
+/// real randomness never starts an authenticated-by-guess
+/// server.
 fn generate_server_password() -> String {
-    let mut buf = [0u8; 32];
-    // Read exactly 32 bytes: /dev/urandom never EOFs, so a
-    // whole-file read would OOM (caught by the unit test).
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut buf)
-        })
-        .is_ok();
-    if filled {
-    } else {
-        // Fallback entropy: pid + time (still per-spawn unique).
-        let seed = format!(
-            "{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        for (i, b) in seed.bytes().enumerate() {
-            buf[i % 32] ^= b;
-        }
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 /// `{env:NAME}` templates in an OpenCode config text, in order,
@@ -3471,8 +3464,27 @@ mod tests {
         .unwrap();
         assert_eq!(usage.input_tokens, Some(10));
         assert_eq!(usage.cached_input_tokens, Some(4));
-        assert_eq!(generate_server_password().len(), 64);
+    }
+
+    #[test]
+    fn server_password_is_two_uuid_v4_values() {
+        // 64 hex chars made of two UUIDv4 simple forms: the
+        // version nibble (position 12 of each half) is `4`
+        // and the variant nibble (position 16) is 8/9/a/b.
+        // A pid+time seed fallback cannot produce that shape
+        // reliably, so this pins the OS-RNG construction.
+        let password = generate_server_password();
+        assert_eq!(password.len(), 64);
+        assert!(
+            password.chars().all(|c| c.is_ascii_hexdigit()),
+            "{password}"
+        );
+        for half in [&password[..32], &password[32..]] {
+            assert_eq!(&half[12..13], "4", "{password}");
+            assert!(matches!(&half[16..17], "8" | "9" | "a" | "b"), "{password}");
+        }
         assert_ne!(generate_server_password(), generate_server_password());
+        assert_ne!(password, generate_server_password());
     }
 
     #[test]
