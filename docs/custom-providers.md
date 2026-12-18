@@ -804,7 +804,17 @@ via `set_model` it is a clear back to that default; it is never sent
 to the agent (which would reject the unknown value). Pi's synthetic
 `pi-default` entry (no configured models) behaves the same way,
 except a live Pi clear refuses when a model is applied: Pi RPC has
-no clear shape and its own default id is unknown. With configured
+no clear shape and its own default id is unknown. The same
+launch/live split applies to bare model ids in `models` (the
+custom-provider default is often bare, e.g. `xxx`): Pi and
+OpenCode both accept a bare id at create/resume — Pi resolves
+`--model` itself, OpenCode resolves the bare id against the
+serve providers and fails create/resume/`set_model`/turn when
+no serve provider offers it — while a live Pi `set_model` to a
+different bare id rejects, because its RPC needs
+`provider/model`; start or resume a session with the bare id
+instead. Malformed ids (empty, or a `/` with an empty side)
+reject on both drivers at create/resume and on `set_model`. With configured
 `models` the catalog is exactly those models and no synthetic entry
 exists, but it stays `incomplete: true` with no modes until a
 session advertises them; only then is it complete. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:

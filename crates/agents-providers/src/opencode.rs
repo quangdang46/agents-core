@@ -1172,9 +1172,13 @@ async fn free_port() -> Result<u16> {
 }
 
 /// Model body for /message: the API requires providerID+modelID
-/// (verified 400 with modelID alone, opencode 1.19.6). A bare
-/// model id with no provider prefix is omitted so the server's
-/// configured default model applies instead of erroring.
+/// (verified 400 with modelID alone, opencode 1.19.6). This is
+/// only the pure `provider/model` split: a bare or malformed id
+/// yields `None` here, and every caller that accepts a requested
+/// model must go through [`resolve_model_body`] /
+/// [`validate_model_shape`] so an unresolvable selection fails
+/// explicitly instead of being omitted while serve runs its
+/// default under the requested model's stamp.
 pub fn model_body(model: Option<&str>) -> Option<Value> {
     let model = model?;
     let (provider, id) = model.split_once('/')?;
@@ -1182,6 +1186,112 @@ pub fn model_body(model: Option<&str>) -> Option<Value> {
         return None;
     }
     Some(json!({ "providerID": provider, "modelID": id }))
+}
+
+/// Shape gate shared by create/resume/set/turn: `None` (serve
+/// default), a bare id (resolved against serve providers by
+/// [`resolve_model_body`]), and `provider/model` (the model
+/// side may itself contain `/`) are well-formed; an empty id
+/// or a `/` with an empty side is malformed and rejects
+/// instead of silently dropping to the serve default.
+fn validate_model_shape(provider_id: &str, model: Option<&str>) -> Result<()> {
+    match model {
+        None => Ok(()),
+        Some(id) if id.trim().is_empty() => Err(AgentsError::provider(
+            provider_id,
+            "model id is empty; use 'provider/model', a bare model id a serve \
+                provider offers, or clear the model to use the serve default",
+        )),
+        Some(id) => match id.split_once('/') {
+            Some((provider, model)) if provider.is_empty() || model.is_empty() => {
+                Err(AgentsError::provider(
+                    provider_id,
+                    format!(
+                        "model '{id}' is malformed for OpenCode (empty provider or \
+                            model side); use 'provider/model', a bare model id a serve \
+                            provider offers, or clear the model to use the serve default"
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Resolve a requested model to the `{providerID, modelID}`
+/// prompt-body shape. `None` stays `None` (the serve default
+/// applies, and runtime info stamps no model). `provider/model`
+/// passes through. A bare id resolves to the serve provider
+/// offering it via `/config/providers` (fallback `/provider`),
+/// cached when a cache slot is given; a bare id no serve
+/// provider offers — or whose lookup itself fails — is an
+/// explicit error, never an omission that lets serve run its
+/// default while the session stamps the requested model.
+async fn resolve_model_body(
+    provider_id: &str,
+    http: &OpenCodeHttp,
+    model: Option<&str>,
+    cache: Option<&Mutex<Option<(String, Value)>>>,
+) -> Result<Option<Value>> {
+    validate_model_shape(provider_id, model)?;
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    if let Some(body) = model_body(Some(model)) {
+        return Ok(Some(body));
+    }
+    // Bare id: only serve knows which provider offers it.
+    if let Some(cache) = cache {
+        if let Some((cached_id, cached_body)) = cache.lock().unwrap().clone() {
+            if cached_id == model {
+                return Ok(Some(cached_body));
+            }
+        }
+    }
+    let mut saw_catalog = false;
+    let mut lookup_failures: Vec<String> = Vec::new();
+    for path in ["/config/providers", "/provider"] {
+        match http
+            .request("GET", path, None, Some(Duration::from_secs(5)))
+            .await
+        {
+            Ok((status, value, _parse_guard)) if (200..300).contains(&status) => {
+                saw_catalog = true;
+                if let Some(provider) = provider_for_bare_model(&value, model, 0) {
+                    let body = json!({ "providerID": provider, "modelID": model });
+                    if let Some(cache) = cache {
+                        *cache.lock().unwrap() = Some((model.to_string(), body.clone()));
+                    }
+                    return Ok(Some(body));
+                }
+            }
+            Ok((status, value, _parse_guard)) => {
+                lookup_failures.push(http_status_error(&format!("GET {path}"), status, &value));
+            }
+            Err(e) => lookup_failures.push(format!("GET {path}: {e}")),
+        }
+    }
+    if saw_catalog {
+        Err(AgentsError::provider(
+            provider_id,
+            format!(
+                "model '{model}' could not be resolved: no OpenCode serve provider \
+                    offers it (/config/providers and /provider checked); use \
+                    'provider/model', configure the model on serve, or clear the \
+                    model to use the serve default"
+            ),
+        ))
+    } else {
+        Err(AgentsError::provider(
+            provider_id,
+            format!(
+                "model '{model}' could not be resolved: the serve provider lookup \
+                    failed ({}); use 'provider/model' or clear the model to use the \
+                    serve default",
+                lookup_failures.join("; ")
+            ),
+        ))
+    }
 }
 
 /// Mode -> serve `agent` name.
@@ -1192,7 +1302,12 @@ pub fn agent_for_mode(mode: Option<&str>) -> &'static str {
     }
 }
 
-pub fn prompt_body(prompt: &str, model: Option<&str>, mode: Option<&str>) -> Value {
+/// Prompt body for a `provider/model` (or no) model. A bare
+/// or malformed model is an explicit error here: bare ids
+/// need serve resolution ([`resolve_model_body`], applied by
+/// the session turn path), and silently omitting either shape
+/// would run the serve default under the requested stamp.
+pub fn prompt_body(prompt: &str, model: Option<&str>, mode: Option<&str>) -> Result<Value> {
     prompt_body_with_options(prompt, model, mode, None)
 }
 
@@ -1205,7 +1320,7 @@ pub fn prompt_body_with_options(
     model: Option<&str>,
     mode: Option<&str>,
     options: Option<&HashMap<String, Value>>,
-) -> Value {
+) -> Result<Value> {
     prompt_body_with_system_prompt(prompt, model, mode, options, None)
 }
 
@@ -1221,8 +1336,19 @@ pub fn prompt_body_with_system_prompt(
     mode: Option<&str>,
     options: Option<&HashMap<String, Value>>,
     system_prompt: Option<&str>,
-) -> Value {
+) -> Result<Value> {
     use crate::common::option_value;
+    validate_model_shape("opencode", model)?;
+    if let Some(id) = model.filter(|id| !id.contains('/')) {
+        return Err(AgentsError::provider(
+            "opencode",
+            format!(
+                "model '{id}' is a bare model id and cannot be sent to OpenCode \
+                    serve unresolved; resolve it against the serve providers or use \
+                    'provider/model'"
+            ),
+        ));
+    }
     let agent = option_value(options, "agent")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| agent_for_mode(mode));
@@ -1244,7 +1370,7 @@ pub fn prompt_body_with_system_prompt(
     ) {
         body["system"] = Value::String(system);
     }
-    body
+    Ok(body)
 }
 
 /// Usage from a /message response `info.tokens`.
@@ -1559,11 +1685,22 @@ impl OpenCodeClient {
         }
     }
 
+    /// Effective model create/resume stamps and the next turn
+    /// carries: the requested model, else the catalog default,
+    /// else `None` (serve default).
+    fn effective_model(&self, config: &AgentSessionConfig) -> Option<String> {
+        config
+            .model
+            .clone()
+            .or_else(|| crate::common::default_model(&self.models))
+    }
+
     fn session(
         &self,
         config: &AgentSessionConfig,
         session_id: String,
         http: OpenCodeHttp,
+        resolved_model_body: Option<(String, Value)>,
     ) -> Arc<OpenCodeSession> {
         Arc::new(OpenCodeSession {
             provider_id: self.id.clone(),
@@ -1577,12 +1714,7 @@ impl OpenCodeClient {
             dead: AtomicBool::new(false),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(
-                config
-                    .model
-                    .clone()
-                    .or_else(|| crate::common::default_model(&self.models)),
-            ),
+            model: Mutex::new(self.effective_model(config)),
             default_model: crate::common::default_model(&self.models),
             mode: Mutex::new(
                 config
@@ -1597,7 +1729,7 @@ impl OpenCodeClient {
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
-            resolved_model_body: Mutex::new(None),
+            resolved_model_body: Mutex::new(resolved_model_body),
         })
     }
 }
@@ -1661,7 +1793,22 @@ impl AgentClient for OpenCodeClient {
             Some(&crate::common::models_catalog(&self.models)),
         )?;
         crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
+        // Malformed model rejects before spawning serve; a bare
+        // effective model (requested, or the catalog default
+        // create stamps) must resolve to a serve provider
+        // before the session exists, or create fails explicitly
+        // instead of stamping a model serve would not run.
+        let effective_model = self.effective_model(config);
+        validate_model_shape(&self.id, effective_model.as_deref())?;
         let http = self.ensure_http(&config.cwd).await?;
+        let resolved = resolve_model_body(&self.id, &http, effective_model.as_deref(), None)
+            .await?
+            .and_then(|body| {
+                effective_model
+                    .as_ref()
+                    .filter(|id| !id.contains('/'))
+                    .map(|id| (id.clone(), body))
+            });
         // `title` option names the serve session at creation.
         let mut create_body = json!({});
         if let Some(title) = crate::common::option_value(config.provider_options.as_ref(), "title")
@@ -1682,7 +1829,7 @@ impl AgentClient for OpenCodeClient {
             .and_then(|v| v.as_str())
             .ok_or_else(|| AgentsError::provider(&self.id, "session create gave no id"))?
             .to_string();
-        Ok(self.session(config, session_id, http))
+        Ok(self.session(config, session_id, http, resolved))
     }
 
     async fn resume_session(
@@ -1703,7 +1850,20 @@ impl AgentClient for OpenCodeClient {
             Some(&crate::common::models_catalog(&self.models)),
         )?;
         crate::common::validate_mode(&self.id, &self.modes, overrides.mode_id.as_deref())?;
+        // Same model gate as create: malformed pre-spawn, bare
+        // effective model resolved against serve before the
+        // resumed session is handed out stamped with it.
+        let effective_model = self.effective_model(overrides);
+        validate_model_shape(&self.id, effective_model.as_deref())?;
         let http = self.ensure_http(&overrides.cwd).await?;
+        let resolved = resolve_model_body(&self.id, &http, effective_model.as_deref(), None)
+            .await?
+            .and_then(|body| {
+                effective_model
+                    .as_ref()
+                    .filter(|id| !id.contains('/'))
+                    .map(|id| (id.clone(), body))
+            });
         let (status, value, _parse_guard) = http
             .request(
                 "GET",
@@ -1732,7 +1892,7 @@ impl AgentClient for OpenCodeClient {
                 AgentsError::provider(&self.id, message)
             });
         }
-        Ok(self.session(overrides, handle.session_id.clone(), http))
+        Ok(self.session(overrides, handle.session_id.clone(), http, resolved))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -1956,54 +2116,36 @@ impl OpenCodeSession {
     /// Prompt body with the model resolved: a bare model id
     /// (the custom-provider default, models[0]) is resolved to
     /// the serve provider offering it via `/config/providers`
-    /// (fallback `/provider`), cached per session. Without
-    /// this the bare default was silently omitted and serve
-    /// used its own default model instead. Unresolvable bare
-    /// ids stay omitted (serve default), as before.
+    /// (fallback `/provider`), cached per session. A bare id
+    /// no serve provider offers, a failed lookup, and a
+    /// malformed id are explicit errors: the turn/steer fails
+    /// instead of omitting the model and running the serve
+    /// default under the requested model's stamp.
     async fn prompt_body_resolved(
         &self,
         prompt: &str,
         model: Option<&str>,
         mode: Option<&str>,
         options: Option<&HashMap<String, Value>>,
-    ) -> Value {
+    ) -> Result<Value> {
+        let resolved = resolve_model_body(
+            &self.provider_id,
+            &self.http(),
+            model,
+            Some(&self.resolved_model_body),
+        )
+        .await?;
         let mut body = prompt_body_with_system_prompt(
             prompt,
-            model,
+            None,
             mode,
             options,
             self.system_prompt.as_deref(),
-        );
-        if body.get("model").is_some() {
-            return body;
+        )?;
+        if let Some(model_body) = resolved {
+            body["model"] = model_body;
         }
-        let Some(bare) = model.filter(|m| !m.is_empty() && !m.contains('/')) else {
-            return body;
-        };
-        if let Some((cached_id, cached_body)) = self.resolved_model_body.lock().unwrap().clone() {
-            if cached_id == bare {
-                body["model"] = cached_body;
-                return body;
-            }
-        }
-        for path in ["/config/providers", "/provider"] {
-            if let Ok((status, value, _parse_guard)) = self
-                .http()
-                .request("GET", path, None, Some(Duration::from_secs(5)))
-                .await
-            {
-                if (200..300).contains(&status) {
-                    if let Some(provider) = provider_for_bare_model(&value, bare, 0) {
-                        let model_body = json!({ "providerID": provider, "modelID": bare });
-                        *self.resolved_model_body.lock().unwrap() =
-                            Some((bare.to_string(), model_body.clone()));
-                        body["model"] = model_body;
-                        return body;
-                    }
-                }
-            }
-        }
-        body
+        Ok(body)
     }
 
     /// Abort the running turn on serve, bounded: if the abort
@@ -2545,6 +2687,20 @@ impl AgentSession for OpenCodeSession {
             self.dead.store(true, Ordering::SeqCst);
             return Err(e);
         }
+        // Resolve the prompt body (and its model) before the
+        // turn starts: an unresolvable/malformed model fails
+        // the turn explicitly here instead of running the
+        // serve default under the requested stamp.
+        let model = self.model.lock().unwrap().clone();
+        let mode = self.mode.lock().unwrap().clone();
+        let body = self
+            .prompt_body_resolved(
+                prompt,
+                model.as_deref(),
+                Some(&mode),
+                self.provider_options.as_ref(),
+            )
+            .await?;
         // Per-turn part/message tracking must not leak across
         // turns (stale ids suppress or mis-slice new text).
         self.part_seen.lock().unwrap().clear();
@@ -2618,16 +2774,6 @@ impl AgentSession for OpenCodeSession {
         });
         let session_id = self.session_id();
         let http = self.http();
-        let model = self.model.lock().unwrap().clone();
-        let mode = self.mode.lock().unwrap().clone();
-        let body = self
-            .prompt_body_resolved(
-                prompt,
-                model.as_deref(),
-                Some(&mode),
-                self.provider_options.as_ref(),
-            )
-            .await;
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
@@ -2881,13 +3027,18 @@ impl AgentSession for OpenCodeSession {
                 Some({
                     let model = self.model.lock().unwrap().clone();
                     let mode = self.mode.lock().unwrap().clone();
+                    // An unresolvable/malformed model errors
+                    // explicitly instead of steering the serve
+                    // default under the requested stamp (or
+                    // queueing into a turn that fails the same
+                    // way); only wire failures return `false`.
                     self.prompt_body_resolved(
                         prompt,
                         model.as_deref(),
                         Some(&mode),
                         self.provider_options.as_ref(),
                     )
-                    .await
+                    .await?
                 }),
                 Some(DEFAULT_TIMEOUT),
             )
@@ -2959,10 +3110,24 @@ impl AgentSession for OpenCodeSession {
         // picks this up live. Clear returns to the catalog
         // default, the same effective model create/resume
         // with no model stamps — never bare `None` past a
-        // configured default serve would not pick.
-        *self.model.lock().unwrap() = model_id
+        // configured default serve would not pick. The
+        // effective model must resolve first (bare ids
+        // against the serve providers, malformed rejects):
+        // a failed selection leaves the current model and
+        // stamp untouched instead of stamping a model the
+        // next turn would silently omit for the serve
+        // default.
+        let effective = model_id
             .map(str::to_string)
             .or_else(|| self.default_model.clone());
+        resolve_model_body(
+            &self.provider_id,
+            &self.http(),
+            effective.as_deref(),
+            Some(&self.resolved_model_body),
+        )
+        .await?;
+        *self.model.lock().unwrap() = effective;
         Ok(())
     }
 
@@ -3044,6 +3209,12 @@ mod tests {
         // default clears to the serve default (None).
         let mut session = test_session(1, "build", false);
         session.default_model = Some("xxx".into());
+        // Create/resume seed the bare-default resolution, so
+        // the live clear revalidates from cache, not the wire.
+        session.resolved_model_body = Mutex::new(Some((
+            "xxx".into(),
+            json!({ "providerID": "ultra", "modelID": "xxx" }),
+        )));
         *session.model.lock().unwrap() = Some("yyy".into());
         session.set_model(None).await.unwrap();
         assert_eq!(
@@ -3559,16 +3730,27 @@ mod tests {
             model_body(Some("ultra/xxx")),
             Some(json!({"providerID": "ultra", "modelID": "xxx"}))
         );
-        // Bare id: omitted (API 400s on modelID alone; server
-        // default applies).
+        // Bare id: no pure split (API 400s on modelID alone);
+        // the session path resolves it against serve, and the
+        // pure prompt builder refuses it explicitly instead of
+        // omitting it for the serve default.
         assert_eq!(model_body(Some("xxx")), None);
         assert_eq!(model_body(None), None);
-        let body = prompt_body("hi", Some("ultra/xxx"), Some("plan"));
+        let err = prompt_body("hi", Some("xxx"), None).unwrap_err();
+        assert!(err.to_string().contains("bare model id"), "{err}");
+        for malformed in ["/xxx", "ultra/", "/", ""] {
+            let err = prompt_body("hi", Some(malformed), None).unwrap_err();
+            assert!(
+                err.to_string().contains("malformed") || err.to_string().contains("empty"),
+                "{malformed}: {err}"
+            );
+        }
+        let body = prompt_body("hi", Some("ultra/xxx"), Some("plan")).unwrap();
         assert_eq!(body["agent"], "plan");
         assert_eq!(body["model"]["providerID"], "ultra");
-        assert_eq!(prompt_body("hi", None, None)["agent"], "build");
+        assert_eq!(prompt_body("hi", None, None).unwrap()["agent"], "build");
         assert_eq!(
-            prompt_body("hi", None, Some("full-access"))["agent"],
+            prompt_body("hi", None, Some("full-access")).unwrap()["agent"],
             "build"
         );
         assert_eq!(
@@ -3617,7 +3799,7 @@ mod tests {
         }))
         .unwrap();
         // Mode plan would pick the plan agent; the option wins.
-        let body = prompt_body_with_options("hi", None, Some("plan"), Some(&options));
+        let body = prompt_body_with_options("hi", None, Some("plan"), Some(&options)).unwrap();
         assert_eq!(body["agent"], "reviewer");
         assert_eq!(body["variant"], "high");
         assert_eq!(body["system"], "be terse");
@@ -3632,12 +3814,13 @@ mod tests {
             None,
             Some(&options),
             Some(" composed prompt "),
-        );
+        )
+        .unwrap();
         assert_eq!(merged["system"], "composed prompt\n\nbe terse");
         let prompt_only =
-            prompt_body_with_system_prompt("hi", None, None, None, Some("only prompt"));
+            prompt_body_with_system_prompt("hi", None, None, None, Some("only prompt")).unwrap();
         assert_eq!(prompt_only["system"], "only prompt");
-        let blank = prompt_body_with_system_prompt("hi", None, None, None, Some("  "));
+        let blank = prompt_body_with_system_prompt("hi", None, None, None, Some("  ")).unwrap();
         assert!(blank.get("system").is_none(), "{blank}");
 
         let client = OpenCodeClient::for_server("127.0.0.1", 1);
@@ -4258,13 +4441,193 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         let session = test_session(port, "build", false);
         let body = session
             .prompt_body_resolved("hi", Some("xxx"), Some("build"), None)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(body["model"]["providerID"], "ultra");
         assert_eq!(body["model"]["modelID"], "xxx");
         // Prefixed ids pass through without resolution.
         let body = session
             .prompt_body_resolved("hi", Some("ultra/yyy"), Some("build"), None)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(body["model"]["modelID"], "yyy");
+        // A bare id no serve provider offers fails explicitly
+        // instead of omitting the model for the serve default.
+        let err = session
+            .prompt_body_resolved("hi", Some("nope"), Some("build"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("could not be resolved")
+                && err
+                    .to_string()
+                    .contains("no OpenCode serve provider offers it"),
+            "{err}"
+        );
+        // Malformed ids fail the same way, before any lookup.
+        for malformed in ["/xxx", "ultra/", ""] {
+            let err = session
+                .prompt_body_resolved("hi", Some(malformed), Some("build"), None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("malformed") || err.to_string().contains("empty"),
+                "{malformed}: {err}"
+            );
+        }
+    }
+
+    /// Path-aware mock serve offering only `ultra/xxx`, for
+    /// model-resolution honesty at create/resume/set/turn.
+    async fn model_serve() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_task = log.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = request.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(first.clone());
+                    let body = if first.contains("/config/providers")
+                        || first.contains("GET /provider")
+                    {
+                        r#"{"providers":[{"id":"ultra","models":{"xxx":{"id":"xxx"}}}],"default":{}}"#
+                    } else if first.starts_with("POST /session ")
+                        || first == "POST /session HTTP/1.1"
+                    {
+                        r#"{"id":"ses_1"}"#
+                    } else {
+                        "{}"
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, log)
+    }
+
+    #[tokio::test]
+    async fn unresolvable_or_malformed_model_fails_create_resume_set_and_turn() {
+        let (port, log) = model_serve().await;
+        let client = OpenCodeClient::for_server("127.0.0.1", port);
+        let config = |model: &str| AgentSessionConfig {
+            provider: "opencode".into(),
+            cwd: "/tmp".into(),
+            model: Some(model.to_string()),
+            ..Default::default()
+        };
+        // Unresolvable bare: create fails before POST /session,
+        // so no session is stamped with a model serve would
+        // not run.
+        let err = client
+            .create_session(&config("nope"))
+            .await
+            .err()
+            .expect("create must fail")
+            .to_string();
+        assert!(err.contains("could not be resolved"), "{err}");
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("POST /session")),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        // Malformed: create and resume fail on shape alone.
+        for malformed in ["/xxx", "ultra/"] {
+            let err = client
+                .create_session(&config(malformed))
+                .await
+                .err()
+                .expect("create must fail")
+                .to_string();
+            assert!(err.contains("malformed"), "{malformed}: {err}");
+        }
+        let handle = crate::common::persistence_handle("opencode".into(), "ses_1".into());
+        let err = client
+            .resume_session(&handle, &config("nope"))
+            .await
+            .err()
+            .expect("resume must fail")
+            .to_string();
+        assert!(err.contains("could not be resolved"), "{err}");
+        // Resolvable bare and provider/model both create.
+        let session = client.create_session(&config("xxx")).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        // set_model: unresolvable/malformed fail and leave the
+        // current stamp untouched; resolvable shapes apply.
+        for bad in ["nope", "/xxx", "ultra/"] {
+            let err = session.set_model(Some(bad)).await.unwrap_err();
+            assert!(
+                err.to_string().contains("could not be resolved")
+                    || err.to_string().contains("malformed"),
+                "{bad}: {err}"
+            );
+            assert_eq!(
+                session.get_runtime_info().await.unwrap().model.as_deref(),
+                Some("xxx"),
+                "{bad} moved the stamp"
+            );
+        }
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        session.set_model(Some("xxx")).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        let resumed = client
+            .resume_session(&handle, &config("ultra/yyy"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/yyy")
+        );
+        // Turn: a model that became unresolvable (legacy record
+        // / serve config change) fails before /message is sent,
+        // never running the serve default under its stamp.
+        let turn_session = test_session(port, "build", false);
+        *turn_session.model.lock().unwrap() = Some("nope".into());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = turn_session.run("hi", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("could not be resolved"), "{err}");
+        assert!(
+            !log.lock().unwrap().iter().any(|l| l.contains("/message")),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        // Lookup itself failing (serve unreachable) is also an
+        // explicit resolution error, not an omission.
+        let dead = OpenCodeClient::for_server("127.0.0.1", 1);
+        let err = dead
+            .create_session(&config("xxx"))
+            .await
+            .err()
+            .expect("create must fail")
+            .to_string();
+        assert!(
+            err.contains("could not be resolved") && err.contains("lookup failed"),
+            "{err}"
+        );
     }
 }
