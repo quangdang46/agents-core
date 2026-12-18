@@ -1617,10 +1617,15 @@ fn routed_params_with_resolved_cadence(
             });
             agents_core::schedule::validate_schedule_name(arg(args, "name"))
                 .map_err(|e| ToolCallError(e.to_string()))?;
-            for field in ["name", "prompt", "maxRuns"] {
+            // name/maxRuns null clears (forwarded); prompt
+            // null is absent like every other optional.
+            for field in ["name", "maxRuns"] {
                 if let Some(value) = args.get(field) {
                     params[field] = value.clone();
                 }
+            }
+            if let Some(prompt) = arg(args, "prompt") {
+                params["prompt"] = json!(prompt);
             }
             match schedule_cadence_arg(args)? {
                 Some(cadence) => {
@@ -1664,7 +1669,7 @@ fn switch_behavior(
     args: &Value,
 ) -> Result<(agents_core::ProviderSwitchBehavior, bool), ToolCallError> {
     match args.get("activeTurnBehavior") {
-        None => Ok((agents_core::ProviderSwitchBehavior::Direct, false)),
+        None | Some(Value::Null) => Ok((agents_core::ProviderSwitchBehavior::Direct, false)),
         Some(Value::String(v)) => match v.as_str() {
             "direct" => Ok((agents_core::ProviderSwitchBehavior::Direct, false)),
             "queue" => Ok((agents_core::ProviderSwitchBehavior::Queue, false)),
@@ -1687,7 +1692,7 @@ fn switch_behavior(
 /// refused before any frame is sent.
 fn promote_behavior(args: &Value) -> Result<agents_core::ActiveTurnBehavior, ToolCallError> {
     match args.get("activeTurnBehavior") {
-        None => Ok(agents_core::ActiveTurnBehavior::Steer),
+        None | Some(Value::Null) => Ok(agents_core::ActiveTurnBehavior::Steer),
         Some(Value::String(v)) => match v.as_str() {
             "steer" => Ok(agents_core::ActiveTurnBehavior::Steer),
             "interrupt" => Ok(agents_core::ActiveTurnBehavior::Interrupt),
@@ -1772,6 +1777,14 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             "tool '{name}' arguments must be an object"
         )));
     };
+    // Explicit null on an optional argument is absent,
+    // uniformly (schema type [x, "null"], executor arg()
+    // reads, and daemon RPC opt-field reads all agree).
+    // The one exception is schedule_update name/maxRuns,
+    // where null clears; those are handled by their
+    // executor/routed paths, and no conditional below
+    // treats them as present either way.
+    let present = |field: &str| matches!(obj.get(field), Some(v) if !v.is_null());
     let schema = tool_input_schema(name);
     let properties = schema["properties"]
         .as_object()
@@ -1795,7 +1808,7 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
     if let Some(required) = schema["required"].as_array() {
         for field in required.iter().filter_map(|f| f.as_str()) {
             match obj.get(field) {
-                None => {
+                None | Some(Value::Null) => {
                     return Err(ToolCallError(format!(
                         "tool '{name}' argument '{field}' is required"
                     )));
@@ -1813,21 +1826,24 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         // prompt/message are a documented one-of (schema oneOf):
         // exactly one, non-empty. Both present is ambiguous even
         // when equal; neither leaves the switch without a prompt.
-        match (obj.get("prompt"), obj.get("message")) {
-            (Some(_), Some(_)) => {
+        match (present("prompt"), present("message")) {
+            (true, true) => {
                 return Err(ToolCallError(
                     "tool 'switch_provider' arguments 'prompt' and 'message' are mutually exclusive; provide exactly one"
                         .to_string(),
                 ));
             }
-            (None, None) => {
+            (false, false) => {
                 return Err(ToolCallError(
                     "tool 'switch_provider' argument 'prompt' is required (or its 'message' alias)"
                         .to_string(),
                 ));
             }
-            (Some(Value::String(v)), None) | (None, Some(Value::String(v)))
-                if v.trim().is_empty() =>
+            _ if ["prompt", "message"].iter().any(|field| {
+                obj.get(*field)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.trim().is_empty())
+            }) =>
             {
                 return Err(ToolCallError(
                     "tool 'switch_provider' argument 'prompt' is required and must be non-empty"
@@ -1847,7 +1863,7 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             "tool 'respond_to_permission' argument 'message' requires behavior 'deny'".to_string(),
         ));
     }
-    if name == "create_agent" && obj.contains_key("idempotencyKey") && obj.contains_key("prompt") {
+    if name == "create_agent" && present("idempotencyKey") && present("prompt") {
         // A keyed create is a dedupe retry surface: running the
         // prompt on only the first attempt (or replaying it on a
         // retry) is ambiguous, so the pair is invalid params
@@ -1871,7 +1887,6 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         // Cadence exclusivity (schema allOf): cron xor
         // everyMs, timezone only with cron (timezone alone
         // retimes an existing cron schedule and stays valid).
-        let present = |field: &str| matches!(obj.get(field), Some(v) if !v.is_null());
         if present("cron") && present("everyMs") {
             return Err(ToolCallError(
                 "tool 'schedule_update' arguments 'cron' and 'everyMs' are mutually exclusive; provide at most one"
@@ -1889,7 +1904,6 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         // cron xor everyMs; target is agentId xor
         // provider+cwd. Protocol error here, not executor
         // isError after the call was accepted.
-        let present = |field: &str| matches!(obj.get(field), Some(v) if !v.is_null());
         match (present("cron"), present("everyMs")) {
             (true, true) => {
                 return Err(ToolCallError(
@@ -1955,28 +1969,28 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         }
     }
     if name == "create_workspace" {
-        // Native worktree fields are conditional: kind=worktree
-        // requires worktreeSlug; slug/refName/action without
+        // kind=worktree without worktreeSlug records an
+        // existing worktree at cwd (daemon workspace.create
+        // parity; the executor's record path). With a slug
+        // it cuts a native worktree. refName/action only
+        // mean anything for that native cut, so they
+        // require the slug; slug/refName/action without
         // kind=worktree would be silently dropped; checkout
         // requires refName.
         let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let has_slug = obj
-            .get("worktreeSlug")
-            .and_then(|v| v.as_str())
-            .is_some_and(|v| !v.trim().is_empty());
-        if kind == "worktree" && !has_slug {
-            return Err(ToolCallError(
-                "tool 'create_workspace' argument 'worktreeSlug' is required when kind is 'worktree'"
-                    .to_string(),
-            ));
-        }
         if kind != "worktree"
             && ["worktreeSlug", "refName", "action"]
                 .iter()
-                .any(|f| matches!(obj.get(*f), Some(v) if !v.is_null()))
+                .any(|f| present(f))
         {
             return Err(ToolCallError(
                 "tool 'create_workspace' worktree fields require kind 'worktree'".to_string(),
+            ));
+        }
+        if (present("refName") || present("action")) && !present("worktreeSlug") {
+            return Err(ToolCallError(
+                "tool 'create_workspace' arguments 'refName'/'action' require 'worktreeSlug' (native worktree); omit them to record an existing worktree"
+                    .to_string(),
             ));
         }
         if obj.get("action").and_then(|v| v.as_str()) == Some("checkout")
@@ -1991,7 +2005,7 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             ));
         }
     }
-    if let Some(notify) = obj.get("notifyAgentId") {
+    if let Some(notify) = obj.get("notifyAgentId").filter(|v| !v.is_null()) {
         // Durable finish notification only exists for a remote
         // child: without serverId the field was silently ignored
         // by the local executor.
@@ -2022,8 +2036,8 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
     // and never silently dropped/filtered as absent (model,
     // thinkingOptionId, workspaceId, title, projectId, modeId,
     // serverId, ...): no catalog string field has blank-as-clear
-    // semantics — clearing uses null where supported
-    // (schedule_update name) and omission everywhere else.
+    // semantics — explicit null is absent (or clears, for
+    // schedule_update name/maxRuns), blank is neither.
     // Required fields already failed above with their own
     // message; this covers the optional remainder.
     for (key, value) in obj {
@@ -3123,6 +3137,18 @@ fn run_workspace_script_timeout(
 /// catalog carries no JSON schemas yet, so the adapter owns them; when
 /// `ToolDefinition.input_schema` is populated upstream, this table
 /// should defer to it.
+///
+/// Explicit null on an optional argument is absent, uniformly:
+/// the table below writes each property's value type, and the
+/// post-pass at the end widens every non-required property to
+/// `[type, "null"]` (and adds `null` to its `enum`), matching
+/// the validator, the executor's `arg()` reads, and daemon RPC
+/// opt-field reads. Required properties stay non-null. The
+/// exception is `schedule_update` `name`/`maxRuns`, already
+/// nullable in the table because null there clears instead of
+/// meaning absent. Conditional fragments therefore speak of
+/// non-null presence (`present` below), never bare `required`,
+/// which JSON Schema would count a null as satisfying.
 pub fn tool_input_schema(name: &str) -> Value {
     let object = |properties: Value, required: &[&str]| {
         json!({
@@ -3132,7 +3158,20 @@ pub fn tool_input_schema(name: &str) -> Value {
             "additionalProperties": false,
         })
     };
-    match name {
+    // Schema fragment: `field` present with a non-null value.
+    let present = |field: &str| {
+        let mut properties = serde_json::Map::new();
+        properties.insert(field.to_string(), json!({ "not": { "type": "null" } }));
+        json!({ "properties": properties, "required": [field] })
+    };
+    let present_all = |fields: &[&str]| {
+        let mut properties = serde_json::Map::new();
+        for field in fields {
+            properties.insert(field.to_string(), json!({ "not": { "type": "null" } }));
+        }
+        json!({ "properties": properties, "required": fields })
+    };
+    let mut schema = match name {
         "create_agent" => {
             let mut schema = object(
                 json!({
@@ -3164,9 +3203,9 @@ pub fn tool_input_schema(name: &str) -> Value {
             // durable finish watch needs the remote host it
             // observes: notifyAgentId requires serverId.
             schema["allOf"] = json!([
-                { "not": { "required": ["idempotencyKey", "prompt"] } },
-                { "if": { "required": ["notifyAgentId"] },
-                  "then": { "required": ["serverId"] } }
+                { "not": present_all(&["idempotencyKey", "prompt"]) },
+                { "if": present("notifyAgentId"),
+                  "then": present("serverId") }
             ]);
             schema
         }
@@ -3217,8 +3256,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                 &["scheduleId"],
             );
             schema["allOf"] = json!([
-                { "not": { "required": ["cron", "everyMs"] } },
-                { "not": { "required": ["timezone", "everyMs"] } }
+                { "not": present_all(&["cron", "everyMs"]) },
+                { "not": present_all(&["timezone", "everyMs"]) }
             ]);
             schema
         }
@@ -3241,8 +3280,8 @@ pub fn tool_input_schema(name: &str) -> Value {
             // notifyAgentId requires serverId (validator
             // enforces it as -32602, never silently ignored).
             schema["allOf"] = json!([
-                { "if": { "required": ["notifyAgentId"] },
-                  "then": { "required": ["serverId"] } }
+                { "if": present("notifyAgentId"),
+                  "then": present("serverId") }
             ]);
             schema
         }
@@ -3275,8 +3314,8 @@ pub fn tool_input_schema(name: &str) -> Value {
             // invalid as neither (validator enforces the same
             // rule, including non-empty).
             schema["oneOf"] = json!([
-                { "required": ["prompt"], "not": { "required": ["message"] } },
-                { "required": ["message"], "not": { "required": ["prompt"] } }
+                { "allOf": [present("prompt"), { "not": present("message") }] },
+                { "allOf": [present("message"), { "not": present("prompt") }] }
             ]);
             schema
         }
@@ -3327,9 +3366,9 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "projectId": { "type": "string" },
                     "cwd": { "type": "string" },
                     "kind": { "type": "string", "enum": ["localCheckout", "local_checkout", "worktree", "directory"] },
-                    "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; required when kind is worktree" },
-                    "refName": { "type": "string", "description": "Base/existing branch for the worktree (required for action checkout)" },
-                    "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Worktree action; default branch-off" },
+                    "worktreeSlug": { "type": "string", "description": "Native worktree branch slug; with kind worktree cuts a new worktree, omission (or null) with kind worktree records an existing worktree at cwd" },
+                    "refName": { "type": "string", "description": "Base/existing branch for the native worktree (requires worktreeSlug; required for action checkout)" },
+                    "action": { "type": "string", "enum": ["branch-off", "checkout"], "description": "Native worktree action (requires worktreeSlug); default branch-off" },
                     "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts)" },
                     "background": { "type": "boolean", "description": "Background workspace, hidden from default lists" },
                     "idempotencyKey": { "type": "string", "minLength": 1, "description": "1..=256 bytes; daemon-wide creation key, a retry returns the same workspace" }
@@ -3338,25 +3377,27 @@ pub fn tool_input_schema(name: &str) -> Value {
             );
             // Worktree fields are conditional (validator
             // enforces the same rules as -32602): kind
-            // worktree requires worktreeSlug; slug/refName/
-            // action without kind worktree would be silently
-            // dropped; action checkout requires refName.
+            // worktree alone records an existing worktree;
+            // slug/refName/action require kind worktree, and
+            // refName/action require the slug (they only
+            // shape the native cut); action checkout
+            // requires refName.
             schema["allOf"] = json!([
-                { "if": {
-                      "properties": { "kind": { "const": "worktree" } },
-                      "required": ["kind"]
-                  },
-                  "then": { "required": ["worktreeSlug"] },
-                  "else": { "not": { "anyOf": [
-                      { "required": ["worktreeSlug"] },
-                      { "required": ["refName"] },
-                      { "required": ["action"] }
-                  ] } } },
+                { "if": { "anyOf": [
+                      present("worktreeSlug"),
+                      present("refName"),
+                      present("action")
+                  ] },
+                  "then": { "allOf": [
+                      { "properties": { "kind": { "const": "worktree" } },
+                        "required": ["kind"] },
+                      present("worktreeSlug")
+                  ] } },
                 { "if": {
                       "properties": { "action": { "const": "checkout" } },
                       "required": ["action"]
                   },
-                  "then": { "required": ["refName"] } }
+                  "then": present("refName") }
             ]);
             schema
         }
@@ -3400,29 +3441,46 @@ pub fn tool_input_schema(name: &str) -> Value {
                 }),
                 &["prompt"],
             );
+            let new_agent_present: Vec<Value> = [
+                "provider",
+                "cwd",
+                "model",
+                "modeId",
+                "thinkingOptionId",
+                "title",
+                "providerOptions",
+                "featureValues",
+                "systemPrompt",
+                "mcpServers",
+            ]
+            .iter()
+            .map(|field| present(field))
+            .collect();
             schema["allOf"] = json!([
                 { "oneOf": [
-                    { "required": ["cron"], "not": { "required": ["everyMs"] } },
-                    { "required": ["everyMs"], "not": { "required": ["cron"] } }
+                    { "allOf": [present("cron"), { "not": present("everyMs") }] },
+                    { "allOf": [present("everyMs"), { "not": present("cron") }] }
                 ]},
                 { "oneOf": [
-                    { "required": ["agentId"], "not": { "anyOf": [
-                        { "required": ["provider"] }, { "required": ["cwd"] },
-                        { "required": ["model"] }, { "required": ["modeId"] },
-                        { "required": ["thinkingOptionId"] }, { "required": ["title"] },
-                        { "required": ["providerOptions"] }, { "required": ["featureValues"] },
-                        { "required": ["systemPrompt"] }, { "required": ["mcpServers"] }
-                    ]}},
-                    { "required": ["provider", "cwd"],
-                      "not": { "required": ["agentId"] } }
+                    { "allOf": [
+                        present("agentId"),
+                        { "not": { "anyOf": new_agent_present } }
+                    ]},
+                    { "allOf": [
+                        present("provider"),
+                        present("cwd"),
+                        { "not": present("agentId") }
+                    ]}
                 ]},
                 // timezone retimes a cron cadence only: with
                 // everyMs (or no cadence) it would be silently
                 // dropped, so it requires cron (validator
                 // enforces the same rule as -32602).
-                { "if": { "required": ["timezone"] },
-                  "then": { "required": ["cron"],
-                            "not": { "required": ["everyMs"] } } }
+                { "if": present("timezone"),
+                  "then": { "allOf": [
+                      present("cron"),
+                      { "not": present("everyMs") }
+                  ] } }
             ]);
             schema
         }
@@ -3439,7 +3497,10 @@ pub fn tool_input_schema(name: &str) -> Value {
             );
             schema["allOf"] = json!([{
                 "not": {
-                    "properties": { "behavior": { "const": "allow" } },
+                    "properties": {
+                        "behavior": { "const": "allow" },
+                        "message": { "not": { "type": "null" } }
+                    },
                     "required": ["behavior", "message"]
                 }
             }]);
@@ -3450,7 +3511,50 @@ pub fn tool_input_schema(name: &str) -> Value {
         // claiming no arguments are accepted. A declared
         // ToolDefinition.input_schema wins in list_tools.
         _ => json!({ "type": "object" }),
+    };
+    // Null-as-absent post-pass (see the fn doc): widen every
+    // non-required property to accept explicit null.
+    if KNOWN_TOOLS.contains(&name) {
+        let required: Vec<String> = schema["required"]
+            .as_array()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|f| f.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            for (field, spec) in properties.iter_mut() {
+                if required.contains(field) {
+                    continue;
+                }
+                let Some(spec) = spec.as_object_mut() else {
+                    continue;
+                };
+                let widened = match spec.get("type") {
+                    Some(Value::String(kind)) => Some(json!([kind, "null"])),
+                    Some(Value::Array(kinds))
+                        if !kinds.iter().any(|k| k.as_str() == Some("null")) =>
+                    {
+                        let mut kinds = kinds.clone();
+                        kinds.push(json!("null"));
+                        Some(Value::Array(kinds))
+                    }
+                    _ => None,
+                };
+                if let Some(widened) = widened {
+                    spec.insert("type".to_string(), widened);
+                }
+                if let Some(Value::Array(allowed)) = spec.get_mut("enum") {
+                    if !allowed.iter().any(|v| v.is_null()) {
+                        allowed.push(Value::Null);
+                    }
+                }
+            }
+        }
     }
+    schema
 }
 
 /// The MCP server: catalog + executor, speaking JSON-RPC 2.0.
@@ -3563,7 +3667,9 @@ impl McpServer {
     }
 
     /// Handle one JSON-RPC request line. Returns the response line, or
-    /// `None` for notifications (no `id`) which get no reply.
+    /// `None` for notifications (an object with no `id` member),
+    /// which get no reply and are never dispatched — even when
+    /// the rest of the envelope is invalid.
     pub async fn handle_request(&self, line: &str) -> Option<String> {
         self.handle_request_with_budget(line, &agents_core::parse_budget::shared_parse_budget())
             .await
@@ -3606,12 +3712,31 @@ impl McpServer {
                 ));
             }
         };
+        // A notification is an object with no `id` member:
+        // it never gets a reply and is never dispatched,
+        // even when the rest of the envelope is invalid
+        // (wrong jsonrpc, non-string method, array params,
+        // unknown method, a tools/call shape). JSON-RPC
+        // forbids answering notifications, and answering
+        // only the invalid ones would leak which were
+        // accepted. A batch/non-object has no id member to
+        // claim notification status, and an object carrying
+        // an invalid id (null/bool/object/array/fraction)
+        // is a request with a bad id: both get -32600 below
+        // with a null id.
+        if req.as_object().is_some_and(|obj| !obj.contains_key("id")) {
+            return None;
+        }
         // Envelope validation (-32600): a batch array, a
         // non-object, a wrong/missing jsonrpc version, a
-        // non-string method, a null/bool/object id, or
-        // non-object params is an Invalid Request — previously
+        // missing/empty/non-string method, a
+        // null/bool/object/array/fractional id, or params
+        // present but not an object (null and arrays
+        // included) is an Invalid Request — previously
         // batches were silently dropped (client hung) and bad
         // shapes fell through to method-not-found/defaults.
+        // Ids are strings (empty included) or integers;
+        // extra top-level members are ignored.
         let valid_id =
             |v: &Value| v.as_str().is_some() || v.as_i64().is_some() || v.as_u64().is_some();
         let envelope_ok = req.is_object()
@@ -3646,9 +3771,19 @@ impl McpServer {
                 "Invalid Request: expected a JSON-RPC 2.0 object with a string method, string/integer id, and object params",
             ));
         }
-        // Notifications (no id) never get a response.
+        // Notifications returned above; a valid envelope
+        // here always carries a valid id.
         id.as_ref()?;
         let result: Result<Value, String> = match method.as_str() {
+            // Negotiation only, no lifecycle gate: the
+            // handler is stateless (requests dispatch
+            // concurrently), so initialize is not required
+            // before tools/list/tools/call/ping, may repeat,
+            // and notifications/initialized is an optional
+            // no-op notification. A missing/non-string/
+            // unknown protocolVersion negotiates the newest
+            // supported version; capabilities/clientInfo are
+            // accepted and ignored.
             "initialize" => {
                 let client_version = params
                     .get("protocolVersion")
@@ -3673,11 +3808,27 @@ impl McpServer {
             // closed — internal error on list, `isError` on
             // call, the same refusal the executor returns —
             // never the startup catalog.
-            "tools/list" => match self.executor.refresh_catalog().await {
-                Ok(Some(catalog)) => Ok(json!({ "tools": Self::list_tools_from(&catalog) })),
-                Ok(None) => Ok(json!({ "tools": self.list_tools() })),
-                Err(e) => return Some(error_response(id, -32603, &e.0)),
-            },
+            "tools/list" => {
+                // Single page: the whole (policy-filtered)
+                // catalog fits one result and no nextCursor
+                // is ever issued, so any cursor a client
+                // sends back is unknown. Refuse it instead
+                // of ignoring it and re-serving page one,
+                // which a paging client would loop on.
+                // cursor:null is absent, like tool arguments.
+                if matches!(params.get("cursor"), Some(v) if !v.is_null()) {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        "invalid params: unknown cursor (tools/list is a single page; no nextCursor is issued)",
+                    ));
+                }
+                match self.executor.refresh_catalog().await {
+                    Ok(Some(catalog)) => Ok(json!({ "tools": Self::list_tools_from(&catalog) })),
+                    Ok(None) => Ok(json!({ "tools": self.list_tools() })),
+                    Err(e) => return Some(error_response(id, -32603, &e.0)),
+                }
+            }
             "tools/call" => {
                 let name = params
                     .get("name")
@@ -4545,6 +4696,246 @@ mod tests {
     }
 
     #[test]
+    fn explicit_null_optional_args_are_absent_matrix() {
+        // Every optional argument of every known tool:
+        // schema advertises [type, "null"] (enum gains null
+        // too) and the validator accepts an explicit null on
+        // a valid base call — null is absent, matching the
+        // executor and daemon RPC opt-field reads. Required
+        // arguments stay non-null in schema and validator.
+        // The only validator refusals are the conditional-
+        // required fields whose null-as-absent leaves the
+        // call without a required alternative (switch
+        // message with no prompt; schedule_create agentId /
+        // cron with no provider+cwd / everyMs) — refused as
+        // missing-required, never as a type error.
+        let bases: Vec<(&str, Value)> = vec![
+            ("create_agent", json!({ "provider": "mock", "cwd": "/tmp" })),
+            ("list_agents", json!({})),
+            (
+                "send_agent_message",
+                json!({ "agentId": "a", "message": "hi" }),
+            ),
+            ("cancel_agent", json!({ "agentId": "a" })),
+            ("archive_agent", json!({ "agentId": "a" })),
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "message": "go" }),
+            ),
+            ("list_agent_queue", json!({ "agentId": "a" })),
+            (
+                "withdraw_queued_message",
+                json!({ "agentId": "a", "messageId": "m" }),
+            ),
+            (
+                "promote_queued_message",
+                json!({ "agentId": "a", "messageId": "m" }),
+            ),
+            ("rewind_agent", json!({ "agentId": "a", "messageId": "m" })),
+            ("fork_agent", json!({ "agentId": "a" })),
+            ("create_workspace", json!({ "cwd": "/tmp" })),
+            ("list_workspaces", json!({})),
+            ("workspace_status", json!({ "cwd": "/tmp" })),
+            (
+                "run_script",
+                json!({ "workspaceId": "w", "script": "build" }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "cron": "0 9 * * *", "agentId": "a" }),
+            ),
+            ("schedule_list", json!({})),
+            ("schedule_pause", json!({ "scheduleId": "s" })),
+            ("schedule_resume", json!({ "scheduleId": "s" })),
+            ("schedule_delete", json!({ "scheduleId": "s" })),
+            ("schedule_update", json!({ "scheduleId": "s" })),
+            ("list_hosts", json!({})),
+            (
+                "respond_to_permission",
+                json!({ "agentId": "a", "requestId": "r", "behavior": "allow" }),
+            ),
+        ];
+        assert_eq!(
+            bases.iter().map(|(tool, _)| *tool).collect::<Vec<_>>(),
+            KNOWN_TOOLS,
+            "matrix must cover every known tool"
+        );
+        let conditional_required = [
+            ("switch_provider", "message"),
+            ("schedule_create", "agentId"),
+            ("schedule_create", "cron"),
+        ];
+        let mut optional_count = 0usize;
+        for (tool, base) in &bases {
+            assert!(validate_tool_args(tool, base).is_ok(), "{tool} base {base}");
+            let schema = tool_input_schema(tool);
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .map(|fields| fields.iter().filter_map(|f| f.as_str()).collect())
+                .unwrap_or_default();
+            for (field, spec) in schema["properties"].as_object().unwrap() {
+                let mut args = base.clone();
+                args[field] = Value::Null;
+                if required.contains(&field.as_str()) {
+                    assert!(
+                        !spec["type"].to_string().contains("null"),
+                        "{tool}.{field} required but nullable: {spec}"
+                    );
+                    assert!(
+                        validate_tool_args(tool, &args).is_err(),
+                        "{tool}.{field} required null accepted"
+                    );
+                    continue;
+                }
+                optional_count += 1;
+                let types = spec["type"].as_array().unwrap_or_else(|| {
+                    panic!("{tool}.{field} optional type not [x, null]: {spec}")
+                });
+                assert_eq!(types.len(), 2, "{tool}.{field}: {spec}");
+                assert_eq!(types[1], "null", "{tool}.{field}: {spec}");
+                if let Some(allowed) = spec["enum"].as_array() {
+                    assert!(
+                        allowed.iter().any(|v| v.is_null()),
+                        "{tool}.{field} enum lacks null: {spec}"
+                    );
+                }
+                match validate_tool_args(tool, &args) {
+                    Ok(()) => assert!(
+                        !conditional_required.contains(&(*tool, field.as_str())),
+                        "{tool}.{field} null should leave a conditional requirement unmet"
+                    ),
+                    Err(e) => {
+                        assert!(
+                            conditional_required.contains(&(*tool, field.as_str())),
+                            "{tool}.{field} explicit null refused: {}",
+                            e.0
+                        );
+                        assert!(e.0.contains("required"), "{tool}.{field}: {}", e.0);
+                    }
+                }
+            }
+        }
+        assert!(
+            optional_count >= 90,
+            "matrix covered only {optional_count} optional args"
+        );
+        // Conditional combinations: a null partner never
+        // counts as present for exclusivity/requirement.
+        for (tool, args) in [
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": "k", "prompt": null }),
+            ),
+            (
+                "create_agent",
+                json!({ "provider": "mock", "cwd": "/tmp", "idempotencyKey": null, "prompt": "hi" }),
+            ),
+            (
+                "switch_provider",
+                json!({ "agentId": "a", "provider": "mock2", "prompt": "go", "message": null }),
+            ),
+            (
+                "create_workspace",
+                json!({ "cwd": "/tmp", "kind": "worktree", "worktreeSlug": null, "refName": null, "action": null }),
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 60000, "cron": null, "timezone": null, "provider": "mock", "cwd": "/tmp", "agentId": null }),
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": "s", "cron": "0 9 * * *", "everyMs": null, "timezone": null }),
+            ),
+            (
+                "respond_to_permission",
+                json!({ "agentId": "a", "requestId": "r", "behavior": "allow", "message": null }),
+            ),
+        ] {
+            assert!(validate_tool_args(tool, &args).is_ok(), "{tool} {args}");
+        }
+        // notifyAgentId present with serverId null still
+        // refuses: null serverId is absent, not a host.
+        assert!(validate_tool_args(
+            "create_agent",
+            &json!({ "provider": "mock", "cwd": "/tmp", "notifyAgentId": "p", "serverId": null })
+        )
+        .is_err());
+        // Executor-side behavior mapping and routed params
+        // agree: null behavior is the default, routed
+        // schedule_update drops a null prompt but forwards
+        // the null-clear name, routed slug-less worktree
+        // forwards kind with no slug.
+        assert_eq!(
+            switch_behavior(&json!({ "activeTurnBehavior": null })).unwrap(),
+            (agents_core::ProviderSwitchBehavior::Direct, false)
+        );
+        assert_eq!(
+            promote_behavior(&json!({ "activeTurnBehavior": null })).unwrap(),
+            agents_core::ActiveTurnBehavior::Steer
+        );
+        let (_, params) = routed_params(
+            "schedule_update",
+            &json!({ "scheduleId": "s", "name": null, "prompt": null, "maxRuns": null }),
+        )
+        .unwrap();
+        assert!(params["name"].is_null(), "{params}");
+        assert!(params["maxRuns"].is_null(), "{params}");
+        assert!(params.get("prompt").is_none(), "{params}");
+        let (rpc, params) = routed_params(
+            "create_workspace",
+            &json!({ "cwd": "/tmp", "kind": "worktree", "worktreeSlug": null }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "workspace.create");
+        assert_eq!(params["kind"], "worktree");
+        assert!(params.get("worktreeSlug").is_none(), "{params}");
+    }
+
+    #[tokio::test]
+    async fn create_workspace_slugless_worktree_records_existing() {
+        // kind=worktree with no slug (or explicit nulls)
+        // records the existing directory as a worktree
+        // workspace; it does not cut a native worktree.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core.clone());
+        let cwd = home.path().to_string_lossy().into_owned();
+        let created = executor
+            .call(
+                "create_workspace",
+                json!({
+                    "cwd": cwd,
+                    "kind": "worktree",
+                    "worktreeSlug": null,
+                    "refName": null,
+                    "action": null,
+                    "serverId": null,
+                    "background": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let workspace_id = created["workspaceId"].as_str().unwrap();
+        let workspaces = core.list_workspaces_filtered(true, true).await;
+        let workspace = workspaces
+            .iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .expect("recorded workspace");
+        assert_eq!(workspace.kind, WorkspaceKind::Worktree);
+        assert_eq!(workspace.cwd, cwd);
+        assert!(!workspace.is_agents_owned_worktree);
+        // Null optional booleans on list tools are absent.
+        let listed = executor
+            .call(
+                "list_workspaces",
+                json!({ "includeArchived": null, "includeBackground": null, "serverId": null }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn parity_validators_and_schemas() {
         // create_agent accepts the full config surface.
         let schema = tool_input_schema("create_agent");
@@ -4579,7 +4970,7 @@ mod tests {
             let timezone = &tool_input_schema(tool)["properties"]["timezone"];
             assert_eq!(
                 timezone["enum"],
-                json!(["UTC", "Etc/UTC", "GMT", "Etc/GMT"]),
+                json!(["UTC", "Etc/UTC", "GMT", "Etc/GMT", null]),
                 "{tool}"
             );
             assert!(
@@ -4652,12 +5043,29 @@ mod tests {
                 "{tool}.{field}: {spec}"
             );
         }
-        // create_workspace worktree conditionals.
+        // create_workspace worktree conditionals: kind
+        // worktree alone records an existing worktree
+        // (daemon parity), refName/action without a slug
+        // have nothing to shape and refuse.
         assert!(validate_tool_args(
             "create_workspace",
             &json!({"cwd": "/tmp", "kind": "worktree"})
         )
-        .is_err());
+        .is_ok());
+        assert!(validate_tool_args(
+            "create_workspace",
+            &json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": null, "refName": null, "action": null})
+        )
+        .is_ok());
+        for bad in [
+            json!({"cwd": "/tmp", "kind": "worktree", "refName": "main"}),
+            json!({"cwd": "/tmp", "kind": "worktree", "action": "branch-off"}),
+        ] {
+            assert!(
+                validate_tool_args("create_workspace", &bad).is_err(),
+                "{bad}"
+            );
+        }
         assert!(validate_tool_args(
             "create_workspace",
             &json!({"cwd": "/tmp", "worktreeSlug": "feat-x"})
@@ -4683,29 +5091,36 @@ mod tests {
         // allowed, and a rule dropped from the validator
         // fails here even if the schema keeps it.
         // (tool, schema key, fragment, rejected args, accepted args)
+        // Non-null presence fragment (explicit null is
+        // absent, so bare `required` would miscount it).
+        let present = |field: &str| {
+            let mut properties = serde_json::Map::new();
+            properties.insert(field.to_string(), json!({ "not": { "type": "null" } }));
+            json!({ "properties": properties, "required": [field] })
+        };
         let notify_fragment = json!({
-            "if": { "required": ["notifyAgentId"] },
-            "then": { "required": ["serverId"] }
+            "if": present("notifyAgentId"),
+            "then": present("serverId")
         });
         let worktree_fragment = json!({
-            "if": {
-                "properties": { "kind": { "const": "worktree" } },
-                "required": ["kind"]
-            },
-            "then": { "required": ["worktreeSlug"] },
-            "else": { "not": { "anyOf": [
-                { "required": ["worktreeSlug"] },
-                { "required": ["refName"] },
-                { "required": ["action"] }
-            ] } }
+            "if": { "anyOf": [
+                present("worktreeSlug"),
+                present("refName"),
+                present("action")
+            ] },
+            "then": { "allOf": [
+                { "properties": { "kind": { "const": "worktree" } },
+                  "required": ["kind"] },
+                present("worktreeSlug")
+            ] }
         });
         let conditionals: Vec<(&str, &str, Value, Value, Value)> = vec![
             (
                 "switch_provider",
                 "oneOf",
                 json!([
-                    { "required": ["prompt"], "not": { "required": ["message"] } },
-                    { "required": ["message"], "not": { "required": ["prompt"] } }
+                    { "allOf": [present("prompt"), { "not": present("message") }] },
+                    { "allOf": [present("message"), { "not": present("prompt") }] }
                 ]),
                 json!({"agentId": "a", "provider": "mock2", "prompt": "x", "message": "y"}),
                 json!({"agentId": "a", "provider": "mock2", "message": "y"}),
@@ -4714,9 +5129,11 @@ mod tests {
                 "schedule_create",
                 "allOf",
                 json!({
-                    "if": { "required": ["timezone"] },
-                    "then": { "required": ["cron"],
-                              "not": { "required": ["everyMs"] } }
+                    "if": present("timezone"),
+                    "then": { "allOf": [
+                        present("cron"),
+                        { "not": present("everyMs") }
+                    ] }
                 }),
                 json!({"prompt": "x", "everyMs": 60000, "timezone": "UTC", "provider": "mock", "cwd": "/tmp"}),
                 json!({"prompt": "x", "cron": "0 9 * * *", "timezone": "UTC", "provider": "mock", "cwd": "/tmp"}),
@@ -4725,8 +5142,17 @@ mod tests {
                 "create_workspace",
                 "allOf",
                 worktree_fragment.clone(),
+                json!({"cwd": "/tmp", "kind": "directory", "worktreeSlug": "feat-x"}),
+                // Slug-less kind worktree records the
+                // existing worktree at cwd.
                 json!({"cwd": "/tmp", "kind": "worktree"}),
-                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x"}),
+            ),
+            (
+                "create_workspace",
+                "allOf",
+                worktree_fragment.clone(),
+                json!({"cwd": "/tmp", "kind": "worktree", "refName": "main"}),
+                json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": null}),
             ),
             (
                 "create_workspace",
@@ -4750,7 +5176,7 @@ mod tests {
                         "properties": { "action": { "const": "checkout" } },
                         "required": ["action"]
                     },
-                    "then": { "required": ["refName"] }
+                    "then": present("refName")
                 }),
                 json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout"}),
                 json!({"cwd": "/tmp", "kind": "worktree", "worktreeSlug": "feat-x", "action": "checkout", "refName": "main"}),
@@ -4853,6 +5279,57 @@ mod tests {
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(v["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+        // Lenient negotiation, no lifecycle gate (docs/mcp.md):
+        // missing/non-string/unknown versions negotiate the
+        // newest supported, initialize may repeat, and
+        // tools/list works without any initialize at all.
+        for line in [
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":7}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        ] {
+            let resp = server.handle_request(line).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(
+                v["result"]["protocolVersion"], LATEST_PROTOCOL_VERSION,
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_list_cursor_is_unknown_single_page() {
+        let server = mock_server();
+        // No nextCursor is ever issued; a cursor back is
+        // unknown and refused, never ignored into a re-served
+        // first page a paging client would loop on.
+        for params in [
+            json!({ "cursor": "abc" }),
+            json!({ "cursor": "" }),
+            json!({ "cursor": 7 }),
+        ] {
+            let req =
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params });
+            let resp = server.handle_request(&req.to_string()).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["error"]["code"], -32602, "{params}: {v}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains("cursor"),
+                "{v}"
+            );
+        }
+        // cursor:null is absent; the result carries no
+        // nextCursor member at all.
+        let resp = server
+            .handle_request(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":null}}"#,
+            )
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert!(v["result"]["tools"].is_array(), "{v}");
+        assert!(v["result"].get("nextCursor").is_none(), "{v}");
     }
 
     #[tokio::test]
@@ -4940,6 +5417,22 @@ mod tests {
             .handle_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
         assert!(resp.is_none());
+        // No id member = notification: no reply even when
+        // the rest of the envelope is invalid or the method
+        // is a request method — and never dispatched (a
+        // no-id tools/call must not run the tool).
+        for line in [
+            r#"{"method":"ping"}"#,
+            r#"{"jsonrpc":"1.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":7}"#,
+            r#"{"jsonrpc":"2.0"}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":[1]}"#,
+            r#"{"jsonrpc":"2.0","method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_agents","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        ] {
+            assert!(server.handle_request(line).await.is_none(), "{line}");
+        }
     }
 
     #[tokio::test]
@@ -4954,20 +5447,36 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":7}"#,
             r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[1]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":""}"#,
             r#""just a string""#,
         ] {
             let resp = server.handle_request(line).await.unwrap();
             let v: Value = serde_json::from_str(&resp).unwrap();
             assert_eq!(v["error"]["code"], -32600, "{line}");
         }
-        // Valid request + notification still behave.
-        let resp = server
-            .handle_request(r#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#)
-            .await
-            .unwrap();
-        let v: Value = serde_json::from_str(&resp).unwrap();
-        assert_eq!(v["id"], "x");
-        assert!(v.get("result").is_some());
+        // Valid request + notification still behave. Ids
+        // echo exactly: string (empty included), integer
+        // (negative included); extra members are ignored;
+        // params may be absent or an object.
+        for (line, id) in [
+            (r#"{"jsonrpc":"2.0","id":"x","method":"ping"}"#, json!("x")),
+            (
+                r#"{"jsonrpc":"2.0","id":"","method":"ping","params":{}}"#,
+                json!(""),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":-3,"method":"ping","extra":true}"#,
+                json!(-3),
+            ),
+        ] {
+            let resp = server.handle_request(line).await.unwrap();
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["id"], id, "{line}");
+            assert!(v.get("result").is_some(), "{line}");
+        }
     }
 
     #[tokio::test]
@@ -5279,9 +5788,15 @@ mod tests {
         assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
         // Schemas advertise serverId on routed tools.
         let schema = tool_input_schema("list_agents");
-        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
         let schema = tool_input_schema("create_agent");
-        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[tokio::test]
@@ -5941,18 +6456,28 @@ mod tests {
         // Schema pins the required fields and the behavior enum.
         let schema = tool_input_schema("switch_provider");
         assert_eq!(schema["required"], json!(["agentId", "provider"]));
+        // oneOf over non-null presence: prompt:null with a
+        // message (and vice versa) is exactly-one, not both.
+        let present = |field: &str| {
+            let mut properties = serde_json::Map::new();
+            properties.insert(field.to_string(), json!({ "not": { "type": "null" } }));
+            json!({ "properties": properties, "required": [field] })
+        };
         assert_eq!(
             schema["oneOf"],
             json!([
-                { "required": ["prompt"], "not": { "required": ["message"] } },
-                { "required": ["message"], "not": { "required": ["prompt"] } }
+                { "allOf": [present("prompt"), { "not": present("message") }] },
+                { "allOf": [present("message"), { "not": present("prompt") }] }
             ])
         );
         assert_eq!(
             schema["properties"]["activeTurnBehavior"]["enum"],
-            json!(["queue", "direct", "interrupt"])
+            json!(["queue", "direct", "interrupt", null])
         );
-        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[tokio::test]
@@ -6040,9 +6565,12 @@ mod tests {
         assert_eq!(schema["required"], json!(["agentId", "messageId"]));
         assert_eq!(
             schema["properties"]["activeTurnBehavior"]["enum"],
-            json!(["steer", "interrupt"])
+            json!(["steer", "interrupt", null])
         );
-        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[tokio::test]
@@ -6095,7 +6623,10 @@ mod tests {
         assert_eq!(core.fetch_timeline(&agent.id, 0, 200).await.len(), 2);
         let schema = tool_input_schema("rewind_agent");
         assert_eq!(schema["required"], json!(["agentId", "messageId"]));
-        assert_eq!(schema["properties"]["serverId"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[tokio::test]
@@ -6698,7 +7229,7 @@ mod tests {
             }
             assert_eq!(
                 tool_input_schema(tool)["properties"]["serverId"]["type"],
-                "string",
+                json!(["string", "null"]),
                 "{tool}"
             );
         }
@@ -7156,12 +7687,15 @@ mod tests {
                     .unwrap_or_default();
                 // One-of groups (switch_provider prompt|message)
                 // render as a single `a|b` entry, escaped for the
-                // Markdown table.
+                // Markdown table. Each branch is
+                // allOf[present(field), not present(other)]
+                // (non-null presence; explicit null is absent),
+                // so the name rides the first allOf entry.
                 if let Some(groups) = schema["oneOf"].as_array() {
                     let names: Vec<&str> = groups
                         .iter()
                         .flat_map(|group| {
-                            group["required"]
+                            group["allOf"][0]["required"]
                                 .as_array()
                                 .unwrap()
                                 .iter()
