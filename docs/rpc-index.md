@@ -337,6 +337,10 @@ failures). The remaining typed wire codes are
 core failures use `AgentsError::wire_code`
 (single source, shared with CLI/MCP); only generic
 io/storage/other failures keep the per-operation fallback.
+A plugin deadline (`initialize`, request, or stdin write) is
+the typed `timeout` code on every plugin RPC, never the
+`plugin_error`/`workspace_create_failed` fallback, so routed
+CLI callers exit `124` like the local plugin commands.
 Branch on `code`, not on the human-readable `message`. The
 drift test asserts every error-code literal in the daemon
 dispatch/auth code and every `wire_code` value is named here.

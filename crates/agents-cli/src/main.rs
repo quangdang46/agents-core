@@ -1117,6 +1117,18 @@ fn daemon_holds_home(home: &std::path::Path) -> bool {
 /// maps to loopback. Discovery is trusted only while the home
 /// flock is held and its pid matches the pid-file record, so a
 /// stale file from a crashed daemon is never followed.
+///
+/// An explicit flag/env value is validated here, for every
+/// command (`invalid_config`, exit 2): a local command must
+/// not silently ignore a URL that could never be used, and a
+/// daemon-backed command must not report it as a generic
+/// runtime failure. Discovered/config-derived URLs are not
+/// usage errors — a non-loopback `daemon.listen` is a
+/// legitimate bind, refused only at the connect gate (the
+/// local credential is loopback-only, exit 1) when a daemon
+/// call actually needs it; an unparseable `daemon.listen`
+/// names the config instead of silently falling back to a
+/// different address than the operator configured.
 fn resolve_daemon_url(
     home: &std::path::Path,
     flag: Option<String>,
@@ -1130,6 +1142,7 @@ fn resolve_daemon_url(
                     .to_string(),
             ));
         }
+        daemon_client::validate_explicit_daemon_url(url)?;
         return Ok(url.to_string());
     }
     if daemon_holds_home(home) {
@@ -1158,8 +1171,11 @@ fn resolve_daemon_url(
         .load_daemon_config()
         .ok()
         .map(|c| c.daemon.listen);
-    let (host, port) = agents_core::resolve_listen(None, None, listen.as_deref())
-        .unwrap_or(("127.0.0.1".into(), 6767));
+    let (host, port) = agents_core::resolve_listen(None, None, listen.as_deref()).map_err(|e| {
+        agents_core::AgentsError::InvalidConfig(format!(
+            "{e} in config.json; fix daemon.listen or pass --daemon-url"
+        ))
+    })?;
     let host = match host.as_str() {
         "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
         h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
@@ -1233,6 +1249,39 @@ async fn routed_required(
                 "daemon released this home while routing {rpc}; retry the command"
             ))
         })
+}
+
+/// Response deadline for one routed plugin RPC. A call that
+/// may respawn a crashed plugin and then issue a request
+/// legitimately takes up to
+/// [`agents_plugins::PLUGIN_RESPAWN_REQUEST_WORST_CASE`]
+/// (80s at the default plugin deadlines: initialize
+/// write+answer, then request write+answer) before the
+/// daemon can answer — the old flat 40s reported a CLI
+/// timeout (outcome unknown) while the daemon was still
+/// inside the plugin's budget, and also cut off
+/// `usage.list_reports` inside its 60s listing budget.
+/// Those RPCs get 90s; provider session runs and worktree
+/// operations keep their long 600s; list/logs/settings/stop
+/// never wait on a plugin answer and keep 40s.
+fn plugin_routed_timeout_secs(rpc: &str) -> u64 {
+    match rpc {
+        "plugin.provider.session.run"
+        | "plugin.worktree.create"
+        | "plugin.worktree.remove"
+        | "plugin.worktree.restore" => 600,
+        "plugin.tool.call"
+        | "plugin.usage.check"
+        | "usage.list_reports"
+        | "plugin.tunnel.status"
+        | "plugin.tunnel.open"
+        | "plugin.tunnel.close"
+        | "plugin.provider.status"
+        | "plugin.provider.catalog"
+        | "plugin.restart"
+        | "plugin.reload" => 90,
+        _ => 40,
+    }
 }
 
 /// Build a core for one CLI command. The CLI never owns the home
@@ -1691,13 +1740,14 @@ fn routed_daemon_code_exit(code: &str) -> Option<i32> {
 
 /// Local plugin failure in the routed shape: the daemon maps
 /// a plugin manager error to `plugin_not_found` (exit 3),
-/// `permission_denied`, `invalid_request` for `-32602`
-/// invalid params (CLI `invalid_config`, exit 2), and
-/// `plugin_error` for everything else (daemon
-/// `plugin_rpc_error`). Mirror it locally instead of
-/// flattening to `error`: the `plugin_error: ` prefix is the
-/// flattened routed form, so `--json` code and the human
-/// message read the same on both paths.
+/// `permission_denied`, `timeout` for a plugin deadline
+/// (exit 124), `invalid_request` for `-32602` invalid
+/// params (CLI `invalid_config`, exit 2), and `plugin_error`
+/// for everything else (daemon `plugin_rpc_error`). Mirror
+/// it locally instead of flattening to `error`: the
+/// `plugin_error: ` prefix is the flattened routed form, so
+/// `--json` code and the human message read the same on both
+/// paths.
 fn local_plugin_error(error: agents_plugins::PluginError) -> agents_core::AgentsError {
     use agents_plugins::PluginError;
     match error {
@@ -1705,6 +1755,10 @@ fn local_plugin_error(error: agents_plugins::PluginError) -> agents_core::Agents
         PluginError::PermissionDenied { message, .. } => {
             agents_core::AgentsError::PermissionDenied(message)
         }
+        PluginError::Timeout { plugin, millis } => agents_core::AgentsError::Timeout {
+            operation: format!("plugin '{plugin}' request"),
+            waited_ms: millis,
+        },
         PluginError::Rpc {
             code: -32602,
             message,
@@ -3858,13 +3912,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // Fail-closed: a daemon holding the home that
                 // cannot be reached is an error here, never a
                 // duplicate local manager racing its plugins.
-                let timeout_secs = if rpc == "plugin.provider.session.run"
-                    || rpc.starts_with("plugin.worktree.")
-                {
-                    600
-                } else {
-                    40
-                };
+                let timeout_secs = plugin_routed_timeout_secs(rpc);
                 let (payload, updates) = daemon_client::call_daemon_gated_with_updates(
                     &home,
                     &daemon_url,
@@ -6330,6 +6378,38 @@ mod cli_taxonomy_tests {
             })),
             ("invalid_config".to_string(), 2)
         );
+        // A plugin deadline is the typed timeout taxonomy
+        // locally (`timeout`/124), matching the daemon's
+        // `timeout` wire code routed — in both flattened
+        // positions (direct plugin RPC and the routing
+        // wrapper) — never `plugin_error`/1.
+        let error = local_plugin_error(PluginError::Timeout {
+            plugin: "p".into(),
+            millis: 30_000,
+        });
+        assert!(
+            matches!(
+                error,
+                E::Timeout {
+                    waited_ms: 30_000,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error_code_exit(&error), ("timeout".to_string(), 124));
+        for message in [
+            "timeout: plugin 'p' timed out after 30000ms",
+            "daemon holds this home but routing plugin.tool.call failed \
+             (timeout: plugin 'p' timed out after 30000ms); \
+             check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback",
+        ] {
+            assert_eq!(
+                error_code_exit(&E::Other(message.into())),
+                ("timeout".to_string(), 124),
+                "{message}"
+            );
+        }
         // Generic forge failure: `forge_error`/1 like the
         // routed path; gate refusals stay exit 2.
         let error = local_forge_error(E::Other("gh exploded".into()));
@@ -6343,6 +6423,128 @@ mod cli_taxonomy_tests {
             error_code_exit(&local_forge_error(E::InvalidConfig("bad repo".into()))),
             ("invalid_config".to_string(), 2)
         );
+    }
+
+    #[test]
+    fn routed_plugin_deadline_covers_respawn_worst_case() {
+        // Every RPC that may respawn + request (or run the
+        // 60s usage listing) outwaits the plugin manager's
+        // own worst case; provider/worktree keep 600s;
+        // answer-free RPCs keep the short deadline.
+        for rpc in [
+            "plugin.tool.call",
+            "plugin.usage.check",
+            "usage.list_reports",
+            "plugin.tunnel.status",
+            "plugin.tunnel.open",
+            "plugin.tunnel.close",
+            "plugin.provider.status",
+            "plugin.provider.catalog",
+            "plugin.restart",
+            "plugin.reload",
+        ] {
+            let secs = plugin_routed_timeout_secs(rpc);
+            assert!(
+                std::time::Duration::from_secs(secs)
+                    > agents_plugins::PLUGIN_RESPAWN_REQUEST_WORST_CASE,
+                "{rpc}: {secs}s"
+            );
+            assert!(
+                std::time::Duration::from_secs(secs) > agents_plugins::PLUGIN_USAGE_LIST_TIMEOUT,
+                "{rpc}: {secs}s"
+            );
+        }
+        for rpc in [
+            "plugin.provider.session.run",
+            "plugin.worktree.create",
+            "plugin.worktree.remove",
+            "plugin.worktree.restore",
+        ] {
+            assert_eq!(plugin_routed_timeout_secs(rpc), 600, "{rpc}");
+        }
+        for rpc in [
+            "plugin.list",
+            "plugin.logs",
+            "plugin.settings.get",
+            "plugin.settings.set",
+            "plugin.stop",
+        ] {
+            assert_eq!(plugin_routed_timeout_secs(rpc), 40, "{rpc}");
+        }
+    }
+
+    #[test]
+    fn resolve_daemon_url_explicit_vs_config_derived() {
+        let home = std::env::temp_dir().join(format!(
+            "agents-cli-resolve-url-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        // Explicit flag/env: blank and every invalid spelling
+        // is invalid_config/2 at resolution, whatever the
+        // command; a valid loopback URL resolves (trimmed).
+        for flag in [
+            "",
+            "   ",
+            "http://127.0.0.1:6767",
+            "ws://192.168.1.5:6767",
+            "ws://user:pass@127.0.0.1:6767",
+            "ws://127.0.0.1:99999",
+        ] {
+            let error = resolve_daemon_url(&home, Some(flag.into())).unwrap_err();
+            assert_eq!(
+                error_code_exit(&error),
+                ("invalid_config".to_string(), 2),
+                "{flag:?}: {error}"
+            );
+        }
+        assert_eq!(
+            resolve_daemon_url(&home, Some(" ws://127.0.0.1:6767 ".into())).unwrap(),
+            "ws://127.0.0.1:6767"
+        );
+        // No flag, no config: loopback default.
+        assert_eq!(
+            resolve_daemon_url(&home, None).unwrap(),
+            "ws://127.0.0.1:6767"
+        );
+        // Config-derived non-loopback listen resolves as-is
+        // (a legitimate bind; the connect gate refuses the
+        // credential at exit 1, pinned in daemon_client) —
+        // it is not a usage error at resolution.
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"version":1,"daemon":{"listen":"192.168.1.5:7001"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_daemon_url(&home, None).unwrap(),
+            "ws://192.168.1.5:7001"
+        );
+        // An explicit valid flag wins over the config listen.
+        assert_eq!(
+            resolve_daemon_url(&home, Some("ws://127.0.0.1:9".into())).unwrap(),
+            "ws://127.0.0.1:9"
+        );
+        // Unparseable daemon.listen names the config as
+        // invalid_config/2 instead of silently using the
+        // default address.
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"version":1,"daemon":{"listen":"not-a-listen"}}"#,
+        )
+        .unwrap();
+        let error = resolve_daemon_url(&home, None).unwrap_err();
+        assert_eq!(
+            error_code_exit(&error),
+            ("invalid_config".to_string(), 2),
+            "{error}"
+        );
+        assert!(error.to_string().contains("daemon.listen"), "{error}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

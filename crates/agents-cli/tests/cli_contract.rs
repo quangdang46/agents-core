@@ -1510,6 +1510,129 @@ fn empty_home_and_daemon_url_are_usage_errors() {
     );
 }
 
+/// An explicit `--daemon-url` / `$AGENTS_DAEMON_URL` that can
+/// never be used is `invalid_config` / exit 2 on every
+/// command — local (`ls`), daemon-if-it-holds-home with no
+/// daemon (`archive`), and daemon-required (`plugin logs`) —
+/// never silently ignored locally and never a generic exit 1
+/// only inside a daemon call. A valid loopback URL is
+/// accepted everywhere: local/no-daemon commands run, and
+/// the daemon-required one fails at runtime (exit 1).
+#[test]
+fn invalid_daemon_url_is_usage_error_on_every_command() {
+    let home = TempHome::new();
+    let run = |url: Option<&str>, env_url: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents"));
+        cmd.arg("--home")
+            .arg(home.path())
+            .env_remove("AGENTS_DAEMON_URL");
+        if let Some(url) = url {
+            cmd.arg("--daemon-url").arg(url);
+        }
+        if let Some(env_url) = env_url {
+            cmd.env("AGENTS_DAEMON_URL", env_url);
+        }
+        cmd.args(args).output().unwrap()
+    };
+    let contexts: Vec<Vec<&str>> = vec![
+        vec!["--json", "ls"],
+        vec!["--json", "archive", "nope"],
+        vec!["--json", "plugin", "logs", "nope"],
+    ];
+    for url in [
+        "",
+        "   ",
+        "http://127.0.0.1:6767",
+        "ws://192.168.1.5:6767",
+        "ws://evil.example:6767",
+        "ws://user:pass@127.0.0.1:6767",
+        "ws://127.0.0.1:6767@evil.example",
+        "ws://127.0.0.1:99999",
+    ] {
+        for args in &contexts {
+            for out in [run(Some(url), None, args), run(None, Some(url), args)] {
+                assert_eq!(
+                    out.status.code(),
+                    Some(2),
+                    "{url:?} {args:?}: {} {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(doc["code"], "invalid_config", "{url:?} {args:?}: {doc}");
+                assert!(
+                    doc["error"].as_str().unwrap().contains("--daemon-url"),
+                    "{url:?} {args:?}: {doc}"
+                );
+                assert!(
+                    !doc["error"].as_str().unwrap().contains("pass"),
+                    "typed URL must not echo: {doc}"
+                );
+            }
+        }
+    }
+    // Valid loopback URL (nothing listening there): local and
+    // no-daemon commands run as usual, daemon-required fails
+    // at runtime with the generic code.
+    let valid = "ws://127.0.0.1:9";
+    let out = run(Some(valid), None, &["--json", "ls"]);
+    assert_eq!(out.status.code(), Some(0), "valid ls: {out:?}");
+    let out = run(None, Some(valid), &["--json", "ls"]);
+    assert_eq!(out.status.code(), Some(0), "valid env ls: {out:?}");
+    let out = run(Some(valid), None, &["--json", "archive", "nope"]);
+    assert_eq!(out.status.code(), Some(3), "valid archive: {out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+    let out = run(Some(valid), None, &["--json", "plugin", "logs", "nope"]);
+    assert_eq!(out.status.code(), Some(1), "valid plugin logs: {out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "error", "{doc}");
+    // The flag wins over the env in both directions.
+    let out = run(
+        Some(valid),
+        Some("http://127.0.0.1:6767"),
+        &["--json", "ls"],
+    );
+    assert_eq!(out.status.code(), Some(0), "flag over env: {out:?}");
+    let out = run(
+        Some("http://127.0.0.1:6767"),
+        Some(valid),
+        &["--json", "ls"],
+    );
+    assert_eq!(out.status.code(), Some(2), "bad flag over env: {out:?}");
+}
+
+/// With a daemon actually holding the home, an invalid
+/// explicit URL is still the exit-2 usage error (validated
+/// before routing), and a valid one routes: unknown plugin
+/// logs are `plugin_not_found` / exit 3.
+#[test]
+fn invalid_daemon_url_is_usage_error_with_daemon_holding_home() {
+    let home = TempHome::new();
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = |daemon_url: &str| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .env_remove("AGENTS_DAEMON_URL")
+            .arg("--daemon-url")
+            .arg(daemon_url)
+            .args(["--json", "plugin", "logs", "nope"])
+            .output()
+            .unwrap()
+    };
+    let invalid = routed("http://127.0.0.1:6767");
+    let valid = routed(&url);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(doc["code"], "invalid_config", "{doc}");
+    assert_eq!(valid.status.code(), Some(3), "{valid:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(doc["code"], "plugin_not_found", "{doc}");
+}
+
 /// Local not-found is exit 3 with the entity code for every
 /// family (routed parity is covered by the daemon mapper
 /// tests + taxonomy unit test); `--action` without

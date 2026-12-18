@@ -1224,31 +1224,48 @@ fn core_error_code(error: &agents_core::AgentsError, fallback: &'static str) -> 
 
 /// Plugin manager error to wire code: unknown plugin is
 /// `plugin_not_found` (CLI exit 3 routed, matching local),
-/// permission refusals keep `permission_denied`, anything
-/// else is the caller's fallback (`plugin_error` normally,
+/// permission refusals keep `permission_denied`, a plugin
+/// deadline keeps the typed `timeout` taxonomy (CLI exit
+/// 124 routed, matching the local plugin commands — never
+/// collapsed into the fallback), invalid params keep
+/// `invalid_request`, and anything else is the caller's
+/// fallback (`plugin_error` normally,
 /// `workspace_create_failed` for the worktree-manager path).
+fn plugin_error_code(error: &agents_plugins::PluginError, fallback: &'static str) -> &'static str {
+    use agents_plugins::PluginError;
+    match error {
+        PluginError::NotFound(_) => "plugin_not_found",
+        PluginError::PermissionDenied { .. } => "permission_denied",
+        PluginError::Timeout { .. } => "timeout",
+        // Invalid params keep their taxonomy routed: CLI
+        // presents invalid_request as invalid_config exit 2,
+        // matching the local plugin commands.
+        PluginError::Rpc { code: -32602, .. } => "invalid_request",
+        _ => fallback,
+    }
+}
+
 fn plugin_rpc_error(
     out: &Out,
     request_id: Option<&str>,
     fallback: &'static str,
     error: &agents_plugins::PluginError,
 ) {
-    use agents_plugins::PluginError;
-    match error {
-        PluginError::NotFound(_) => err(out, request_id, "plugin_not_found", &error.to_string()),
-        PluginError::PermissionDenied { message, .. } => {
-            err(out, request_id, "permission_denied", message)
-        }
-        // Invalid params keep their taxonomy routed: CLI
-        // presents invalid_request as invalid_config exit 2,
-        // matching the local plugin commands.
-        PluginError::Rpc {
+    let message = match error {
+        agents_plugins::PluginError::PermissionDenied { message, .. } => message.clone(),
+        agents_plugins::PluginError::Rpc {
             code: -32602,
             message,
             ..
-        } => err(out, request_id, "invalid_request", message),
-        _ => err(out, request_id, fallback, &error.to_string()),
-    }
+        } => message.clone(),
+        _ => error.to_string(),
+    };
+    err(
+        out,
+        request_id,
+        plugin_error_code(error, fallback),
+        &message,
+    );
 }
 
 /// Host-link errors are strings; the unknown-registration
@@ -8991,6 +9008,64 @@ mod bounds_tests {
         assert!(
             debug.contains("<redacted>"),
             "redaction marker missing: {debug}"
+        );
+    }
+
+    #[test]
+    fn plugin_error_code_keeps_timeout_taxonomy() {
+        use agents_plugins::PluginError;
+        // A plugin deadline is the typed `timeout` code on
+        // every plugin RPC — including the worktree-manager
+        // path whose generic fallback is
+        // `workspace_create_failed` — so a routed CLI call
+        // exits 124 like the local one, never `plugin_error`/1.
+        for fallback in ["plugin_error", "workspace_create_failed"] {
+            assert_eq!(
+                plugin_error_code(
+                    &PluginError::Timeout {
+                        plugin: "p".into(),
+                        millis: 30_000,
+                    },
+                    fallback,
+                ),
+                "timeout",
+                "{fallback}"
+            );
+        }
+        assert_eq!(
+            plugin_error_code(&PluginError::NotFound("p".into()), "plugin_error"),
+            "plugin_not_found"
+        );
+        assert_eq!(
+            plugin_error_code(
+                &PluginError::PermissionDenied {
+                    plugin: "p".into(),
+                    message: "no".into(),
+                },
+                "plugin_error",
+            ),
+            "permission_denied"
+        );
+        assert_eq!(
+            plugin_error_code(
+                &PluginError::Rpc {
+                    plugin: "p".into(),
+                    code: -32602,
+                    message: "bad params".into(),
+                },
+                "plugin_error",
+            ),
+            "invalid_request"
+        );
+        assert_eq!(
+            plugin_error_code(
+                &PluginError::Io {
+                    plugin: "p".into(),
+                    message: "boom".into(),
+                },
+                "plugin_error",
+            ),
+            "plugin_error"
         );
     }
 

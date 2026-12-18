@@ -520,8 +520,19 @@ what is actually running.
 
 ## Lifecycle
 
-- `initialize` times out after 10s; tool/hook requests after 30s. A
-  timeout fails that request; the process keeps running.
+- `initialize` times out after 10s; tool/hook requests after 30s;
+  each stdin write stage (lock, then write+flush) after 10s. A
+  timeout fails that request; the process keeps running. On the
+  daemon wire a plugin deadline is the typed `timeout` error code
+  (never `plugin_error`), and the CLI exits `124` for it local and
+  daemon-routed alike. A routed call that may respawn a crashed
+  plugin and then issue a request can legitimately take up to 80s
+  at these deadlines (initialize write+answer, then request
+  write+answer), so the CLI's routed plugin response deadline is
+  90s for those calls (600s for provider-session/worktree, 40s
+  for list/logs/settings/stop) — shorter would report a CLI
+  timeout, outcome unknown, while the daemon is still inside the
+  plugin's budget.
 - If the process exits, pending requests fail and status becomes
   `crashed`. The next authorized tool/usage/tunnel/provider/
   worktree call respawns it (auto-restart), or call

@@ -241,6 +241,36 @@ const DEFAULT_AUTO_RESTART_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_RESTART_BACKOFF_BASE: Duration = Duration::from_millis(200);
 const DEFAULT_RESTART_BACKOFF_CAP: Duration = Duration::from_secs(5);
 
+/// Default deadline for a plugin to answer `initialize`
+/// ([`PluginManager::initialize_timeout`]).
+pub const PLUGIN_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline for a plugin to answer one request
+/// (tool/usage/tunnel/provider/worktree/hook;
+/// [`PluginManager::request_timeout`]).
+pub const PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default deadline for one stdin write stage — acquiring the
+/// stdin lock, then writing+flushing the frame each get this
+/// budget ([`PluginManager::write_timeout`]), so one request
+/// can spend up to twice this before its response deadline
+/// even starts.
+pub const PLUGIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default total budget for one
+/// [`PluginManager::list_usage_reports`] call. Sources still
+/// unfinished at the deadline (in flight or not yet started)
+/// yield an error entry instead of holding the listing open;
+/// finished reports keep their order.
+pub const PLUGIN_USAGE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Worst case for one call that first respawns a crashed
+/// plugin and then issues a request, at the default
+/// deadlines: respawn initialize (write lock + write +
+/// initialize answer = 10 + 10 + 10s) plus the request
+/// itself (write lock + write + answer = 10 + 10 + 30s).
+/// A routed caller whose own response deadline is shorter
+/// than this reports its own timeout while the daemon is
+/// still inside the plugin's legitimate budget, so the CLI's
+/// routed plugin deadline must exceed it (docs/plugins.md).
+pub const PLUGIN_RESPAWN_REQUEST_WORST_CASE: Duration = Duration::from_secs(80);
+
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
     #[error("plugin '{0}' not found")]
@@ -1138,11 +1168,6 @@ const MAX_TUNNEL_EXPOSURES: usize = 64;
 /// would instead let every declared source across every
 /// plugin respawn/write at once.
 const MAX_CONCURRENT_USAGE_CHECKS: usize = 8;
-/// Default total budget for one `list_usage_reports` call.
-/// Sources still unfinished at the deadline (in flight or
-/// not yet started) yield an error entry instead of holding
-/// the listing open; finished reports keep their order.
-const DEFAULT_USAGE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Run `futures` with at most `concurrency` polled at a time
 /// until all finish or `deadline` passes, returning one slot
@@ -1535,7 +1560,7 @@ pub struct PluginManager {
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
     /// Total deadline for one [`Self::list_usage_reports`]
-    /// call (see `DEFAULT_USAGE_LIST_TIMEOUT`).
+    /// call (see [`PLUGIN_USAGE_LIST_TIMEOUT`]).
     pub usage_list_timeout: Duration,
     /// Deadline for writing one line to plugin stdin; a plugin
     /// that stops reading must not wedge every caller behind the
@@ -1588,10 +1613,10 @@ impl PluginManager {
             host,
             core_home,
             settings,
-            initialize_timeout: Duration::from_secs(10),
-            request_timeout: Duration::from_secs(30),
-            usage_list_timeout: DEFAULT_USAGE_LIST_TIMEOUT,
-            write_timeout: Duration::from_secs(10),
+            initialize_timeout: PLUGIN_INITIALIZE_TIMEOUT,
+            request_timeout: PLUGIN_REQUEST_TIMEOUT,
+            usage_list_timeout: PLUGIN_USAGE_LIST_TIMEOUT,
+            write_timeout: PLUGIN_WRITE_TIMEOUT,
             auto_restart: true,
             next_exposure: AtomicU64::new(1),
             exposures: Arc::new(StdMutex::new(HashMap::new())),
@@ -5205,6 +5230,10 @@ for line in sys.stdin:
             subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if mode.startswith("slow-init") and spawn_no >= 2:
             time.sleep(0.8)
+        if mode == "never-init" or (mode == "crash-then-never-init" and spawn_no >= 2):
+            # Never answers initialize: the host's initialize
+            # deadline is the only thing that settles the start.
+            time.sleep(30)
         if mode == "exit-on-init":
             os._exit(1)
         if mode == "usage-crash-initfail" and spawn_no == 2:
@@ -5269,7 +5298,7 @@ for line in sys.stdin:
         name = msg["params"]["name"]
         if mode == "crash":
             os._exit(3)
-        if mode in ("crash-once", "grandchild-stdout") and not os.path.exists("crashed-once"):
+        if mode in ("crash-once", "grandchild-stdout", "crash-then-never-init") and not os.path.exists("crashed-once"):
             open("crashed-once", "w").write("1")
             os._exit(3)
         if mode == "slow":
@@ -6404,6 +6433,76 @@ for line in sys.stdin:
         let info = manager.restart("test-plugin").await.unwrap();
         assert_eq!(info.status, PluginStatus::Running);
         assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    /// A plugin that never answers `initialize` settles as
+    /// the typed `Timeout` on a fresh start and again on the
+    /// respawn a later call triggers — the two paths the CLI
+    /// (local) and daemon (routed) map to `timeout`/124. The
+    /// default-deadline arithmetic behind the routed CLI
+    /// deadline is pinned alongside.
+    #[tokio::test]
+    async fn never_answering_initialize_times_out_fresh_and_on_respawn() {
+        assert_eq!(
+            PLUGIN_RESPAWN_REQUEST_WORST_CASE,
+            (PLUGIN_INITIALIZE_TIMEOUT + PLUGIN_WRITE_TIMEOUT * 2)
+                + (PLUGIN_REQUEST_TIMEOUT + PLUGIN_WRITE_TIMEOUT * 2),
+        );
+        assert!(PLUGIN_USAGE_LIST_TIMEOUT < PLUGIN_RESPAWN_REQUEST_WORST_CASE);
+        let manager = PluginManager::new(None, None);
+        assert_eq!(manager.initialize_timeout, PLUGIN_INITIALIZE_TIMEOUT);
+        assert_eq!(manager.request_timeout, PLUGIN_REQUEST_TIMEOUT);
+        assert_eq!(manager.write_timeout, PLUGIN_WRITE_TIMEOUT);
+        assert_eq!(manager.usage_list_timeout, PLUGIN_USAGE_LIST_TIMEOUT);
+
+        // Fresh start: initialize is never answered.
+        let dir = write_plugin("never-init", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.initialize_timeout = Duration::from_millis(200);
+        let err = manager.start_plugin(dir.path(), None).await.unwrap_err();
+        assert!(
+            matches!(err, PluginError::Timeout { millis: 200, .. }),
+            "{err}"
+        );
+        manager.shutdown_all().await;
+
+        // Respawn: first generation initializes, crashes on
+        // the tool call, and the respawned generation never
+        // answers initialize.
+        let dir = write_plugin("crash-then-never-init", &["workspace.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.initialize_timeout = Duration::from_millis(200);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PluginError::Rpc { .. } | PluginError::NotRunning { .. }
+            ),
+            "{err}"
+        );
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Timeout { millis: 200, .. }),
+            "{err}"
+        );
         manager.shutdown_all().await;
     }
 
