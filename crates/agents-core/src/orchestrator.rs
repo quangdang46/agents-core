@@ -1405,6 +1405,136 @@ enum ScheduleBlockingOutcome {
     Skip,
 }
 
+/// State guarded by `schedules_io` (the lock itself serializes
+/// schedule file IO; this rides along so tick bookkeeping
+/// needs no second lock and cannot race a load).
+#[derive(Default)]
+struct ScheduleIoState {
+    /// Stat-only fingerprint of the schedules directory as it
+    /// was *before* the last successful load parsed it. A tick
+    /// whose fingerprint still matches skips re-reading and
+    /// re-parsing every schedule file; any external create /
+    /// edit / delete changes it and is picked up that tick.
+    /// In-process writes deliberately do not refresh it (an
+    /// external edit racing the refresh could be marked seen
+    /// without entering the map): they cost one reparse on the
+    /// next tick, which then re-arms the skip. `None` forces
+    /// the next load to parse (start, reload, load failure).
+    loaded_fingerprint: Option<u64>,
+    /// Last run-claim prune, monotonic so wall-clock jumps and
+    /// caller-supplied tick times cannot make the claims-dir
+    /// scan run more than hourly. Claims only dedupe a
+    /// `scheduled_for` a week old, so an hourly scan is ample;
+    /// scanning on every 15s tick walked every retained claim
+    /// file four times a minute.
+    last_claims_prune: Option<std::time::Instant>,
+}
+
+impl ScheduleIoState {
+    /// Reserve a claims prune if the hourly budget allows it.
+    /// Reserving under `schedules_io` keeps concurrent ticks
+    /// from both scanning; a failed scan still counts, since
+    /// pruning is best-effort housekeeping on week-old files.
+    fn take_claims_prune(&mut self, now: std::time::Instant) -> bool {
+        const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+        match self.last_claims_prune {
+            Some(last) if now.duration_since(last) < PRUNE_INTERVAL => false,
+            _ => {
+                self.last_claims_prune = Some(now);
+                true
+            }
+        }
+    }
+}
+
+/// Stat-only fingerprint of the schedules directory: every
+/// `*.json` entry's name, length, mtime, birth time, and (on
+/// Unix) device/inode, so an atomic-rename external edit is
+/// seen even at the same length and mtime granularity. No
+/// file contents are read. A missing directory, an unreadable
+/// directory/entry, and a vanished entry each hash as distinct
+/// sentinels, so creation, deletion, and recovery from an
+/// unreadable state all change the fingerprint. Non-JSON
+/// entries (`.claims/`, lock files, temp files) are ignored,
+/// matching the loader.
+fn schedules_disk_fingerprint(dir: &Path) -> u64 {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            mix(&mut hash, b"no-schedules-dir");
+            return hash;
+        }
+        Err(e) => {
+            mix(&mut hash, b"unreadable-schedules-dir");
+            mix(&mut hash, format!("{:?}", e.kind()).as_bytes());
+            return hash;
+        }
+    };
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                    names.push(entry.file_name());
+                }
+            }
+            Err(_) => mix(&mut hash, b"unreadable-entry"),
+        }
+    }
+    names.sort();
+    for name in &names {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            mix(&mut hash, name.as_os_str().as_bytes());
+        }
+        #[cfg(not(unix))]
+        mix(&mut hash, name.to_string_lossy().as_bytes());
+        // `metadata` follows symlinks, like the loader's read.
+        match std::fs::metadata(dir.join(name)) {
+            Ok(meta) => {
+                mix(&mut hash, &meta.len().to_le_bytes());
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                mix(&mut hash, &nanos.to_le_bytes());
+                // Birth time where the platform reports it:
+                // an atomic replace mints a new file even where
+                // inode is unavailable (Windows).
+                let created = meta
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                mix(&mut hash, &created.to_le_bytes());
+                mix(
+                    &mut hash,
+                    &[u8::from(meta.is_file()), u8::from(meta.is_dir())],
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    mix(&mut hash, &meta.dev().to_le_bytes());
+                    mix(&mut hash, &meta.ino().to_le_bytes());
+                }
+            }
+            Err(_) => mix(&mut hash, b"absent"),
+        }
+    }
+    hash
+}
+
 /// Shutdown signal for one start epoch's periodic background
 /// workers (WAL checkpoint, schedule ticker, idle collector).
 /// The workers hold only a `Weak<Inner>` plus this token, never
@@ -1626,7 +1756,7 @@ struct Inner {
     /// cannot replace the map with a pre-mutation snapshot.
     /// Cross-process, each schedule file additionally takes its
     /// sibling flock across reload -> mutate -> rename.
-    schedules_io: Mutex<()>,
+    schedules_io: Mutex<ScheduleIoState>,
     /// Schedule ids with a run currently executing in this
     /// process: a due tick skips instead of overlapping runs of
     /// the same schedule (a 1ms cadence must not spawn an agent
@@ -1895,7 +2025,7 @@ impl AgentsCore {
                 external_refresh: Mutex::new(None),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
-                schedules_io: Mutex::new(()),
+                schedules_io: Mutex::new(ScheduleIoState::default()),
                 schedule_running: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 providers: RwLock::new(ProviderRegistry::new()),
                 retired_clients: Mutex::new(Vec::new()),
@@ -4811,29 +4941,65 @@ impl AgentsCore {
                     None => Vec::new(),
                 }
             };
-            let mut drain = Vec::new();
-            for (agent_id, items, held) in grouped {
-                let known = {
-                    let owned_id = agent_id.clone();
-                    self.registry_read(move |registry| {
-                        registry
-                            .get(&owned_id)
-                            .map(|r| !r.is_archived())
-                            .unwrap_or(false)
+            if grouped.is_empty() {
+                return Vec::new();
+            }
+            // One registry pass for every group, then one
+            // batched (chunked) receipt-state query for every
+            // receipted item of a known agent, instead of a
+            // registry read per group and a blocking receipt
+            // lookup per item. Group/item order, held flags,
+            // and the persist/insert sequence below are
+            // unchanged; only the reads are hoisted.
+            let known: Vec<bool> = {
+                let ids: Vec<String> = grouped
+                    .iter()
+                    .map(|(agent_id, _, _)| agent_id.clone())
+                    .collect();
+                self.registry_read(move |registry| {
+                    ids.iter()
+                        .map(|id| registry.get(id).map(|r| !r.is_archived()).unwrap_or(false))
+                        .collect()
+                })
+                .await
+            };
+            let receipt_keys: Vec<(String, String)> = grouped
+                .iter()
+                .zip(&known)
+                .filter(|(_, known)| **known)
+                .flat_map(|((agent_id, items, _), _)| {
+                    items
+                        .iter()
+                        .filter(|item| item.has_receipt)
+                        .map(|item| (agent_id.clone(), item.message_id.clone()))
+                })
+                .collect();
+            // Per-key results aligned with `receipt_keys`.
+            let mut receipt_states: Vec<
+                std::result::Result<Option<agents_store::ReceiptState>, String>,
+            > = Vec::with_capacity(receipt_keys.len());
+            if !receipt_keys.is_empty() {
+                let query_keys = receipt_keys.clone();
+                match self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.receipt_states(PROMPT_RECEIPT_NAMESPACE, &query_keys)
                     })
                     .await
-                };
-                if !known {
-                    self.persist_queue_logged(&agent_id).await;
-                    continue;
-                }
-                let mut kept = Vec::new();
-                for item in items {
-                    if item.has_receipt {
-                        let (agent_owned, message_owned) =
-                            (agent_id.clone(), item.message_id.clone());
-                        let state = {
-                            match self
+                {
+                    Some(Ok(states)) if states.len() == receipt_keys.len() => {
+                        receipt_states.extend(states.into_iter().map(Ok));
+                    }
+                    Some(Ok(_)) | Some(Err(_)) => {
+                        // Batch failed (or answered misaligned):
+                        // fall back to per-key reads on this
+                        // error path only, so one corrupt receipt
+                        // row freezes/skips exactly its own item
+                        // below instead of holding out every
+                        // receipted item in its chunk.
+                        for (agent_owned, message_owned) in &receipt_keys {
+                            let (agent_owned, message_owned) =
+                                (agent_owned.clone(), message_owned.clone());
+                            let state = match self
                                 .sqlite_blocking(move |sqlite| {
                                     sqlite.get_receipt(
                                         PROMPT_RECEIPT_NAMESPACE,
@@ -4843,23 +5009,47 @@ impl AgentsCore {
                                 })
                                 .await
                             {
-                                Some(Ok(record)) => record.map(|r| r.state),
-                                Some(Err(e)) => {
-                                    // Unknown receipt state: neither
-                                    // resubmit (could duplicate) nor
-                                    // drop-and-overwrite. Freeze
-                                    // persistence and hold the row
-                                    // out of dispatch this start.
-                                    eprintln!(
-                                        "error: receipt lookup for queued {} failed: {e}; \
-                                         queue persistence frozen",
-                                        item.message_id
-                                    );
-                                    *self.inner.queue_store_error.lock().await =
-                                        Some(format!("receipt lookup failed: {e}"));
-                                    continue;
-                                }
-                                None => None,
+                                Some(Ok(record)) => Ok(record.map(|r| r.state)),
+                                Some(Err(e)) => Err(e.to_string()),
+                                None => Ok(None),
+                            };
+                            receipt_states.push(state);
+                        }
+                    }
+                    None => {
+                        receipt_states.resize_with(receipt_keys.len(), || Ok(None));
+                    }
+                }
+            }
+            let mut receipt_states = receipt_states.into_iter();
+            let mut drain = Vec::new();
+            for ((agent_id, items, held), known) in grouped.into_iter().zip(known) {
+                if !known {
+                    self.persist_queue_logged(&agent_id).await;
+                    continue;
+                }
+                let mut kept = Vec::new();
+                for item in items {
+                    if item.has_receipt {
+                        let state = match receipt_states
+                            .next()
+                            .expect("one receipt result per receipted item")
+                        {
+                            Ok(state) => state,
+                            Err(e) => {
+                                // Unknown receipt state: neither
+                                // resubmit (could duplicate) nor
+                                // drop-and-overwrite. Freeze
+                                // persistence and hold the row
+                                // out of dispatch this start.
+                                eprintln!(
+                                    "error: receipt lookup for queued {} failed: {e}; \
+                                     queue persistence frozen",
+                                    item.message_id
+                                );
+                                *self.inner.queue_store_error.lock().await =
+                                    Some(format!("receipt lookup failed: {e}"));
+                                continue;
                             }
                         };
                         if state == Some(agents_store::ReceiptState::Dispatching)
@@ -10921,25 +11111,60 @@ impl AgentsCore {
         Self::persist_schedule_at(&self.schedules_path(), schedule)
     }
 
+    /// Forced reload from disk (start, `reload_state`): always
+    /// re-reads and re-parses, and re-arms the tick fingerprint
+    /// from the state it parsed.
     async fn load_schedules(&self) -> Result<()> {
-        let _io = self.inner.schedules_io.lock().await;
-        self.load_schedules_locked().await
+        let mut io = self.inner.schedules_io.lock().await;
+        self.load_schedules_locked(&mut io, true).await
     }
 
     /// [`Self::load_schedules`] with `schedules_io` already
-    /// held. The directory scan + read/parse of every schedule
-    /// file runs on the blocking pool (this runs on every 15s
-    /// tick, plus start/reload, and must not pin an async
-    /// worker); `schedules_io` stays held across the await so
-    /// no in-process writer can interleave, and the map swap
-    /// is the only part under the map lock.
-    async fn load_schedules_locked(&self) -> Result<()> {
+    /// held. The stat fingerprint + directory scan + read/parse
+    /// of every schedule file run on the blocking pool (this
+    /// runs on every 15s tick, plus start/reload, and must not
+    /// pin an async worker); `schedules_io` stays held across
+    /// the await so no in-process writer can interleave, and
+    /// the map swap is the only part under the map lock.
+    ///
+    /// Unless `force`, a fingerprint matching the last
+    /// successful load skips the read/parse entirely: the map
+    /// already holds exactly what those files parse to (plus
+    /// any in-process writes since, which only move the map
+    /// ahead of disk). The fingerprint is taken before parsing
+    /// and stored only on success, so an external edit landing
+    /// mid-parse changes the next tick's fingerprint and is
+    /// re-read then instead of being marked seen; a failed
+    /// load clears it so the next tick retries the parse
+    /// instead of skipping on a stale match.
+    async fn load_schedules_locked(&self, io: &mut ScheduleIoState, force: bool) -> Result<()> {
         let dir = self.schedules_path();
-        let map = tokio::task::spawn_blocking(move || Self::load_schedules_from_dir(&dir))
-            .await
-            .map_err(|e| AgentsError::Other(format!("schedule load task failed: {e}")))??;
-        *self.inner.schedules.lock().await = map;
-        Ok(())
+        let expected = if force { None } else { io.loaded_fingerprint };
+        let loaded = tokio::task::spawn_blocking(move || {
+            let fingerprint = schedules_disk_fingerprint(&dir);
+            if expected == Some(fingerprint) {
+                return Ok(None);
+            }
+            Self::load_schedules_from_dir(&dir).map(|map| Some((fingerprint, map)))
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("schedule load task failed: {e}")));
+        match loaded {
+            Ok(Ok(Some((fingerprint, map)))) => {
+                *self.inner.schedules.lock().await = map;
+                io.loaded_fingerprint = Some(fingerprint);
+                Ok(())
+            }
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(e)) => {
+                io.loaded_fingerprint = None;
+                Err(e)
+            }
+            Err(e) => {
+                io.loaded_fingerprint = None;
+                Err(e)
+            }
+        }
     }
 
     /// Synchronous scan of the schedules directory into a
@@ -11423,7 +11648,9 @@ impl AgentsCore {
     }
 
     /// Fire every schedule due at `now`: reload from disk first
-    /// (cross-process creation), claim each due run with a
+    /// when it changed (cross-process creation/edit/delete;
+    /// stat fingerprint skips the reparse when unchanged),
+    /// claim each due run with a
     /// create-new claim file so two cores on one home cannot
     /// double-fire, record the run, then execute it.
     pub async fn tick_schedules(&self, now: DateTime<Utc>) {
@@ -11442,8 +11669,20 @@ impl AgentsCore {
         let Some(generation) = self.schedule_tick_generation() else {
             return;
         };
-        let _ = self.load_schedules().await;
-        self.prune_schedule_claims(now).await;
+        // Reload only when the schedules directory changed
+        // since the last load (stat fingerprint; an external
+        // create/edit/delete is seen this tick, an unchanged
+        // directory skips re-parsing every file), and prune
+        // run claims at most hourly instead of scanning the
+        // claims directory on every tick.
+        let prune_claims = {
+            let mut io = self.inner.schedules_io.lock().await;
+            let _ = self.load_schedules_locked(&mut io, false).await;
+            io.take_claims_prune(std::time::Instant::now())
+        };
+        if prune_claims {
+            self.prune_schedule_claims(now).await;
+        }
         for due in self.due_schedules(now).await {
             if self
                 .inner
@@ -14002,6 +14241,161 @@ mod schedule_safety_tests {
         }
     }
 
+    #[test]
+    fn schedules_disk_fingerprint_tracks_json_stat_only() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("schedules");
+        let missing = schedules_disk_fingerprint(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = schedules_disk_fingerprint(&dir);
+        assert_ne!(missing, empty, "creation of the directory is seen");
+        assert_eq!(
+            empty,
+            schedules_disk_fingerprint(&dir),
+            "stable when unchanged"
+        );
+
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+        let with_a = schedules_disk_fingerprint(&dir);
+        assert_ne!(empty, with_a);
+        // Non-JSON entries (claims, locks) do not move it.
+        std::fs::create_dir_all(dir.join(".claims")).unwrap();
+        std::fs::write(dir.join(".claims").join("a-1.lock"), "").unwrap();
+        std::fs::write(dir.join("a.json.lock"), "").unwrap();
+        assert_eq!(with_a, schedules_disk_fingerprint(&dir));
+        // Same-length atomic replace (external edit): new inode.
+        #[cfg(unix)]
+        {
+            write_json_atomic(&dir.join("a.json"), &serde_json::json!({})).unwrap();
+            assert_ne!(
+                with_a,
+                schedules_disk_fingerprint(&dir),
+                "atomic replace at the same length is seen"
+            );
+        }
+        // Rename and delete are seen; back to the empty state.
+        std::fs::rename(dir.join("a.json"), dir.join("b.json")).unwrap();
+        assert_ne!(with_a, schedules_disk_fingerprint(&dir));
+        std::fs::remove_file(dir.join("b.json")).unwrap();
+        assert_eq!(empty, schedules_disk_fingerprint(&dir));
+    }
+
+    #[test]
+    fn schedule_claims_prune_budget_is_hourly() {
+        let mut state = ScheduleIoState::default();
+        let t0 = std::time::Instant::now();
+        assert!(state.take_claims_prune(t0), "first prune runs");
+        assert!(
+            !state.take_claims_prune(t0 + std::time::Duration::from_secs(15)),
+            "next 15s tick does not rescan claims"
+        );
+        assert!(
+            !state.take_claims_prune(t0 + std::time::Duration::from_secs(3599)),
+            "still inside the hour"
+        );
+        assert!(
+            state.take_claims_prune(t0 + std::time::Duration::from_secs(3600)),
+            "hourly prune runs again"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_skips_reparse_unchanged_and_sees_external_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule(
+                "original".into(),
+                ScheduleCadence::Every {
+                    every_ms: 3_600_000,
+                },
+                target(),
+            )
+            .await
+            .unwrap();
+        // First tick loads (and arms the fingerprint); not due.
+        core.tick_schedules(Utc::now()).await;
+        // Diverge the map from disk in memory only: an
+        // unchanged directory must skip the reparse, so the
+        // in-memory prompt survives the next tick instead of
+        // reverting to the file's.
+        core.inner
+            .schedules
+            .lock()
+            .await
+            .get_mut(&schedule.id)
+            .unwrap()
+            .prompt = "in-memory only".into();
+        core.tick_schedules(Utc::now()).await;
+        assert_eq!(
+            core.get_schedule(&schedule.id).await.unwrap().prompt,
+            "in-memory only",
+            "unchanged disk: tick skipped the reparse"
+        );
+        // External edit (another process's atomic write) is
+        // seen on the next tick.
+        let mut external = core.read_schedule_file(&schedule.id).unwrap().unwrap();
+        external.prompt = "external edit, longer".into();
+        core.persist_schedule(&external).unwrap();
+        core.tick_schedules(Utc::now()).await;
+        assert_eq!(
+            core.get_schedule(&schedule.id).await.unwrap().prompt,
+            "external edit, longer",
+            "external edit picked up by tick"
+        );
+        // External create is seen.
+        let mut created = external.clone();
+        created.id = "extern01".into();
+        created.prompt = "created externally".into();
+        core.persist_schedule(&created).unwrap();
+        core.tick_schedules(Utc::now()).await;
+        assert_eq!(core.list_schedules().await.len(), 2);
+        assert_eq!(
+            core.get_schedule("extern01").await.unwrap().prompt,
+            "created externally"
+        );
+        // External delete is seen.
+        std::fs::remove_file(core.schedule_file(&schedule.id)).unwrap();
+        core.tick_schedules(Utc::now()).await;
+        assert!(core.get_schedule(&schedule.id).await.is_none());
+        assert_eq!(core.list_schedules().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn schedule_tick_prunes_claims_at_most_hourly() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let schedule = core
+            .create_schedule(
+                "hourly".into(),
+                ScheduleCadence::Every {
+                    every_ms: 3_600_000,
+                },
+                target(),
+            )
+            .await
+            .unwrap();
+        let claims = home.path().join("schedules").join(".claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        let ancient = claims.join(format!("{}-1000000000.lock", schedule.id));
+        std::fs::write(&ancient, "").unwrap();
+        core.tick_schedules(Utc::now()).await;
+        assert!(!ancient.exists(), "first tick prunes ancient claims");
+        // A second ancient claim inside the hour is left for
+        // the hourly scan, not pruned by the next tick.
+        std::fs::write(&ancient, "").unwrap();
+        core.tick_schedules(Utc::now()).await;
+        assert!(ancient.exists(), "claims prune is hourly, not per tick");
+        // Once the hour has elapsed the next tick prunes again.
+        if let Some(past) =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3601))
+        {
+            core.inner.schedules_io.lock().await.last_claims_prune = Some(past);
+            core.tick_schedules(Utc::now()).await;
+            assert!(!ancient.exists(), "hourly prune runs on a later tick");
+        }
+    }
+
     #[tokio::test]
     async fn list_schedules_order_is_created_then_id() {
         let home = tempfile::tempdir().unwrap();
@@ -14595,6 +14989,248 @@ mod start_mode_tests {
         let rows = ensured.store.queue_store().list_all().unwrap();
         assert_eq!(rows.len(), 2, "persisted rows preserved: {rows:?}");
         assert!(rows.iter().any(|r| r.id == "corrupt-row"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn seed_queued(id: &str, has_receipt: bool) -> QueuedMessage {
+        QueuedMessage {
+            message_id: id.into(),
+            text: format!("text {id}"),
+            sender: MessageSenderKind::Human,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 0,
+            provider_switch: None,
+            dispatching: false,
+            has_receipt,
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_queues_batch_receipts_preserve_order_held_and_skip_settled() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let kept_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        let settled_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        let archived_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        core.archive_agent(&archived_agent).await.unwrap();
+        core.stop().await.unwrap();
+
+        // Persist queues + receipts as a previous process left
+        // them: admitted / dispatching / completed / plain /
+        // receipt-flagged-but-missing, in that order.
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            timeline
+                .sync_queue(
+                    &kept_agent,
+                    &[
+                        seed_queued("m-admitted", true),
+                        seed_queued("m-dispatching", true),
+                        seed_queued("m-completed", true),
+                        seed_queued("m-plain", false),
+                        seed_queued("m-missing", true),
+                    ],
+                    true,
+                )
+                .unwrap();
+            timeline
+                .sync_queue(
+                    &settled_agent,
+                    &[
+                        seed_queued("m-dispatching", true),
+                        seed_queued("m-completed", true),
+                    ],
+                    false,
+                )
+                .unwrap();
+            timeline
+                .sync_queue(&archived_agent, &[seed_queued("m-plain", false)], false)
+                .unwrap();
+            timeline
+                .sync_queue("unknown-agent", &[seed_queued("m-plain", false)], false)
+                .unwrap();
+            let now = Utc::now().to_rfc3339();
+            for (agent, key, state) in [
+                (
+                    &kept_agent,
+                    "m-admitted",
+                    agents_store::ReceiptState::Admitted,
+                ),
+                (
+                    &kept_agent,
+                    "m-dispatching",
+                    agents_store::ReceiptState::Dispatching,
+                ),
+                (
+                    &kept_agent,
+                    "m-completed",
+                    agents_store::ReceiptState::Completed,
+                ),
+                (
+                    &settled_agent,
+                    "m-dispatching",
+                    agents_store::ReceiptState::Dispatching,
+                ),
+                (
+                    &settled_agent,
+                    "m-completed",
+                    agents_store::ReceiptState::Completed,
+                ),
+            ] {
+                timeline
+                    .claim_receipt_in_state(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        agent,
+                        key,
+                        "hash",
+                        None,
+                        &now,
+                        state,
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        {
+            let queues = core.inner.queues.lock().await;
+            let restored = queues.get(&kept_agent).expect("held queue restored");
+            assert!(restored.is_held(), "held flag preserved");
+            let ids: Vec<&str> = restored
+                .peek_all()
+                .iter()
+                .map(|item| item.message_id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["m-admitted", "m-plain", "m-missing"],
+                "admitted/plain/missing-receipt restored in order; \
+                 dispatching/completed skipped"
+            );
+            assert!(
+                !queues.contains_key(&settled_agent),
+                "all-settled queue restores empty"
+            );
+            assert!(
+                !queues.contains_key(&archived_agent),
+                "archived agent queue dropped"
+            );
+            assert!(
+                !queues.contains_key("unknown-agent"),
+                "unknown agent queue dropped"
+            );
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "held queue not dispatched");
+        // The mirror re-sync dropped the skipped rows durably.
+        assert_eq!(persisted_queue_len(home.path(), &kept_agent), 3);
+        assert_eq!(persisted_queue_len(home.path(), &settled_agent), 0);
+        assert_eq!(persisted_queue_len(home.path(), &archived_agent), 0);
+        assert_eq!(persisted_queue_len(home.path(), "unknown-agent"), 0);
+        core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_queues_corrupt_receipt_freezes_and_isolates_its_item() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        core.stop().await.unwrap();
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            timeline
+                .sync_queue(
+                    &agent_id,
+                    &[
+                        seed_queued("m-ok", true),
+                        seed_queued("m-corrupt", true),
+                        seed_queued("m-plain", false),
+                    ],
+                    true,
+                )
+                .unwrap();
+            let now = Utc::now().to_rfc3339();
+            for key in ["m-ok", "m-corrupt"] {
+                timeline
+                    .claim_receipt_in_state(
+                        PROMPT_RECEIPT_NAMESPACE,
+                        &agent_id,
+                        key,
+                        "hash",
+                        None,
+                        &now,
+                        agents_store::ReceiptState::Admitted,
+                    )
+                    .unwrap();
+            }
+            // Corrupt one receipt state past the CHECK constraint:
+            // the batch query errors, and restore must isolate
+            // exactly this item instead of holding out its
+            // admitted/plain siblings.
+            let receipts = timeline.store().receipts();
+            receipts
+                .connection()
+                .execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
+            receipts
+                .connection()
+                .execute(
+                    "UPDATE agent_request_receipts SET state = 'bogus' \
+                     WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3",
+                    [PROMPT_RECEIPT_NAMESPACE, agent_id.as_str(), "m-corrupt"],
+                )
+                .unwrap();
+        }
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        {
+            let queues = core.inner.queues.lock().await;
+            let restored = queues.get(&agent_id).expect("queue restored");
+            assert!(restored.is_held());
+            let ids: Vec<&str> = restored
+                .peek_all()
+                .iter()
+                .map(|item| item.message_id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["m-ok", "m-plain"],
+                "only the corrupt item held out"
+            );
+        }
+        assert!(
+            core.inner.queue_store_error.lock().await.is_some(),
+            "receipt lookup failure freezes queue persistence"
+        );
+        assert!(core.persist_queue(&agent_id).await.is_err());
+        core.stop().await.unwrap();
+        assert_eq!(
+            persisted_queue_len(home.path(), &agent_id),
+            3,
+            "frozen mirror never overwrote the persisted rows"
+        );
     }
 
     #[tokio::test]

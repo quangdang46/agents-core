@@ -642,18 +642,32 @@ impl SqliteTimeline {
             .queue_store()
             .list_all()
             .map_err(|e| store_error(e.into()))?;
+        // `list_all` orders by recipient, then seq, so one
+        // recipient's rows are contiguous and in dispatch
+        // order: grouping only ever extends the last group,
+        // keeping startup restore O(rows) instead of
+        // O(rows x recipients) for the old linear group search.
+        // A recipient that goes backwards would mean that
+        // ordering broke; fail closed (the caller freezes queue
+        // persistence) rather than splitting one queue into two
+        // groups that overwrite each other on restore.
         let mut grouped: Vec<(String, Vec<QueuedMessage>, bool)> = Vec::new();
         for row in rows {
             let held = row.held;
-            let recipient = row.recipient_id.clone();
             let mut item = persisted_to_queued(&row)?;
             item.dispatching = false;
-            match grouped.iter_mut().find(|(id, _, _)| *id == recipient) {
-                Some((_, items, group_held)) => {
+            match grouped.last_mut() {
+                Some((id, items, group_held)) if *id == row.recipient_id => {
                     items.push(item);
                     *group_held = *group_held || held;
                 }
-                None => grouped.push((recipient, vec![item], held)),
+                Some((id, _, _)) if row.recipient_id < *id => {
+                    return Err(AgentsError::storage(format!(
+                        "persisted queue rows out of recipient order: {} after {id}",
+                        row.recipient_id
+                    )));
+                }
+                _ => grouped.push((row.recipient_id, vec![item], held)),
             }
         }
         Ok(grouped)
@@ -794,6 +808,22 @@ impl SqliteTimeline {
         self.store
             .receipts()
             .get(namespace, scope_id, key)
+            .map_err(store_error)
+    }
+
+    /// Batch-read receipt states for `(scope_id, key)` pairs,
+    /// aligned with `keys` (see
+    /// `agents_store::ReceiptStore::states_for`): startup queue
+    /// restore checks every receipted item in a few chunked
+    /// queries instead of one blocking hop per item.
+    pub fn receipt_states(
+        &self,
+        namespace: &str,
+        keys: &[(String, String)],
+    ) -> Result<Vec<Option<ReceiptState>>> {
+        self.store
+            .receipts()
+            .states_for(namespace, keys)
             .map_err(store_error)
     }
 
@@ -1078,6 +1108,53 @@ mod tests {
         assert_eq!(
             persisted_to_queued(&legacy).unwrap().provider_switch,
             Some(ProviderSwitch::new("codex"))
+        );
+    }
+
+    #[test]
+    fn load_queues_groups_sorted_rows_preserving_order_and_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let queued = |id: &str| QueuedMessage {
+            message_id: id.into(),
+            text: format!("text {id}"),
+            sender: MessageSenderKind::Human,
+            behavior: ActiveTurnBehavior::Queue,
+            seq: 0,
+            provider_switch: None,
+            dispatching: false,
+            has_receipt: false,
+        };
+        // Insert recipients out of order; rows come back sorted
+        // by recipient, then seq, and grouping must preserve
+        // both orders plus each group's held flag.
+        timeline
+            .sync_queue("agent-c", &[queued("c1")], false)
+            .unwrap();
+        timeline
+            .sync_queue("agent-a", &[queued("a1"), queued("a2"), queued("a3")], true)
+            .unwrap();
+        timeline
+            .sync_queue("agent-b", &[queued("b1"), queued("b2")], false)
+            .unwrap();
+        let grouped = timeline.load_queues().unwrap();
+        let summary: Vec<(&str, Vec<&str>, bool)> = grouped
+            .iter()
+            .map(|(id, items, held)| {
+                (
+                    id.as_str(),
+                    items.iter().map(|i| i.message_id.as_str()).collect(),
+                    *held,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("agent-a", vec!["a1", "a2", "a3"], true),
+                ("agent-b", vec!["b1", "b2"], false),
+                ("agent-c", vec!["c1"], false),
+            ]
         );
     }
 

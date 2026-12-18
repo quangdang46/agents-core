@@ -246,6 +246,60 @@ impl ReceiptStore {
         get_on(&self.conn, namespace, scope_id, key)
     }
 
+    /// Batch-read receipt states for `(scope_id, key)` pairs in
+    /// one namespace, aligned with `keys` (`None` = no row;
+    /// duplicate pairs repeat their state). Startup queue
+    /// restore needs the state of every receipted queued item:
+    /// one query per chunk instead of one query (and, in the
+    /// caller, one blocking-task hop) per item. Chunks stay
+    /// well under SQLite's bound-parameter limit (256 pairs =
+    /// 513 parameters). A corrupt state value in any queried
+    /// row errors the whole call, exactly as [`Self::get`]
+    /// errors on that row — callers that must isolate the bad
+    /// row fall back to per-key reads on the error path only.
+    pub fn states_for(
+        &self,
+        namespace: &str,
+        keys: &[(String, String)],
+    ) -> Result<Vec<Option<ReceiptState>>, StoreError> {
+        const CHUNK_PAIRS: usize = 256;
+        let mut found: std::collections::HashMap<(String, String), ReceiptState> =
+            std::collections::HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(CHUNK_PAIRS) {
+            // Join the wanted pairs against the primary key so
+            // each lookup is an index probe, not a journal scan.
+            let values = (0..chunk.len())
+                .map(|i| format!("(?{}, ?{})", 2 * i + 2, 2 * i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH wanted(scope_id, key) AS (VALUES {values}) \
+                 SELECT r.scope_id, r.key, r.state FROM wanted \
+                 JOIN agent_request_receipts r \
+                   ON r.namespace = ?1 AND r.scope_id = wanted.scope_id \
+                  AND r.key = wanted.key"
+            );
+            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&namespace];
+            for (scope_id, key) in chunk {
+                values.push(scope_id);
+                values.push(key);
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(values.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (scope_id, key, state) = row?;
+                found.insert((scope_id, key), ReceiptState::parse(&state)?);
+            }
+        }
+        Ok(keys.iter().map(|pair| found.get(pair).copied()).collect())
+    }
+
     /// Move a receipt from one of `from` states to `to`, optionally
     /// replacing the stored result. Returns whether a row changed —
     /// a receipt already past the transition is left alone, so
@@ -551,5 +605,82 @@ mod tests {
         assert!(store.get("agent.prompt", "agt-2", "m1").unwrap().is_some());
         assert!(store.get("agent.create", "daemon", "k1").unwrap().is_some());
         assert_eq!(store.delete_scope("agent.prompt", "agt-1").unwrap(), 0);
+    }
+
+    #[test]
+    fn states_for_batches_across_chunks_aligned_with_keys() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        let states = [
+            ReceiptState::Admitted,
+            ReceiptState::Dispatching,
+            ReceiptState::Completed,
+        ];
+        // 600 pairs crosses the 256-pair chunk bound twice.
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for i in 0..600 {
+            let scope = format!("agt-{}", i % 7);
+            let key = format!("m{i}");
+            store
+                .claim_in_state(
+                    "agent.prompt",
+                    &scope,
+                    &key,
+                    "hash",
+                    None,
+                    NOW,
+                    states[i % 3],
+                )
+                .unwrap();
+            keys.push((scope, key));
+        }
+        // Same (scope, key) under another namespace must not leak in.
+        store
+            .claim_in_state(
+                "other",
+                &keys[0].0,
+                &keys[0].1,
+                "hash",
+                None,
+                NOW,
+                ReceiptState::Completed,
+            )
+            .unwrap();
+        // Query reversed, with a missing pair and a duplicate.
+        let mut query: Vec<(String, String)> = keys.iter().rev().cloned().collect();
+        query.push(("agt-0".into(), "missing".into()));
+        query.push(keys[1].clone());
+        let got = store.states_for("agent.prompt", &query).unwrap();
+        assert_eq!(got.len(), query.len());
+        for (i, state) in got[..600].iter().enumerate() {
+            assert_eq!(*state, Some(states[(599 - i) % 3]), "pair {i}");
+        }
+        assert_eq!(got[600], None);
+        assert_eq!(got[601], Some(states[1]));
+        assert!(store.states_for("agent.prompt", &[]).unwrap().is_empty());
+
+        // A corrupt state errors a batch that includes it, and
+        // only that batch: excluding the row reads clean, which
+        // is what the restore fallback relies on to isolate it.
+        store
+            .connection()
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE agent_request_receipts SET state = 'bogus' \
+                 WHERE namespace = 'agent.prompt' AND scope_id = ?1 AND key = ?2",
+                params![keys[2].0, keys[2].1],
+            )
+            .unwrap();
+        assert!(store
+            .states_for("agent.prompt", std::slice::from_ref(&keys[2]))
+            .is_err());
+        assert_eq!(
+            store
+                .states_for("agent.prompt", std::slice::from_ref(&keys[3]))
+                .unwrap(),
+            vec![Some(states[0])]
+        );
     }
 }
