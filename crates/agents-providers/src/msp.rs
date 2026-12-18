@@ -383,6 +383,15 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
         supports_provider_options: Some(false),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
+        // No file-restore rewind, session listing, or
+        // native core-tools delivery is wired for any
+        // built-in driver (rewind cuts conversation only;
+        // core tools ride MCP injection): provable `false`,
+        // not unknown (docs/providers.md).
+        supports_rewind_files: Some(false),
+        supports_rewind_both: Some(false),
+        supports_session_listing: Some(false),
+        supports_native_agents_tools: Some(false),
         ..Default::default()
     })
 }
