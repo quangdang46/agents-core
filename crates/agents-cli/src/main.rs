@@ -1633,14 +1633,15 @@ fn error_code_exit(e: &agents_core::AgentsError) -> (String, i32) {
 /// can carry back. An explicit allowlist, so a hostile/buggy
 /// daemon still cannot inject an arbitrary `--json` code.
 /// Exits match the local path / docs/cli.md matrix:
-/// - `2` usage/invalid: `managed_by_env` and
-///   `invalid_password` are local `InvalidConfig` (env-managed
-///   password refusal, password shape pre-validation);
-///   `current_password_required` is a missing required proof,
+/// - `2` usage/invalid: `managed_by_env` is the one local
+///   exception (env-managed password refusal stays local
+///   `InvalidConfig`, docs/cli.md; routed it keeps its code
+///   at the same exit); `invalid_password` (password shape),
 ///   `invalid_permission`/`invalid_label`/
-///   `invalid_external_subject` are the local `daemon pair`
-///   `invalid_*` -> `InvalidConfig` mapping, and
-///   `invalid_channel`/`invalid_json`/`invalid_hello`/
+///   `invalid_external_subject` (local `daemon pair`) keep
+///   their machine code locally too ([`local_auth_error`]);
+///   `current_password_required` is a missing required proof,
+///   and `invalid_channel`/`invalid_json`/`invalid_hello`/
 ///   `attachments_unsupported` refuse the request shape before
 ///   admission, like `invalid_request`.
 /// - `3` not found: bare `not_found` is the auth store's
@@ -1725,6 +1726,49 @@ fn local_forge_error(error: agents_core::AgentsError) -> agents_core::AgentsErro
         agents_core::AgentsError::Other(format!("forge_error: {error}"))
     } else {
         error
+    }
+}
+
+/// Local daemon-auth failure in the routed shape: the daemon
+/// answers auth RPCs with the `AuthError::code()` machine
+/// code (`invalid_permission`, `too_many_invitations`,
+/// `auth_store_error`, …); mirror it locally for `daemon
+/// pair`/`principals`/`revoke`/`password set|clear` instead
+/// of flattening to `invalid_config`/`error`. The
+/// `code: ` prefix is the flattened routed form, so
+/// `--json` code, exit ([`routed_daemon_code_exit`] /
+/// typed `permission_denied` / bounded `auth_store_error`),
+/// and the human message read the same on both paths:
+/// `invalid_*` shape refusals exit 2, `not_found` 3, the
+/// rest 1. The one documented exception is `managed_by_env`:
+/// the local env-managed password refusal stays
+/// `InvalidConfig` (`invalid_config`, exit 2, docs/cli.md),
+/// while routed it keeps `managed_by_env` at the same exit.
+fn local_auth_error(error: agents_daemon::auth::AuthError) -> agents_core::AgentsError {
+    local_auth_error_with_context(error, None)
+}
+
+/// [`local_auth_error`] with CLI context appended to the
+/// message (the offending `--permissions` value and the
+/// expected shapes), code prefix unchanged.
+fn local_auth_error_with_context(
+    error: agents_daemon::auth::AuthError,
+    context: Option<String>,
+) -> agents_core::AgentsError {
+    use agents_daemon::auth::AuthError;
+    match error {
+        AuthError::ManagedByEnv => agents_core::AgentsError::InvalidConfig(
+            "password is managed by environment and cannot be changed here".into(),
+        ),
+        other => {
+            let code = other.code();
+            match context {
+                Some(context) => {
+                    agents_core::AgentsError::Other(format!("{code}: {other}: {context}"))
+                }
+                None => agents_core::AgentsError::Other(format!("{code}: {other}")),
+            }
+        }
     }
 }
 
@@ -4317,9 +4361,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             .filter(|p| !p.is_empty())
                             .collect();
                         validate_permissions(&list).map_err(|e| {
-                            agents_core::AgentsError::InvalidConfig(format!(
-                                "{e}: {value} (expected comma-separated permissions or owner/operator/viewer)"
-                            ))
+                            local_auth_error_with_context(
+                                e,
+                                Some(format!(
+                                    "{value} (expected comma-separated permissions or owner/operator/viewer)"
+                                )),
+                            )
                         })?
                     }
                 },
@@ -4335,13 +4382,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     kind,
                     external_subject.clone(),
                 )
-                .map_err(|e| {
-                    if e.code().starts_with("invalid_") {
-                        agents_core::AgentsError::InvalidConfig(e.to_string())
-                    } else {
-                        agents_core::AgentsError::Other(e.to_string())
-                    }
-                })?;
+                .map_err(local_auth_error)?;
             if json_mode {
                 // The code is the operator-requested output, shown once.
                 outln!(
@@ -4384,8 +4425,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         ))
                     })?;
                     if value.is_empty() || value.len() > 72 {
-                        return Err(agents_core::AgentsError::InvalidConfig(
-                            "password must be non-empty and at most 72 UTF-8 bytes".into(),
+                        // Same `invalid_password` code/exit 2
+                        // the daemon answers routed.
+                        return Err(local_auth_error(
+                            agents_daemon::auth::AuthError::InvalidPassword,
                         ));
                     }
                     Some(value)
@@ -4409,6 +4452,9 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let auth = agents_daemon::AuthManager::from_env(home.clone())
                         .map_err(agents_core::AgentsError::InvalidConfig)?;
                     if auth.password_managed_by_env() {
+                        // Documented exception: local refusal
+                        // is `invalid_config`/2; routed keeps
+                        // `managed_by_env` at the same exit.
                         return Err(agents_core::AgentsError::InvalidConfig(
                             "password is managed by environment and cannot be changed here".into(),
                         ));
@@ -4416,12 +4462,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     let hash = match &new_password {
                         Some(password) => Some(
                             agents_daemon::auth::AuthManager::hash_password(password)
-                                .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?,
+                                .map_err(local_auth_error)?,
                         ),
                         None => None,
                     };
-                    auth.set_password_hash(hash)
-                        .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
+                    auth.set_password_hash(hash).map_err(local_auth_error)?;
                     serde_json::json!({
                         "passwordConfigured": new_password.is_some(),
                         "disconnectedSessionCount": 0,
@@ -4440,9 +4485,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
         Commands::Daemon(DaemonCommands::Principals) => {
             let auth = agents_daemon::AuthManager::from_env(home)
                 .map_err(agents_core::AgentsError::InvalidConfig)?;
-            let principals = auth
-                .list_principals()
-                .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?;
+            let principals = auth.list_principals().map_err(local_auth_error)?;
             if json_mode {
                 print_json(true, &serde_json::json!({ "principals": principals }));
             } else if principals.is_empty() {
@@ -4490,14 +4533,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 (Some(id), None) => (
                     "principal",
                     id.clone(),
-                    auth.revoke_principal(id)
-                        .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?,
+                    auth.revoke_principal(id).map_err(local_auth_error)?,
                 ),
                 (None, Some(id)) => (
                     "credential",
                     id.clone(),
-                    auth.revoke_credential(id)
-                        .map_err(|e| agents_core::AgentsError::Other(e.to_string()))?,
+                    auth.revoke_credential(id).map_err(local_auth_error)?,
                 ),
                 _ => {
                     return Err(agents_core::AgentsError::InvalidConfig(
@@ -6289,6 +6330,69 @@ mod cli_taxonomy_tests {
             error_code_exit(&local_forge_error(E::InvalidConfig("bad repo".into()))),
             ("invalid_config".to_string(), 2)
         );
+    }
+
+    #[test]
+    fn local_auth_errors_carry_machine_codes() {
+        use agents_daemon::auth::AuthError as A;
+        // Every auth failure keeps its daemon machine code
+        // locally (pair/principals/revoke/password), at the
+        // routed exit: `invalid_*` shape refusals 2,
+        // `not_found` 3, capacity/store/credential refusals 1.
+        for (error, code, exit) in [
+            (A::InvalidPermission, "invalid_permission", 2),
+            (A::EmptyPermissions, "invalid_permission", 2),
+            (A::InvalidLabel, "invalid_label", 2),
+            (A::InvalidExternalSubject, "invalid_external_subject", 2),
+            (A::InvalidPassword, "invalid_password", 2),
+            (A::NotFound, "not_found", 3),
+            (A::InvalidCredential, "invalid_credential", 1),
+            (A::InvitationExpired, "invitation_expired", 1),
+            (A::InvitationUsed, "invitation_used", 1),
+            (A::TooManyInvitations, "too_many_invitations", 1),
+            (A::TooManyPrincipals, "too_many_principals", 1),
+            (
+                A::PermissionDenied(vec!["access.manage".into()]),
+                "permission_denied",
+                1,
+            ),
+            (A::AuthorityChanged, "permission_denied", 1),
+            (A::PasswordChanged, "password_changed", 1),
+            (
+                A::Io(std::io::Error::other("disk gone")),
+                "auth_store_error",
+                1,
+            ),
+        ] {
+            let error = local_auth_error(error);
+            assert_eq!(error_code_exit(&error), (code.to_string(), exit), "{error}");
+            // Flattened routed form: `code: message`.
+            assert!(
+                error.to_string().starts_with(&format!("{code}: ")),
+                "{error}"
+            );
+        }
+        // Documented exception: local env-managed password
+        // refusal stays `invalid_config`/2 (routed keeps
+        // `managed_by_env`/2, pinned above).
+        let error = local_auth_error(A::ManagedByEnv);
+        assert_eq!(error_code_exit(&error), ("invalid_config".to_string(), 2));
+        assert!(
+            error
+                .to_string()
+                .contains("password is managed by environment and cannot be changed here"),
+            "{error}"
+        );
+        // CLI context rides after the code prefix.
+        let error = local_auth_error_with_context(
+            A::InvalidPermission,
+            Some("bogus.perm (expected comma-separated permissions)".into()),
+        );
+        assert_eq!(
+            error_code_exit(&error),
+            ("invalid_permission".to_string(), 2)
+        );
+        assert!(error.to_string().contains("bogus.perm"), "{error}");
     }
 
     #[test]

@@ -108,7 +108,10 @@ async fn main() {
     // repair/resume/dispatch/tick against the running daemon.
     if let Err(e) = core.start_with_mode(StartMode::Secondary).await {
         eprintln!("agents-mcp: core start failed: {e}");
-        std::process::exit(1);
+        // Typed taxonomy exit, not a blanket 1 (same as the
+        // config-load refusal above and the daemon's core
+        // start): an invalid-config start failure is 2.
+        std::process::exit(e.cli_exit_code());
     }
     // The caller identity stamps parent/attribution/finish
     // notifications: it must name an agent that exists in this

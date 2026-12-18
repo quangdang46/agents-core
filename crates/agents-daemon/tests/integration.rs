@@ -6201,14 +6201,17 @@ fn refused_bind_has_no_primary_side_effects() {
 
 /// Corrupt persisted identity / config refuse daemon start
 /// instead of silently rotating the server id or defaulting
-/// the config. Real binary.
+/// the config. Real binary. Config-load exit follows the
+/// typed taxonomy (`cli_exit_code`), not a blanket 2: corrupt
+/// JSON is a serialization error, exit 1 — same as the CLI
+/// and agents-mcp.
 #[cfg(unix)]
 #[test]
 fn corrupt_identity_or_config_refuses_daemon_start() {
     use std::process::{Command, Stdio};
-    for (file, contents, needle) in [
-        ("server-id", "bad id with spaces\n", "server identity"),
-        ("config.json", "{not json", "config.json"),
+    for (file, contents, needle, exit) in [
+        ("server-id", "bad id with spaces\n", "server identity", 2),
+        ("config.json", "{not json", "config.json", 1),
     ] {
         let home = tempfile::tempdir().expect("temp home");
         std::fs::write(home.path().join(file), contents).unwrap();
@@ -6225,9 +6228,10 @@ fn corrupt_identity_or_config_refuses_daemon_start() {
             .stderr(Stdio::piped())
             .output()
             .expect("run agents-daemon");
-        assert!(
-            !output.status.success(),
-            "daemon started with corrupt {file}: {}",
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "daemon exit with corrupt {file}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
@@ -6331,11 +6335,12 @@ fn env_home_parity_blank_legacy_and_tilde() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    // Blank primary + legacy home: legacy wins.
+    // Blank primary + legacy home: legacy wins. Corrupt
+    // config exit is the typed serialization exit 1, not 2.
     let legacy = tempfile::tempdir().expect("legacy home");
     std::fs::write(legacy.path().join("config.json"), "{not json").unwrap();
     let out = run("", Some(legacy.path()));
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("config.json"),
         "legacy home must be the resolved home: {}",

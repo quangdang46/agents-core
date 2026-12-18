@@ -139,3 +139,27 @@ fn corrupt_config_load_is_exit_1_not_blanket_2() {
     );
     assert!(out.stdout.is_empty());
 }
+
+/// Core-start failure exits by the typed taxonomy
+/// (`cli_exit_code`), not a blanket 1: a layout path that is
+/// a file is an IO start failure, exit 1, named as a core
+/// start failure (not a config-load or identity refusal),
+/// with nothing served on stdout.
+#[test]
+fn core_start_failure_refuses_before_serving() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("schedules"), "not a directory").unwrap();
+    let out = run_mcp(home.path(), &[], "");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("core start failed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+}

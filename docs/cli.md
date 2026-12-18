@@ -293,7 +293,15 @@ Local plugin and forge failures carry the routed codes too:
 `plugin_error` / `forge_error` at exit `1` (typed refusals
 keep their code: `plugin_not_found` `3`, `permission_denied`
 `1`, invalid-params and forge trust-gate `invalid_config`
-`2`), never the generic `error`.
+`2`), never the generic `error`. Local daemon-auth failures
+(`daemon pair`/`principals`/`revoke`/`password set|clear`)
+likewise keep their auth machine code at the routed exit:
+`invalid_permission`/`invalid_label`/
+`invalid_external_subject`/`invalid_password` exit `2`,
+`not_found` `3`, and `too_many_invitations`/
+`too_many_principals`/`password_changed`/`auth_store_error`
+`1` — with the one documented exception above, the local
+env-managed password refusal (`invalid_config`, exit `2`).
 
 The matrix in detail:
 
