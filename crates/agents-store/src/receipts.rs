@@ -358,6 +358,57 @@ impl ReceiptStore {
         Ok(changed == 1)
     }
 
+    /// Every receipt row in one namespace, ordered by
+    /// `(scope_id, key)`. Startup reconciliation of journaled
+    /// intents (fork timeline copies) enumerates its namespace
+    /// this way; the namespaces it runs on hold at most one row
+    /// per in-flight operation, never one per request, so the
+    /// full listing stays small.
+    pub fn list_namespace(&self, namespace: &str) -> Result<Vec<ReceiptRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json \
+             FROM agent_request_receipts \
+             WHERE namespace = ?1 \
+             ORDER BY scope_id, key",
+        )?;
+        let rows = stmt.query_map(params![namespace], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (
+                namespace,
+                scope_id,
+                key,
+                request_hash,
+                state,
+                created_at,
+                updated_at,
+                result_json,
+            ) = row?;
+            records.push(ReceiptRecord {
+                namespace,
+                scope_id,
+                key,
+                request_hash,
+                state: ReceiptState::parse(&state)?,
+                created_at,
+                updated_at,
+                result_json,
+            });
+        }
+        Ok(records)
+    }
+
     /// Delete every receipt in one `(namespace, scope_id)`
     /// scope, whatever its state, returning the row count.
     /// For agent deletion: prompt receipts are scoped to the
@@ -605,6 +656,29 @@ mod tests {
         assert!(store.get("agent.prompt", "agt-2", "m1").unwrap().is_some());
         assert!(store.get("agent.create", "daemon", "k1").unwrap().is_some());
         assert_eq!(store.delete_scope("agent.prompt", "agt-1").unwrap(), 0);
+    }
+
+    #[test]
+    fn list_namespace_returns_only_that_namespace_ordered() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        for (namespace, scope, key) in [
+            ("agent.fork", "agt-2", "src"),
+            ("agent.fork", "agt-1", "src"),
+            ("agent.prompt", "agt-1", "m1"),
+        ] {
+            store
+                .claim(namespace, scope, key, "hash", None, NOW)
+                .unwrap();
+        }
+        let listed = store.list_namespace("agent.fork").unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|r| (r.scope_id.as_str(), r.key.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("agt-1", "src"), ("agt-2", "src")]
+        );
+        assert!(store.list_namespace("agent.create").unwrap().is_empty());
     }
 
     #[test]
