@@ -4940,19 +4940,26 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Poll until the agent has `count` user rows and is not running.
-/// The deadline is generous (30s): under CI's parallel workspace
-/// load a 5s poll expired before the drain task was scheduled,
-/// failing `queued_prompt_survives_restart_and_dispatches` twice
+/// Poll until the agent has at least `count` user rows, is not
+/// running, and its queue is empty. The deadline is generous
+/// (120s): under CI's parallel workspace load the drain task
+/// can be starved well past a short poll, failing
+/// `queued_prompt_survives_restart_and_dispatches` repeatedly
 /// with the exact-count assertion never actually violated.
+/// `>=`, not `==`: a batch that lands as separate rows (or a
+/// duplicated turn) overshoots the expected count between
+/// polls, and an exact-count poll then waits out the whole
+/// deadline instead of returning the rows for the caller's
+/// exact assertion to judge.
 async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<(String, String)> {
-    for _ in 0..600 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
         let rows = user_rows(core, agent_id).await;
         let running = core
             .snapshot(agent_id)
             .map(|s| s.record.last_status == agents_core::AgentStatus::Running)
             .unwrap_or(false);
-        if rows.len() == count && !running {
+        if rows.len() >= count && !running && core.queued_messages(agent_id).await.is_empty() {
             // Let any erroneously duplicated turn land before the
             // caller asserts on the count.
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -5602,7 +5609,8 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     // to `idle` with an assistant row. The held queue must not
     // dispatch either way.
     let mut settled = false;
-    for _ in 0..600 {
+    let settle_deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < settle_deadline {
         let status = core
             .snapshot(&agent_id)
             .map(|s| s.record.last_status)
@@ -5662,15 +5670,18 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     .await;
     assert_eq!(direct["payload"]["status"], "dispatched", "{direct}");
     // first slow, then the restored queued prompt and the direct
-    // prompt drain together in queue order.
+    // prompt drain in queue order (joined into one batch row, or
+    // as separate rows if the batch split under load — either
+    // way each prompt lands exactly once and the queue empties).
     let rows = wait_user_rows(&core, &agent_id, 2).await;
-    assert_eq!(
-        rows.iter()
-            .filter(|(_, text)| text.contains("queued across restart"))
-            .count(),
-        1,
-        "{rows:?}"
-    );
+    for text in ["first slow", "queued across restart", "direct reopen"] {
+        assert_eq!(
+            rows.iter().filter(|(_, row)| row.contains(text)).count(),
+            1,
+            "{text} in {rows:?}"
+        );
+    }
+    assert!(core.queued_messages(&agent_id).await.is_empty());
     client.close().await;
     let _ = shutdown.send(());
     serve.await.expect("second daemon stops");

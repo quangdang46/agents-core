@@ -2402,6 +2402,62 @@ fn spawn_channel_forwarder(
     })
 }
 
+/// Commit a newly admitted virtual channel to the session
+/// registry, then recheck the physical admission it was cut
+/// under. Inserting into the physical channel map and then
+/// awaiting the registry lock is an eviction window: a
+/// revocation/attenuation landing there drains the map and
+/// unregisters a registry id that is not inserted yet, so the
+/// insert that follows would resurrect an authenticated
+/// channel no later eviction can find. The generation (bumped
+/// on admission, attenuation, and eviction) plus
+/// `authenticated && !closed` and the map still naming this
+/// incarnation must all still hold after the insert; on any
+/// mismatch the channel is removed from both maps and evicted
+/// instead of being handed to dispatch. Returns whether the
+/// channel is live.
+async fn register_virtual_channel(
+    registry: &SessionRegistry,
+    session: &Arc<Mutex<SessionState>>,
+    channel_id: &str,
+    channel: &VirtualChannel,
+    admission_generation: u64,
+) -> bool {
+    registry.lock().await.insert(
+        channel.registry_id,
+        ConnHandle {
+            tx: channel.out.clone(),
+            session: channel.session.clone(),
+        },
+    );
+    let still_current = {
+        let physical = session.lock().await;
+        physical.authenticated
+            && !physical.closed
+            && physical.admission_generation == admission_generation
+            && physical
+                .channels
+                .get(channel_id)
+                .is_some_and(|current| current.registry_id == channel.registry_id)
+    };
+    if still_current {
+        return true;
+    }
+    {
+        let mut physical = session.lock().await;
+        if physical
+            .channels
+            .get(channel_id)
+            .is_some_and(|current| current.registry_id == channel.registry_id)
+        {
+            physical.channels.remove(channel_id);
+        }
+    }
+    evict_session_state(&channel.session).await;
+    registry.lock().await.remove(&channel.registry_id);
+    false
+}
+
 /// Destination-side virtual-session channel admission (issue #3,
 /// docs/connected-hosts.md). The physical session must already be
 /// admitted; a channel is admitted under its principal with grants
@@ -2550,6 +2606,27 @@ async fn handle_channel_envelope(
     };
     let channel = {
         let mut physical = session.lock().await;
+        // Recheck under the physical lock: the
+        // `is_authenticated` gate at entry ran outside it, so
+        // an eviction (revocation, attenuation-close, inbound
+        // budget) landing between that check and this lock
+        // must not admit a channel under cleared authority —
+        // or resurrect one the eviction already drained past.
+        // `closed` is terminal even while `authenticated`
+        // still reads true (close queued, reader stopping).
+        if !physical.authenticated || physical.closed {
+            drop(physical);
+            close_session(
+                &ctx.registry,
+                session,
+                out,
+                close_code::INVALID_HELLO,
+                "channel envelope before hello",
+            )
+            .await;
+            return;
+        }
+        let admission_generation = physical.admission_generation;
         let source_id = origin.as_ref().map(|(server, producer)| {
             agents_host_link::qualified_routed_producer(
                 physical.principal_id.as_deref().unwrap_or("local"),
@@ -2672,13 +2749,30 @@ async fn handle_channel_envelope(
                 .channels
                 .insert(channel_id.clone(), channel.clone());
             drop(physical);
-            ctx.registry.lock().await.insert(
-                registry_id,
-                ConnHandle {
-                    tx: channel_tx,
-                    session: virtual_session,
-                },
-            );
+            // Registry commit + admission recheck as one unit
+            // (see `register_virtual_channel`): authority that
+            // moved while the registry lock was awaited closes
+            // this channel instead of resurrecting it.
+            if !register_virtual_channel(
+                &ctx.registry,
+                session,
+                &channel_id,
+                &channel,
+                admission_generation,
+            )
+            .await
+            {
+                send(
+                    out,
+                    json!({
+                        "type": "session",
+                        "channelId": channel_id,
+                        "closed": true,
+                        "reason": "grants_changed",
+                    }),
+                );
+                return;
+            }
             channel
         }
     };
@@ -10853,6 +10947,161 @@ mod bounds_tests {
         let channel = channel_session.lock().await;
         assert!(!channel.authenticated);
         assert!(channel.permissions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_admission_rechecks_closed_physical_under_lock() {
+        // Planted assembled fake for the admission window:
+        // the entry `is_authenticated` check passed, then
+        // eviction queued a close (closed=true) before the
+        // physical lock was taken. Admission must recheck
+        // under that lock and refuse — no channel in the map,
+        // no registry entry, authority ended.
+        let home = tempfile::tempdir().unwrap();
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: Arc::new(AuthManager::new(home.path().to_path_buf(), None)),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            closed: true,
+            permissions: ["workspace.read".to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let mut out_channel = Out::channel(1 << 20);
+        handle_channel_envelope(
+            &ctx,
+            &session,
+            &out_channel.out,
+            json!({ "type": "session", "channelId": "chan-1" }),
+            0,
+        )
+        .await;
+        let physical = session.lock().await;
+        assert!(
+            physical.channels.is_empty(),
+            "closed physical admitted a channel"
+        );
+        assert!(!physical.authenticated, "authority must end");
+        drop(physical);
+        assert!(ctx.registry.lock().await.is_empty());
+        // A close frame, never an admitted frame.
+        match out_channel.rx.try_recv() {
+            Ok(Outbound::Close(code, _)) => assert_eq!(code, close_code::INVALID_HELLO),
+            other => panic!("expected close frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn register_virtual_channel_recheck_evicts_after_authority_moves() {
+        // Planted assembled fake for the registry-commit
+        // window: the channel is in the physical map, then
+        // authority moves (eviction drains the map, or
+        // attenuation bumps the generation) before the
+        // registry insert lands. The commit recheck must
+        // remove + evict instead of resurrecting an
+        // authenticated channel in the registry.
+        for move_authority in ["evict", "attenuate"] {
+            let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+            let channel_session = Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                virtual_channel: true,
+                permissions: ["workspace.read".to_string()].into_iter().collect(),
+                ..Default::default()
+            }));
+            let channel = VirtualChannel {
+                session: channel_session.clone(),
+                registry_id: Uuid::new_v4(),
+                out: Out::channel(1 << 20).out,
+            };
+            let session = Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                permissions: ["workspace.read".to_string(), "workspace.write".to_string()]
+                    .into_iter()
+                    .collect(),
+                channels: [("chan-1".to_string(), channel.clone())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }));
+            let generation = session.lock().await.admission_generation;
+            if move_authority == "evict" {
+                // Eviction drains the map and unregisters ids
+                // not yet in the registry (a no-op remove).
+                let ids = evict_session_state(&session).await;
+                assert_eq!(ids, vec![channel.registry_id]);
+            } else {
+                // Attenuation below the channel's grants
+                // closes it and bumps the generation.
+                let closed = session
+                    .lock()
+                    .await
+                    .attenuate(&["workspace.write".to_string()])
+                    .await;
+                assert_eq!(closed.len(), 1);
+            }
+            let live =
+                register_virtual_channel(&registry, &session, "chan-1", &channel, generation).await;
+            assert!(!live, "{move_authority}: stale channel committed live");
+            assert!(
+                registry.lock().await.is_empty(),
+                "{move_authority}: registry resurrected the channel"
+            );
+            assert!(session.lock().await.channels.is_empty());
+            let channel_state = channel_session.lock().await;
+            assert!(!channel_state.authenticated, "{move_authority}");
+            assert!(channel_state.permissions.is_empty(), "{move_authority}");
+        }
+        // Unmoved authority commits live.
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let channel = VirtualChannel {
+            session: Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                virtual_channel: true,
+                ..Default::default()
+            })),
+            registry_id: Uuid::new_v4(),
+            out: Out::channel(1 << 20).out,
+        };
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            channels: [("chan-1".to_string(), channel.clone())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }));
+        let generation = session.lock().await.admission_generation;
+        assert!(
+            register_virtual_channel(&registry, &session, "chan-1", &channel, generation).await
+        );
+        assert!(registry.lock().await.contains_key(&channel.registry_id));
+        assert!(channel.session.lock().await.authenticated);
     }
 
     #[tokio::test]
