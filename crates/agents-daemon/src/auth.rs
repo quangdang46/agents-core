@@ -807,6 +807,13 @@ pub struct Authenticated {
     /// paths (password / local credential), which are not principals.
     pub principal_kind: Option<PrincipalKind>,
     pub external_subject: Option<String>,
+    /// Digest of the password epoch the proof was checked
+    /// against (`password` admission only; `None` otherwise).
+    /// The raw epoch embeds the bcrypt hash, so only its
+    /// SHA-256 digest is carried onto the session, where the
+    /// revalidation tick compares it against the current
+    /// epoch's digest to evict after an external rotation.
+    pub password_epoch_digest: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1640,6 +1647,22 @@ impl AuthManager {
         self.refresh_password_facts()
     }
 
+    /// Digest of the current password epoch (see
+    /// `Authenticated::password_epoch_digest`). The env epoch
+    /// is the constant `"env"`, so env-managed sessions never
+    /// mismatch across store rewrites.
+    pub fn password_epoch_digest(&self) -> Option<String> {
+        Self::digest_password_epoch(&self.password_epoch())
+    }
+
+    /// SHA-256 digest of an epoch value, in the same
+    /// base64url form as stored secret hashes. `None` (no
+    /// password configured) digests to `None`, so a session
+    /// admitted under a since-removed password mismatches.
+    pub fn digest_password_epoch(epoch: &Option<String>) -> Option<String> {
+        epoch.as_ref().map(|epoch| hash_secret(epoch))
+    }
+
     /// Re-parse whichever facts component's fingerprint moved
     /// and return the epoch. Runs under the refresh lock
     /// (single-flight: waiters recheck the fingerprints after
@@ -1838,6 +1861,7 @@ impl AuthManager {
                 kind: "credential",
                 principal_kind: Some(principal.kind),
                 external_subject: principal.external_subject.clone(),
+                password_epoch_digest: None,
             })
         })?
     }
@@ -1898,6 +1922,7 @@ impl AuthManager {
                 kind: who.kind,
                 principal_kind: Some(principal.kind),
                 external_subject: principal.external_subject.clone(),
+                password_epoch_digest: None,
             })
         })?
     }

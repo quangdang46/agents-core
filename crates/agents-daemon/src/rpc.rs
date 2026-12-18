@@ -631,6 +631,14 @@ pub struct SessionState {
     pub credential_id: Option<String>,
     /// `password` | `localCredential` | `credential`
     pub auth_kind: Option<String>,
+    /// Digest of the password epoch this session admitted
+    /// under (`password` auth only; never the raw epoch,
+    /// which embeds the bcrypt hash). The revalidation tick
+    /// evicts when it no longer matches the current epoch:
+    /// an external password rotation/clear ends live
+    /// password sessions the same way an internal
+    /// `daemon.auth.password.set` does.
+    pub password_epoch_digest: Option<String>,
     /// Typed principal kind (`device`/`service`) for credential
     /// admission; `None` on owner paths. Service sessions may not
     /// manage their own access (docs/hub.md).
@@ -700,6 +708,10 @@ impl std::fmt::Debug for SessionState {
             .field("source_id", &self.source_id)
             .field("credential_id", &self.credential_id)
             .field("auth_kind", &self.auth_kind)
+            .field(
+                "password_epoch_digest",
+                &self.password_epoch_digest.as_ref().map(|_| "<digest>"),
+            )
             .field("principal_kind", &self.principal_kind)
             .field("permissions", &self.permissions)
             .field(
@@ -791,6 +803,7 @@ impl SessionState {
         self.credential_id = who.credential_id;
         self.principal_kind = who.principal_kind;
         self.auth_kind = Some(who.kind.to_string());
+        self.password_epoch_digest = who.password_epoch_digest;
         self.permissions = effective;
         self.pending_bearer = None;
         self.admission_generation = self.admission_generation.wrapping_add(1);
@@ -868,6 +881,7 @@ impl SessionState {
         self.credential_id = None;
         self.principal_kind = None;
         self.auth_kind = None;
+        self.password_epoch_digest = None;
         self.client_id = None;
         self.client_type = None;
         self.source_id = None;
@@ -1531,34 +1545,60 @@ pub(crate) async fn close_admitted_sessions(
     closed.len()
 }
 
-/// Evict live credential sessions revoked externally (CLI writes the
-/// auth store directly; RPC revoke evicts synchronously). Owner
-/// sessions (password/local credential, no ids) are untouched.
-/// Store load error keeps sessions: new admissions already fail
-/// closed on a corrupt store, mass-evict on transient IO is worse.
+/// Evict live sessions whose authority was revoked or
+/// rotated externally (CLI writes the auth store directly;
+/// RPC revoke / password-set evict synchronously): credential
+/// sessions whose credential/principal is no longer live, and
+/// password sessions whose admission epoch digest no longer
+/// matches the current password epoch (external rotation or
+/// clear). Local-credential sessions carry no epoch and are
+/// untouched; an env-managed password's epoch is constant, so
+/// its sessions never mismatch. Store load error keeps
+/// credential sessions: new admissions already fail closed on
+/// a corrupt store, mass-evict on transient IO is worse.
 pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
-    // Skip the store load entirely when no live session carries
-    // a credential/principal id to revalidate (the common
-    // owner-only daemon): polling the file every second was
-    // pure IO + flock contention.
-    {
+    // Skip the store load entirely when no live session
+    // carries a credential/principal id to revalidate and
+    // none admitted by password (the common local-only
+    // daemon): polling the file every second was pure IO +
+    // flock contention. Password-only sessions still tick:
+    // the epoch digest is a cached stat, not a store load,
+    // and skipping them left external rotations unevicted.
+    let (any_ids, any_password) = {
         let handles: Vec<ConnHandle> = {
             let registry = ctx.registry.lock().await;
             registry.values().cloned().collect()
         };
-        let mut any = false;
+        let mut any_ids = false;
+        let mut any_password = false;
         for handle in handles {
             let session = handle.session.lock().await;
-            if session.authenticated
-                && (session.credential_id.is_some() || session.principal_id.is_some())
-            {
-                any = true;
+            if !session.authenticated {
+                continue;
+            }
+            any_ids |= session.credential_id.is_some() || session.principal_id.is_some();
+            any_password |= session.auth_kind.as_deref() == Some("password");
+            if any_ids && any_password {
                 break;
             }
         }
-        if !any {
-            return 0;
-        }
+        (any_ids, any_password)
+    };
+    if !any_ids && !any_password {
+        return 0;
+    }
+    // Current epoch digest, read before any session lock
+    // (cached facts: one stat, re-parse only after an
+    // external rename).
+    let current_digest = any_password.then(|| ctx.auth.password_epoch_digest());
+    let password_stale = |s: &SessionState| {
+        s.auth_kind.as_deref() == Some("password")
+            && current_digest
+                .as_ref()
+                .is_some_and(|current| &s.password_epoch_digest != current)
+    };
+    if !any_ids {
+        return evict_sessions(ctx, None, password_stale).await;
     }
     // The 1s revalidation tick reads/parses the auth store
     // (up to the state-file cap) under its store lock; keep
@@ -1595,9 +1635,10 @@ pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
         }
     };
     evict_sessions(ctx, None, |s| {
-        s.credential_id
-            .as_ref()
-            .is_some_and(|id| !credentials.contains(id))
+        password_stale(s)
+            || s.credential_id
+                .as_ref()
+                .is_some_and(|id| !credentials.contains(id))
             || s.principal_id
                 .as_ref()
                 .is_some_and(|id| !principals.contains(id))
@@ -2249,6 +2290,7 @@ async fn handle_channel_envelope(
                 credential_id: physical.credential_id.clone(),
                 principal_kind: physical.principal_kind,
                 auth_kind: physical.auth_kind.clone(),
+                password_epoch_digest: physical.password_epoch_digest.clone(),
                 permissions: effective,
                 virtual_channel: true,
                 ..Default::default()
@@ -2557,11 +2599,25 @@ fn owner_identity(kind: &'static str) -> Authenticated {
         kind,
         principal_kind: None,
         external_subject: None,
+        password_epoch_digest: None,
+    }
+}
+
+/// Owner identity admitted by password proof, carrying the
+/// digest of the epoch the proof was checked against so the
+/// revalidation tick can evict after an external rotation.
+fn password_identity(epoch_digest: Option<String>) -> Authenticated {
+    Authenticated {
+        password_epoch_digest: epoch_digest,
+        ..owner_identity("password")
     }
 }
 
 /// Verify a password under the attempt limiter (bcrypt on a blocking
-/// thread). `Err(())` means throttled. `deadline` bounds the
+/// thread). `Err(())` means throttled; `Ok((true, digest))`
+/// carries the digest of the epoch the proof was checked
+/// against, for the admitted session's rotation eviction.
+/// `deadline` bounds the
 /// limiter wait only: hello passes the remaining hello
 /// deadline, the authenticated password-change path passes
 /// `None` and waits as before.
@@ -2570,7 +2626,7 @@ async fn verify_password_limited(
     candidate: String,
     peer_ip: Option<std::net::IpAddr>,
     deadline: Option<tokio::time::Instant>,
-) -> Result<bool, ()> {
+) -> Result<(bool, Option<String>), ()> {
     let _permit = ctx
         .auth
         .password_limiter
@@ -2589,7 +2645,12 @@ async fn verify_password_limited(
     } else {
         ctx.auth.password_limiter.record_failure_from(peer_ip);
     }
-    Ok(ok)
+    // Digest of the verified epoch, captured from the epoch
+    // itself (not re-read): a rotation landing after the
+    // equality check above leaves the session holding the
+    // old digest, so the tick evicts it instead of the
+    // session silently adopting the new epoch unproved.
+    Ok((ok, crate::auth::AuthManager::digest_password_epoch(&epoch)))
 }
 
 async fn session_peer_ip(session: &Arc<Mutex<SessionState>>) -> Option<std::net::IpAddr> {
@@ -2898,17 +2959,17 @@ async fn handle_hello(
                     )
                     .await
                 }
-                Ok(true) => {
+                Ok((true, epoch_digest)) => {
                     admit_and_greet(
                         ctx,
                         session,
                         out,
-                        owner_identity("password"),
+                        password_identity(epoch_digest),
                         session_permissions,
                     )
                     .await;
                 }
-                Ok(false) => {
+                Ok((false, _)) => {
                     let reason = if ctx.auth.password_configured() {
                         "incorrect_password"
                     } else {
@@ -3017,17 +3078,17 @@ async fn handle_hello(
                         )
                         .await
                     }
-                    Ok(true) => {
+                    Ok((true, epoch_digest)) => {
                         admit_and_greet(
                             ctx,
                             session,
                             out,
-                            owner_identity("password"),
+                            password_identity(epoch_digest),
                             session_permissions,
                         )
                         .await;
                     }
-                    Ok(false) => {
+                    Ok((false, _)) => {
                         reject_hello(ctx, session, out, &hello, "invalid_credential").await
                     }
                 }
@@ -3622,11 +3683,11 @@ async fn handle_password_set(
                 err(out, request_id, "throttled", "too many auth attempts");
                 return;
             }
-            Ok(false) => {
+            Ok((false, _)) => {
                 err(out, request_id, "incorrect_password", "incorrect password");
                 return;
             }
-            Ok(true) => {}
+            Ok((true, _)) => {}
         }
     }
     let hash = match &new_password {
@@ -3662,6 +3723,14 @@ async fn handle_password_set(
     else {
         return;
     };
+    // Epoch digest of the password being installed (the
+    // stored hash decides the epoch; removal is `None`), for
+    // refreshing the caller's own session below — computed
+    // from the hash itself, not re-read after the write, so
+    // a racing external rotation is not adopted unproved.
+    let installed_digest = crate::auth::AuthManager::digest_password_epoch(
+        &hash.as_ref().map(|hash| format!("store:{hash}")),
+    );
     if let Err(e) = auth_store_blocking(ctx, move |auth| {
         auth.set_password_hash_cas_guarded(&password_epoch, hash, Some(&authority))
     })
@@ -3669,6 +3738,20 @@ async fn handle_password_set(
     {
         err(out, request_id, e.code(), &e.to_string());
         return;
+    }
+    // The caller is excluded from the eviction below, so
+    // refresh its admission epoch to the one it just
+    // installed (or `None` on removal, matching the
+    // stay-admitted removal semantics); otherwise the
+    // revalidation tick would evict the caller within a
+    // second for holding the pre-rotation digest. A racing
+    // external rotation after this still mismatches and
+    // evicts, as it should.
+    {
+        let mut s = session.lock().await;
+        if s.authenticated && s.auth_kind.as_deref() == Some("password") {
+            s.password_epoch_digest = installed_digest;
+        }
     }
     let disconnected = if new_password.is_some() {
         // Set/change evicts every other session; they must re-admit.
@@ -9589,6 +9672,224 @@ mod bounds_tests {
             Some(Outbound::Close(code, _)) => assert_eq!(*code, close_code::AUTH_FAILED),
             other => panic!("expected queued close last, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn external_password_rotation_evicts_password_sessions_on_tick() {
+        // External rotation (CLI writes the store directly)
+        // must end live password sessions on the revalidation
+        // tick, like an internal password-set does. The tick
+        // previously skipped owner-only registries and had no
+        // epoch recorded for password sessions, so they lived
+        // on under the old password indefinitely.
+        fn make_ctx(home: &std::path::Path, auth: Arc<AuthManager>) -> RpcContext {
+            let hosts = Arc::new(agents_core::HostRegistry::new(home));
+            RpcContext {
+                core: AgentsCore::new(agents_core::CoreConfig::new(home.to_path_buf())),
+                server_id: "srv-test".to_string(),
+                hostname: "host-test".to_string(),
+                auth,
+                auth_required: true,
+                registry: Arc::new(Mutex::new(HashMap::new())),
+                plugins: Arc::new(agents_plugins::PluginManager::new(
+                    None,
+                    Some(home.to_path_buf()),
+                )),
+                skills: Arc::new(agents_core::SkillsController::new(
+                    home.to_path_buf(),
+                    home,
+                    &home.join("skills-source"),
+                )),
+                host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                    hosts.clone(),
+                    "srv-test".to_string(),
+                )),
+                hosts,
+                forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                    agents_core::forge_github::PollBudget::default(),
+                )),
+                config_update_lock: Arc::new(Mutex::new(())),
+                global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+                global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+                global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            }
+        }
+        async fn register(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+        ) -> (Uuid, OutChannel) {
+            let conn_id = Uuid::new_v4();
+            session.lock().await.conn_id = Some(conn_id);
+            let channel = Out::channel(1 << 20);
+            ctx.registry.lock().await.insert(
+                conn_id,
+                ConnHandle {
+                    tx: channel.out.clone(),
+                    session: session.clone(),
+                },
+            );
+            (conn_id, channel)
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        // Planted assembled fakes, never real secrets.
+        let old_password = ["fake", "old", "password", "12345"].join("-");
+        let new_password = ["fake", "new", "password", "67890"].join("-");
+        auth.set_password_hash(Some(AuthManager::hash_password(&old_password).unwrap()))
+            .unwrap();
+        let local_token = auth.write_local_credential().unwrap();
+        let owner = owner_permissions();
+        let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+        let redeemed = auth.redeem_invitation(&created.code).unwrap();
+        let ctx = make_ctx(home.path(), auth.clone());
+
+        // Password hello, bearer-fallback password, local
+        // credential, and paired credential sessions.
+        let pw_session = Arc::new(Mutex::new(SessionState::default()));
+        let (pw_id, pw_channel) = register(&ctx, &pw_session).await;
+        handle_inbound(
+            &ctx,
+            &pw_session,
+            &pw_channel.out,
+            &json!({
+                "type": "hello",
+                "clientId": "pw",
+                "auth": { "kind": "password", "password": old_password },
+            })
+            .to_string(),
+        )
+        .await;
+        let bearer_session = Arc::new(Mutex::new(SessionState {
+            pending_bearer: Some(old_password.clone()),
+            ..Default::default()
+        }));
+        let (bearer_id, bearer_channel) = register(&ctx, &bearer_session).await;
+        handle_inbound(
+            &ctx,
+            &bearer_session,
+            &bearer_channel.out,
+            &json!({ "type": "hello", "clientId": "bearer" }).to_string(),
+        )
+        .await;
+        let local_session = Arc::new(Mutex::new(SessionState::default()));
+        let (local_id, local_channel) = register(&ctx, &local_session).await;
+        handle_inbound(
+            &ctx,
+            &local_session,
+            &local_channel.out,
+            &json!({
+                "type": "hello",
+                "clientId": "local",
+                "auth": { "kind": "localCredential", "token": local_token },
+            })
+            .to_string(),
+        )
+        .await;
+        let cred_session = Arc::new(Mutex::new(SessionState::default()));
+        let (cred_id, cred_channel) = register(&ctx, &cred_session).await;
+        handle_inbound(
+            &ctx,
+            &cred_session,
+            &cred_channel.out,
+            &json!({
+                "type": "hello",
+                "clientId": "cred",
+                "auth": { "kind": "credential", "token": redeemed.token },
+            })
+            .to_string(),
+        )
+        .await;
+        for (name, session) in [
+            ("password", &pw_session),
+            ("bearer", &bearer_session),
+            ("local", &local_session),
+            ("credential", &cred_session),
+        ] {
+            assert!(session.lock().await.authenticated, "{name} admitted");
+        }
+        // Password sessions carry the epoch digest, never the
+        // raw epoch (which embeds the bcrypt hash).
+        let epoch = auth.password_epoch().expect("epoch configured");
+        for session in [&pw_session, &bearer_session] {
+            let s = session.lock().await;
+            assert_eq!(s.auth_kind.as_deref(), Some("password"));
+            assert_eq!(s.password_epoch_digest, auth.password_epoch_digest());
+            assert_ne!(s.password_epoch_digest.as_deref(), Some(epoch.as_str()));
+            assert!(
+                !format!("{s:?}").contains(&epoch),
+                "raw epoch leaked into Debug"
+            );
+        }
+        assert!(local_session.lock().await.password_epoch_digest.is_none());
+        assert!(cred_session.lock().await.password_epoch_digest.is_none());
+
+        // No rotation yet: the tick evicts nobody.
+        assert_eq!(evict_revoked_sessions(&ctx).await, 0);
+
+        // External rotation: a second manager on the same
+        // home (the CLI) rewrites the store.
+        let cli = AuthManager::new(home.path().to_path_buf(), None);
+        cli.set_password_hash(Some(AuthManager::hash_password(&new_password).unwrap()))
+            .unwrap();
+        assert_eq!(
+            evict_revoked_sessions(&ctx).await,
+            2,
+            "both password sessions evicted within one tick"
+        );
+        for (name, session) in [("password", &pw_session), ("bearer", &bearer_session)] {
+            let s = session.lock().await;
+            assert!(!s.authenticated && s.closed, "{name} evicted");
+            assert!(s.password_epoch_digest.is_none(), "{name} digest cleared");
+        }
+        for (name, session) in [("local", &local_session), ("credential", &cred_session)] {
+            assert!(session.lock().await.authenticated, "{name} untouched");
+        }
+        {
+            let registry = ctx.registry.lock().await;
+            assert!(!registry.contains_key(&pw_id));
+            assert!(!registry.contains_key(&bearer_id));
+            assert!(registry.contains_key(&local_id));
+            assert!(registry.contains_key(&cred_id));
+        }
+        // Settled: further ticks evict nobody.
+        assert_eq!(evict_revoked_sessions(&ctx).await, 0);
+
+        // Env-managed password: the epoch is constant, so an
+        // external store rewrite does not evict its sessions.
+        let env_home = tempfile::tempdir().unwrap();
+        let env_password = ["fake", "env", "password", "12345"].join("-");
+        let env_auth = Arc::new(AuthManager::new(
+            env_home.path().to_path_buf(),
+            Some(env_password.clone()),
+        ));
+        let env_ctx = make_ctx(env_home.path(), env_auth.clone());
+        let env_session = Arc::new(Mutex::new(SessionState::default()));
+        let (_env_id, env_channel) = register(&env_ctx, &env_session).await;
+        handle_inbound(
+            &env_ctx,
+            &env_session,
+            &env_channel.out,
+            &json!({
+                "type": "hello",
+                "clientId": "env",
+                "auth": { "kind": "password", "password": env_password },
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(
+            env_session.lock().await.authenticated,
+            "env password admits"
+        );
+        let cli = AuthManager::new(env_home.path().to_path_buf(), None);
+        cli.set_password_hash(Some(format!("$2b$04${}", "a".repeat(53))))
+            .unwrap();
+        assert_eq!(evict_revoked_sessions(&env_ctx).await, 0);
+        assert!(
+            env_session.lock().await.authenticated,
+            "env epoch constant: store rewrite does not evict"
+        );
     }
 
     #[tokio::test]

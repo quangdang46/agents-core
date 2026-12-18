@@ -97,7 +97,12 @@ keeps its `daemon.manage` + `access.manage` gate. A legacy bcrypt hash at
 once and is scrubbed from config under the config flock; the auth store
 records a tombstone (`legacyPasswordRetired`) in the same write, so a
 legacy hash that later reappears in `config.json` is scrubbed and never
-honoured again. Credential hello and pairing redeem run off the async
+honoured again. Rotating or clearing the password outside the daemon
+(CLI writing the auth store directly) evicts live password-admitted
+sessions on the next revalidation tick, the same as an internal
+`daemon.auth.password.set`; local-credential and paired-credential
+sessions stay, and an env-managed password's sessions are unaffected
+by store rewrites. Credential hello and pairing redeem run off the async
 workers under concurrency semaphores (credential: 8, pairing: the attempt
 limiter), closing `1013` when saturated. Config RPCs are not forwarded over
 connected-host links. See [data-model.md](data-model.md) §2.
