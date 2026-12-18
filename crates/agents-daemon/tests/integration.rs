@@ -8,7 +8,7 @@
 use agents_core::{AgentsCore, CoreConfig};
 use agents_daemon::auth::AuthManager;
 use agents_daemon::{Daemon, DaemonConfig};
-use agents_providers::MockClient;
+use agents_providers::{MockClient, MockRunGate};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -3416,8 +3416,14 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     // steer reads as queue (older clients send it for every
     // default agent send). A capable client gets both as sent.
     let home = tempfile::tempdir().expect("temp home");
+    // Gate-held turn: a fixed run delay raced CI load — the
+    // turn settled before the steer prompts were admitted, so
+    // the old client's queue-behavior send dispatched instead
+    // of queueing. The gate keeps the turn running until both
+    // steers have been admitted.
+    let gate = Arc::new(MockRunGate::new());
     let (url, shutdown, serve, _core) =
-        start_daemon_in_home_delayed(&home, Duration::from_millis(600)).await;
+        start_daemon_in_home_mock(&home, MockClient::new().with_run_gate(gate.clone())).await;
     let mut old = Client::connect(&url).await;
     let info = hello_local(&mut old, &home).await;
     assert_eq!(info["features"]["projectedSubagentTimeline"], false);
@@ -3493,6 +3499,13 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     )
     .await;
     assert_eq!(first["payload"]["status"], "dispatched", "{first}");
+    // Admission returns before the drain task opens the turn:
+    // a steer admitted in that window still reads the agent as
+    // idle and dispatches instead of queueing/steering. Wait
+    // until the provider turn is claimed and gate-held.
+    tokio::time::timeout(Duration::from_secs(30), gate.wait_entered())
+        .await
+        .expect("mock turn reaches the gate");
     let old_steer = prompt_frame(
         &mut old,
         json!({
@@ -3523,7 +3536,12 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
         capable_steer["payload"]["behavior"], "steer",
         "{capable_steer}"
     );
+    assert_eq!(
+        capable_steer["payload"]["status"], "dispatched",
+        "{capable_steer}"
+    );
 
+    gate.release();
     old.close().await;
     capable.close().await;
     let _ = shutdown.send(());
@@ -4492,9 +4510,15 @@ async fn start_daemon_in_home_delayed(
     home: &tempfile::TempDir,
     run_delay: Duration,
 ) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
+    start_daemon_in_home_mock(home, MockClient::new().with_run_delay(run_delay)).await
+}
+
+async fn start_daemon_in_home_mock(
+    home: &tempfile::TempDir,
+    mock: MockClient,
+) -> (String, oneshot::Sender<()>, JoinHandle<()>, AgentsCore) {
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
-    core.register_provider(Arc::new(MockClient::new().with_run_delay(run_delay)))
-        .await;
+    core.register_provider(Arc::new(mock)).await;
     core.start().await.expect("core starts");
     let daemon = Daemon::new(
         core.clone(),

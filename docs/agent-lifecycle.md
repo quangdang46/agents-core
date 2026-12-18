@@ -213,8 +213,13 @@ archives its isolated workspace only after dropping the operation lock. Rewind j
 intent to `rewind-intents/<agent>.json` before the provider call and again with the returned
 handle before the record or timeline rows move; startup completes a `provider_done` intent
 (adopt handle, retire rows) and discards a `prepared` one (rewind is fork-style, so the old
-handle is still valid). Fork copies the timeline under the new id with strict appends before
-the forked record is published, so a crash or copy failure never exposes a partial history.
+handle is still valid). Fork journals the new id in the receipt journal (`agent.fork`, scope =
+forked id) before copying the timeline under it with strict appends, and deletes the journal
+after the forked record is published, so a crash or copy failure never exposes a partial
+history. Primary startup reconciles leftover fork journals: no record means the copy never
+published, so the orphan timeline and journal are deleted; a record means only the journal is
+deleted. Secondary/read-only starts never reconcile, because journal-without-record is also
+what a fork still copying in the primary looks like.
 
 **Rewind wire:** gate on `server_info.features.timelineRewind`. The request is
 `agent.timeline.rewind.request` with top-level `agentId` and `messageId`

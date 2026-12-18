@@ -439,6 +439,16 @@ pub const AGENT_CREATE_RECEIPT_NAMESPACE: &str = "agent.create";
 /// scope, separate from agent creation keys (docs/hub.md).
 pub const WORKSPACE_CREATE_RECEIPT_NAMESPACE: &str = "workspace.create";
 
+/// Receipt journal namespace for fork timeline copies: the
+/// scope is the forked agent's id, the key is the source agent
+/// id. The row is claimed before the timeline copy starts and
+/// deleted after the forked record is inserted, so a crash in
+/// between leaves a journal entry naming the orphan timeline
+/// scope for primary startup reconciliation
+/// (`reconcile_fork_journals`) instead of rows no record owns
+/// and nothing can find.
+pub const FORK_JOURNAL_NAMESPACE: &str = "agent.fork";
+
 /// Scope id for daemon-wide creation keys.
 const CREATION_RECEIPT_SCOPE: &str = "daemon";
 
@@ -3094,6 +3104,7 @@ impl AgentsCore {
         self.load_schedules().await?;
         if mode.is_primary() {
             self.reconcile_rewind_intents().await;
+            self.reconcile_fork_journals().await;
             self.repair_interrupted_schedule_runs(Utc::now()).await;
         }
         // Queue restore/dispatch is primary recovery: a secondary
@@ -9149,7 +9160,12 @@ impl AgentsCore {
             let id_owned = id.to_string();
             if let Some(Err(e)) = self
                 .sqlite_blocking(move |sqlite| {
-                    sqlite.delete_receipt_scope(PROMPT_RECEIPT_NAMESPACE, &id_owned)
+                    sqlite.delete_receipt_scope(PROMPT_RECEIPT_NAMESPACE, &id_owned)?;
+                    // A leftover fork journal scoped to this id
+                    // (its post-insert delete failed) is residue
+                    // too; without this it waits for a primary
+                    // restart to notice the record is gone.
+                    sqlite.delete_receipt_scope(FORK_JOURNAL_NAMESPACE, &id_owned)
                 })
                 .await
             {
@@ -9298,6 +9314,175 @@ impl AgentsCore {
         .await
     }
 
+    /// Mint the forked agent's id and journal the fork intent
+    /// under it ([`FORK_JOURNAL_NAMESPACE`], scope = forked id,
+    /// key = source id) before the provider fork and the
+    /// timeline copy. The copy publishes rows under an id no
+    /// record owns yet; without the journal a crash mid-copy
+    /// orphans those rows where nothing can find them. A claim
+    /// error aborts the fork before anything is copied — the
+    /// strict copy appends would hit the same store — instead
+    /// of proceeding unjournaled. Only the JSONL fallback (no
+    /// store open in this process, so no journal exists to
+    /// claim in) forks unjournaled, as it did before.
+    async fn claim_fork_journal(&self, source_id: &str) -> Result<String> {
+        #[cfg(feature = "sqlite")]
+        {
+            use agents_store::ReceiptClaim;
+            // An `Existing` row means the minted id already has
+            // a journal (id collision with a crashed fork):
+            // mint another instead of adopting its journal,
+            // whose cleanup would then delete this fork's
+            // timeline at the next primary start.
+            for _ in 0..8 {
+                let forked_id = new_agent_id();
+                let hash = creation_request_hash(&[FORK_JOURNAL_NAMESPACE, source_id]);
+                let now = Utc::now().to_rfc3339();
+                let (scope, key) = (forked_id.clone(), source_id.to_string());
+                let Some(claim) = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.claim_receipt(
+                            FORK_JOURNAL_NAMESPACE,
+                            &scope,
+                            &key,
+                            &hash,
+                            None,
+                            &now,
+                        )
+                    })
+                    .await
+                else {
+                    return Ok(forked_id);
+                };
+                match claim? {
+                    ReceiptClaim::Claimed(_) => return Ok(forked_id),
+                    ReceiptClaim::Existing(_) => continue,
+                }
+            }
+            Err(AgentsError::storage(
+                "could not mint a forked agent id without a fork journal collision",
+            ))
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let _ = source_id;
+            Ok(new_agent_id())
+        }
+    }
+
+    /// Delete a fork journal row, best-effort: a leftover is
+    /// reconciled at the next primary start (record present:
+    /// journal only; record absent: orphan timeline, then
+    /// journal), so a failed delete never fails the fork.
+    async fn clear_fork_journal(&self, forked_id: &str) {
+        #[cfg(feature = "sqlite")]
+        {
+            let scope = forked_id.to_string();
+            if let Some(Err(e)) = self
+                .sqlite_blocking(move |sqlite| {
+                    sqlite.delete_receipt_scope(FORK_JOURNAL_NAMESPACE, &scope)
+                })
+                .await
+            {
+                eprintln!(
+                    "warning: fork journal cleanup for agent {forked_id} failed: {e}; \
+                     journal kept for startup reconciliation"
+                );
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = forked_id;
+    }
+
+    /// Startup reconciliation of journaled fork intents
+    /// (primary only, before queue restore/resume — the same
+    /// placement as `reconcile_rewind_intents`). A journal
+    /// whose forked record exists is a fork that published and
+    /// crashed before clearing its journal: delete the journal
+    /// only. A journal with no record is a copy that never
+    /// published: delete the orphan timeline, then the
+    /// journal (a crash between the two redoes the timeline
+    /// delete, which is a no-op on a gone scope).
+    ///
+    /// Primary only is load-bearing: journal-without-record is
+    /// also exactly what an in-flight fork looks like, so a
+    /// secondary starting beside the daemon must never run
+    /// this — it would delete the timeline out from under a
+    /// fork the primary is still copying. The residual race
+    /// (a secondary mid-fork while the primary restarts) is
+    /// the same one the rewind journal accepts; the registry
+    /// refresh below at least keeps a fork that already
+    /// inserted its record from reading as unpublished.
+    async fn reconcile_fork_journals(&self) {
+        #[cfg(feature = "sqlite")]
+        {
+            let Some(journals) = self
+                .sqlite_blocking(|sqlite| sqlite.list_receipt_namespace(FORK_JOURNAL_NAMESPACE))
+                .await
+            else {
+                return;
+            };
+            let journals = match journals {
+                Ok(journals) => journals,
+                Err(e) => {
+                    eprintln!(
+                        "warning: fork journals could not be listed: {e}; \
+                         kept for next start"
+                    );
+                    return;
+                }
+            };
+            if journals.is_empty() {
+                return;
+            }
+            // Another process may have inserted a forked record
+            // after this start loaded the registry (only its
+            // journal delete was left). Refresh before deciding
+            // any journal is unpublished; if the refresh fails,
+            // record existence is unproven and every journal
+            // stays for the next start.
+            if let Err(e) = self
+                .registry_blocking(|registry| registry.merge_from_disk(&HashSet::new()))
+                .await
+            {
+                eprintln!(
+                    "warning: registry refresh before fork journal reconciliation \
+                     failed: {e}; journals kept for next start"
+                );
+                return;
+            }
+            for journal in journals {
+                let forked_id = journal.scope_id;
+                let owned_id = forked_id.clone();
+                let has_record = self
+                    .registry_read(move |registry| registry.get(&owned_id).is_some())
+                    .await;
+                if has_record {
+                    self.clear_fork_journal(&forked_id).await;
+                    continue;
+                }
+                let owned_id = forked_id.clone();
+                match self
+                    .sqlite_blocking(move |sqlite| sqlite.delete_timeline(&owned_id))
+                    .await
+                {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        eprintln!(
+                            "warning: orphan fork timeline for agent {forked_id} \
+                             could not be deleted: {e}; journal kept for next start"
+                        );
+                        continue;
+                    }
+                    None => return,
+                }
+                let _ = self.inner.timelines.clear(&forked_id);
+                self.inner.projections.lock().await.remove(&forked_id);
+                self.clear_fork_journal(&forked_id).await;
+            }
+        }
+    }
+
     /// Fork an agent at its current context (docs/glossary.md,
     /// docs/timeline-sync.md): native provider fork only. The new
     /// agent copies provider/cwd/workspace/config and the timeline
@@ -9349,9 +9534,24 @@ impl AgentsCore {
         // timeline load failure must not orphan a forked
         // provider conversation with no agent record.
         let rows = self.rewind_rows(id).await?;
-        let handle = session.fork_current().await?;
-        let mut forked =
-            AgentRecord::new(new_agent_id(), record.provider.clone(), record.cwd.clone());
+        // Journal the forked id before the provider fork and
+        // the timeline copy: a crash after this point leaves a
+        // journal naming the unpublished timeline scope, which
+        // primary startup reconciliation deletes instead of
+        // orphaning the copied rows.
+        let forked_id = self.claim_fork_journal(id).await?;
+        let handle = match session.fork_current().await {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.clear_fork_journal(&forked_id).await;
+                return Err(e);
+            }
+        };
+        let mut forked = AgentRecord::new(
+            forked_id.clone(),
+            record.provider.clone(),
+            record.cwd.clone(),
+        );
         forked.workspace_id = record.workspace_id.clone();
         forked.title = title.or_else(|| record.title.clone());
         forked.last_mode_id = record.last_mode_id.clone();
@@ -9360,9 +9560,10 @@ impl AgentsCore {
         forked.persistence = Some(handle);
         // Publish last: copy the timeline under the new id BEFORE
         // the record exists, with strict appends. A crash or a
-        // failed row copy then leaves only orphan timeline rows
-        // for an unknown id, never a visible forked agent whose
-        // history is silently partial.
+        // failed row copy then leaves only journaled orphan
+        // timeline rows for an unknown id (reconciled at the
+        // next primary start), never a visible forked agent
+        // whose history is silently partial.
         let copy = async {
             for row in rows {
                 self.append_timeline_item_inner(&forked.id, row, false, true)
@@ -9372,10 +9573,13 @@ impl AgentsCore {
         }
         .await;
         if let Err(e) = copy {
+            // Timeline first, journal second: a crash between
+            // them leaves journal-without-record, which startup
+            // reconciliation finishes.
             self.discard_timeline(&forked.id).await;
+            self.clear_fork_journal(&forked.id).await;
             return Err(e);
         }
-        let forked_id = forked.id.clone();
         let forked = match self
             .registry_blocking(move |registry| registry.insert(forked))
             .await
@@ -9383,9 +9587,15 @@ impl AgentsCore {
             Ok(forked) => forked,
             Err(e) => {
                 self.discard_timeline(&forked_id).await;
+                self.clear_fork_journal(&forked_id).await;
                 return Err(e);
             }
         };
+        // Published: the journal has done its job. A crash
+        // before this delete leaves journal-with-record, which
+        // startup reconciliation clears without touching the
+        // timeline.
+        self.clear_fork_journal(&forked.id).await;
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: forked.id.clone(),
         });
@@ -18646,6 +18856,16 @@ mod queue_track_tests {
         phases_at_call: Vec<Option<String>>,
     }
 
+    /// Fork-journal probe: the test points `home` at the core
+    /// home once the agent exists, and the session records the
+    /// fork-journal scopes found in the store at provider-call
+    /// time, in call order.
+    #[derive(Default)]
+    struct ForkProbe {
+        home: Option<PathBuf>,
+        journal_scopes_at_call: Vec<Vec<String>>,
+    }
+
     /// Session whose runs block while `block` is set (interrupt or
     /// clearing `block` releases them) and whose steer outcome is
     /// configurable, so queue rows can be observed mid-turn and
@@ -18656,6 +18876,7 @@ mod queue_track_tests {
         runs: Arc<std::sync::Mutex<Vec<String>>>,
         steered: Arc<std::sync::Mutex<Vec<String>>>,
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
+        fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
         flags: crate::provider::AgentCapabilityFlags,
     }
     #[async_trait::async_trait]
@@ -18762,6 +18983,33 @@ mod queue_track_tests {
                 metadata: None,
             }))
         }
+        async fn fork_current(&self) -> Result<crate::PersistenceHandle> {
+            // Record the fork journal exactly as it stands in
+            // the store when the provider is called: the core
+            // must have claimed it before this point (and so
+            // before the timeline copy that follows).
+            #[cfg(feature = "sqlite")]
+            {
+                let mut probe = self.fork_probe.lock().unwrap();
+                if let Some(home) = &probe.home {
+                    let scopes = crate::store::open_sqlite_store_read_only(home)
+                        .ok()
+                        .flatten()
+                        .and_then(|store| {
+                            store.receipts().list_namespace(FORK_JOURNAL_NAMESPACE).ok()
+                        })
+                        .map(|rows| rows.into_iter().map(|row| row.scope_id).collect())
+                        .unwrap_or_default();
+                    probe.journal_scopes_at_call.push(scopes);
+                }
+            }
+            Ok(crate::PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "forked-session".into(),
+                native_handle: None,
+                metadata: None,
+            })
+        }
     }
 
     struct QueueFakeClient {
@@ -18802,28 +19050,38 @@ mod queue_track_tests {
         runs: Arc<std::sync::Mutex<Vec<String>>>,
         steered: Arc<std::sync::Mutex<Vec<String>>>,
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
+        fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
+        home: PathBuf,
         _home: tempfile::TempDir,
     }
 
     async fn fixture() -> Fixture {
-        fixture_inner(false).await
+        fixture_inner(false, false).await
     }
 
     /// Fixture whose session/client advertise rewind support,
     /// for the journal-ordering test.
     async fn rewind_fixture() -> Fixture {
-        fixture_inner(true).await
+        fixture_inner(true, false).await
     }
 
-    async fn fixture_inner(rewind: bool) -> Fixture {
+    /// Fixture whose session/client advertise fork support,
+    /// for the fork-journal tests.
+    async fn fork_fixture() -> Fixture {
+        fixture_inner(false, true).await
+    }
+
+    async fn fixture_inner(rewind: bool, fork: bool) -> Fixture {
         let home = tempfile::tempdir().unwrap();
         let block = Arc::new(AtomicBool::new(false));
         let steer_ok = Arc::new(AtomicBool::new(true));
         let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rewind_probe = Arc::new(std::sync::Mutex::new(RewindProbe::default()));
+        let fork_probe = Arc::new(std::sync::Mutex::new(ForkProbe::default()));
         let flags = crate::provider::AgentCapabilityFlags {
             supports_rewind_conversation: rewind.then_some(true),
+            supports_fork_current: fork.then_some(true),
             ..Default::default()
         };
         let session = Arc::new(QueueFakeSession {
@@ -18832,6 +19090,7 @@ mod queue_track_tests {
             runs: runs.clone(),
             steered: steered.clone(),
             rewind_probe: rewind_probe.clone(),
+            fork_probe: fork_probe.clone(),
             flags: flags.clone(),
         });
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
@@ -18854,6 +19113,8 @@ mod queue_track_tests {
             runs,
             steered,
             rewind_probe,
+            fork_probe,
+            home: home.path().to_path_buf(),
             _home: home,
         }
     }
@@ -19280,6 +19541,147 @@ mod queue_track_tests {
             2,
             "rows retired before the record move succeeded"
         );
+    }
+
+    /// Plant a fork journal plus one copied timeline row under
+    /// `forked_id`, as a crash mid-fork (or, when a record for
+    /// `forked_id` exists, a crash between record insert and
+    /// journal delete) would leave them.
+    #[cfg(feature = "sqlite")]
+    async fn plant_fork_journal(core: &AgentsCore, forked_id: &str, source_id: &str) {
+        let (scope, key) = (forked_id.to_string(), source_id.to_string());
+        let hash = creation_request_hash(&[FORK_JOURNAL_NAMESPACE, source_id]);
+        let now = Utc::now().to_rfc3339();
+        let claim = core
+            .sqlite_blocking(move |sqlite| {
+                sqlite.claim_receipt(FORK_JOURNAL_NAMESPACE, &scope, &key, &hash, None, &now)
+            })
+            .await
+            .expect("store open")
+            .unwrap();
+        assert!(matches!(claim, agents_store::ReceiptClaim::Claimed(_)));
+        core.append_timeline_item(
+            forked_id,
+            TimelineItem::new(
+                None,
+                TimelineKind::UserMessage {
+                    message_id: "copied".into(),
+                    text: "copied row".into(),
+                },
+            ),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn fork_journal_scopes(core: &AgentsCore) -> Vec<String> {
+        core.sqlite_blocking(|sqlite| sqlite.list_receipt_namespace(FORK_JOURNAL_NAMESPACE))
+            .await
+            .expect("store open")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.scope_id)
+            .collect()
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn stored_timeline_len(core: &AgentsCore, agent_id: &str) -> usize {
+        let owned_id = agent_id.to_string();
+        core.sqlite_blocking(move |sqlite| sqlite.load_items(&owned_id))
+            .await
+            .expect("store open")
+            .unwrap()
+            .len()
+    }
+
+    /// A normal fork claims its journal before the provider
+    /// fork (hence before the timeline copy) and leaves no
+    /// journal behind once the record is inserted.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fork_agent_journals_before_copy_and_clears_after_insert() {
+        let f = fork_fixture().await;
+        f.core
+            .append_timeline_item(
+                &f.agent_id,
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        message_id: "m1".into(),
+                        text: "remember alpha".into(),
+                    },
+                ),
+            )
+            .await;
+        f.fork_probe.lock().unwrap().home = Some(f.home.clone());
+
+        let forked = f.core.fork_agent(&f.agent_id, None).await.unwrap();
+
+        assert_eq!(
+            f.fork_probe.lock().unwrap().journal_scopes_at_call,
+            vec![vec![forked.id.clone()]],
+            "fork journal was not claimed before the provider fork"
+        );
+        assert!(
+            fork_journal_scopes(&f.core).await.is_empty(),
+            "normal fork left a journal behind"
+        );
+        assert_eq!(
+            stored_timeline_len(&f.core, &forked.id).await,
+            stored_timeline_len(&f.core, &f.agent_id).await
+        );
+        assert!(stored_timeline_len(&f.core, &forked.id).await >= 1);
+    }
+
+    /// Startup reconciliation, both planted shapes: a journal
+    /// with no record loses its orphan timeline and journal; a
+    /// journal whose record exists loses only the journal. A
+    /// secondary start first must touch neither — journal
+    /// without record is also an in-flight fork's shape, and
+    /// the primary may still be copying it.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fork_journal_reconcile_orphan_vs_published_primary_only() {
+        let f = fixture().await;
+        let orphan_id = new_agent_id();
+        // Crash mid-copy: journal + copied rows, no record.
+        plant_fork_journal(&f.core, &orphan_id, &f.agent_id).await;
+        // Crash after insert: journal + rows, record exists.
+        plant_fork_journal(&f.core, &f.agent_id, "source-agent").await;
+        let published_rows = stored_timeline_len(&f.core, &f.agent_id).await;
+        assert!(published_rows >= 1);
+        assert_eq!(stored_timeline_len(&f.core, &orphan_id).await, 1);
+        let mut planted = vec![orphan_id.clone(), f.agent_id.clone()];
+        planted.sort();
+        f.core.stop().await.unwrap();
+
+        // Secondary: pure load, no repair of either shape.
+        let secondary = AgentsCore::new(CoreConfig::new(f.home.clone()));
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        assert_eq!(fork_journal_scopes(&secondary).await, planted);
+        assert_eq!(stored_timeline_len(&secondary, &orphan_id).await, 1);
+        assert_eq!(
+            stored_timeline_len(&secondary, &f.agent_id).await,
+            published_rows
+        );
+        secondary.stop().await.unwrap();
+
+        // Primary: orphan timeline + journal deleted, published
+        // timeline kept and only its journal deleted.
+        let primary = AgentsCore::new(CoreConfig::new(f.home.clone()));
+        primary.start_with_mode(StartMode::Primary).await.unwrap();
+        assert!(fork_journal_scopes(&primary).await.is_empty());
+        assert_eq!(stored_timeline_len(&primary, &orphan_id).await, 0);
+        assert_eq!(
+            stored_timeline_len(&primary, &f.agent_id).await,
+            published_rows
+        );
+        assert!(primary.snapshot(&f.agent_id).is_some());
+        assert!(primary.snapshot(&orphan_id).is_none());
+        primary.stop().await.unwrap();
     }
 
     #[tokio::test]

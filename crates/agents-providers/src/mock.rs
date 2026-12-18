@@ -58,6 +58,70 @@ impl MockRecorder {
     }
 }
 
+/// A one-way gate holding mock turns open until released.
+///
+/// `with_run_delay` only keeps a turn running for a fixed
+/// wall-clock window, so a test that must admit prompts
+/// mid-turn races that window under load (the turn settles
+/// first and a queued prompt dispatches instead). A gate
+/// holds every turn until [`MockRunGate::release`], after
+/// which it stays open for later turns.
+#[derive(Debug, Default)]
+pub struct MockRunGate {
+    released: AtomicBool,
+    entered: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl MockRunGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open the gate permanently; held and future turns proceed.
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Wait until a turn reaches the gate (provider turn
+    /// claimed and held), so a test can admit mid-turn prompts
+    /// knowing the agent reads as running.
+    pub async fn wait_entered(&self) {
+        loop {
+            if self.entered.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.entered.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        loop {
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking so a release racing
+            // this wait cannot be missed.
+            notified.as_mut().enable();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// The mock provider client (`provider = "mock"` by default;
 /// [`MockClient::with_provider`] registers it under another id so a
 /// test can run two distinguishable mock providers side by side).
@@ -67,6 +131,7 @@ pub struct MockClient {
     available: bool,
     fail_create: bool,
     run_delay: std::time::Duration,
+    run_gate: Option<Arc<MockRunGate>>,
     recorder: Arc<MockRecorder>,
 }
 
@@ -101,6 +166,7 @@ impl MockClient {
             available: true,
             fail_create: false,
             run_delay: std::time::Duration::ZERO,
+            run_gate: None,
             recorder: Arc::new(MockRecorder::default()),
         }
     }
@@ -122,6 +188,14 @@ impl MockClient {
     /// queued messages / switches mid-turn deterministically.
     pub fn with_run_delay(mut self, delay: std::time::Duration) -> Self {
         self.run_delay = delay;
+        self
+    }
+
+    /// Hold each `run` at `gate` before replying, so tests can
+    /// admit queued/steered prompts mid-turn without racing a
+    /// fixed delay window. Release the gate to let turns settle.
+    pub fn with_run_gate(mut self, gate: Arc<MockRunGate>) -> Self {
+        self.run_gate = Some(gate);
         self
     }
 
@@ -154,6 +228,7 @@ impl AgentClient for MockClient {
         }
         let mut session = MockSession::with_recorder(config, self.recorder.clone());
         session.run_delay = self.run_delay;
+        session.run_gate = self.run_gate.clone();
         if let Some(id) = &session.id {
             self.recorder
                 .created_sessions
@@ -253,6 +328,7 @@ pub struct MockSession {
     state: MockState,
     recorder: Arc<MockRecorder>,
     run_delay: std::time::Duration,
+    run_gate: Option<Arc<MockRunGate>>,
 }
 
 impl MockSession {
@@ -284,6 +360,7 @@ impl MockSession {
             },
             recorder,
             run_delay: std::time::Duration::ZERO,
+            run_gate: None,
         }
     }
 
@@ -344,6 +421,9 @@ impl AgentSession for MockSession {
             .unwrap()
             .push(prompt.to_string());
         self.state.cancelled.store(false, Ordering::SeqCst);
+        if let Some(gate) = &self.run_gate {
+            gate.wait().await;
+        }
         if !self.run_delay.is_zero() {
             tokio::time::sleep(self.run_delay).await;
         }
@@ -700,6 +780,31 @@ mod tests {
         assert!(session.can_stop_runtime().await.unwrap());
         assert!(!session.steer_active_turn("late", "t").await.unwrap());
         assert_eq!(session.state.steered.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mock_run_gate_holds_turn_until_released() {
+        let gate = Arc::new(MockRunGate::new());
+        let client = MockClient::new().with_run_gate(gate.clone());
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        gate.wait_entered().await;
+        assert!(session.is_turn_active());
+        // Held: steer lands, the turn does not settle on its own.
+        assert!(session.steer_active_turn("more", "t").await.unwrap());
+        assert!(!run.is_finished());
+        gate.release();
+        run.await.unwrap().unwrap();
+        // Gate stays open: the next turn runs straight through.
+        let (tx, _rx) = agents_core::agent_event_channel();
+        session.run("again", &tx).await.unwrap();
     }
 
     #[tokio::test]

@@ -827,6 +827,19 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// Every receipt row in one namespace (see
+    /// `ReceiptStore::list_namespace`): startup reconciliation
+    /// enumerates the fork-journal namespace this way.
+    pub fn list_receipt_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<agents_store::ReceiptRecord>> {
+        self.store
+            .receipts()
+            .list_namespace(namespace)
+            .map_err(store_error)
+    }
+
     /// Delete every receipt in one `(namespace, scope_id)`
     /// scope (agent deletion drops the agent's prompt
     /// receipts; see `ReceiptStore::delete_scope`).
