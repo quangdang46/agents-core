@@ -44,7 +44,17 @@ Routed commands resolve the daemon URL as `--daemon-url`/env, then
 the `<home>/daemon-listen.json` discovery file (trusted only while
 the home flock is held and its pid matches the pid-file record),
 then `daemon.listen` config, then `127.0.0.1:6767` — so `--port 0`
-and port overrides are found without flags.
+and port overrides are found without flags. An explicit
+`--daemon-url`/`$AGENTS_DAEMON_URL` value is validated at startup
+for every command: blank, non-`ws://`, non-loopback, userinfo, or
+a malformed port is `invalid_config` (exit `2`), including on
+local commands that never contact a daemon. A discovered or
+config-derived URL is handled distinctly: a non-loopback
+`daemon.listen` is a legitimate bind, so it resolves as-is and is
+refused only when a daemon call would send the loopback-only
+local credential to it (exit `1`); an unparseable `daemon.listen`
+is `invalid_config` naming the config, never a silent fallback
+to the default address.
 
 The command table is kept honest by a drift test in
 `crates/agents-cli/src/main.rs`: it walks the clap command tree
@@ -292,8 +302,12 @@ exits `2` with code `managed_by_env`, matching the local
 Local plugin and forge failures carry the routed codes too:
 `plugin_error` / `forge_error` at exit `1` (typed refusals
 keep their code: `plugin_not_found` `3`, `permission_denied`
-`1`, invalid-params and forge trust-gate `invalid_config`
-`2`), never the generic `error`. Local daemon-auth failures
+`1`, a plugin deadline `timeout` `124`, invalid-params and
+forge trust-gate `invalid_config` `2`), never the generic
+`error`. A plugin that never answers — on a fresh start, on
+a respawn, or on the request itself — is `timeout`/exit
+`124` local and daemon-routed alike, never
+`plugin_error`/exit `1`. Local daemon-auth failures
 (`daemon pair`/`principals`/`revoke`/`password set|clear`)
 likewise keep their auth machine code at the routed exit:
 `invalid_permission`/`invalid_label`/
@@ -325,7 +339,13 @@ The matrix in detail:
   `--json` `code: "timeout"`, never generic `1`/`error`. A
   response timeout means the request was already sent and the
   daemon may still complete it — the outcome is unknown, so
-  check state before retrying a mutation.
+  check state before retrying a mutation. Routed plugin
+  calls that may respawn a plugin and then wait for its
+  answer get a 90s response deadline (above the plugin
+  manager's 80s respawn-plus-request worst case;
+  provider-session/worktree calls keep 600s, list/logs/
+  settings/stop keep 40s), so the daemon's own plugin
+  `timeout` — not a premature CLI deadline — settles them.
 - Not found is `3` with the entity code (`agent_not_found`,
   `workspace_not_found`, `project_not_found`,
   `schedule_not_found`, `host_not_found`, `plugin_not_found`,
@@ -341,7 +361,10 @@ The matrix in detail:
   instead of a per-operation `*_failed` code, and the routed
   prefix maps back to `3`).
 - CLI validation is `2`: clap usage errors (`code: "usage"`
-  under `--json`) plus empty
+  under `--json`), an invalid explicit
+  `--daemon-url`/`$AGENTS_DAEMON_URL` (blank, non-`ws://`,
+  non-loopback, userinfo, malformed port — on every command,
+  local included; see Routing), plus empty
   `switch` prompt/provider, unparseable or invalid-params
   (`-32602`, e.g. non-object tool arguments) plugin JSON
   arguments (`plugin call`/`settings set`/`provider

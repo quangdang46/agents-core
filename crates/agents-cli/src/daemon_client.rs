@@ -47,43 +47,101 @@ fn strip_request_id(payload: &mut Value) {
     }
 }
 
-/// Validate a daemon URL before any credential is read: `ws://`
-/// with a loopback host only.
-pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsError> {
+/// The loopback-`ws://` check itself, as a bare reason: the
+/// two callers wrap it in different taxonomies (explicit
+/// flag/env is a usage error, a discovered/config-derived
+/// URL refused at connect time is a runtime refusal).
+fn check_loopback_ws_url(url: &str) -> Result<(), String> {
     // Backslash/tab/CR/LF are delimiter/stripped characters to
     // WHATWG parsers and can flip which host is authoritative;
     // a daemon URL never needs them (or any whitespace/control).
     if url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
-        return Err(err(
-            "daemon URL must not contain backslash, whitespace, or control characters",
-        ));
+        return Err(
+            "daemon URL must not contain backslash, whitespace, or control characters".into(),
+        );
     }
     let rest = url
         .strip_prefix("ws://")
-        .ok_or_else(|| err("daemon URL must be ws:// (loopback only)"))?;
-    let authority = rest.split('/').next().unwrap_or("");
+        .ok_or_else(|| "daemon URL must be ws:// (loopback only)".to_string())?;
+    // A fragment is never valid in a WebSocket URL; the
+    // handshake would fail generically instead of naming it.
+    if rest.contains('#') {
+        return Err("daemon URL must not contain a fragment".into());
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
     // Userinfo (`ws://127.0.0.1:6767@evil.example`) makes the
     // apparent loopback prefix the credentials and the real host
     // whatever follows the `@` — the local credential would be
     // sent there. The daemon URL never needs userinfo; reject it.
     if authority.contains('@') {
-        return Err(err("daemon URL must not contain userinfo"));
+        return Err("daemon URL must not contain userinfo".into());
     }
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
+    // Authority is exactly `host`, `host:port`, `[v6]`, or
+    // `[v6]:port`: a malformed port (`:abc`, `:99999`, `:0`,
+    // trailing junk) is an invalid URL, not a connect failure.
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, rest) = v6
+            .split_once(']')
+            .ok_or_else(|| "daemon URL host is malformed".to_string())?;
+        let port = match rest {
+            "" => None,
+            _ => Some(
+                rest.strip_prefix(':')
+                    .ok_or_else(|| "daemon URL authority is malformed".to_string())?,
+            ),
+        };
+        (host, port)
     } else {
-        authority.rsplit(':').nth(1).unwrap_or(authority)
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
     };
+    if let Some(port) = port {
+        let valid = !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port
+                .parse::<u32>()
+                .is_ok_and(|port| (1..=65535).contains(&port));
+        if !valid {
+            return Err(format!("daemon URL port must be 1..=65535, got '{port}'"));
+        }
+    }
     // One loopback predicate (agents-host): `LOCALHOST` and
     // IPv4-mapped `::ffff:127.0.0.1` classify the same here as
     // at the daemon bind/host-link gates.
-    let loopback = agents_host::loopback::url_host_is_loopback(url);
-    if !loopback {
-        return Err(err(format!(
+    if !agents_host::loopback::url_host_is_loopback(url) {
+        return Err(format!(
             "refusing to send the local credential to non-loopback daemon host '{host}'"
-        )));
+        ));
     }
     Ok(())
+}
+
+/// Validate a discovered/config-derived daemon URL before any
+/// credential is read: `ws://` with a loopback host only. A
+/// refusal here is a runtime error (exit 1): the operator did
+/// not type this URL at the CLI — a non-loopback
+/// `daemon.listen` is a legitimate bind the local credential
+/// simply must not be sent to.
+pub fn validate_loopback_ws_url(url: &str) -> Result<(), agents_core::AgentsError> {
+    check_loopback_ws_url(url).map_err(err)
+}
+
+/// Validate an explicit `--daemon-url` / `$AGENTS_DAEMON_URL`
+/// value at resolution time, for every command: a value the
+/// operator typed (or exported) that can never be used is a
+/// usage error (`invalid_config`, exit 2), never silently
+/// ignored by a local command and never a generic exit 1
+/// only once a daemon call happens to need it. The value is
+/// not echoed — it may carry userinfo credentials.
+pub fn validate_explicit_daemon_url(url: &str) -> Result<(), agents_core::AgentsError> {
+    check_loopback_ws_url(url).map_err(|reason| {
+        agents_core::AgentsError::InvalidConfig(format!(
+            "--daemon-url is invalid (check AGENTS_DAEMON_URL): {reason}; \
+             omit it to discover the running daemon"
+        ))
+    })
 }
 
 /// Read the per-run local credential with a hard size cap
@@ -309,6 +367,59 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://127.0.0.1\\@evil.example").is_err());
         assert!(validate_loopback_ws_url("ws://evil.example\t@127.0.0.1").is_err());
         assert!(validate_loopback_ws_url("ws://127.0.0.1\r\n@evil.example").is_err());
+    }
+
+    #[test]
+    fn explicit_daemon_url_is_usage_error_config_derived_is_runtime() {
+        // Every invalid explicit spelling is `invalid_config`
+        // / exit 2 at resolution time; the same URL arriving
+        // from discovery/config and refused at the connect
+        // gate stays the generic runtime refusal (exit 1).
+        for url in [
+            "http://127.0.0.1:6767",
+            "wss://127.0.0.1:6767",
+            "ws://192.168.1.5:6767",
+            "ws://evil.example:6767",
+            "ws://user:pass@127.0.0.1:6767",
+            "ws://127.0.0.1:6767@evil.example",
+            "ws://127.0.0.1:abc",
+            "ws://127.0.0.1:99999",
+            "ws://127.0.0.1:0",
+            "ws://127.0.0.1:",
+            "ws://[::1]junk",
+            "ws://[::1]:6767#frag",
+            "not-a-url",
+            "ws://",
+        ] {
+            let explicit = validate_explicit_daemon_url(url).unwrap_err();
+            assert_eq!(
+                crate::error_code_exit(&explicit),
+                ("invalid_config".to_string(), 2),
+                "{url}: {explicit}"
+            );
+            assert!(
+                explicit.to_string().contains("--daemon-url"),
+                "{url}: {explicit}"
+            );
+            // The typed value is never echoed back (userinfo).
+            assert!(!explicit.to_string().contains("pass"), "{explicit}");
+            let gate = validate_loopback_ws_url(url).unwrap_err();
+            assert_eq!(
+                crate::error_code_exit(&gate),
+                ("error".to_string(), 1),
+                "{url}: {gate}"
+            );
+        }
+        for url in [
+            "ws://127.0.0.1:6767",
+            "ws://localhost:6767",
+            "ws://[::1]:6767",
+            "ws://127.0.0.1:6767/path?x=1",
+            "ws://127.0.0.1",
+        ] {
+            assert!(validate_explicit_daemon_url(url).is_ok(), "{url}");
+            assert!(validate_loopback_ws_url(url).is_ok(), "{url}");
+        }
     }
 
     #[test]
