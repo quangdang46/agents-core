@@ -372,6 +372,10 @@ pub struct TimelineHeadInfo {
     pub min_seq: i64,
     pub next_seq: i64,
     pub retirement_count: i64,
+    /// Active (projected, non-retired) row count — the head's
+    /// `active_count`, maintained by the store on every append/
+    /// retire, so counting never fetches rows.
+    pub active_count: i64,
     /// A provider session for this agent is loaded in this process.
     /// After a restart this is false until a turn loads one, even
     /// though the durable head survives.
@@ -704,6 +708,39 @@ pub(crate) fn canonical_map_json(map: &HashMap<String, serde_json::Value>) -> St
     }
     out.push('}');
     out
+}
+
+/// Fingerprint of a queue snapshot + held flag for the
+/// persist-skip check (`Inner::queue_persisted_fingerprints`).
+/// Covers every field the durable sync mirrors, in dispatch
+/// order. Process-local only (never persisted), so the std
+/// hasher's fixed keys are fine.
+#[cfg(feature = "sqlite")]
+fn queue_persist_fingerprint(items: &[QueuedMessage], held: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    held.hash(&mut hasher);
+    items.len().hash(&mut hasher);
+    for item in items {
+        item.message_id.hash(&mut hasher);
+        item.text.hash(&mut hasher);
+        item.sender.as_str().hash(&mut hasher);
+        item.behavior.as_str().hash(&mut hasher);
+        item.seq.hash(&mut hasher);
+        match &item.provider_switch {
+            None => false.hash(&mut hasher),
+            Some(switch) => {
+                true.hash(&mut hasher);
+                switch.target_provider.hash(&mut hasher);
+                switch.model.hash(&mut hasher);
+                switch.mode_id.hash(&mut hasher);
+                switch.thinking_option_id.hash(&mut hasher);
+            }
+        }
+        item.dispatching.hash(&mut hasher);
+        item.has_receipt.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Tri-state field encoding for creation hashes: absent,
@@ -1664,6 +1701,18 @@ struct PendingPermission {
     request: crate::provider::AgentPermissionRequest,
 }
 
+/// One archive cascade's parent->children snapshot, built in a
+/// single registry pass (`AgentRegistry::children_map`) instead
+/// of a `children_of` scan+sort per descendant. Children are
+/// `(id, workspace_id, has_open_tab)` in `children_of` order,
+/// archived children excluded at snapshot time; `workspaces`
+/// carries every record's workspace (archived included) for the
+/// cross-workspace detach compare and the not-found check.
+struct ArchiveCascade {
+    children: HashMap<String, Vec<(String, Option<String>, bool)>>,
+    workspaces: HashMap<String, Option<String>>,
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -1720,6 +1769,17 @@ struct Inner {
     /// durable queue (the write itself was already serialized by
     /// the sqlite lock; the snapshot was not).
     queue_persist_lock: Mutex<()>,
+    /// Fingerprint of each agent's queue+held as of the last
+    /// *successful* durable sync in this process, so a persist
+    /// with nothing changed (interrupt/rewind reopen paths
+    /// re-persist after reopening an already-open queue) skips
+    /// the whole-queue replace instead of rewriting every row.
+    /// In-memory only and cleared on queue restore: the first
+    /// persist after a restart always writes, preserving the
+    /// restore re-sync (unknown/archived rows cleared,
+    /// dispatching rows rewritten as queued). A failed persist
+    /// records nothing, so the next call retries the sync.
+    queue_persisted_fingerprints: std::sync::Mutex<HashMap<String, u64>>,
     /// Set when the durable queue store was expected (writable
     /// start) but could not be opened, or persisted queues could
     /// not be loaded (corrupt row/db). While set, queue
@@ -2058,6 +2118,7 @@ impl AgentsCore {
                 session_clients: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 queue_persist_lock: Mutex::new(()),
+                queue_persisted_fingerprints: std::sync::Mutex::new(HashMap::new()),
                 queue_store_error: Mutex::new(None),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
@@ -3379,6 +3440,11 @@ impl AgentsCore {
             self.inner.idle_collect_not_before.lock().await.remove(id);
             self.inner.session_clients.lock().await.remove(id);
             self.inner.queue_versions.lock().unwrap().remove(id);
+            self.inner
+                .queue_persisted_fingerprints
+                .lock()
+                .unwrap()
+                .remove(id);
         }
     }
 
@@ -3455,6 +3521,17 @@ impl AgentsCore {
             }
         }
         for id in self.inner.queue_versions.lock().unwrap().keys() {
+            if !present.contains(id.as_str()) {
+                removed.insert(id.clone());
+            }
+        }
+        for id in self
+            .inner
+            .queue_persisted_fingerprints
+            .lock()
+            .unwrap()
+            .keys()
+        {
             if !present.contains(id.as_str()) {
                 removed.insert(id.clone());
             }
@@ -4972,6 +5049,15 @@ impl AgentsCore {
     async fn restore_queues(&self) -> Vec<String> {
         #[cfg(feature = "sqlite")]
         {
+            // Restart (or stop/start of this core): no queue
+            // counts as already persisted, so the restore
+            // re-sync below always writes (see
+            // `Inner::queue_persisted_fingerprints`).
+            self.inner
+                .queue_persisted_fingerprints
+                .lock()
+                .unwrap()
+                .clear();
             let grouped = {
                 match self.sqlite_blocking(|sqlite| sqlite.load_queues()).await {
                     Some(loaded) => match loaded {
@@ -5182,12 +5268,37 @@ impl AgentsCore {
                     None => (Vec::new(), held_override.unwrap_or(false)),
                 }
             };
+            // Unchanged since the last successful sync (the
+            // store-error freeze above still fails closed
+            // first): the durable rows already mirror this
+            // queue+held, so skip the whole-queue replace.
+            let fingerprint = queue_persist_fingerprint(&items, held);
+            if self
+                .inner
+                .queue_persisted_fingerprints
+                .lock()
+                .unwrap()
+                .get(id)
+                == Some(&fingerprint)
+            {
+                return Ok(());
+            }
             let id_owned = id.to_string();
             match self
                 .sqlite_blocking(move |sqlite| sqlite.sync_queue(&id_owned, &items, held))
                 .await
             {
-                Some(result) => result?,
+                Some(result) => {
+                    result?;
+                    // Record only on success: a failed sync
+                    // leaves the old fingerprint, so the next
+                    // persist retries instead of skipping.
+                    self.inner
+                        .queue_persisted_fingerprints
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_string(), fingerprint);
+                }
                 // Writable primary with no store open and no
                 // recorded open error should not happen (start
                 // records it); refuse rather than ack volatile.
@@ -7471,6 +7582,7 @@ impl AgentsCore {
                 min_seq: head.min_seq,
                 next_seq: head.next_seq,
                 retirement_count: head.retirement_count,
+                active_count: head.size,
                 live_session_loaded,
             })
         }
@@ -7479,6 +7591,36 @@ impl AgentsCore {
             let _ = agent_id;
             None
         }
+    }
+
+    /// Active timeline row count for `agent_id`, from the
+    /// durable head's `active_count` — no rows fetched, so the
+    /// count stays exact past any page limit (the daemon's
+    /// `agent.run` error path used to fetch 10,000 rows and
+    /// report their capped length). No stored scope counts 0,
+    /// matching an empty authoritative fetch; with no SQLite
+    /// store in this process the JSONL/mirror merge is counted
+    /// in full, like the fetch fallback.
+    pub async fn timeline_count(&self, agent_id: &str) -> i64 {
+        #[cfg(feature = "sqlite")]
+        {
+            let agent_owned = agent_id.to_string();
+            match self
+                .sqlite_blocking(move |sqlite| sqlite.head(&agent_owned))
+                .await
+            {
+                Some(Ok(Some(head))) => return head.size,
+                // Store open, no scope (or unreadable head):
+                // the authoritative fetch answers empty too.
+                Some(_) => return 0,
+                // No store open: fall through to the JSONL count.
+                None => {}
+            }
+        }
+        self.merged_jsonl_window(agent_id, crate::timeline::TimelineWindow::All)
+            .await
+            .0
+            .len() as i64
     }
 
     /// Fetch a timeline page (authoritative catch-up). `after_seq` is a
@@ -8014,6 +8156,12 @@ impl AgentsCore {
                     None => (Vec::new(), held_override.unwrap_or(false)),
                 }
             };
+            // This path syncs the queue inside the claim
+            // transaction, bypassing `persist_queue_locked`:
+            // record the same fingerprint on success, or a
+            // later revert to the previously persisted queue
+            // would wrongly skip against these newer rows.
+            let fingerprint = queue_persist_fingerprint(&items, held);
             let hash = prompt_request_hash(agent_id, text, sender, behavior);
             let result_json = Self::receipt_result_json(
                 agent_id,
@@ -8047,6 +8195,11 @@ impl AgentsCore {
             let claim = claim?;
             match claim {
                 ReceiptClaim::Claimed(_) => {
+                    self.inner
+                        .queue_persisted_fingerprints
+                        .lock()
+                        .unwrap()
+                        .insert(agent_id.to_string(), fingerprint);
                     self.inner.receipt_claims.lock().await.insert((
                         PROMPT_RECEIPT_NAMESPACE.to_string(),
                         agent_id.to_string(),
@@ -9191,11 +9344,14 @@ impl AgentsCore {
         // Caller (`run_agent`) already holds the operation lock;
         // the workspace archive itself is deferred to the caller
         // after that lock drops (see `AutoArchive`).
-        if !opted_in
-            || self
-                .archive_agent_locked(id, &mut [id.to_string()].into_iter().collect())
-                .await
-                .is_err()
+        if !opted_in {
+            return AutoArchive::NotArchived;
+        }
+        let cascade = self.archive_cascade_snapshot().await;
+        if self
+            .archive_agent_locked(id, &mut [id.to_string()].into_iter().collect(), &cascade)
+            .await
+            .is_err()
         {
             return AutoArchive::NotArchived;
         }
@@ -9236,14 +9392,50 @@ impl AgentsCore {
     /// Serialized against turn/switch dispatch for the same agent
     /// by the operation lock (a running turn is interrupted first).
     pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
+        let cascade = self.archive_cascade_snapshot().await;
         let mut visiting = std::collections::HashSet::new();
-        self.archive_agent_visiting(id, &mut visiting).await
+        self.archive_agent_visiting(id, &mut visiting, &cascade)
+            .await
+    }
+
+    /// Build the cascade snapshot in one registry read.
+    async fn archive_cascade_snapshot(&self) -> ArchiveCascade {
+        self.registry_read(move |registry| ArchiveCascade {
+            children: registry
+                .children_map()
+                .into_iter()
+                .map(|(parent, children)| {
+                    (
+                        parent,
+                        children
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.id.clone(),
+                                    c.workspace_id.clone(),
+                                    agents_tools::agent_labels::has_open_agent_tab_label_map(
+                                        &c.labels,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            workspaces: registry
+                .list(true, true)
+                .iter()
+                .map(|r| (r.id.clone(), r.workspace_id.clone()))
+                .collect(),
+        })
+        .await
     }
 
     async fn archive_agent_visiting(
         &self,
         id: &str,
         visiting: &mut std::collections::HashSet<String>,
+        cascade: &ArchiveCascade,
     ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("archive_agent")?;
@@ -9257,7 +9449,7 @@ impl AgentsCore {
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
-        self.archive_agent_locked(id, visiting).await
+        self.archive_agent_locked(id, visiting, cascade).await
     }
 
     /// Archive body; caller holds the agent's operation lock.
@@ -9266,34 +9458,20 @@ impl AgentsCore {
         &self,
         id: &str,
         visiting: &mut std::collections::HashSet<String>,
+        cascade: &ArchiveCascade,
     ) -> Result<AgentRecord> {
         self.require_started()?;
-        let (workspace_id, children) = {
-            let owned_id = id.to_string();
-            self.registry_read(move |registry| {
-                registry.get(&owned_id).map(|record| {
-                    let children: Vec<(String, Option<String>, bool)> = registry
-                        .children_of(&owned_id)
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.id.clone(),
-                                c.workspace_id.clone(),
-                                agents_tools::agent_labels::has_open_agent_tab_label_map(&c.labels),
-                            )
-                        })
-                        .collect();
-                    (record.workspace_id.clone(), children)
-                })
-            })
-            .await
-            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
-        };
+        let workspace_id = cascade
+            .workspaces
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let children = cascade.children.get(id).cloned().unwrap_or_default();
         for (child_id, child_ws, open_tab) in children {
             if open_tab || child_ws != workspace_id {
                 self.detach_agent(&child_id).await?;
             } else {
-                let _ = Box::pin(self.archive_agent_visiting(&child_id, visiting)).await;
+                let _ = Box::pin(self.archive_agent_visiting(&child_id, visiting, cascade)).await;
             }
         }
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
@@ -9429,6 +9607,11 @@ impl AgentsCore {
         self.inner.machines.lock().await.remove(id);
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
+        self.inner
+            .queue_persisted_fingerprints
+            .lock()
+            .unwrap()
+            .remove(id);
         self.publish_queue_changed(id);
         // Timeline teardown under the per-agent timeline lock:
         // an append in flight either lands before the remove
@@ -10522,24 +10705,32 @@ impl AgentsCore {
         let child_ids = {
             let owned_id = id.to_string();
             self.registry_read(move |registry| {
+                // One parent->children map for the whole walk:
+                // children_of per descendant rescanned+sorted the
+                // registry each time. Same order and filters as
+                // before — direct children gated on `cut_at`,
+                // descendants ungated, archived excluded, cycle
+                // cut by `seen`.
+                let children_map = registry.children_map();
                 let mut ids = Vec::new();
-                let mut stack: Vec<String> = registry
-                    .children_of(&owned_id)
-                    .into_iter()
-                    .filter(|c| c.created_at >= cut_at)
-                    .map(|c| c.id.clone())
-                    .collect();
+                let mut stack: Vec<String> = children_map
+                    .get(&owned_id)
+                    .map(|children| {
+                        children
+                            .iter()
+                            .filter(|c| c.created_at >= cut_at)
+                            .map(|c| c.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut seen = std::collections::HashSet::new();
                 while let Some(child) = stack.pop() {
                     if !seen.insert(child.clone()) {
                         continue;
                     }
-                    stack.extend(
-                        registry
-                            .children_of(&child)
-                            .into_iter()
-                            .map(|c| c.id.clone()),
-                    );
+                    if let Some(grandchildren) = children_map.get(&child) {
+                        stack.extend(grandchildren.iter().map(|c| c.id.clone()));
+                    }
                     ids.push(child);
                 }
                 ids
@@ -16919,6 +17110,290 @@ mod start_mode_tests {
         core.start_with_mode(StartMode::Secondary).await.unwrap();
         core.persist_queue(&seeded.agent_id).await.unwrap();
         assert_eq!(persisted_queue_len(home.path(), &seeded.agent_id), 1);
+        core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn persist_queue_skips_unchanged_and_retries_after_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        {
+            let mut queues = core.inner.queues.lock().await;
+            queues
+                .entry(agent_id.clone())
+                .or_insert_with(MessageQueue::new)
+                .admit(seed_queued("q1", false))
+                .unwrap();
+        }
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(persisted_queue_len(home.path(), &agent_id), 1);
+
+        // External row appears behind the core's back: an
+        // unchanged persist must skip the whole-queue replace
+        // (the external row survives), proving no sync ran.
+        let enqueue_external = |recipient: &str| {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            ensured
+                .store
+                .queue_store()
+                .enqueue(agents_store::EnqueueStoreInput {
+                    id: "external".into(),
+                    recipient_id: recipient.to_string(),
+                    enqueued_at: Utc::now().to_rfc3339(),
+                    text: "external".into(),
+                    attachments: serde_json::json!([]),
+                    source: None,
+                    session_mode: None,
+                    provider_switch: None,
+                    unarchive: false,
+                    clear_pending_permissions: false,
+                    urgency: None,
+                    held: false,
+                    fingerprint: None,
+                    insert_before_id: None,
+                })
+                .unwrap();
+        };
+        enqueue_external(&agent_id);
+        assert_eq!(persisted_queue_len(home.path(), &agent_id), 2);
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(
+            persisted_queue_len(home.path(), &agent_id),
+            2,
+            "unchanged queue+held persist must skip the sync"
+        );
+
+        // Held flip (Stop, then reopen) is a change: both sync.
+        core.inner
+            .queues
+            .lock()
+            .await
+            .get_mut(&agent_id)
+            .unwrap()
+            .hold();
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(persisted_queue_len(home.path(), &agent_id), 1);
+        core.inner
+            .queues
+            .lock()
+            .await
+            .get_mut(&agent_id)
+            .unwrap()
+            .reopen();
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(persisted_queue_len(home.path(), &agent_id), 1);
+
+        // A failed persist records no fingerprint: the same
+        // mutated queue retries and lands once the freeze lifts.
+        {
+            let mut queues = core.inner.queues.lock().await;
+            queues
+                .get_mut(&agent_id)
+                .unwrap()
+                .admit(seed_queued("q2", false))
+                .unwrap();
+        }
+        *core.inner.queue_store_error.lock().await = Some("boom".into());
+        assert!(core.persist_queue(&agent_id).await.is_err());
+        *core.inner.queue_store_error.lock().await = None;
+        enqueue_external(&agent_id);
+        core.persist_queue(&agent_id).await.unwrap();
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+        let ids: Vec<String> = timeline
+            .load_queues()
+            .unwrap()
+            .into_iter()
+            .filter(|(id, _, _)| id == &agent_id)
+            .flat_map(|(_, items, _)| items.into_iter().map(|item| item.message_id))
+            .collect();
+        assert_eq!(ids, vec!["q1".to_string(), "q2".to_string()]);
+
+        // Claim-path sync updates the fingerprint too: admit
+        // q3 through the receipt claim, withdraw it back to
+        // the q1+q2 queue, and the persist must write (the
+        // durable rows hold q3), not skip on the older
+        // q1+q2 fingerprint.
+        {
+            let mut queues = core.inner.queues.lock().await;
+            queues
+                .get_mut(&agent_id)
+                .unwrap()
+                .admit(seed_queued("q3", true))
+                .unwrap();
+        }
+        {
+            let _guard = core.inner.queue_persist_lock.lock().await;
+            let claimed = core
+                .persist_queue_claiming_receipt(
+                    &agent_id,
+                    None,
+                    Some((
+                        "q3",
+                        "text q3",
+                        MessageSenderKind::Human,
+                        ActiveTurnBehavior::Queue,
+                    )),
+                )
+                .await
+                .unwrap();
+            assert!(claimed.is_none(), "fresh claim owns dispatch");
+        }
+        assert_eq!(persisted_queue_len(home.path(), &agent_id), 3);
+        core.inner
+            .queues
+            .lock()
+            .await
+            .get_mut(&agent_id)
+            .unwrap()
+            .withdraw("q3")
+            .unwrap();
+        core.persist_queue(&agent_id).await.unwrap();
+        assert_eq!(
+            persisted_queue_len(home.path(), &agent_id),
+            2,
+            "revert after claim-sync must not skip"
+        );
+
+        // Restart semantics: fingerprints clear on restore, so
+        // rows for an unknown agent are cleared by the restore
+        // re-sync even though this core persisted that id empty
+        // (and would skip) before the restart.
+        core.persist_queue("ghost").await.unwrap();
+        enqueue_external("ghost");
+        assert_eq!(persisted_queue_len(home.path(), "ghost"), 1);
+        core.stop().await.unwrap();
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        assert_eq!(
+            persisted_queue_len(home.path(), "ghost"),
+            0,
+            "restore re-sync must not skip on a stale fingerprint"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn timeline_count_reads_head_active_count_past_fetch_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(core.timeline_count(&agent_id).await, 0);
+        assert_eq!(core.timeline_count("no-such-agent").await, 0);
+        let items: Vec<TimelineItem> = (0..10_001)
+            .map(|i| {
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        message_id: format!("m{i}"),
+                        text: format!("row {i}"),
+                    },
+                )
+            })
+            .collect();
+        let owned_id = agent_id.clone();
+        core.sqlite_blocking(move |sqlite| sqlite.append_items(&owned_id, &items))
+            .await
+            .unwrap()
+            .unwrap();
+        // Exact past the old 10,000-row fetch cap.
+        assert_eq!(core.timeline_count(&agent_id).await, 10_001);
+        assert_eq!(
+            core.timeline_head(&agent_id).await.unwrap().active_count,
+            10_001
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_cascade_uses_children_snapshot_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let parent = core.create_agent(mock_config(home.path())).await.unwrap();
+        let make_child = |parent_id: String| {
+            let core = core.clone();
+            let home_path = home.path().to_path_buf();
+            async move {
+                core.create_agent(AgentSessionConfig {
+                    parent_agent_id: Some(parent_id),
+                    notify_on_finish: Some(false),
+                    ..mock_config(&home_path)
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let child = make_child(parent.id.clone()).await;
+        let grandchild = make_child(child.id.clone()).await;
+        let cross = make_child(parent.id.clone()).await;
+        let already = make_child(parent.id.clone()).await;
+        let already_at = Utc::now() - chrono::Duration::hours(1);
+        {
+            let (parent_id, child_id, grandchild_id, cross_id, already_id) = (
+                parent.id.clone(),
+                child.id.clone(),
+                grandchild.id.clone(),
+                cross.id.clone(),
+                already.id.clone(),
+            );
+            core.registry_blocking(move |registry| {
+                for id in [&parent_id, &child_id, &grandchild_id, &already_id] {
+                    registry.get_mut(id).unwrap().workspace_id = Some("ws-1".into());
+                }
+                registry.get_mut(&cross_id).unwrap().workspace_id = Some("ws-2".into());
+                registry.get_mut(&already_id).unwrap().archived_at = Some(already_at);
+            })
+            .await;
+        }
+        core.archive_agent(&parent.id).await.unwrap();
+        for id in [&parent.id, &child.id, &grandchild.id] {
+            assert!(
+                core.snapshot(id).unwrap().record.archived_at.is_some(),
+                "{id} archived by cascade"
+            );
+        }
+        // Cross-workspace child detaches instead of archiving.
+        let cross_record = core.snapshot(&cross.id).unwrap().record;
+        assert!(cross_record.archived_at.is_none());
+        assert_eq!(cross_record.parent_agent_id(), None);
+        // Already-archived child is excluded from the snapshot:
+        // its archived_at is untouched.
+        assert_eq!(
+            core.snapshot(&already.id).unwrap().record.archived_at,
+            Some(already_at)
+        );
+
+        // Parent-label cycle: the cascade terminates via the
+        // visiting set instead of deadlocking/re-entering.
+        let a = core.create_agent(mock_config(home.path())).await.unwrap();
+        let b = make_child(a.id.clone()).await;
+        {
+            let (a_id, b_id) = (a.id.clone(), b.id.clone());
+            core.registry_blocking(move |registry| {
+                label_insert_both(
+                    &mut registry.get_mut(&a_id).unwrap().labels,
+                    "parent-agent-id",
+                    b_id,
+                );
+            })
+            .await;
+        }
+        core.archive_agent(&a.id).await.unwrap();
+        assert!(core.snapshot(&a.id).unwrap().record.archived_at.is_some());
+        assert!(core.snapshot(&b.id).unwrap().record.archived_at.is_some());
         core.stop().await.unwrap();
     }
 
