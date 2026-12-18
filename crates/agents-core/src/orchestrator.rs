@@ -1937,9 +1937,14 @@ impl Drop for TurnAbortGuard {
                 "turn ended without a permission response",
             )
             .await;
-            if !settled {
-                return;
-            }
+            // Evict an unusable session even when the machine
+            // was already settled (or a newer turn owns the
+            // agent): returning first left the wedged session
+            // (receiver dropped by the abort) in the map for
+            // the next turn to reuse. Ptr-eq keeps a fresh
+            // successor session untouched; a newer turn on
+            // this same session is on the wedged one and
+            // fails fast on close instead of hanging.
             if session_unusable {
                 let evicted = {
                     let mut sessions = core.inner.sessions.lock().await;
@@ -1953,6 +1958,9 @@ impl Drop for TurnAbortGuard {
                 if let Some(evicted) = evicted {
                     let _ = evicted.close().await;
                 }
+            }
+            if !settled {
+                return;
             }
             let record_running = {
                 let owned_id = agent_id.clone();
@@ -16314,6 +16322,67 @@ mod idle_collection_tests {
             core.snapshot(&record.id).unwrap().record.last_status,
             AgentStatus::Idle
         );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_cleanup_evicts_unusable_session_even_when_settled() {
+        // Cleanup losing the race: the machine already
+        // settled (idle) but the aborted turn's session is
+        // unusable (its receiver was dropped). Returning
+        // before the evict left the wedged session in the
+        // map for the next turn to reuse.
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        assert_eq!(
+            core.snapshot(&record.id).unwrap().record.last_status,
+            AgentStatus::Idle
+        );
+        let session = core
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(&record.id)
+            .cloned()
+            .expect("session live after turn");
+        let generation = core
+            .inner
+            .machines
+            .lock()
+            .await
+            .get(&record.id)
+            .map(|machine| machine.run_generation)
+            .unwrap_or(0);
+        // Provider never finished + machine already idle:
+        // settled computes false for the abort outcome, but
+        // the unusable session must still be evicted/closed.
+        let guard = TurnAbortGuard::new(&core, &record.id, generation, 0, session);
+        drop(guard);
+        let mut evicted = false;
+        for _ in 0..200 {
+            if !core.inner.sessions.lock().await.contains_key(&record.id)
+                && behavior.closed.load(Ordering::SeqCst)
+            {
+                evicted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(evicted, "unusable session survived settled cleanup");
         core.stop().await.unwrap();
     }
 

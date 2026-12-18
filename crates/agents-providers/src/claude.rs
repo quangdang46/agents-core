@@ -1328,7 +1328,7 @@ impl ClaudeClient {
             thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
             stdin: tokio::sync::Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
-            lines: Mutex::new(None),
+            lines: Arc::new(Mutex::new(None)),
             cancelled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             running: AtomicBool::new(false),
@@ -1336,7 +1336,7 @@ impl ClaudeClient {
             generation: Arc::new(AtomicU64::new(0)),
             write_poisoned_generation: Arc::new(AtomicU64::new(0)),
             reader_dead_generation: Arc::new(AtomicU64::new(0)),
-            pending_steers: AtomicU64::new(0),
+            pending_steers: Arc::new(AtomicU64::new(0)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
                 config
@@ -1504,7 +1504,7 @@ pub struct ClaudeSession {
     /// kill the group on reader death / cancelled write
     /// without holding the session.
     child: Arc<Mutex<Option<Child>>>,
-    lines: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<ClaudeLine>>>,
+    lines: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<ClaudeLine>>>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
     running: AtomicBool,
@@ -1516,7 +1516,7 @@ pub struct ClaudeSession {
     /// Generation whose stdout reader died (EOF / oversize /
     /// IO error / parse refusal / channel gone).
     reader_dead_generation: Arc<AtomicU64>,
-    pending_steers: AtomicU64,
+    pending_steers: Arc<AtomicU64>,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Catalog default a clear (`set_model(None)`) returns
@@ -1929,7 +1929,21 @@ impl AgentSession for ClaudeSession {
             provider: self.provider_id.clone(),
             turn_id: Some(turn_id.clone()),
         });
-        let mut lines = self.lines.lock().unwrap().take().ok_or_else(|| {
+        // Abandon-posture guard: aborting the turn future
+        // kills the child group and flags respawn (next turn
+        // respawns with --resume and publishes fresh lines)
+        // instead of dropping the receiver behind a live
+        // child, which wedged every later turn as "already
+        // running" while the reader parked on silence.
+        let abandon_child = self.child.clone();
+        let abandon_respawn = self.respawn_needed.clone();
+        let abandon_steers = self.pending_steers.clone();
+        let mut lines = crate::common::ReceiverGuard::take_abandon(&self.lines, move || {
+            abandon_steers.store(0, Ordering::SeqCst);
+            abandon_respawn.store(true, Ordering::SeqCst);
+            crate::process::take_and_kill_child_slot(&abandon_child);
+        })
+        .ok_or_else(|| {
             AgentsError::provider(
                 self.provider_id.clone(),
                 "Claude session already has a running turn",
@@ -2165,7 +2179,7 @@ impl AgentSession for ClaudeSession {
         }
         .await;
         self.running.store(false, Ordering::SeqCst);
-        *self.lines.lock().unwrap() = Some(lines);
+        lines.restore();
         let (mapper, segments, interrupt_expired) = match outcome {
             Ok(triple) => triple,
             Err(e) => {
@@ -3825,5 +3839,64 @@ fi
         );
         assert!(mapper.tasks.tasks.contains_key("fresh"));
         assert!(!mapper.tasks.tasks.contains_key("t0"));
+    }
+
+    #[tokio::test]
+    async fn abort_run_kills_group_and_next_turn_respawns() {
+        // Aborting the turn future dropped the lines
+        // receiver behind a live, silent child: every later
+        // turn was refused as already-running. The receiver
+        // guard group-kills and flags respawn instead, so
+        // the next turn runs on a fresh process.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("first-ran");
+        let grandchild = dir.path().join("grandchild-survived");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "claude",
+            &format!(
+                r#"#!/bin/sh
+if [ -f {marker} ]; then
+  while IFS= read -r line; do
+    echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello2"}}]}}}}'
+    echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello2","session_id":"sess-abort-run"}}'
+  done
+else
+  touch {marker}
+  (sleep 1; touch {grandchild}) &
+  sleep 30
+fi
+"#,
+                marker = marker.display(),
+                grandchild = grandchild.display()
+            ),
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.respawn_needed.load(Ordering::SeqCst));
+        assert!(session.child.lock().unwrap().is_none());
+        assert!(!session.running.load(Ordering::SeqCst));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!grandchild.exists(), "grandchild survived abort");
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.run("hi", &tx))
+                .await
+                .expect("respawned turn must not hang")
+                .unwrap();
+        assert_eq!(result.final_text, "hello2");
+        session.close().await.unwrap();
     }
 }

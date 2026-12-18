@@ -1054,10 +1054,10 @@ impl AcpClient {
             provider: self.spec.id.to_string(),
             session_id,
             transport,
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             supports_close: learned.close,
             supports_fork: learned.fork,
             config_options: Mutex::new(config_options),
@@ -1082,7 +1082,7 @@ impl AcpClient {
                 true,
             ),
             dynamic_modes: AtomicBool::new(dynamic_modes),
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
@@ -1387,10 +1387,10 @@ pub struct AcpSession {
     provider: String,
     session_id: String,
     transport: Arc<AcpTransport>,
-    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
+    incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
     cancel_notified: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     supports_close: bool,
     supports_fork: bool,
     config_options: Mutex<Vec<AcpConfigOption>>,
@@ -1421,7 +1421,7 @@ pub struct AcpSession {
     capabilities: AgentCapabilityFlags,
     capabilities_dynamic_modes: AgentCapabilityFlags,
     dynamic_modes: AtomicBool,
-    pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
+    pending_permissions: Arc<Mutex<Vec<AgentPermissionRequest>>>,
     /// Grace for `session/cancel` to resolve the prompt before
     /// the child is killed (never reused with a live turn).
     cancel_grace: std::time::Duration,
@@ -1473,7 +1473,9 @@ impl AcpSession {
     /// must not hang `close` before the child is killed, and the
     /// deadline removes the pending waiter.
     async fn request_draining(&self, method: &str, params: Value) -> Result<Value> {
-        let mut incoming = self.incoming.lock().unwrap().take();
+        // Restore-posture guard: aborting the idle request
+        // returns the receiver instead of wedging the session.
+        let mut incoming = crate::common::ReceiverGuard::take_restore(&self.incoming);
         let result = match incoming.as_mut() {
             Some(rx) => {
                 crate::jsonrpc::drain_while(
@@ -1492,8 +1494,8 @@ impl AcpSession {
                     .await
             }
         };
-        if incoming.is_some() {
-            *self.incoming.lock().unwrap() = incoming;
+        if let Some(incoming) = incoming.as_mut() {
+            incoming.restore();
         }
         result
     }
@@ -1995,7 +1997,27 @@ impl AgentSession for AcpSession {
         // Claim the turn slot (the incoming receiver) before
         // resetting shared flags: a concurrent run must not
         // clear `cancelled` under the turn in flight.
-        let mut incoming = self.incoming.lock().unwrap().take().ok_or_else(|| {
+        // Abandon-posture guard: aborting the turn future
+        // marks the session dead (closed + child killed +
+        // pending cleared/answered cancelled) instead of
+        // dropping the receiver and wedging the slot empty.
+        let abandon_transport = self.transport.clone();
+        let abandon_pending = self.pending_permissions.clone();
+        let abandon_requests = self.server_requests.clone();
+        let abandon_closed = self.closed.clone();
+        let mut incoming = crate::common::ReceiverGuard::take_abandon(&self.incoming, move || {
+            abandon_closed.store(true, Ordering::SeqCst);
+            abandon_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            for (_, (id, _)) in abandon_requests.drain() {
+                abandon_transport
+                    .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
+            }
+            abandon_transport.kill_child();
+        })
+        .ok_or_else(|| {
             AgentsError::provider(&self.provider, "ACP session already has a running turn")
         })?;
         self.cancelled.store(false, Ordering::SeqCst);
@@ -2066,7 +2088,7 @@ impl AgentSession for AcpSession {
             }
         }
         // Return the receiver so the next turn can listen again.
-        *self.incoming.lock().unwrap() = Some(incoming);
+        incoming.restore();
         // Turn over: stale pending permissions clear (answered
         // cancelled detached) so they cannot veto idle
         // collection or leak into the next turn.
@@ -2283,12 +2305,13 @@ impl AgentSession for AcpSession {
     /// terminal capability, so there are no ACP terminals to
     /// check.
     fn is_dead(&self) -> bool {
-        self.transport.is_closed()
+        self.closed.load(Ordering::SeqCst) || self.transport.is_closed()
     }
 
     fn is_turn_active(&self) -> bool {
-        // The running turn owns the incoming receiver.
-        self.incoming.lock().unwrap().is_none()
+        // The running turn owns the incoming receiver; a
+        // closed session's empty slot is death, not a turn.
+        !self.closed.load(Ordering::SeqCst) && self.incoming.lock().unwrap().is_none()
     }
 
     async fn can_stop_runtime(&self) -> Result<bool> {
@@ -2507,10 +2530,10 @@ mod tests {
             provider: "cursor".into(),
             session_id: "ses_1".into(),
             transport: Arc::new(AcpTransport { inner: transport }),
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
@@ -2521,7 +2544,7 @@ mod tests {
             capabilities: acp_capabilities(true, None, None, false),
             capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
             dynamic_modes: AtomicBool::new(false),
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
@@ -2614,10 +2637,10 @@ mod tests {
             provider: "cursor".into(),
             session_id: "ses_1".into(),
             transport,
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
@@ -2628,7 +2651,7 @@ mod tests {
             capabilities: acp_capabilities(true, None, None, false),
             capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
             dynamic_modes: AtomicBool::new(false),
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
@@ -2675,10 +2698,10 @@ mod tests {
             provider: "cursor".into(),
             session_id: "ses_1".into(),
             transport,
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
@@ -2689,7 +2712,7 @@ mod tests {
             capabilities: acp_capabilities(true, None, None, false),
             capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
             dynamic_modes: AtomicBool::new(false),
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
@@ -3113,10 +3136,10 @@ done
             provider: "cursor".into(),
             session_id: "ses_1".into(),
             transport: Arc::new(AcpTransport { inner: transport }),
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
             cancel_notified: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
@@ -3127,7 +3150,7 @@ done
             capabilities: acp_capabilities(true, None, None, false),
             capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
             dynamic_modes: AtomicBool::new(false),
-            pending_permissions: Mutex::new(vec![AgentPermissionRequest {
+            pending_permissions: Arc::new(Mutex::new(vec![AgentPermissionRequest {
                 id: "77".into(),
                 provider: "cursor".into(),
                 name: "Bash".into(),
@@ -3136,7 +3159,7 @@ done
                 description: None,
                 input: None,
                 detail: None,
-            }]),
+            }])),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: crate::common::PendingPermissions::from_map(HashMap::from([(
                 "77".to_string(),
@@ -4634,5 +4657,66 @@ done
         assert_eq!(cancelled, 70);
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_run_marks_session_dead_and_clears_pending() {
+        // Aborting the turn future dropped the incoming
+        // receiver: slot empty forever, pending permissions
+        // stale, later turns refused as already-running.
+        // The receiver guard marks the session dead instead.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "fake", "#!/bin/sh\ncat >/dev/null\n");
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "acp-test")
+            .await
+            .unwrap();
+        let session = Arc::new(AcpSession {
+            provider: "cursor".into(),
+            session_id: "ses_1".into(),
+            transport: Arc::new(AcpTransport { inner: transport }),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            supports_close: false,
+            supports_fork: false,
+            config_options: Mutex::new(Vec::new()),
+            catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
+            synthetic_model: None,
+            default_model: None,
+            capabilities: acp_capabilities(true, None, None, false),
+            capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
+            dynamic_modes: AtomicBool::new(false),
+            pending_permissions: Arc::new(Mutex::new(vec![AgentPermissionRequest {
+                id: "77".into(),
+                provider: "cursor".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            }])),
+            cancel_grace: std::time::Duration::from_secs(30),
+            server_requests: crate::common::PendingPermissions::from_map(HashMap::from([(
+                "77".to_string(),
+                (json!(77), Vec::new()),
+            )])),
+            turn_counter: AtomicU64::new(0),
+        });
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.is_dead(), "aborted session not marked dead");
+        assert!(!session.is_turn_active());
+        assert!(session.get_pending_permissions().is_empty());
+        assert!(session.server_requests.is_empty());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("again", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 }

@@ -668,13 +668,13 @@ impl CodexClient {
             binary: self.binary.clone().unwrap_or_default(),
             args: self.args.clone(),
             thread_id: Mutex::new(thread_id),
-            transport: Mutex::new(transport),
+            transport: Arc::new(Mutex::new(transport)),
             respawn_needed: AtomicBool::new(false),
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            active_turn_id: Mutex::new(None),
-            native_turn_id: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
                 config
@@ -920,16 +920,16 @@ pub struct CodexSession {
     args: Vec<String>,
     thread_id: Mutex<String>,
     /// Swapped by the mode-change respawn (next turn).
-    transport: Mutex<Arc<JsonRpcTransport>>,
+    transport: Arc<Mutex<Arc<JsonRpcTransport>>>,
     /// `set_mode`/`set_thinking_option` changed the mode or
     /// reasoning effort: respawn + `thread/resume` with the
     /// new preset/config before the next turn.
     respawn_needed: AtomicBool,
-    incoming: Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>,
+    incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
-    closed: AtomicBool,
-    active_turn_id: Mutex<Option<String>>,
-    native_turn_id: Mutex<Option<String>>,
+    closed: Arc<AtomicBool>,
+    active_turn_id: Arc<Mutex<Option<String>>>,
+    native_turn_id: Arc<Mutex<Option<String>>>,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Catalog default a clear (`set_model(None)`) returns
@@ -983,7 +983,9 @@ impl CodexSession {
         limit: Duration,
     ) -> Result<Value> {
         let transport = self.transport();
-        let mut incoming = self.incoming.lock().unwrap().take();
+        // Restore-posture guard: aborting the idle request
+        // returns the receiver instead of wedging the session.
+        let mut incoming = crate::common::ReceiverGuard::take_restore(&self.incoming);
         let result = match incoming.as_mut() {
             Some(rx) => {
                 crate::jsonrpc::drain_while(rx, transport.request_timeout(method, params, limit))
@@ -991,8 +993,8 @@ impl CodexSession {
             }
             None => transport.request_timeout(method, params, limit).await,
         };
-        if incoming.is_some() {
-            *self.incoming.lock().unwrap() = incoming;
+        if let Some(incoming) = incoming.as_mut() {
+            incoming.restore();
         }
         result
     }
@@ -1107,15 +1109,41 @@ impl AgentSession for CodexSession {
         // Claim the turn slot (the incoming receiver) before
         // resetting `cancelled`/ids: a concurrent run must not
         // disturb the turn in flight or its active marker.
-        let mut incoming = match self.incoming.lock().unwrap().take() {
-            Some(incoming) => incoming,
-            None => {
-                return Err(AgentsError::provider(
-                    &self.provider_id,
-                    "AppServer session already has a running turn",
-                ));
-            }
-        };
+        // Abandon-posture guard: aborting the turn future
+        // marks the session dead (closed + child killed +
+        // active/pending cleared) instead of dropping the
+        // receiver and wedging the slot empty.
+        let abandon_transport = self.transport.clone();
+        let abandon_pending = self.pending_permissions.clone();
+        let abandon_closed = self.closed.clone();
+        let abandon_active = self.active_turn_id.clone();
+        let abandon_native = self.native_turn_id.clone();
+        let mut incoming =
+            match crate::common::ReceiverGuard::take_abandon(&self.incoming, move || {
+                abandon_closed.store(true, Ordering::SeqCst);
+                *abandon_active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *abandon_native
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                let transport = abandon_transport
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                for (_, (id, _)) in abandon_pending.drain() {
+                    transport.respond_detached(id, json!({ "decision": "decline" }));
+                }
+                transport.kill_child();
+            }) {
+                Some(incoming) => incoming,
+                None => {
+                    return Err(AgentsError::provider(
+                        &self.provider_id,
+                        "AppServer session already has a running turn",
+                    ));
+                }
+            };
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("codex", turn_no);
@@ -1127,9 +1155,9 @@ impl AgentSession for CodexSession {
         });
         if self.respawn_needed.load(Ordering::SeqCst) {
             match self.respawn_for_mode_change().await {
-                Ok(new_incoming) => incoming = new_incoming,
+                Ok(new_incoming) => incoming.replace(new_incoming),
                 Err(e) => {
-                    *self.incoming.lock().unwrap() = Some(incoming);
+                    incoming.restore();
                     *self.active_turn_id.lock().unwrap() = None;
                     let _ = events.send(AgentStreamEvent::TurnFailed {
                         provider: self.provider_id.clone(),
@@ -1150,7 +1178,7 @@ impl AgentSession for CodexSession {
         // close set is left standing.
         if self.closed.load(Ordering::SeqCst) {
             self.transport().kill_child();
-            *self.incoming.lock().unwrap() = Some(incoming);
+            incoming.restore();
             *self.active_turn_id.lock().unwrap() = None;
             let error = AgentsError::provider(&self.provider_id, "session is closed");
             let _ = events.send(AgentStreamEvent::TurnFailed {
@@ -1531,7 +1559,7 @@ impl AgentSession for CodexSession {
                 Err(_) => {} // tick: re-check the cancel flag
             }
         }
-        *self.incoming.lock().unwrap() = Some(incoming);
+        incoming.restore();
         // Turn over (completed/interrupted/dead): pending
         // approvals are stale — clear them so they cannot veto
         // idle collection or be answered into a later turn, and
@@ -1735,7 +1763,7 @@ impl AgentSession for CodexSession {
     /// answer retains the runtime. Background terminals are
     /// not ported yet (module docs), so they cannot veto here.
     fn is_dead(&self) -> bool {
-        self.transport().is_closed()
+        self.closed.load(Ordering::SeqCst) || self.transport().is_closed()
     }
 
     fn is_turn_active(&self) -> bool {
@@ -2072,13 +2100,13 @@ mod tests {
             binary: PathBuf::from("/bin/cat"),
             args: Vec::new(),
             thread_id: Mutex::new("thread-1".into()),
-            transport: Mutex::new(transport),
+            transport: Arc::new(Mutex::new(transport)),
             respawn_needed: AtomicBool::new(false),
-            incoming: Mutex::new(Some(incoming)),
+            incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            active_turn_id: Mutex::new(None),
-            native_turn_id: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            native_turn_id: Arc::new(Mutex::new(None)),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,
@@ -3398,5 +3426,47 @@ done
         assert_eq!(drain.await.unwrap(), 1);
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_run_marks_session_dead_and_clears_active() {
+        // Aborting the turn future dropped the incoming
+        // receiver and left active_turn_id stale. The
+        // receiver guard marks the session dead instead.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "fake", "#!/bin/sh\ncat >/dev/null\n");
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "codex-test")
+            .await
+            .unwrap();
+        let session = Arc::new(test_session(transport, incoming));
+        session.pending_permissions.insert(
+            "perm-1".into(),
+            (
+                json!(1),
+                AgentPermissionRequest {
+                    id: "perm-1".into(),
+                    provider: "codex".into(),
+                    name: "Bash".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+            ),
+        );
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(session.is_turn_active());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.is_dead(), "aborted session not marked dead");
+        assert!(!session.is_turn_active(), "stale active turn id");
+        assert!(session.get_pending_permissions().is_empty());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("again", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 }

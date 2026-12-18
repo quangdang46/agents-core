@@ -728,6 +728,7 @@ impl<V> PendingPermissions<V> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_key(&self, request_id: &str) -> bool {
         self.lock().entries.contains_key(request_id)
     }
@@ -871,6 +872,114 @@ impl Drop for PermissionRequeueGuard {
     }
 }
 
+/// RAII owner for a session receiver taken out of its slot
+/// (ACP/Codex/MSP `incoming`, Pi `events`, Claude `lines`).
+/// `run` held it as a bare local and restored only on normal
+/// exit: aborting the turn future dropped the receiver,
+/// leaving the slot empty forever — stale `active_turn_id`,
+/// reader parked on a silent child (or sending into a dead
+/// channel), every later turn refused as "already running"
+/// if core cleanup lost the race to reuse the session.
+///
+/// Two drop postures, chosen at take time:
+/// - [`ReceiverGuard::take_abandon`] for `run`: armed drop
+///   runs the mark-dead closure (kill child, set
+///   closed/dead/respawn, clear active + pending) and drops
+///   the receiver. Restoring it instead would let the next
+///   turn consume the aborted turn's stale traffic.
+///   Normal exit calls [`ReceiverGuard::restore`], which
+///   returns the receiver to an empty slot and disarms.
+/// - [`ReceiverGuard::take_restore`] for idle control-plane
+///   drains: armed drop restores the receiver (the request
+///   waiter's own guard cleans up; a late response resolves
+///   into the void), so an aborted idle RPC does not wedge
+///   or kill the session.
+pub(crate) struct ReceiverGuard<R> {
+    slot: Arc<Mutex<Option<R>>>,
+    receiver: Option<R>,
+    on_abandon: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<R> ReceiverGuard<R> {
+    pub(crate) fn take_abandon(
+        slot: &Arc<Mutex<Option<R>>>,
+        on_abandon: impl FnOnce() + Send + 'static,
+    ) -> Option<Self> {
+        let receiver = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        Some(ReceiverGuard {
+            slot: slot.clone(),
+            receiver: Some(receiver),
+            on_abandon: Some(Box::new(on_abandon)),
+        })
+    }
+
+    pub(crate) fn take_restore(slot: &Arc<Mutex<Option<R>>>) -> Option<Self> {
+        let receiver = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        Some(ReceiverGuard {
+            slot: slot.clone(),
+            receiver: Some(receiver),
+            on_abandon: None,
+        })
+    }
+
+    /// Swap in a successor receiver (Codex mode-change
+    /// respawn): the old one drops, the guard stays armed.
+    pub(crate) fn replace(&mut self, receiver: R) {
+        self.receiver = Some(receiver);
+    }
+
+    /// Normal exit: return the receiver to its slot (only
+    /// if still empty — a successor published meanwhile is
+    /// never overwritten) and disarm the abandon closure.
+    pub(crate) fn restore(&mut self) {
+        self.on_abandon = None;
+        if let Some(receiver) = self.receiver.take() {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_none() {
+                *slot = Some(receiver);
+            }
+        }
+    }
+}
+
+impl<R> std::ops::Deref for ReceiverGuard<R> {
+    type Target = R;
+    fn deref(&self) -> &R {
+        self.receiver.as_ref().expect("receiver guard present")
+    }
+}
+
+impl<R> std::ops::DerefMut for ReceiverGuard<R> {
+    fn deref_mut(&mut self) -> &mut R {
+        self.receiver.as_mut().expect("receiver guard present")
+    }
+}
+
+impl<R> Drop for ReceiverGuard<R> {
+    fn drop(&mut self) {
+        if self.receiver.is_none() {
+            return; // restored: disarmed
+        }
+        match self.on_abandon.take() {
+            // Mark-dead: closure first (kill/clear), then
+            // the receiver drops with the guard.
+            Some(on_abandon) => on_abandon(),
+            // Restore posture: put it back if the slot is
+            // still empty.
+            None => self.restore(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod turn_claim_tests {
     use super::*;
@@ -978,5 +1087,50 @@ mod turn_claim_tests {
             .map(|r| r.id.clone())
             .collect();
         assert_eq!(ids, ["b", "c"]);
+    }
+
+    #[test]
+    fn receiver_guard_abandon_marks_dead_restore_disarms() {
+        use std::sync::atomic::AtomicUsize;
+        let slot = Arc::new(Mutex::new(Some(1)));
+        let hits = Arc::new(AtomicUsize::new(0));
+        // Armed drop (abort): closure runs, receiver is NOT
+        // restored into the slot.
+        let h = hits.clone();
+        drop(
+            ReceiverGuard::take_abandon(&slot, move || {
+                h.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap(),
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(slot.lock().unwrap().is_none());
+        // Empty slot takes nothing.
+        assert!(ReceiverGuard::take_restore(&slot).is_none());
+        // Restore on normal exit disarms the closure.
+        *slot.lock().unwrap() = Some(2);
+        let h = hits.clone();
+        let mut guard = ReceiverGuard::take_abandon(&slot, move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert_eq!(*guard, 2);
+        guard.replace(3);
+        guard.restore();
+        drop(guard);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*slot.lock().unwrap(), Some(3));
+        // Restore posture: armed drop puts the receiver back,
+        // but never overwrites a successor in the slot.
+        drop(ReceiverGuard::take_restore(&slot).unwrap());
+        assert_eq!(*slot.lock().unwrap(), Some(3));
+        let mut guard = ReceiverGuard::take_restore(&slot).unwrap();
+        *slot.lock().unwrap() = Some(4);
+        drop(guard);
+        assert_eq!(*slot.lock().unwrap(), Some(4));
+        guard = ReceiverGuard::take_restore(&slot).unwrap();
+        *slot.lock().unwrap() = Some(5);
+        guard.restore();
+        assert_eq!(*slot.lock().unwrap(), Some(5));
     }
 }
