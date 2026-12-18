@@ -72,12 +72,18 @@ Connect A to B with `agents host add` on A (or the `host.add.request` RPC), then
 The command list and routing classes live in [cli.md](cli.md);
 the host-specific semantics are:
 
-`agents host add <source-key> <url> [--label <label>]
-[--credential-env <VAR>] [--auth-kind credential|password|localCredential]
-[--update]` registers a direct host (credential read from the named
+`agents host add <source-key> <url> [--kind direct|ssh]
+[--label <label>] [--credential-env <VAR>]
+[--auth-kind credential|password|localCredential] [--update]`
+registers a host. `--kind direct` (the default) takes a `ws://` or
+`wss://` URL; `--kind ssh` takes an
+`ssh://user@host[:port][?daemonPort=N]` transport URI and reaches
+the destination daemon through an OpenSSH `-W` pipe to its loopback
+port (see Connections and recovery below), for hosts without a
+public `wss` endpoint. The credential is read from the named
 environment variable, never argv; `--auth-kind` says how that
 credential authenticates at the destination and is inert without
-one). `--update` replaces a changed registration for the same
+one. `--update` replaces a changed registration for the same
 source key.
 `agents host update <registration-id>` changes label
 (`--label`/`--clear-label`), enabled state

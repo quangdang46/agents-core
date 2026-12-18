@@ -74,9 +74,10 @@ probe, lookup, pin, or checkout from a self-hosted origin runs
 `gh` secret-stripped, so the cloud token neither satisfies that
 host's auth probe nor is routed to it.
 
-Execution bounds: daemon forge RPCs share a concurrency cap of 8
-in-flight operations; a ninth concurrent call is refused with
-`forge_error` ("too many concurrent forge operations"), not
+Execution bounds: daemon forge RPCs run under two concurrency
+caps — 2 in-flight operations per session and 8 daemon-wide
+across all sessions; a call past either cap is refused with
+`resource_limit` ("too many concurrent forge operations"), not
 queued. If the requesting session disconnects or is evicted
 mid-operation, the daemon cancels the forge CLI: its process
 group is killed and reaped, and the concurrency slot releases
