@@ -2057,6 +2057,18 @@ impl PluginManager {
         };
         // Drop stale senders outside both locks (wakes waiters).
         drop(cleared_pending);
+        // Armed from publish until `Running` is set below: the
+        // generation is live but uninitialized across the
+        // `initialize` await, and aborting the start/restart/
+        // reload future there must not leave it running while
+        // reported `Stopped` (teardown otherwise only runs in
+        // the failure closure, which an abort never reaches).
+        let mut initialize_guard = InitializeAbortGuard {
+            process: process.clone(),
+            generation,
+            pid,
+            armed: true,
+        };
         // stderr drain: bounded log buffer, never blocks the child.
         // Lines from a stale generation are dropped, not logged
         // as the current plugin's output.
@@ -2311,6 +2323,10 @@ impl PluginManager {
         inner.last_known = Some(declared.clone());
         inner.declarations = declared;
         inner.status = PluginStatus::Running;
+        // Disarm under the same `inner` hold that publishes
+        // `Running`, with no await in between: cancellation
+        // cannot land between the status and the disarm.
+        initialize_guard.armed = false;
         Ok(())
     }
 
@@ -3850,9 +3866,13 @@ impl PluginManager {
     /// (and is then stopped) or is refused; nothing resurrects
     /// afterwards. The manager stays reusable: a start or
     /// explicit restart issued after this returns works.
+    /// Aborting this future mid-drain also leaves the manager
+    /// usable: the active count is RAII, so it cannot leak
+    /// and refuse every later lifecycle transition forever.
     pub async fn shutdown_all(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
         self.shutdown_active.fetch_add(1, Ordering::SeqCst);
+        let _shutdown_active = ShutdownActiveGuard(&self.shutdown_active);
         // Every exposure's owning generation is stopping.
         // Clear up front so in-flight opens cannot promote,
         // and again at the end for any reservation made
@@ -3875,7 +3895,120 @@ impl PluginManager {
         }
         while set.join_next().await.is_some() {}
         self.lock_exposures().clear();
-        self.shutdown_active.fetch_sub(1, Ordering::SeqCst);
+        // `_shutdown_active` decrements here, and on abort.
+    }
+}
+
+/// RAII for [`PluginManager::shutdown_active`]: aborting a
+/// `shutdown_all` future must not leak the count, or every
+/// later start/restart/reload refuses as "shutting down"
+/// forever and the manager is wedged.
+struct ShutdownActiveGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ShutdownActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII for a published-but-uninitialized generation: armed
+/// when spawn publishes the child/pid/stdin, disarmed under
+/// the `inner` hold that sets `Running`. If the
+/// start/restart/reload future is aborted during
+/// `initialize` (or during the failure teardown that follows
+/// it), `Drop` group-kills the captured pid and synchronously
+/// settles the registration as `Failed` with a `last_error`,
+/// instead of leaving a live uninitialized process reported
+/// `Stopped`. No `tokio::spawn` in `Drop`: dropping outside a
+/// runtime or during runtime shutdown must not panic, so the
+/// settle is `try_lock`-only. Generation-scoped: a successor
+/// generation (or a terminal stop/shutdown that superseded
+/// this one) is never killed or settled by a stale guard.
+/// The one generation bump this guard still owns is the
+/// failure teardown's own bump (non-terminal, no successor
+/// can exist yet under the lifecycle lock), so aborting that
+/// teardown settles the same way. A generation already
+/// settled `Failed`/`Crashed` by the failure closure or the
+/// reader is left exactly as recorded.
+struct InitializeAbortGuard {
+    process: Arc<PluginProcess>,
+    generation: u64,
+    /// Pid captured at publish; the only group this guard may
+    /// kill, never a successor's.
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for InitializeAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let process = &self.process;
+        let owns_generation = |current: u64| {
+            current == self.generation
+                || (current == self.generation + 1 && !process.terminal.load(Ordering::SeqCst))
+        };
+        if !owns_generation(process.generation.load(Ordering::SeqCst)) {
+            return;
+        }
+        const ERROR: &str = "plugin start cancelled during initialize";
+        let (child, pending) = match process.inner.try_lock() {
+            Ok(mut inner) => {
+                // Recheck under `inner`: a stop/shutdown that
+                // superseded this generation after the check
+                // above owns the settle, not this guard.
+                if !owns_generation(process.generation.load(Ordering::SeqCst))
+                    || inner.status != PluginStatus::Stopped
+                {
+                    return;
+                }
+                inner.status = PluginStatus::Failed;
+                inner.last_error = Some(ERROR.to_string());
+                inner.declarations = DeclaredSet::default();
+                if inner.pid == self.pid {
+                    inner.pid = None;
+                }
+                let child = inner.child.take();
+                // Lock order `inner` -> `pending` / `stdin`,
+                // as at publish. A wedged writer holding stdin
+                // keeps the tagged stream for the next spawn's
+                // teardown to replace; the group-kill below
+                // still lands.
+                let pending: Vec<Pending> = process
+                    .lock_pending()
+                    .extract_if(|_, pending| pending.generation == self.generation)
+                    .map(|(_, pending)| pending)
+                    .collect();
+                if let Ok(mut stdin) = process.stdin.try_lock() {
+                    if stdin
+                        .as_ref()
+                        .is_some_and(|(tag, _, _)| *tag == self.generation)
+                    {
+                        *stdin = None;
+                    }
+                }
+                (child, pending)
+            }
+            Err(_) => {
+                // `inner` is contended at the abort instant:
+                // still group-kill the captured generation so
+                // no live uninitialized process survives; the
+                // reader EOF then settles status/pending.
+                kill_process_group(self.pid);
+                process.log(format!("failed to start: {ERROR}"));
+                return;
+            }
+        };
+        // Kill while the child handle is still held (not yet
+        // dropped/reaped), so the pid cannot have been reused;
+        // dropping it afterwards reaps via `kill_on_drop`.
+        kill_process_group(self.pid);
+        drop(child);
+        for pending in pending {
+            let _ = pending.tx.send(Err((-32000, ERROR.to_string())));
+        }
+        process.log(format!("failed to start: {ERROR}"));
     }
 }
 
@@ -5335,6 +5468,8 @@ for line in sys.stdin:
             subprocess.Popen([sys.executable, "-c", script], start_new_session=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if mode.startswith("slow-init") and spawn_no >= 2:
             time.sleep(0.8)
+        if mode.startswith("delayed-init") and spawn_no == 1:
+            time.sleep(3)
         if mode == "never-init" or (mode == "crash-then-never-init" and spawn_no >= 2):
             # Never answers initialize: the host's initialize
             # deadline is the only thing that settles the start.
@@ -7940,6 +8075,93 @@ for line in sys.stdin:
             "cancelled request leaked its pending entry"
         );
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn aborted_start_during_initialize_kills_and_settles_failed() {
+        // First initialize sleeps 3s. Aborting the start there
+        // must group-kill the published-but-uninitialized
+        // generation and settle the registration `Failed` with
+        // a `last_error`, not leave a live process reported
+        // `Stopped`. The registration stays restartable.
+        let dir = write_plugin("delayed-init-pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        let start = {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            tokio::spawn(async move { manager.start_plugin(&path, None).await })
+        };
+        for _ in 0..200 {
+            if !spawned_pids(&dir).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(spawned_pids(&dir).len(), 1, "initialize never began");
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+        let info = &manager.list().await[0];
+        assert_eq!(info.status, PluginStatus::Failed, "{info:?}");
+        assert!(
+            info.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("cancelled during initialize")),
+            "{info:?}"
+        );
+        assert!(info.tools.is_empty(), "{info:?}");
+        assert_no_live_spawned_pids(&dir).await;
+        // Explicit restart respawns (second initialize is fast)
+        // and the new generation is fully usable.
+        let info = manager.restart("test-plugin").await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 2);
+        let result = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"after": true}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["after"], true);
+        manager.shutdown_all().await;
+        assert_no_live_spawned_pids(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn aborted_shutdown_all_does_not_wedge_manager() {
+        // The plugin ignores `shutdown`, so `shutdown_all` is
+        // still draining (2s grace) when aborted. The active
+        // count must not leak: a start issued afterwards
+        // succeeds instead of refusing as "shutting down"
+        // forever.
+        let dir = write_plugin("ignore-shutdown", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let shutdown = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.shutdown_all().await })
+        };
+        for _ in 0..200 {
+            if manager.shutdown_active.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(manager.shutdown_active.load(Ordering::SeqCst), 1);
+        shutdown.abort();
+        assert!(shutdown.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            manager.shutdown_active.load(Ordering::SeqCst),
+            0,
+            "aborted shutdown_all leaked shutdown_active"
+        );
+        let other = write_plugin_with_id("echo", &["workspace.read"], "other-plugin");
+        let info = manager.start_plugin(other.path(), None).await.unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        manager.shutdown_all().await;
+        assert_eq!(manager.shutdown_active.load(Ordering::SeqCst), 0);
     }
 
     #[test]
