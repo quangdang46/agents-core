@@ -44,6 +44,8 @@ fn bare_and_group_commands_print_help() {
     for args in Vec::<Vec<&str>>::from([
         vec![],
         vec!["daemon"],
+        vec!["daemon", "config"],
+        vec!["attention"],
         vec!["plugin", "settings"],
         vec!["workspace", "labels"],
     ]) {
@@ -4245,4 +4247,496 @@ fn loop52_cli_parity_bundle() {
         assert!(shown.contains('\u{fffd}'), "{shown}");
         assert!(shown.ends_with("/h\u{fffd}"), "{shown}");
     }
+}
+
+/// `daemon config get|update`, agent `mode|model|metadata|
+/// detach|attention acknowledge`, and `workspace
+/// title|metadata` (docs/cli.md): local `--json` shapes are
+/// the daemon RPC payloads, clear/blank semantics refuse
+/// before any write, metadata/config secrets stay redacted,
+/// and unknown ids / invalid shapes keep the exit matrix.
+#[test]
+fn config_and_agent_workspace_settings_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let json = |args: &[&str]| -> (Output, serde_json::Value) {
+        let out = agents(home.path(), args);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&out.stdout)));
+        (out, doc)
+    };
+
+    // Config get on an empty home: the RPC shape, JSON with
+    // or without --json.
+    for args in [
+        vec!["daemon", "config", "get"],
+        vec!["--json", "daemon", "config", "get"],
+    ] {
+        let (out, doc) = json(&args);
+        assert!(out.status.success(), "{args:?}: {doc}");
+        let keys: Vec<&str> = doc
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["config", "restartRequired", "storedNoConsumer"],
+            "{doc}"
+        );
+        assert_eq!(doc["restartRequired"], serde_json::json!([]), "{doc}");
+    }
+    // A stored provider env secret is redacted in the view.
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"agents":{"providers":{"mine":{"extends":"mock","env":{"TOKEN":"sekret-value"}}}}}"#,
+    )
+    .unwrap();
+    let (out, doc) = json(&["--json", "daemon", "config", "get"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(
+        doc["config"]["agents"]["providers"]["mine"]["env"]["TOKEN"], "[redacted]",
+        "{doc}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sekret-value"));
+
+    // Sparse update: a live path applies, a startup-only path
+    // is restart-required, the redacted env survives the
+    // patch (omit-unchanged round trip).
+    let (out, doc) = json(&[
+        "--json",
+        "daemon",
+        "config",
+        "update",
+        r#"{"worktrees":{"root":"wt"},"daemon":{"listen":"127.0.0.1:6768"}}"#,
+    ]);
+    assert!(out.status.success(), "{doc}");
+    let keys: Vec<&str> = doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["config", "applied", "restartRequired", "storedNoConsumer"],
+        "{doc}"
+    );
+    assert_eq!(
+        doc["applied"],
+        serde_json::json!(["worktrees.root"]),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["restartRequired"],
+        serde_json::json!(["daemon.listen"]),
+        "{doc}"
+    );
+    let stored = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+    assert!(
+        stored.contains("sekret-value"),
+        "patch kept the secret: {stored}"
+    );
+    // Human update names the three classes; null removes.
+    let out = agents(
+        home.path(),
+        &[
+            "daemon",
+            "config",
+            "update",
+            r#"{"daemon":{"listen":null}}"#,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("config updated"), "{text}");
+    assert!(text.contains("restart required: daemon.listen"), "{text}");
+    // Invalid patch shapes/fields: exit 2 invalid_config, and
+    // daemon.auth is not patchable.
+    for patch in [
+        "[]",
+        "{not json",
+        r#"{"daemon":{"listen":123}}"#,
+        r#"{"daemon":{"auth":{"password":"x"}}}"#,
+    ] {
+        let (out, doc) = json(&["--json", "daemon", "config", "update", patch]);
+        assert_eq!(out.status.code(), Some(2), "{patch}: {doc}");
+        assert_eq!(doc["code"], "invalid_config", "{patch}: {doc}");
+    }
+
+    // A config whose typed parse fails stays readable and
+    // repairable through get/update (no core start locally;
+    // `ls` on the same home would refuse to default it).
+    let broken = TempHome::new();
+    std::fs::write(
+        broken.path().join("config.json"),
+        r#"{"daemon":{"listen":123}}"#,
+    )
+    .unwrap();
+    let out = agents(broken.path(), &["--json", "daemon", "config", "get"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["config"]["daemon"]["listen"], 123, "{doc}");
+    let out = agents(
+        broken.path(),
+        &[
+            "--json",
+            "daemon",
+            "config",
+            "update",
+            r#"{"daemon":{"listen":"127.0.0.1:6768"}}"#,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = agents(broken.path(), &["--json", "ls"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Agent settings on a mock agent.
+    let (out, doc) = json(&["--json", "create", "--provider", "mock", "--cwd", &cwd]);
+    assert!(out.status.success(), "{doc}");
+    let id = doc["id"].as_str().unwrap().to_string();
+    let (out, doc) = json(&["--json", "mode", &id, "plan"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(
+        doc.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["agent"],
+        "{doc}"
+    );
+    assert_eq!(doc["agent"]["modeId"], "plan", "{doc}");
+    let (out, doc) = json(&["--json", "mode", &id, "paln"]);
+    assert_eq!(out.status.code(), Some(2), "{doc}");
+    assert_eq!(doc["code"], "invalid_config", "{doc}");
+    let (out, doc) = json(&["--json", "model", &id, "mock-9"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["agent"]["model"], "mock-9", "{doc}");
+    let (out, doc) = json(&["--json", "model", &id, "--clear"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["agent"]["model"], serde_json::Value::Null, "{doc}");
+    // Omission/blank is never a silent clear.
+    for args in [
+        vec!["--json", "model", &id],
+        vec!["--json", "model", &id, " "],
+        vec!["--json", "mode", &id, " "],
+    ] {
+        let (out, doc) = json(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {doc}");
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    // Metadata replaces wholesale, secrets redacted, {} clears.
+    let (out, doc) = json(&[
+        "--json",
+        "metadata",
+        &id,
+        r#"{"team":"x","apiKey":"sekret"}"#,
+    ]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["agent"]["metadata"]["team"], "x", "{doc}");
+    assert_eq!(doc["agent"]["metadata"]["apiKey"], "[redacted]", "{doc}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sekret"));
+    let (out, doc) = json(&["--json", "metadata", &id, "{}"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["agent"]["metadata"], serde_json::json!({}), "{doc}");
+    let oversize = format!(r#"{{"k":"{}"}}"#, "x".repeat(70_000));
+    for args in [
+        vec!["--json", "metadata", &id, "[]"],
+        vec!["--json", "metadata", &id, &oversize],
+    ] {
+        let (out, doc) = json(&args);
+        assert_eq!(out.status.code(), Some(2), "{doc}");
+        assert_eq!(doc["code"], "invalid_config", "{doc}");
+    }
+
+    // Detach drops parent/open-tab labels; attention
+    // acknowledge clears the flag. Seed both on the record.
+    let mut stack = vec![home.path().join("agents")];
+    let mut record_path = None;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|n| n == format!("{id}.json").as_str())
+            {
+                record_path = Some(path);
+            }
+        }
+    }
+    let record_path = record_path.expect("agent record file");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["labels"]["agents.parent-agent-id"] = serde_json::json!("parent-1");
+    record["labels"]["paseo.parent-agent-id"] = serde_json::json!("parent-1");
+    record["labels"]["agents.open-agent-tab.c1"] = serde_json::json!("true");
+    record["requiresAttention"] = serde_json::json!(true);
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let (out, doc) = json(&["--json", "detach", &id]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(
+        doc["agent"]["parentAgentId"],
+        serde_json::Value::Null,
+        "{doc}"
+    );
+    assert_eq!(doc["agent"]["labels"], serde_json::json!({}), "{doc}");
+    let (out, doc) = json(&["--json", "attention", "acknowledge", &id]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["agent"]["requiresAttention"], false, "{doc}");
+
+    // Workspace title/metadata.
+    let (out, doc) = json(&["--json", "workspace", "create", &cwd]);
+    assert!(out.status.success(), "{doc}");
+    let ws = doc["workspaceId"].as_str().unwrap().to_string();
+    let (out, doc) = json(&["--json", "workspace", "title", &ws, " My Title "]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(
+        doc.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["workspace"],
+        "{doc}"
+    );
+    assert_eq!(doc["workspace"]["title"], "My Title", "{doc}");
+    let (out, doc) = json(&["--json", "workspace", "metadata", &ws, r#"{"k":1}"#]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(
+        doc["workspace"]["metadata"],
+        serde_json::json!({"k": 1}),
+        "{doc}"
+    );
+    let (out, doc) = json(&["--json", "workspace", "title", &ws, "--clear"]);
+    assert!(out.status.success(), "{doc}");
+    assert_eq!(doc["workspace"]["title"], serde_json::Value::Null, "{doc}");
+    for args in [
+        vec!["--json", "workspace", "title", &ws],
+        vec!["--json", "workspace", "title", &ws, " "],
+        vec!["--json", "workspace", "metadata", &ws, "[]"],
+    ] {
+        let (out, doc) = json(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {doc}");
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+
+    // Unknown ids: exit 3 with the entity code, every command.
+    for (args, code) in [
+        (vec!["--json", "mode", "nope", "plan"], "agent_not_found"),
+        (vec!["--json", "model", "nope", "mock-1"], "agent_not_found"),
+        (vec!["--json", "metadata", "nope", "{}"], "agent_not_found"),
+        (vec!["--json", "detach", "nope"], "agent_not_found"),
+        (
+            vec!["--json", "attention", "acknowledge", "nope"],
+            "agent_not_found",
+        ),
+        (
+            vec!["--json", "workspace", "title", "nope", "T"],
+            "workspace_not_found",
+        ),
+        (
+            vec!["--json", "workspace", "metadata", "nope", "{}"],
+            "workspace_not_found",
+        ),
+    ] {
+        let (out, doc) = json(&args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {doc}");
+        assert_eq!(doc["code"], code, "{args:?}: {doc}");
+    }
+}
+
+/// The same settings route through a daemon holding the home
+/// (live apply + publish + launch-snapshot restart classes),
+/// and fail closed — never a secondary write — when the home
+/// is held but the daemon is unreachable. Shape validation
+/// still answers exit 2 before routing.
+#[test]
+fn config_and_settings_route_through_daemon_and_fail_closed() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &["--json", "create", "--provider", "mock", "--cwd", &cwd],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = doc["id"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "workspace", "create", &cwd]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ws = doc["workspaceId"].as_str().unwrap().to_string();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["daemon", "start", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{port}");
+    let routed = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut up = false;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            up = true;
+            break;
+        }
+    }
+    assert!(up, "daemon came up");
+    let outputs: Vec<(Vec<String>, Output)> = [
+        vec!["--json", "mode", &id, "plan"],
+        vec!["--json", "model", &id, "mock-9"],
+        vec!["--json", "metadata", &id, r#"{"team":"routed"}"#],
+        vec!["--json", "detach", &id],
+        vec!["--json", "attention", "acknowledge", &id],
+        vec!["--json", "workspace", "title", &ws, "Routed"],
+        vec!["--json", "workspace", "metadata", &ws, r#"{"k":2}"#],
+        vec!["--json", "daemon", "config", "get"],
+        vec![
+            "--json",
+            "daemon",
+            "config",
+            "update",
+            r#"{"worktrees":{"root":"wt2"},"daemon":{"listen":"127.0.0.1:6769"}}"#,
+        ],
+        vec!["--json", "mode", "nope", "plan"],
+        vec!["--json", "workspace", "title", "nope", "T"],
+        vec!["--json", "metadata", &id, "[]"],
+        vec!["--json", "model", &id],
+    ]
+    .into_iter()
+    .map(|args| {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let out = routed(&args);
+        (owned, out)
+    })
+    .collect();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let doc_of = |index: usize| -> serde_json::Value {
+        let (args, out) = &outputs[index];
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+    for (index, (args, out)) in outputs.iter().enumerate().take(9) {
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", doc_of(index));
+    }
+    assert_eq!(doc_of(0)["agent"]["modeId"], "plan", "{}", doc_of(0));
+    assert_eq!(doc_of(1)["agent"]["model"], "mock-9", "{}", doc_of(1));
+    assert_eq!(
+        doc_of(2)["agent"]["metadata"]["team"],
+        "routed",
+        "{}",
+        doc_of(2)
+    );
+    assert_eq!(doc_of(5)["workspace"]["title"], "Routed", "{}", doc_of(5));
+    assert_eq!(
+        doc_of(6)["workspace"]["metadata"],
+        serde_json::json!({"k": 2}),
+        "{}",
+        doc_of(6)
+    );
+    assert!(doc_of(7)["config"].is_object(), "{}", doc_of(7));
+    // Routed update: live path applied, listen pending
+    // against the daemon's launch snapshot.
+    assert_eq!(
+        doc_of(8)["applied"],
+        serde_json::json!(["worktrees.root"]),
+        "{}",
+        doc_of(8)
+    );
+    assert_eq!(
+        doc_of(8)["restartRequired"],
+        serde_json::json!(["daemon.listen"]),
+        "{}",
+        doc_of(8)
+    );
+    assert_eq!(outputs[9].1.status.code(), Some(3), "{}", doc_of(9));
+    assert_eq!(doc_of(9)["code"], "agent_not_found", "{}", doc_of(9));
+    assert_eq!(outputs[10].1.status.code(), Some(3), "{}", doc_of(10));
+    assert_eq!(doc_of(10)["code"], "workspace_not_found", "{}", doc_of(10));
+    for index in [11, 12] {
+        assert_eq!(outputs[index].1.status.code(), Some(2), "{}", doc_of(index));
+        assert_eq!(doc_of(index)["code"], "invalid_config", "{}", doc_of(index));
+    }
+
+    // Held home, unreachable daemon: fail closed, no
+    // secondary write (config file byte-identical).
+    let before = std::fs::read(home.path().join("config.json")).unwrap();
+    let _lock = agents_fs::file_lock::FileLock::try_acquire(&home.path().join("paseo.pid"))
+        .unwrap()
+        .expect("lock free");
+    for args in [
+        vec!["daemon", "config", "get"],
+        vec![
+            "daemon",
+            "config",
+            "update",
+            r#"{"daemon":{"listen":null}}"#,
+        ],
+        vec!["mode", &id, "default"],
+        vec!["workspace", "title", &ws, "Nope"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg("ws://127.0.0.1:9")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            stderr.contains("refusing secondary fallback"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(home.path().join("config.json")).unwrap(),
+        before,
+        "fail-closed config update wrote nothing"
+    );
 }

@@ -77,7 +77,10 @@ as a positional, so its paths below omit it; see
 | Command | Routing |
 | --- | --- |
 | `archive` | daemon if it holds home |
+| `attention acknowledge` | daemon if it holds home |
 | `create` | daemon if it holds home |
+| `daemon config get` | daemon if it holds home |
+| `daemon config update` | daemon if it holds home |
 | `daemon pair` | in-process |
 | `daemon password clear` | daemon if it holds home |
 | `daemon password set` | daemon if it holds home |
@@ -85,6 +88,7 @@ as a positional, so its paths below omit it; see
 | `daemon revoke` | in-process |
 | `daemon start` | in-process |
 | `delete` | daemon if it holds home |
+| `detach` | daemon if it holds home |
 | `forge issue close` | in-process |
 | `forge issue create` | in-process |
 | `forge pr checkout` | in-process |
@@ -101,6 +105,9 @@ as a positional, so its paths below omit it; see
 | `inspect` | in-process |
 | `logs` | in-process |
 | `ls` | in-process |
+| `metadata` | daemon if it holds home |
+| `mode` | daemon if it holds home |
+| `model` | daemon if it holds home |
 | `permission respond` | daemon required |
 | `plugin call` | daemon if it holds home |
 | `plugin init` | in-process |
@@ -155,9 +162,11 @@ as a positional, so its paths below omit it; see
 | `workspace labels set` | in-process |
 | `workspace labels update` | in-process |
 | `workspace ls` | in-process |
+| `workspace metadata` | daemon if it holds home |
 | `workspace pin` | in-process |
 | `workspace restore` | daemon if it holds home |
 | `workspace status` | daemon if it holds home |
+| `workspace title` | daemon if it holds home |
 | `workspace unpin` | in-process |
 <!-- cli-commands:end -->
 
@@ -267,6 +276,69 @@ the one cap core/RPC/CLI share): an all-empty list
 (exit `2`) before any forge CLI spawns, matching the RPC's
 `invalid_request` (see [forge-providers.md](forge-providers.md)).
 
+## Agent/workspace settings and daemon config
+
+`mode <agent-id> <mode-id>`, `model <agent-id>
+<model-id>|--clear`, `metadata <agent-id> '<json object>'`,
+`detach <agent-id>`, `attention acknowledge <agent-id>`,
+`workspace title <workspace-id> <title>|--clear`, and
+`workspace metadata <workspace-id> '<json object>'` are the
+CLI forms of the daemon `agent.mode.set` / `agent.model.set`
+/ `agent.metadata.update` / `agent.detach` /
+`agent.attention.acknowledge` / `workspace.title.set` /
+`workspace.metadata.update` RPCs. All route through the
+daemon when it holds the home — a live session applies
+mode/model there, and the daemon publishes the state change
+— and run in a secondary core otherwise. `--json` prints
+the RPC payload on both paths: `{"agent": …}` (the one
+`agent_wire_json` projection) for the agent commands,
+`{"workspace": …}` (the redacted workspace wire view) for
+the workspace ones. Human output is one line naming the
+change. `detach` removes a subagent's parent/open-tab
+labels (it keeps its cwd/workspace and behaves like a root
+agent); it is not `run --detach`. `attention acknowledge`
+clears `requiresAttention`. Metadata replaces the
+plugin-owned object wholesale (`{}` clears it; the core
+never reads a key) and must be a JSON object within 64 KiB
+serialized, the daemon bound. For `model` and `workspace
+title`, exactly one of the value or `--clear` is required:
+omitting both, or a blank value, is `invalid_config` (exit
+`2`) before routing, never a silent clear — the same
+refusal the RPCs give a blank/missing field. A mode outside
+the provider catalog is refused, not persisted. Unknown
+agent/workspace ids are exit `3`
+(`agent_not_found`/`workspace_not_found`) on both paths;
+other failures keep the daemon handler's per-operation code
+(`agent_lifecycle_failed`, `agent_metadata_update_failed`,
+`workspace_title_set_failed`,
+`workspace_metadata_update_failed`) at exit `1`, local and
+routed alike.
+
+`daemon config get` and `daemon config update '<json
+patch>'` are `daemon.config.get` / `daemon.config.update`.
+Both route through the daemon when it holds the home: only
+its launch snapshot knows which stored paths still require
+a restart, and a patch touching `agents.providers` reloads
+the live registry there. Without a daemon they read/patch
+`config.json` directly (no core start, so a config whose
+typed parse fails stays readable and repairable); the
+launch snapshot is then the file as read, so `get` reports
+nothing restart-required and a providers patch reports its
+paths restart-required for the next start. `get` prints
+`{config, restartRequired, storedNoConsumer}` — the stored
+config with secrets redacted — as a JSON document with or
+without `--json`. `update` takes a sparse patch object:
+only named fields are written, `null` removes a key, lists
+replace whole, known fields are validated before anything
+is written, and `daemon.auth` is not patchable (see
+`daemon password`). `--json` prints `{config, applied,
+restartRequired, storedNoConsumer}`; human output lists the
+three path classes. A non-object or unparseable patch is
+`invalid_config` (exit `2`) before routing; an invalid
+patch field is the same code on both paths, and other
+failures keep `daemon_config_get_failed` /
+`daemon_config_update_failed` at exit `1`.
+
 ## Provider `ls` / `catalog` / `doctor` shapes
 
 All three are in-process (see Routing) and read the configured
@@ -330,7 +402,7 @@ stream so stdout is pure JSON, and `schedule pause|resume|delete
 instead of the text line. `schedule list` is an alias for
 `schedule ls` (the table lists the canonical name). Exceptions:
 `daemon start` prints plain text regardless, `workspace inspect`
-always prints pretty JSON, and help/version output (`--help`,
+and `daemon config get` always print pretty JSON, and help/version output (`--help`,
 `--version`, bare/group commands) is plain text exiting `0` even
 with `--json`. Forge commands print their JSON payload with or
 without `--json`, and so do the plugin payload commands:
@@ -479,7 +551,9 @@ The matrix in detail:
   `message_not_found`, `permission_request_not_found`,
   `unknown_branch`): agent
   archive/delete, `permission respond`, and every other
-  agent command, workspace archive/restore/inspect, schedule
+  agent command (mode/model/metadata/detach/attention
+  included), workspace archive/restore/inspect/title/metadata,
+  schedule
   pause/resume/delete/update, host probe/update/remove,
   plugin commands naming an unknown plugin, daemon revoke of
   an unknown/already-revoked principal/credential, workspace
@@ -513,7 +587,14 @@ The matrix in detail:
   `host add --credential-env` naming an unset/empty variable,
   `workspace create --action` without `--kind worktree` and
   `--slug` (local and routed; the daemon rejects a bare
-  `action` the same way), a blank/tilde `--home` or home env
+  `action` the same way), a blank `mode` id, `model` /
+  `workspace title` with neither a value nor `--clear` or
+  with a blank value, an unparseable/non-object/over-64-KiB
+  agent/workspace `metadata` object, and an
+  unparseable/non-object `daemon config update` patch or
+  an invalid patch field (all validated before routing
+  where the shape is the CLI's to check), a blank/tilde
+  `--home` or home env
   value, and a corrupt `server-id` / invalid
   `AGENTS_CORE_SERVER_ID` on the local `host probe` path
   (fail closed, never an empty identity). A relative

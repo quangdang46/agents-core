@@ -48,10 +48,10 @@ struct Cli {
     json: bool,
 
     /// Running daemon WebSocket URL for daemon-backed commands
-    /// (plugin logs/restart/reload/stop/tunnel, queue, and
-    /// live-agent/workspace mutations routed to a daemon holding
-    /// the home). Loopback only: the local credential is
-    /// owner-equivalent.
+    /// (plugin logs/restart/reload/stop/tunnel, queue, daemon
+    /// config, and live-agent/workspace mutations routed to a
+    /// daemon holding the home). Loopback only: the local
+    /// credential is owner-equivalent.
     #[arg(long, global = true, env = "AGENTS_DAEMON_URL")]
     daemon_url: Option<String>,
 
@@ -303,6 +303,60 @@ enum Commands {
         /// Agent id to inspect.
         agent_id: String,
     },
+    /// Set an agent's mode (daemon `agent.mode.set`): routed
+    /// through the running daemon when it holds the home, so a
+    /// live session applies it now; otherwise persisted for
+    /// the next resume. A mode outside the provider catalog
+    /// is refused, never persisted as fiction.
+    Mode {
+        /// Agent id whose mode to set.
+        agent_id: String,
+        /// Mode id from the provider catalog (`provider
+        /// catalog <id>` lists them; blank is a usage error).
+        mode_id: String,
+    },
+    /// Set or clear an agent's model override (daemon
+    /// `agent.model.set`): routed through the running daemon
+    /// when it holds the home, so a live session applies it
+    /// now; otherwise persisted for the next resume.
+    /// `--clear` removes the override (provider default);
+    /// omitting both is a usage error, never a silent clear.
+    Model {
+        /// Agent id whose model to set.
+        agent_id: String,
+        /// Model id to set (blank is a usage error; conflicts
+        /// with --clear).
+        #[arg(conflicts_with = "clear")]
+        model_id: Option<String>,
+        /// Clear the model override back to the provider
+        /// default.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Replace an agent's plugin-owned metadata object
+    /// wholesale (daemon `agent.metadata.update`): routed
+    /// through the running daemon when it holds the home.
+    /// The core never reads a key; `{}` clears it.
+    Metadata {
+        /// Agent id whose metadata to replace.
+        agent_id: String,
+        /// JSON metadata object (at most 64 KiB serialized,
+        /// the daemon bound).
+        metadata: String,
+    },
+    /// Detach a subagent from its parent (daemon
+    /// `agent.detach`): removes the parent/open-tab labels,
+    /// the agent keeps its cwd/workspace and behaves like a
+    /// root agent. Not `run --detach` (background process).
+    /// Routed through the running daemon when it holds the
+    /// home.
+    Detach {
+        /// Agent id to detach from its parent.
+        agent_id: String,
+    },
+    /// Attention commands for an agent.
+    #[command(subcommand, arg_required_else_help = true)]
+    Attention(AttentionCommands),
     /// Wait until an agent settles (idle/error/closed) or the timeout elapses.
     Wait {
         /// Agent id to wait for.
@@ -348,6 +402,19 @@ enum Commands {
         forge: Option<String>,
         #[command(subcommand)]
         command: Option<ForgeCommands>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AttentionCommands {
+    /// Acknowledge an agent's attention flag (daemon
+    /// `agent.attention.acknowledge`): deliberate focus /
+    /// interaction with the chat clears `requiresAttention`.
+    /// Routed through the running daemon when it holds the
+    /// home.
+    Acknowledge {
+        /// Agent id whose attention to acknowledge.
+        agent_id: String,
     },
 }
 
@@ -904,6 +971,14 @@ enum DaemonCommands {
         #[arg(long)]
         external_subject: Option<String>,
     },
+    /// Daemon config (`config.json`): read the redacted view
+    /// or apply a sparse patch. Routed through the running
+    /// daemon when it holds the home (its launch snapshot
+    /// decides restart-required, and a providers patch
+    /// reloads the live registry); otherwise applied to the
+    /// file directly for the next start.
+    #[command(subcommand, arg_required_else_help = true)]
+    Config(DaemonConfigCommands),
     /// Set/clear the persisted daemon password (never via argv).
     #[command(subcommand, arg_required_else_help = true)]
     Password(DaemonPasswordCommands),
@@ -922,6 +997,28 @@ enum DaemonCommands {
         /// `daemon principals`).
         #[arg(long)]
         credential_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonConfigCommands {
+    /// Print the stored config, secrets redacted, with the
+    /// startup-only paths pending a restart
+    /// (`restartRequired`) and the stored paths no consumer
+    /// reads (`storedNoConsumer`) — daemon
+    /// `daemon.config.get`. Prints the JSON document with
+    /// or without --json.
+    Get,
+    /// Apply a sparse config patch (daemon
+    /// `daemon.config.update`): only the named fields are
+    /// written, `null` removes a key, lists replace whole,
+    /// known fields are validated before anything is
+    /// written. `daemon.auth` is not patchable (see
+    /// `daemon password`).
+    Update {
+        /// JSON patch object, e.g.
+        /// '{"daemon":{"listen":"127.0.0.1:6768"}}'.
+        patch: String,
     },
 }
 
@@ -1010,6 +1107,33 @@ enum WorkspaceCommands {
     Unpin {
         /// Workspace id to unpin (from `workspace ls`).
         workspace_id: String,
+    },
+    /// Set or clear a workspace's title override (daemon
+    /// `workspace.title.set`): routed through the running
+    /// daemon when it holds the home. `--clear` returns to
+    /// the display name; a blank title is a usage error,
+    /// never a silent clear, and omitting both is too.
+    Title {
+        /// Workspace id to title (from `workspace ls`).
+        workspace_id: String,
+        /// New title (stored trimmed; conflicts with --clear).
+        #[arg(conflicts_with = "clear")]
+        title: Option<String>,
+        /// Clear the title override back to the display name.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Replace a workspace's plugin-owned metadata object
+    /// wholesale (daemon `workspace.metadata.update`):
+    /// routed through the running daemon when it holds the
+    /// home. The core never reads a key; `{}` clears it.
+    Metadata {
+        /// Workspace id whose metadata to replace (from
+        /// `workspace ls`).
+        workspace_id: String,
+        /// JSON metadata object (at most 64 KiB serialized,
+        /// the daemon bound).
+        metadata: String,
     },
     /// Shared host-local label catalog and assignments.
     Labels {
@@ -1305,6 +1429,134 @@ fn validate_workspace_id(workspace_id: &Option<String>) -> Result<(), agents_cor
         ));
     }
     Ok(())
+}
+
+/// A positional JSON-object argument (`daemon config update`
+/// patch, agent/workspace `metadata`), parsed before routing
+/// so a malformed object is exit 2 with no side effect on
+/// the local and daemon-routed paths alike (the daemon
+/// answers the same shapes `invalid_request`, presented as
+/// the CLI `invalid_config` alias).
+fn parse_json_object_arg(
+    what: &str,
+    raw: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, agents_core::AgentsError> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        agents_core::AgentsError::InvalidConfig(format!("{what} must be a JSON object: {e}"))
+    })?;
+    value.as_object().cloned().ok_or_else(|| {
+        agents_core::AgentsError::InvalidConfig(format!("{what} must be a JSON object"))
+    })
+}
+
+/// Agent/workspace metadata argument: a JSON object within
+/// 64 KiB serialized, the daemon `req_metadata` bound
+/// (measured on the reserialized object, like the daemon).
+fn parse_metadata_arg(
+    raw: &str,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, agents_core::AgentsError> {
+    let object = parse_json_object_arg("metadata", raw)?;
+    if serde_json::to_string(&object)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+        > 64 * 1024
+    {
+        return Err(agents_core::AgentsError::InvalidConfig(
+            "metadata must be a JSON object within 64 KiB".into(),
+        ));
+    }
+    Ok(object.into_iter().collect())
+}
+
+/// Local failure of an operation the daemon answers with a
+/// per-operation fallback code (`daemon_config_get_failed`,
+/// `agent_metadata_update_failed`, …): typed core errors
+/// keep their wire code/exit, the generic bucket takes the
+/// fallback the routed path preserves, so `--json` code and
+/// exit read the same with or without a daemon. The
+/// `code: ` prefix is the flattened routed form
+/// [`error_code_exit`] parses back.
+fn local_operation_error(
+    error: agents_core::AgentsError,
+    fallback: &'static str,
+) -> agents_core::AgentsError {
+    if error.wire_code_or(fallback) == fallback {
+        agents_core::AgentsError::Other(format!("{fallback}: {error}"))
+    } else {
+        error
+    }
+}
+
+/// One agent-setting operation (mode/model/metadata/detach/
+/// attention) in the daemon RPC shape: routed through the
+/// daemon when it holds the home (the live session/publish
+/// belong to it), otherwise the local secondary core runs
+/// `local`, which returns the same `{agent: …}` payload the
+/// RPC answers. `fallback` is the daemon handler's
+/// per-operation error code, mirrored locally.
+async fn routed_or_local_agent_payload<F, Fut>(
+    home: &std::path::Path,
+    daemon_url: &str,
+    rpc: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+    fallback: &'static str,
+    local: F,
+) -> Result<serde_json::Value, agents_core::AgentsError>
+where
+    F: FnOnce(AgentsCore) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, agents_core::AgentsError>>,
+{
+    if let Some(payload) = routed(home, daemon_url, rpc, params, timeout_secs).await? {
+        return Ok(payload);
+    }
+    let core = build_core(home.to_path_buf(), StartMode::Secondary).await?;
+    local(core)
+        .await
+        .map_err(|error| local_operation_error(error, fallback))
+}
+
+/// The `{agent: …}` payload after a local agent-setting
+/// operation, matching the daemon handler: the fresh
+/// snapshot projection, or `fallback` when the agent is
+/// already gone from the snapshot (deleted concurrently).
+async fn agent_snapshot_payload(
+    core: &AgentsCore,
+    agent_id: &str,
+    fallback: serde_json::Value,
+) -> serde_json::Value {
+    match core.snapshot_async(agent_id).await {
+        Some(snapshot) => {
+            serde_json::json!({ "agent": agents_core::agent_wire_json(&snapshot) })
+        }
+        None => fallback,
+    }
+}
+
+/// One workspace-setting operation (title/metadata) in the
+/// daemon RPC shape `{workspace: …}`: routed when the
+/// daemon holds the home, otherwise local; `fallback` is
+/// the daemon handler's per-operation error code.
+async fn routed_or_local_workspace_payload<F, Fut>(
+    home: &std::path::Path,
+    daemon_url: &str,
+    rpc: &str,
+    params: serde_json::Value,
+    fallback: &'static str,
+    local: F,
+) -> Result<serde_json::Value, agents_core::AgentsError>
+where
+    F: FnOnce(AgentsCore) -> Fut,
+    Fut: std::future::Future<Output = Result<agents_core::Workspace, agents_core::AgentsError>>,
+{
+    if let Some(payload) = routed(home, daemon_url, rpc, params, 40).await? {
+        return Ok(payload);
+    }
+    let core = build_core(home.to_path_buf(), StartMode::Secondary).await?;
+    let workspace = local(core)
+        .await
+        .map_err(|error| local_operation_error(error, fallback))?;
+    Ok(serde_json::json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
 }
 
 /// Does a daemon hold this home (exclusive flock on
@@ -1988,11 +2240,7 @@ fn local_plugin_error(error: agents_plugins::PluginError) -> agents_core::Agents
 /// `--json` code and the human message read the same on both
 /// paths. Gate refusals stay `InvalidConfig` (exit 2).
 fn local_forge_error(error: agents_core::AgentsError) -> agents_core::AgentsError {
-    if error.wire_code_or("forge_error") == "forge_error" {
-        agents_core::AgentsError::Other(format!("forge_error: {error}"))
-    } else {
-        error
-    }
+    local_operation_error(error, "forge_error")
 }
 
 /// Local daemon-auth failure in the routed shape: the daemon
@@ -2439,7 +2687,8 @@ fn argv_requests_json(args: impl IntoIterator<Item = std::ffi::OsString>) -> boo
 
 /// Commands that spawn a child process and may write to its
 /// stdin: provider turns (`run`/`create`/`switch`/`fork`/
-/// `rewind`), forge CLIs, workspace git, host ssh/probe,
+/// `rewind`), mode/model catalog fetches and live-session
+/// writes, forge CLIs, workspace git, host ssh/probe,
 /// provider probes, plugins, and the daemon. These re-ignore
 /// SIGPIPE (see `main`) so child death is an EPIPE error,
 /// never exit 141.
@@ -2451,6 +2700,8 @@ fn command_spawns_children(command: &Commands) -> bool {
             | Commands::Switch { .. }
             | Commands::Fork { .. }
             | Commands::Rewind { .. }
+            | Commands::Mode { .. }
+            | Commands::Model { .. }
             | Commands::Forge { .. }
             | Commands::Workspace(_)
             | Commands::Host(_)
@@ -2565,7 +2816,10 @@ async fn main() {
 #[cfg(test)]
 const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("archive", "daemon if it holds home"),
+    ("attention acknowledge", "daemon if it holds home"),
     ("create", "daemon if it holds home"),
+    ("daemon config get", "daemon if it holds home"),
+    ("daemon config update", "daemon if it holds home"),
     ("daemon pair", "in-process"),
     ("daemon password clear", "daemon if it holds home"),
     ("daemon password set", "daemon if it holds home"),
@@ -2573,6 +2827,7 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("daemon revoke", "in-process"),
     ("daemon start", "in-process"),
     ("delete", "daemon if it holds home"),
+    ("detach", "daemon if it holds home"),
     ("forge issue close", "in-process"),
     ("forge issue create", "in-process"),
     ("forge pr checkout", "in-process"),
@@ -2589,6 +2844,9 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("inspect", "in-process"),
     ("logs", "in-process"),
     ("ls", "in-process"),
+    ("metadata", "daemon if it holds home"),
+    ("mode", "daemon if it holds home"),
+    ("model", "daemon if it holds home"),
     ("permission respond", "daemon required"),
     ("plugin call", "daemon if it holds home"),
     ("plugin init", "in-process"),
@@ -2643,9 +2901,11 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("workspace labels set", "in-process"),
     ("workspace labels update", "in-process"),
     ("workspace ls", "in-process"),
+    ("workspace metadata", "daemon if it holds home"),
     ("workspace pin", "in-process"),
     ("workspace restore", "daemon if it holds home"),
     ("workspace status", "daemon if it holds home"),
+    ("workspace title", "daemon if it holds home"),
     ("workspace unpin", "in-process"),
 ];
 
@@ -3781,6 +4041,200 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 None => Err(agents_core::AgentsError::AgentNotFound(agent_id)),
             }
+        }
+        Commands::Mode { agent_id, mode_id } => {
+            // Blank mode is exit 2 before routing (daemon
+            // `agent.mode.set` requires a non-empty modeId;
+            // the core refuses the same locally).
+            if mode_id.trim().is_empty() {
+                return Err(agents_core::AgentsError::InvalidConfig(
+                    "mode requires a non-empty mode id".into(),
+                ));
+            }
+            let (local_agent_id, local_mode_id) = (agent_id.clone(), mode_id.clone());
+            let payload = routed_or_local_agent_payload(
+                &home,
+                &daemon_url,
+                "agent.mode.set",
+                serde_json::json!({"agentId": &agent_id, "modeId": &mode_id}),
+                // A live apply or an offline catalog fetch can
+                // spawn/wait on the provider; 40s (the flock
+                // class) cut that off as a CLI timeout with
+                // the outcome unknown.
+                90,
+                "agent_lifecycle_failed",
+                |core| async move {
+                    core.set_mode(&local_agent_id, &local_mode_id).await?;
+                    Ok(agent_snapshot_payload(
+                        &core,
+                        &local_agent_id,
+                        serde_json::json!({ "agentId": local_agent_id }),
+                    )
+                    .await)
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "agent {} mode {}",
+                    display_field(&agent_id),
+                    display_field(&mode_id)
+                );
+            }
+            Ok(())
+        }
+        Commands::Model {
+            agent_id,
+            model_id,
+            clear,
+        } => {
+            // Exactly one of <model-id>/--clear, validated
+            // before routing: omission is never the daemon's
+            // null-clear by accident, and a blank id is exit
+            // 2 on both paths.
+            let model_id = match (model_id, clear) {
+                (Some(model), false) if !model.trim().is_empty() => Some(model),
+                (None, true) => None,
+                (Some(_), false) => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "model requires a non-empty model id (or --clear)".into(),
+                    ));
+                }
+                _ => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "model requires a model id or --clear".into(),
+                    ));
+                }
+            };
+            let (local_agent_id, local_model_id) = (agent_id.clone(), model_id.clone());
+            let payload = routed_or_local_agent_payload(
+                &home,
+                &daemon_url,
+                "agent.model.set",
+                serde_json::json!({"agentId": &agent_id, "modelId": &model_id}),
+                90,
+                "agent_lifecycle_failed",
+                |core| async move {
+                    core.set_model(&local_agent_id, local_model_id.as_deref())
+                        .await?;
+                    Ok(agent_snapshot_payload(
+                        &core,
+                        &local_agent_id,
+                        serde_json::json!({ "agentId": local_agent_id }),
+                    )
+                    .await)
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else if let Some(model) = &model_id {
+                outln!(
+                    "agent {} model {}",
+                    display_field(&agent_id),
+                    display_field(model)
+                );
+            } else {
+                outln!("agent {} model cleared", display_field(&agent_id));
+            }
+            Ok(())
+        }
+        Commands::Metadata { agent_id, metadata } => {
+            let metadata = parse_metadata_arg(&metadata)?;
+            let key_count = metadata.len();
+            let local_agent_id = agent_id.clone();
+            let payload = routed_or_local_agent_payload(
+                &home,
+                &daemon_url,
+                "agent.metadata.update",
+                serde_json::json!({"agentId": &agent_id, "metadata": &metadata}),
+                40,
+                "agent_metadata_update_failed",
+                |core| async move {
+                    let record = core.set_agent_metadata(&local_agent_id, metadata).await?;
+                    Ok(agent_snapshot_payload(
+                        &core,
+                        &local_agent_id,
+                        serde_json::json!({
+                            "agentId": record.id,
+                            "metadata": record.metadata,
+                        }),
+                    )
+                    .await)
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "agent {} metadata updated ({key_count} keys)",
+                    display_field(&agent_id)
+                );
+            }
+            Ok(())
+        }
+        Commands::Detach { agent_id } => {
+            let local_agent_id = agent_id.clone();
+            let payload = routed_or_local_agent_payload(
+                &home,
+                &daemon_url,
+                "agent.detach",
+                serde_json::json!({"agentId": &agent_id}),
+                40,
+                "agent_lifecycle_failed",
+                |core| async move {
+                    core.detach_agent(&local_agent_id).await?;
+                    Ok(agent_snapshot_payload(
+                        &core,
+                        &local_agent_id,
+                        serde_json::json!({ "agentId": local_agent_id }),
+                    )
+                    .await)
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "detached agent {} from its parent",
+                    display_field(&agent_id)
+                );
+            }
+            Ok(())
+        }
+        Commands::Attention(AttentionCommands::Acknowledge { agent_id }) => {
+            let local_agent_id = agent_id.clone();
+            let payload = routed_or_local_agent_payload(
+                &home,
+                &daemon_url,
+                "agent.attention.acknowledge",
+                serde_json::json!({"agentId": &agent_id}),
+                40,
+                "agent_lifecycle_failed",
+                |core| async move {
+                    core.acknowledge_attention(&local_agent_id).await?;
+                    Ok(agent_snapshot_payload(
+                        &core,
+                        &local_agent_id,
+                        serde_json::json!({ "agentId": local_agent_id }),
+                    )
+                    .await)
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "acknowledged attention for agent {}",
+                    display_field(&agent_id)
+                );
+            }
+            Ok(())
         }
         Commands::Wait {
             agent_id,
@@ -4934,6 +5388,105 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
+        Commands::Daemon(DaemonCommands::Config(command)) => {
+            match command {
+                DaemonConfigCommands::Get => {
+                    // Routed when the daemon holds the home:
+                    // only its launch snapshot knows which
+                    // stored paths still require a restart.
+                    // Locally the snapshot is the file as read,
+                    // so nothing is pending against a daemon
+                    // that is not running. No core start either
+                    // way locally: the raw view must stay
+                    // readable (and repairable via update)
+                    // when the typed config does not parse.
+                    let payload = match routed(
+                        &home,
+                        &daemon_url,
+                        "daemon.config.get",
+                        serde_json::json!({}),
+                        40,
+                    )
+                    .await?
+                    {
+                        Some(payload) => payload,
+                        None => {
+                            let core = AgentsCore::new(CoreConfig::new(home));
+                            let view = core.daemon_config_view().map_err(|error| {
+                                local_operation_error(error, "daemon_config_get_failed")
+                            })?;
+                            serde_json::json!({
+                                "config": view.config,
+                                "restartRequired": view.restart_required,
+                                "storedNoConsumer": view.stored_no_consumer,
+                            })
+                        }
+                    };
+                    // The document is the output, with or
+                    // without --json (workspace inspect /
+                    // plugin settings get parity), secrets
+                    // already redacted by the config view.
+                    print_json_always(&payload);
+                }
+                DaemonConfigCommands::Update { patch } => {
+                    let patch =
+                        serde_json::Value::Object(parse_json_object_arg("config patch", &patch)?);
+                    // Routed when the daemon holds the home so
+                    // a providers patch reloads its live
+                    // registry; locally the patch lands in the
+                    // file for the next start (provider paths
+                    // then read restart-required, truthfully).
+                    let payload = match routed(
+                        &home,
+                        &daemon_url,
+                        "daemon.config.update",
+                        serde_json::json!({ "patch": &patch }),
+                        40,
+                    )
+                    .await?
+                    {
+                        Some(payload) => payload,
+                        None => {
+                            let core = AgentsCore::new(CoreConfig::new(home));
+                            let result = core.update_daemon_config(&patch).map_err(|error| {
+                                local_operation_error(error, "daemon_config_update_failed")
+                            })?;
+                            serde_json::json!({
+                                "config": result.config,
+                                "applied": result.applied,
+                                "restartRequired": result.restart_required,
+                                "storedNoConsumer": result.stored_no_consumer,
+                            })
+                        }
+                    };
+                    if json_mode {
+                        print_json(true, &payload);
+                    } else {
+                        let paths = |key: &str| -> String {
+                            let list: Vec<String> = payload[key]
+                                .as_array()
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(|item| item.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if list.is_empty() {
+                                "none".to_string()
+                            } else {
+                                display_list(&list)
+                            }
+                        };
+                        outln!("config updated");
+                        outln!("applied: {}", paths("applied"));
+                        outln!("restart required: {}", paths("restartRequired"));
+                        outln!("stored, no consumer: {}", paths("storedNoConsumer"));
+                    }
+                }
+            }
+            Ok(())
+        }
         Commands::Daemon(DaemonCommands::Password(command)) => {
             let new_password: Option<String> = match &command {
                 DaemonPasswordCommands::Set { password_env } => {
@@ -5773,6 +6326,83 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 print_json(true, &ws);
             } else {
                 outln!("{}  unpinned", display_field(&ws.workspace_id));
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Title {
+            workspace_id,
+            title,
+            clear,
+        }) => {
+            // Exactly one of <title>/--clear before routing:
+            // a blank title is never the daemon's null-clear
+            // by accident (workspace.title.set refuses it).
+            let title = match (title, clear) {
+                (Some(title), false) if !title.trim().is_empty() => Some(title),
+                (None, true) => None,
+                (Some(_), false) => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "workspace title requires a non-empty title (or --clear)".into(),
+                    ));
+                }
+                _ => {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "workspace title requires a title or --clear".into(),
+                    ));
+                }
+            };
+            let (local_workspace_id, local_title) = (workspace_id.clone(), title.clone());
+            let payload = routed_or_local_workspace_payload(
+                &home,
+                &daemon_url,
+                "workspace.title.set",
+                serde_json::json!({"workspaceId": &workspace_id, "title": &title}),
+                "workspace_title_set_failed",
+                |core| async move {
+                    core.set_workspace_title(&local_workspace_id, local_title.as_deref())
+                        .await
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else if let Some(title) = payload["workspace"]["title"].as_str() {
+                outln!(
+                    "{}  title {}",
+                    display_field(&workspace_id),
+                    display_field(title)
+                );
+            } else {
+                outln!("{}  title cleared", display_field(&workspace_id));
+            }
+            Ok(())
+        }
+        Commands::Workspace(WorkspaceCommands::Metadata {
+            workspace_id,
+            metadata,
+        }) => {
+            let metadata = parse_metadata_arg(&metadata)?;
+            let key_count = metadata.len();
+            let local_workspace_id = workspace_id.clone();
+            let payload = routed_or_local_workspace_payload(
+                &home,
+                &daemon_url,
+                "workspace.metadata.update",
+                serde_json::json!({"workspaceId": &workspace_id, "metadata": &metadata}),
+                "workspace_metadata_update_failed",
+                |core| async move {
+                    core.set_workspace_metadata(&local_workspace_id, metadata)
+                        .await
+                },
+            )
+            .await?;
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                outln!(
+                    "{}  metadata updated ({key_count} keys)",
+                    display_field(&workspace_id)
+                );
             }
             Ok(())
         }
@@ -6793,6 +7423,68 @@ mod cli_taxonomy_tests {
         assert!(message.contains("outcome unknown"), "{message}");
         drop(_lock);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Config/agent/workspace settings taxonomy: the daemon
+    /// handlers' per-operation fallback codes survive routing
+    /// at exit 1, the local generic bucket takes the same
+    /// fallback, and typed errors keep their code/exit on
+    /// both paths. Metadata/patch shape parsing is the
+    /// pre-routing exit-2 gate.
+    #[test]
+    fn settings_fallback_codes_and_shape_parsing() {
+        use agents_core::AgentsError as E;
+        for (rpc, code) in [
+            ("daemon.config.get", "daemon_config_get_failed"),
+            ("daemon.config.update", "daemon_config_update_failed"),
+            ("agent.metadata.update", "agent_metadata_update_failed"),
+            ("agent.mode.set", "agent_lifecycle_failed"),
+            ("workspace.title.set", "workspace_title_set_failed"),
+            (
+                "workspace.metadata.update",
+                "workspace_metadata_update_failed",
+            ),
+        ] {
+            let routed = E::Other(format!(
+                "daemon holds this home but routing {rpc} failed ({code}: boom); \
+                 check --daemon-url (ws://127.0.0.1:9) — refusing secondary fallback"
+            ));
+            assert_eq!(error_code_exit(&routed), (code.to_string(), 1), "{rpc}");
+            let local = local_operation_error(E::Other("boom".into()), code);
+            assert_eq!(error_code_exit(&local), (code.to_string(), 1), "{rpc}");
+        }
+        // Typed errors are not flattened into the fallback.
+        let local =
+            local_operation_error(E::AgentNotFound("a".into()), "agent_metadata_update_failed");
+        assert_eq!(error_code_exit(&local), ("agent_not_found".to_string(), 3));
+        let local = local_operation_error(
+            E::InvalidConfig("bad patch".into()),
+            "daemon_config_update_failed",
+        );
+        assert_eq!(error_code_exit(&local), ("invalid_config".to_string(), 2));
+        // Shape parsing: object required, metadata 64 KiB cap
+        // on the reserialized object (daemon req_metadata).
+        assert!(parse_json_object_arg("config patch", "{}").is_ok());
+        for raw in ["[]", "{not json", "null", "42"] {
+            assert!(
+                matches!(
+                    parse_json_object_arg("config patch", raw),
+                    Err(E::InvalidConfig(_))
+                ),
+                "{raw}"
+            );
+            assert!(
+                matches!(parse_metadata_arg(raw), Err(E::InvalidConfig(_))),
+                "{raw}"
+            );
+        }
+        let at_cap = format!(r#"{{"k":"{}"}}"#, "x".repeat(64 * 1024 - 8));
+        assert!(parse_metadata_arg(&at_cap).is_ok());
+        let over_cap = format!(r#"{{"k":"{}"}}"#, "x".repeat(64 * 1024));
+        assert!(matches!(
+            parse_metadata_arg(&over_cap),
+            Err(E::InvalidConfig(_))
+        ));
     }
 
     #[test]
