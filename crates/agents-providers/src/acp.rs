@@ -525,10 +525,18 @@ impl AcpTransport {
 /// Single capability constructor for client and session.
 /// `load_session`/`fork` are learned from `initialize`
 /// (`agentCapabilities.loadSession` / `sessionCapabilities.fork`);
-/// the client advertises the optimistic pre-initialize view
-/// (`load_session: true`, fork unknown) and each session the
-/// learned truth, so a no-load agent never claims persistence
-/// it cannot resume.
+/// the client advertises the conservative pre-initialize
+/// view (`load_session: false` until learned — the bool
+/// has no unknown spelling, so it must not claim resume it
+/// has not proven — fork unknown/`None`) and each
+/// session the learned truth, so a no-load agent never
+/// claims persistence it cannot resume. The client caches
+/// the learned flags after the first spawn
+/// (`learned_capabilities`) and serves them through
+/// `capabilities_snapshot`, so `provider.list` stops
+/// reporting unknown fork / unproven persistence once any
+/// session has initialized; before that, fork absent means
+/// unknown, not unsupported (docs/providers.md).
 fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFlags {
     AgentCapabilityFlags {
         supports_streaming: true,
@@ -553,6 +561,9 @@ pub struct AcpClient {
     /// Last real catalog learned from a session's `configOptions`;
     /// `fetch_catalog` serves it once known, synthetic before that.
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
+    /// Capabilities learned from the last `initialize`;
+    /// `capabilities_snapshot` serves these once known.
+    learned_capabilities: Arc<Mutex<Option<AgentCapabilityFlags>>>,
 }
 
 impl AcpClient {
@@ -564,9 +575,10 @@ impl AcpClient {
         let binary_path = crate::process::find_binary(&spec.binary);
         AcpClient {
             spec,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(false, None),
             binary_path,
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -643,24 +655,27 @@ impl AcpClient {
         let load_session = agent_caps
             .and_then(|caps| caps.get("loadSession"))
             .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
-        Ok((
-            transport,
-            incoming,
-            AcpLearnedCaps {
-                close: advertised("close"),
-                fork: advertised("fork"),
-                load_session,
-            },
-        ))
+        let learned = AcpLearnedCaps {
+            close: advertised("close"),
+            fork: advertised("fork"),
+            load_session,
+        };
+        // Cache for provider.list / capabilities_snapshot:
+        // after the first spawn the wire reports the learned
+        // truth instead of unknown fork + unproven load.
+        *self.learned_capabilities.lock().unwrap() =
+            Some(acp_capabilities(learned.load_session, Some(learned.fork)));
+        Ok((transport, incoming, learned))
     }
 
     /// Test constructor with an explicit binary path.
     pub fn with_binary(spec: AcpSpec, binary_path: PathBuf) -> Self {
         AcpClient {
             spec,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(false, None),
             binary_path: Some(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -703,6 +718,14 @@ impl AgentClient for AcpClient {
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
         &self.capabilities
+    }
+
+    fn capabilities_snapshot(&self) -> AgentCapabilityFlags {
+        self.learned_capabilities
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.capabilities.clone())
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
@@ -2306,9 +2329,18 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
+        // Pre-spawn snapshot: fork unknown, not unsupported;
+        // persistence unproven, not claimed.
+        assert_eq!(client.capabilities_snapshot().supports_fork_current, None);
+        assert!(!client.capabilities_snapshot().supports_session_persistence);
         let session = client.create_session(&config).await.unwrap();
         assert!(!session.capabilities().supports_session_persistence);
         assert_eq!(session.capabilities().supports_fork_current, Some(false));
+        // Learned cache: provider.list now reports the truth.
+        let snapshot = client.capabilities_snapshot();
+        assert!(!snapshot.supports_session_persistence);
+        assert_eq!(snapshot.supports_fork_current, Some(false));
+        assert_eq!(snapshot.supports_rewind_conversation, Some(false));
         let handle = PersistenceHandle {
             provider: "mock-acp".into(),
             session_id: "acp-sess-1".into(),

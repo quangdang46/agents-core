@@ -4709,6 +4709,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 if let Some(description) = &entry.description {
                     outln!("description  {}", display_field(&description));
                 }
+                if let Some(caps) = &entry.capabilities {
+                    // One line; an absent optional flag is
+                    // unknown (ACP fork pre-spawn), not false.
+                    let opt = |value: Option<bool>| match value {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    };
+                    outln!(
+                        "capabilities  rewind={} fork={} dynamicModes={} mcp={} persistence={} reasoning={}",
+                        opt(caps.supports_rewind_conversation),
+                        opt(caps.supports_fork_current),
+                        caps.supports_dynamic_modes,
+                        caps.supports_mcp_servers,
+                        caps.supports_session_persistence,
+                        caps.supports_reasoning_stream
+                    );
+                }
                 if entry.incomplete == Some(true) {
                     outln!("catalog incomplete: synthetic/partial models, not provider-confirmed");
                 }

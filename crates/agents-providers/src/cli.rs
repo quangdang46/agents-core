@@ -219,7 +219,15 @@ pub struct CliProviderClient {
 /// Single capability constructor from the spec: client and
 /// session advertise the same flags.
 fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
+    // Catalog-only specs (muse; the copilot/antigravity
+    // one-shot fallbacks ACP supersedes) cannot run a turn,
+    // so they must not claim streaming/MCP/tool support on
+    // the provider.list wire.
+    let runnable = spec.base_id == "claude" || spec.one_shot_args.is_some();
     AgentCapabilityFlags {
+        supports_streaming: runnable,
+        supports_mcp_servers: runnable,
+        supports_tool_invocations: runnable,
         supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
         supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
         supports_reasoning_stream: spec.base_id == "claude",

@@ -1016,6 +1016,10 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
     static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
     CAPS.get_or_init(|| AgentCapabilityFlags {
         supports_session_persistence: true,
+        // set_mode is real: mode is launch argv, so a live
+        // session respawns with --resume and the new mode on
+        // the next turn (ClaudeSession::set_mode).
+        supports_dynamic_modes: true,
         supports_reasoning_stream: true,
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),

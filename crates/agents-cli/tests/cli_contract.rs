@@ -2213,7 +2213,10 @@ fn provider_broken_builtin_and_muse_runnable_json() {
         if id == "claude" {
             assert_eq!(entry["available"], false, "{entry}");
             assert!(entry["error"].as_str().unwrap().contains("'enable'"));
+            // Diagnostic entry: no client, capabilities omitted.
+            assert!(entry.get("capabilities").is_none(), "{entry}");
         } else {
+            assert!(entry["capabilities"].is_object(), "{id}: {entry}");
             assert_eq!(entry["models"], serde_json::json!([]), "{id}: {entry}");
         }
     }

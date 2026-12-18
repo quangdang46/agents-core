@@ -759,6 +759,96 @@ mod tests {
         assert_eq!(catalog.models[0].label, "OpenCode (ACP)");
     }
 
+    #[test]
+    fn capability_matrix_matches_constructors() {
+        // docs/providers.md capability matrix vs the actual
+        // client constructors (pre-spawn snapshot): a flag
+        // change without a matrix update (or vice versa)
+        // fails here. `unknown` is ACP fork (flag absent)
+        // and ACP persistence (unproven, reported false)
+        // before the first spawn teaches the client.
+        let docs = include_str!("../../../docs/providers.md");
+        let section = docs
+            .split("## Capability matrix")
+            .nth(1)
+            .expect("capability matrix section")
+            .split("\n## ")
+            .next()
+            .unwrap();
+        let mut rows: HashMap<String, Vec<String>> = HashMap::new();
+        for line in section.lines() {
+            let line = line.trim();
+            if !line.starts_with("| `") {
+                continue;
+            }
+            let cells: Vec<String> = line
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().trim_matches('`').to_string())
+                .collect();
+            assert_eq!(cells.len(), 7, "matrix row: {line}");
+            rows.insert(cells[0].clone(), cells[1..].to_vec());
+        }
+        let registry = builtin_registry();
+        let mut ids = registry.providers();
+        ids.sort();
+        let mut documented: Vec<String> = rows.keys().cloned().collect();
+        documented.sort();
+        assert_eq!(documented, ids, "matrix must cover exactly the built-ins");
+        let opt = |cell: &str| match cell {
+            "yes" => Some(true),
+            "no" => Some(false),
+            "unknown" => None,
+            other => panic!("matrix cell {other:?}"),
+        };
+        let flag = |cell: &str| match cell {
+            "yes" => true,
+            // Persistence unknown is reported false pre-spawn.
+            "no" | "unknown" => false,
+            other => panic!("matrix cell {other:?}"),
+        };
+        for id in &ids {
+            let caps = registry.get(id).unwrap().capabilities_snapshot();
+            let row = &rows[id];
+            assert_eq!(
+                caps.supports_rewind_conversation,
+                opt(&row[0]),
+                "{id} rewind"
+            );
+            assert_eq!(caps.supports_fork_current, opt(&row[1]), "{id} fork");
+            assert_eq!(caps.supports_dynamic_modes, flag(&row[2]), "{id} dynamic");
+            assert_eq!(caps.supports_mcp_servers, flag(&row[3]), "{id} mcp");
+            assert_eq!(
+                caps.supports_session_persistence,
+                flag(&row[4]),
+                "{id} persistence"
+            );
+            assert_eq!(
+                caps.supports_reasoning_stream,
+                flag(&row[5]),
+                "{id} reasoning"
+            );
+        }
+        // Acceptance spot-checks, spelled out.
+        for id in ["pi", "codex"] {
+            let caps = registry.get(id).unwrap().capabilities_snapshot();
+            assert_eq!(caps.supports_rewind_conversation, Some(true), "{id}");
+            assert_eq!(caps.supports_fork_current, Some(true), "{id}");
+        }
+        for id in ["claude", "opencode"] {
+            let caps = registry.get(id).unwrap().capabilities_snapshot();
+            assert_eq!(caps.supports_rewind_conversation, Some(false), "{id}");
+            assert_eq!(caps.supports_fork_current, Some(false), "{id}");
+        }
+        assert!(
+            registry
+                .get("claude")
+                .unwrap()
+                .capabilities_snapshot()
+                .supports_dynamic_modes
+        );
+    }
+
     #[tokio::test]
     async fn custom_provider_first_model_is_catalog_default() {
         // A custom provider's first configured model is the
