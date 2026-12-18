@@ -1,7 +1,8 @@
 //! Shared JSON parse-expansion budget.
 //!
 //! A raw frame cap (100 MiB on the daemon socket, host links,
-//! plugin stdio lines, provider stdio lines, and MCP stdio
+//! plugin stdio lines, provider stdio lines, OpenCode HTTP
+//! bodies / SSE data, and MCP stdio
 //! request lines) does not bound
 //! parsed memory: a number-dense frame (`[0,0,0,…]`, two raw
 //! bytes per element) expands into a `serde_json::Value` tree
@@ -26,8 +27,10 @@
 //!
 //! One process-wide account ([`shared_parse_budget`]) is shared
 //! by the daemon inbound path, host-link readers, plugin
-//! stdout readers, provider stdio readers (JSON-RPC and Pi),
-//! and the MCP stdio server, so expansion is bounded in total
+//! stdout readers, provider stdio readers (JSON-RPC, Pi,
+//! Claude interactive, and one-shot CLIs), OpenCode serve
+//! HTTP/SSE payloads, and the MCP stdio server, so expansion
+//! is bounded in total
 //! rather than per surface. Try-acquire only: past the cap the
 //! caller refuses (daemon close 1013 / `resource_limit`, host
 //! link dropped outcome-unknown, plugin / provider child
@@ -204,8 +207,8 @@ impl Drop for ParseGuard {
 
 /// The one process-wide parse account shared by the daemon
 /// inbound path, host-link readers, plugin stdout readers,
-/// provider stdio readers (JSON-RPC and Pi), and the MCP
-/// stdio server.
+/// provider stdio readers (JSON-RPC, Pi, Claude, one-shot),
+/// OpenCode HTTP/SSE payloads, and the MCP stdio server.
 pub fn shared_parse_budget() -> Arc<ParseBudget> {
     static SHARED: OnceLock<Arc<ParseBudget>> = OnceLock::new();
     SHARED

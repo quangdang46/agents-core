@@ -205,6 +205,9 @@ pub struct PiTransport {
     next_pending_token: AtomicU64,
     pending: Arc<PiPending>,
     closed: Arc<AtomicBool>,
+    /// A write dropped mid-frame (or failed) poisoned stdin
+    /// (see `jsonrpc.rs`): later sends refuse, child killed.
+    write_poisoned: Arc<AtomicBool>,
     detached: Arc<Semaphore>,
     // Sole strong owner: the reader holds only a Weak, so dropping
     // the transport drops stdin + child (kill_on_drop) instead of
@@ -268,6 +271,7 @@ impl PiTransport {
             next_pending_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
+            write_poisoned: Arc::new(AtomicBool::new(false)),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             _child: Arc::new(Mutex::new(Some(child))),
         });
@@ -335,9 +339,7 @@ impl PiTransport {
 
 fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     if let Some(child) = child.upgrade() {
-        if let Some(child) = child.lock().unwrap().as_mut() {
-            crate::process::kill_child_group(child);
-        }
+        crate::process::kill_child_slot(&child);
     }
 }
 
@@ -470,9 +472,7 @@ impl PiTransport {
     /// Kill the child process group now (cancel grace expiry:
     /// the live turn must not be reused by the next prompt).
     pub fn kill_child(&self) {
-        if let Some(child) = self._child.lock().unwrap().as_mut() {
-            crate::process::kill_child_group(child);
-        }
+        crate::process::kill_child_slot(&self._child);
     }
 
     /// Orderly shutdown: closing stdin lets Pi exit on its own;
@@ -531,16 +531,47 @@ impl PiTransport {
     async fn send_frame(&self, frame: &Value) -> Result<()> {
         let mut line = serde_json::to_string(frame).map_err(AgentsError::Serde)?;
         line.push('\n');
+        // Poison checked before and under the stdin lock;
+        // dropping while waiting for the lock writes nothing
+        // and poisons nothing (guard arms after the lock,
+        // once stdin is present and the write starts).
+        if self.write_poisoned.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "stdin poisoned by a cancelled write",
+            ));
+        }
         let mut guard = self.stdin.lock().await;
+        if self.write_poisoned.load(Ordering::SeqCst) {
+            return Err(AgentsError::provider(
+                &self.provider_id,
+                "stdin poisoned by a cancelled write",
+            ));
+        }
         let stdin = guard.as_mut().ok_or_else(|| {
             AgentsError::provider(&self.provider_id, "Pi process stdin is closed")
         })?;
+        let poisoned = self.write_poisoned.clone();
+        let closed = self.closed.clone();
+        let child = self._child.clone();
+        let pending = self.pending.clone();
+        let mut write_guard = crate::process::WriteGuard::armed(move || {
+            // Partial frame: poison, close + drain pending,
+            // kill the group (see `jsonrpc.rs`).
+            poisoned.store(true, Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
+            crate::process::kill_child_slot(&child);
+            let mut pending = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, (_, tx)) in pending.drain() {
+                let _ = tx.send(Err("Pi process ended".to_string()));
+            }
+        });
         // No-progress deadline: a Pi that stops reading stdin
         // must not park the sender (and shutdown behind the
         // stdin lock) forever; the response-wait timeout alone
-        // never starts while the send blocks. A timed-out write
-        // may be partial, so kill the child — pending waiters
-        // fail via EOF and the stream is never reused corrupt.
+        // never starts while the send blocks.
         let result = crate::process::write_with_progress_deadline(
             stdin,
             line.as_bytes(),
@@ -548,16 +579,13 @@ impl PiTransport {
         )
         .await;
         match result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    drop(guard);
-                    if let Some(child) = self._child.lock().unwrap().as_mut() {
-                        crate::process::kill_child_group(child);
-                    }
-                }
-                Err(AgentsError::provider(&self.provider_id, e.to_string()))
+            Ok(()) => {
+                write_guard.disarm();
+                Ok(())
             }
+            // Guard stays armed: drop poisons + kills, as a
+            // timed-out/failed write may be partial.
+            Err(e) => Err(AgentsError::provider(&self.provider_id, e.to_string())),
         }
     }
 }
@@ -2517,7 +2545,7 @@ done
 
     /// Parse-budget mock: `hang` never answers, `dense-event`
     /// emits a number-dense event (8000 nodes, ~16 KiB raw,
-    /// >512 KiB charged), `pad-event`/`pad-result` emit one
+    /// over 512 KiB charged), `pad-event`/`pad-result` emit one
     /// string of `size` bytes (charged ~2x raw).
     const PARSE_SCRIPT: &str = r#"#!/usr/bin/env python3
 import sys, json
@@ -2687,6 +2715,58 @@ for line in sys.stdin:
         drop(event);
         assert_eq!(budget.used_bytes(), 0);
         transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abort_mid_write_poisons_kills_and_fails_pending() {
+        // See jsonrpc.rs: a send dropped mid-frame poisons
+        // stdin, kills the child group, and fails pending
+        // instead of corrupting the next frame.
+        let dir = std::env::temp_dir().join(format!("agents-pi-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "sleep.sh", "#!/bin/sh\nsleep 30\n");
+        let (transport, _events) = PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        let hang = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request(json!({ "type": "hang" }), None).await })
+        };
+        for _ in 0..200 {
+            if transport.pending.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+        let big = "y".repeat(1024 * 1024);
+        let writer = {
+            let transport = transport.clone();
+            tokio::spawn(async move {
+                transport
+                    .send(json!({ "type": "prompt", "message": big }))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(transport.write_poisoned.load(Ordering::SeqCst));
+        assert!(transport.is_closed());
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), hang)
+            .await
+            .expect("pending must fail on poison, not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
+        wait_child_dead(&transport).await;
+        let err = transport
+            .send(json!({ "type": "abort" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

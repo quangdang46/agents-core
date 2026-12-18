@@ -102,9 +102,13 @@ before parsing: the charge is the estimated parse expansion
 count), not raw length, so a number-dense frame cannot expand
 past the budget in parallel across sockets. The same account
 covers host-link replies, plugin stdout lines, provider
-stdio lines (JSON-RPC and Pi; refusal there kills the child
-group like an oversize line, and the guard travels with the
-queued message or response until the consumer drops it), and
+stdio lines (JSON-RPC, Pi, Claude interactive, and one-shot
+CLIs; refusal there kills the child group like an oversize
+line, and the guard travels with the queued message, line,
+or response until the consumer drops it), OpenCode serve
+HTTP response bodies and SSE event data (refusal in the turn
+loop kills the serve group; the guard travels with the
+event/response), and
 MCP stdio request lines (refusal answers `-32603`
 `resource_limit`, guard held for the whole handler).
 Past the budget an admitted frame closes 1013 before parse

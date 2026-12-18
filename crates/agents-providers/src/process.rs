@@ -86,6 +86,32 @@ pub fn kill_child_group(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
+/// Kill the child in a shared slot, poison-safe: `Drop`
+/// paths (WriteGuard, reader death) must never panic on a
+/// poisoned lock, and the child is ours either way.
+pub(crate) fn kill_child_slot(child: &std::sync::Mutex<Option<tokio::process::Child>>) {
+    let mut slot = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(child) = slot.as_mut() {
+        kill_child_group(child);
+    }
+}
+
+/// Like [`kill_child_slot`] but takes the handle out, so a
+/// later `ensure_process` sees no child and respawns instead
+/// of reusing a killed one. Dropping the taken handle after
+/// the group kill is safe (`kill_on_drop` is already armed).
+pub(crate) fn take_and_kill_child_slot(child: &std::sync::Mutex<Option<tokio::process::Child>>) {
+    let taken = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut child) = taken {
+        kill_child_group(&mut child);
+    }
+}
+
 /// Drain piped stderr so a chatty provider cannot deadlock on a
 /// full pipe buffer (~64 KiB) while we wait on stdout. Keeps a
 /// bounded tail: one-shot CLIs (codex exec outside a git repo,
@@ -219,8 +245,73 @@ where
         })?
 }
 
+/// RAII for one stdin frame write, shared by the JSON-RPC,
+/// Pi, and Claude transports. Construct it **armed** only
+/// after the stdin lock is held and the write is about to
+/// start: dropping the send future while it is still waiting
+/// for the lock has written nothing, so it must not poison
+/// the stream (no guard exists yet on that path). Once
+/// armed, dropping the future mid-write (caller timeout
+/// wrapper, task abort, select cancellation) may leave a
+/// partial frame in the pipe; the next frame would append to
+/// the fragment and both would be lost. The drop therefore
+/// runs the transport's poison closure synchronously —
+/// poison flag first, then kill the child group — the same
+/// posture as a write error / progress-deadline expiry, so
+/// the corrupt stream is never reused and pending waiters
+/// fail via reader EOF instead of hanging. Disarm only on a
+/// fully written frame; a write error leaves the guard armed
+/// so its drop poisons and kills (a failed write may also
+/// be partial).
+///
+/// `Drop` never panics and never spawns: the closure only
+/// touches atomics and the poison-safe child-slot kill, so
+/// it is safe outside a runtime / during shutdown, unlike a
+/// `tokio::spawn` cleanup. Generation-scoped transports
+/// (Claude respawn) capture their stream tag in the closure
+/// and no-op when a successor has superseded it.
+pub(crate) struct WriteGuard {
+    armed: bool,
+    on_poison: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl WriteGuard {
+    pub(crate) fn armed(on_poison: impl FnOnce() + Send + 'static) -> Self {
+        WriteGuard {
+            armed: true,
+            on_poison: Some(Box::new(on_poison)),
+        }
+    }
+
+    /// The frame landed whole: drop is a no-op.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+        self.on_poison = None;
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(on_poison) = self.on_poison.take() {
+                on_poison();
+            }
+        }
+    }
+}
+
 /// Spawn a provider CLI in one-shot mode, piping the prompt on stdin and
 /// streaming stdout lines to `on_line`. Returns the process exit status.
+///
+/// Every stdout line charges its estimated JSON parse
+/// expansion to the shared parse budget in the reader task
+/// (one-shot stdout is stream-json / `--json` / `--format
+/// json` for every wired spec, and `on_line` parses it): the
+/// guard travels the reader channel with the line and is
+/// held while `on_line` runs, so queued lines and the parse
+/// in flight are both charged. Refusal kills the child group
+/// like an oversize line instead of handing `on_line` a line
+/// whose parse tree was never admitted.
 pub async fn run_one_shot(
     binary: &Path,
     args: &[String],
@@ -238,6 +329,7 @@ pub async fn run_one_shot(
         prompt,
         cancelled,
         std::time::Duration::from_secs(5),
+        agents_core::parse_budget::shared_parse_budget(),
         on_line,
     )
     .await
@@ -252,6 +344,7 @@ async fn run_one_shot_with_exit_grace(
     prompt: &str,
     cancelled: &std::sync::atomic::AtomicBool,
     exit_grace: std::time::Duration,
+    parse_budget: std::sync::Arc<agents_core::parse_budget::ParseBudget>,
     mut on_line: impl FnMut(String),
 ) -> Result<std::process::ExitStatus, AgentsError> {
     let mut child = spawn_retrying_etxtbsy(|| {
@@ -292,9 +385,17 @@ async fn run_one_shot_with_exit_grace(
         // Bounded: the reader awaits space, so a child flooding
         // stdout while `on_line` is slow backpressures into its
         // pipe instead of queueing lines without bound.
-        let (tx, mut rx) = crate::transport_channel::transport_incoming_channel::<
-            std::io::Result<agents_core::line_reader::BoundedLine>,
-        >();
+        // The parse guard travels with its line through the
+        // channel and is held across `on_line` (which parses
+        // it) in the consumer loop below.
+        enum OneShotLine {
+            Line(String, agents_core::parse_budget::ParseGuard),
+            TooLong,
+            Eof,
+            ParseRefused,
+            ReadFailed(std::io::Error),
+        }
+        let (tx, mut rx) = crate::transport_channel::transport_incoming_channel::<OneShotLine>();
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout);
             loop {
@@ -303,12 +404,25 @@ async fn run_one_shot_with_exit_grace(
                     agents_core::line_reader::MAX_STDIO_LINE_BYTES,
                 )
                 .await;
-                let done = !matches!(read, Ok(agents_core::line_reader::BoundedLine::Line(_)));
-                let bytes = match &read {
-                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => line.len(),
-                    _ => 0,
+                let (item, bytes, done) = match read {
+                    Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
+                        let bytes = line.len();
+                        match parse_budget.try_acquire_json(line.as_bytes()) {
+                            Some(guard) => (OneShotLine::Line(line, guard), bytes, false),
+                            // Refusal is terminal like TooLong:
+                            // the consumer kills the child
+                            // group instead of parsing a line
+                            // the budget never admitted.
+                            None => (OneShotLine::ParseRefused, 0, true),
+                        }
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        (OneShotLine::TooLong, 0, true)
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::Eof) => (OneShotLine::Eof, 0, true),
+                    Err(e) => (OneShotLine::ReadFailed(e), 0, true),
                 };
-                if tx.send(read, bytes).await.is_err() || done {
+                if tx.send(item, bytes).await.is_err() || done {
                     break;
                 }
             }
@@ -345,8 +459,20 @@ async fn run_one_shot_with_exit_grace(
                 Err(_) => continue,
             };
             match read {
-                Ok(agents_core::line_reader::BoundedLine::Line(line)) => on_line(line),
-                Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                OneShotLine::Line(line, _parse_guard) => on_line(line),
+                OneShotLine::ParseRefused => {
+                    if let Some(writer) = &writer {
+                        writer.abort();
+                    }
+                    kill_child_group(&mut child);
+                    let _ = child.wait().await;
+                    stderr_tail.abort();
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        "provider stdout parse expansion exceeded shared budget; killed",
+                    ));
+                }
+                OneShotLine::TooLong => {
                     if let Some(writer) = &writer {
                         writer.abort();
                     }
@@ -357,8 +483,8 @@ async fn run_one_shot_with_exit_grace(
                         "provider stdout line exceeded 100 MiB cap; killed",
                     ));
                 }
-                Ok(agents_core::line_reader::BoundedLine::Eof) => break,
-                Err(e) => {
+                OneShotLine::Eof => break,
+                OneShotLine::ReadFailed(e) => {
                     // Invalid UTF-8 / IO error is not EOF: treating
                     // it as end-of-stream let a child that emitted
                     // garbage then exited 0 report fake success.
@@ -628,6 +754,90 @@ mod tests {
     }
 
     #[test]
+    fn write_guard_poisons_only_when_armed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        // Armed drop (abort mid-write): poison closure runs.
+        let h = hits.clone();
+        drop(WriteGuard::armed(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Disarmed (frame landed whole): no poison.
+        let h = hits.clone();
+        let mut guard = WriteGuard::armed(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        guard.disarm();
+        drop(guard);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn one_shot_dense_line_refused_and_child_killed() {
+        // A number-dense stdout line whose parse expansion
+        // does not fit the budget is refused in the reader:
+        // `on_line` never sees it (its parse was never
+        // admitted) and the child group is killed like an
+        // oversize line, grandchild included.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let budget = agents_core::parse_budget::ParseBudget::new(256 * 1024);
+        let mut lines = Vec::new();
+        let script = format!(
+            "python3 -c 'import json,sys; print(json.dumps([0]*8000), flush=True)'; (sleep 1; touch {}) & sleep 30",
+            marker.display()
+        );
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot_with_exit_grace(
+                &sh,
+                &["-c".to_string(), script],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Duration::from_secs(5),
+                budget.clone(),
+                |line| lines.push(line),
+            ),
+        )
+        .await
+        .expect("dense refusal must not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("parse expansion"), "{err}");
+        assert!(lines.is_empty(), "refused line reached on_line");
+        assert_eq!(budget.used_bytes(), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived refusal kill");
+        // A string-heavy line of larger raw size fits the same
+        // budget and reaches on_line (guard held across the
+        // callback, released after).
+        let mut lines = Vec::new();
+        let status = run_one_shot_with_exit_grace(
+            &sh,
+            &[
+                "-c".to_string(),
+                r#"python3 -c 'import json; print(json.dumps({"pad": "x"*65536}))'"#.to_string(),
+            ],
+            Path::new("/tmp"),
+            &HashMap::new(),
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+            std::time::Duration::from_secs(5),
+            budget.clone(),
+            |line| lines.push(line),
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() > 64 * 1024);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
     fn pid_is_alive_rejects_non_pids() {
         // 0 is our own process group to kill(2) and values
         // past i32::MAX wrap negative (another process
@@ -880,6 +1090,7 @@ mod tests {
                 "",
                 &std::sync::atomic::AtomicBool::new(false),
                 std::time::Duration::from_millis(300),
+                agents_core::parse_budget::shared_parse_budget(),
                 |_| {},
             ),
         )
