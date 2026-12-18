@@ -93,10 +93,24 @@ reads, or sibling virtual channels on the same connection:
 `workspace.git.status`, `workspace.create`, `workspace.archive`,
 `workspace.unarchive`, `workspace.recovery.restore`,
 `agent.create`, `agent.archive`, `agent.delete`,
-`daemon.config.update`, and the
+`daemon.config.update`, the
 settle-answered agent operations (`agent.run`,
 `agent.queue.promote`, `agent.provider.switch`, `agent.fork`,
-`agent.timeline.rewind`).
+`agent.timeline.rewind`), and every flock-bound mutation —
+`schedule.create/update/pause/resume/delete`,
+`host.add/update/remove`, `workspace.labels.create/update/
+delete/set`, `daemon.auth.credential.revoke`,
+`daemon.auth.pairing.create`, `daemon.auth.password.set`,
+`daemon.auth.principal.revoke`, `agent.metadata.update`,
+`workspace.metadata.update`, `agent.mode.set`,
+`agent.model.set`, `workspace.title.set`, `workspace.pin.set`,
+`agent.detach`, `agent.attention.acknowledge` — each of which
+waits up to 10s on a cross-process flock (password-set also
+bcrypt-hashes, capped at 2 concurrent hashes daemon-wide,
+past which it answers `resource_limit`). Prompt admission,
+`agent.stop`, `agent.permission.respond`, and
+`agent.queue.withdraw` stay awaited inline, preserving their
+wire ordering against each other.
 At most 16 spawned RPCs are in flight per session and 64
 daemon-wide across all sessions and virtual channels; past
 either cap the daemon answers `resource_limit` instead of
@@ -140,10 +154,17 @@ agent, `workspace.create` before `agent.create` naming its
 `workspace.recovery.restore` before a list
 that must reflect them, `daemon.config.update` before
 `daemon.config.get`/`provider.list`, an `agent.skills.*`
-mutation before `agent.skills.get_status`). Two pipelined
+mutation before `agent.skills.get_status`, a flock-bound
+mutation — `schedule.*`/`host.add|update|remove`/
+`workspace.labels.*`/`daemon.auth.*` revoke/pairing/
+password-set, metadata/mode/model/title/pin/detach/
+attention — before a following list, read, or `agent.prompt`
+that must reflect it, e.g. `agent.mode.set` before a prompt
+that must run in the new mode). Two pipelined
 calls of the same kind are serialized where the handler locks
-(config update, the skills controller), but in spawn order,
-not wire order — await when their relative order matters.
+(config update, the skills controller, the flock itself), but
+in spawn order, not wire order — await when their relative
+order matters.
 
 ## Methods (101)
 

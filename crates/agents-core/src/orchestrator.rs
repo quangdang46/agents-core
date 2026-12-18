@@ -2091,10 +2091,50 @@ impl ScheduleIoState {
     }
 }
 
+/// Shared stat mix for the disk fingerprints below (schedules,
+/// external registries) and the same fields the daemon's
+/// password-facts fingerprint uses: length, mtime, birth time,
+/// file/dir shape, and on Unix device/inode + ctime. An
+/// atomic-rename replace changes inode/birth time and an
+/// in-place edit changes ctime (which userspace cannot reset),
+/// so a same-length edit with a restored mtime is still seen —
+/// path+length+mtime alone missed exactly that. No contents.
+fn mix_stat_fingerprint(hash: &mut u64, meta: &std::fs::Metadata) {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn nanos(time: std::io::Result<std::time::SystemTime>) -> u128 {
+        time.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+    mix(hash, b"present");
+    mix(hash, &meta.len().to_le_bytes());
+    mix(hash, &nanos(meta.modified()).to_le_bytes());
+    // Birth time where the platform reports it: an atomic
+    // replace mints a new file even where inode is
+    // unavailable (Windows).
+    mix(hash, &nanos(meta.created()).to_le_bytes());
+    mix(hash, &[u8::from(meta.is_file()), u8::from(meta.is_dir())]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        mix(hash, &meta.dev().to_le_bytes());
+        mix(hash, &meta.ino().to_le_bytes());
+        mix(hash, &meta.ctime().to_le_bytes());
+        mix(hash, &meta.ctime_nsec().to_le_bytes());
+    }
+}
+
 /// Stat-only fingerprint of the schedules directory: every
-/// `*.json` entry's name, length, mtime, birth time, and (on
-/// Unix) device/inode, so an atomic-rename external edit is
-/// seen even at the same length and mtime granularity. No
+/// `*.json` entry's name plus the shared stat mix
+/// (`mix_stat_fingerprint`: length, mtime, birth time, and on
+/// Unix device/inode/ctime), so an atomic-rename external edit
+/// is seen even at the same length and mtime granularity. No
 /// file contents are read. A missing directory, an unreadable
 /// directory/entry, and a vanished entry each hash as distinct
 /// sentinels, so creation, deletion, and recovery from an
@@ -2143,36 +2183,7 @@ fn schedules_disk_fingerprint(dir: &Path) -> u64 {
         mix(&mut hash, name.to_string_lossy().as_bytes());
         // `metadata` follows symlinks, like the loader's read.
         match std::fs::metadata(dir.join(name)) {
-            Ok(meta) => {
-                mix(&mut hash, &meta.len().to_le_bytes());
-                let nanos = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                mix(&mut hash, &nanos.to_le_bytes());
-                // Birth time where the platform reports it:
-                // an atomic replace mints a new file even where
-                // inode is unavailable (Windows).
-                let created = meta
-                    .created()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                mix(&mut hash, &created.to_le_bytes());
-                mix(
-                    &mut hash,
-                    &[u8::from(meta.is_file()), u8::from(meta.is_dir())],
-                );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    mix(&mut hash, &meta.dev().to_le_bytes());
-                    mix(&mut hash, &meta.ino().to_le_bytes());
-                }
-            }
+            Ok(meta) => mix_stat_fingerprint(&mut hash, &meta),
             Err(_) => mix(&mut hash, b"absent"),
         }
     }
@@ -2639,8 +2650,11 @@ fn registry_set_status(
 /// Stat-only fingerprint of the on-disk registries
 /// `refresh_external_state` merges: agent record files under
 /// `agents/` (one level of project dirs) plus the workspace
-/// registry files under `projects/`. Length + mtime per file;
-/// a missing file/dir hashes as absent, so creation and
+/// registry files under `projects/`. The shared stat mix
+/// (`mix_stat_fingerprint`: length, mtime, birth time, and on
+/// Unix device/inode/ctime) per file, so a same-length
+/// external edit with a restored mtime still changes it; a
+/// missing file/dir hashes as absent, so creation and
 /// deletion both change the fingerprint. Unreadable entries
 /// hash their path with a sentinel, which differs from any
 /// readable state and forces a real merge attempt.
@@ -2654,16 +2668,7 @@ fn external_state_fingerprint(home: &std::path::Path) -> u64 {
     fn mix_file(hash: &mut u64, path: &std::path::Path) {
         mix(hash, path.to_string_lossy().as_bytes());
         match std::fs::metadata(path) {
-            Ok(meta) => {
-                mix(hash, &meta.len().to_le_bytes());
-                let nanos = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                mix(hash, &nanos.to_le_bytes());
-            }
+            Ok(meta) => mix_stat_fingerprint(hash, &meta),
             Err(_) => mix(hash, b"absent"),
         }
     }
@@ -4315,7 +4320,7 @@ impl AgentsCore {
         // Coalesce concurrent refreshes (list reads arrive in
         // bursts) and skip the merge entirely when no registry
         // file changed since the last successful pass. The
-        // fingerprint is stat-only (path, length, mtime) over
+        // fingerprint is stat-only (path + shared stat mix) over
         // the agent record files and the workspace registry
         // files, computed before merging: a change landing
         // mid-merge changes the next fingerprint, so it is
@@ -20694,6 +20699,54 @@ mod start_mode_tests {
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(projects.join("workspaces.json"), "[]").unwrap();
         assert_ne!(empty, external_state_fingerprint(home.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_state_fingerprint_sees_same_len_mtime_restored_edits() {
+        // Path+length+mtime missed a same-length external edit
+        // with the mtime restored; the shared stat mix
+        // (dev/ino/ctime/created) must catch both the
+        // atomic-rename replace and the in-place rewrite.
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents").join("proj");
+        std::fs::create_dir_all(&agents).unwrap();
+        let file = agents.join("a.json");
+        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let stamp = |path: &std::path::Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(fixed)
+                .unwrap();
+        };
+        std::fs::write(&file, "{}").unwrap();
+        stamp(&file);
+        let before = external_state_fingerprint(home.path());
+        assert_eq!(before, external_state_fingerprint(home.path()));
+
+        // Atomic replace, same length, mtime restored: new
+        // inode/ctime/created must change the fingerprint.
+        let tmp = agents.join("a.json.tmp");
+        std::fs::write(&tmp, "[]").unwrap();
+        stamp(&tmp);
+        std::fs::rename(&tmp, &file).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 2);
+        let replaced = external_state_fingerprint(home.path());
+        assert_ne!(before, replaced, "rename replace went unseen");
+
+        // In-place same-length rewrite, mtime restored again:
+        // ctime (not resettable from userspace) must move it.
+        // Sleep past ctime granularity on coarse filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&file, "{}").unwrap();
+        stamp(&file);
+        assert_ne!(
+            replaced,
+            external_state_fingerprint(home.path()),
+            "in-place edit went unseen"
+        );
     }
 
     #[tokio::test]

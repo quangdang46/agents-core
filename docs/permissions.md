@@ -178,8 +178,10 @@ Revocation takes effect on in-flight work too: an evicted socket
 is terminal — a hello pipelined behind its queued close frame
 does not re-admit it, the client reconnects on a fresh socket —
 and evicting a session (revoke, channel close, disconnect) aborts
-its spawned long RPCs and its mutating inline RPCs (awaited on
-the reader, abort-registered the same way) and bumps its
+its spawned long RPCs (including the flock-bound mutations)
+and its mutating inline RPCs (prompt/stop/permission-respond/
+queue-withdraw, awaited on the reader, abort-registered the
+same way) and bumps its
 admission generation, so work dispatched
 before eviction cannot complete a mutation after it. Auth-store
 commits additionally recheck the caller's authority under the store
