@@ -46,6 +46,19 @@
 //! `message_end` instead),
 //! and the `rpc-ui` mode (not in official Pi; OMP fork only).
 //!
+//! Model ids: Pi resolves a bare `--model` itself at launch
+//! (proven above with bare `xxx` on a custom endpoint, and
+//! custom-provider catalog defaults are bare), so create/resume
+//! accept bare ids and `provider/model` alike. The live
+//! `set_model` RPC instead takes `provider` + `modelId` as
+//! separate fields with no bare shape and no in-tree model-list
+//! surface to resolve one against, so a live switch to a bare
+//! id refuses explicitly (re-selecting the bare model already
+//! running is a no-op) and the error points at create/resume,
+//! where the bare id applies. Malformed ids (empty, or a `/`
+//! with an empty side) reject at create/resume and on
+//! `set_model` alike, before any spawn or stamp.
+//!
 //! Every stdout line charges its estimated JSON parse
 //! expansion to the shared parse budget before parsing (see
 //! `jsonrpc.rs`): refusal kills the child group and breaks
@@ -745,6 +758,16 @@ impl PiClient {
         // instead of being ignored at spawn while the record
         // and runtime claim it (set_mode already refused).
         crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
+        // Custom provider models[0] is the catalog default
+        // (registry); it must reach the launch argv, not just
+        // the session's reported model — otherwise Pi falls
+        // back to its own default model on a custom endpoint.
+        // Bare ids are fine here (Pi resolves `--model`
+        // itself); malformed ids reject before spawn, the
+        // same shape rule `set_model` applies.
+        let effective_model = normalize_pi_model(config.model.clone(), self.models.is_empty())
+            .or_else(|| crate::common::default_model(&self.models));
+        validate_pi_model_shape(&self.id, effective_model.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -758,12 +781,6 @@ impl PiClient {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| handle.session_id.clone())
         });
-        // Custom provider models[0] is the catalog default
-        // (registry); it must reach the launch argv, not just
-        // the session's reported model — otherwise Pi falls
-        // back to its own default model on a custom endpoint.
-        let effective_model = normalize_pi_model(config.model.clone(), self.models.is_empty())
-            .or_else(|| crate::common::default_model(&self.models));
         let mut args = self.args.clone();
         args.extend(pi_launch_args(
             PiProtocolMode::Rpc,
@@ -950,24 +967,54 @@ pub struct PiSession {
     abort_grace: Duration,
 }
 
+/// Shape gate shared by create/resume and `set_model`:
+/// `None`, a bare id, and `provider/model` (the model side
+/// may itself contain `/`) are well-formed; an empty id or
+/// a `/` with an empty side is malformed and rejects before
+/// spawn/stamp instead of reaching `--model` / the RPC as a
+/// selection Pi never agreed to run.
+fn validate_pi_model_shape(provider_id: &str, model: Option<&str>) -> Result<()> {
+    match model {
+        None => Ok(()),
+        Some(id) if id.trim().is_empty() => Err(AgentsError::provider(
+            provider_id,
+            "model id is empty; use 'provider/model' or a bare model id",
+        )),
+        Some(id) => match id.split_once('/') {
+            Some((provider, model)) if provider.is_empty() || model.is_empty() => {
+                Err(AgentsError::provider(
+                    provider_id,
+                    format!(
+                        "model '{id}' is malformed for Pi (empty provider or model side); use 'provider/model' or a bare model id"
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Resolve a `set_model` argument to Pi's `(provider, modelId)`
 /// pair. `None` forwards nothing (callers resolve a clear to
-/// the catalog default first, or refuse it); a bare id or
-/// an empty side is a typed error.
+/// the catalog default first, or refuse it). A bare id is
+/// valid at create/resume, where Pi resolves `--model`
+/// itself, but the live RPC has no bare shape and no
+/// model-list surface is wired to resolve one, so it refuses
+/// typed with that guidance; a malformed id refuses as
+/// malformed, matching create/resume.
 fn pi_set_model_target<'a>(
     provider_id: &str,
     model_id: Option<&'a str>,
 ) -> Result<Option<(&'a str, &'a str)>> {
+    validate_pi_model_shape(provider_id, model_id)?;
     match model_id {
         None => Ok(None),
         Some(id) => match id.split_once('/') {
-            Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
-                Ok(Some((provider, model)))
-            }
-            _ => Err(AgentsError::provider(
+            Some((provider, model)) => Ok(Some((provider, model))),
+            None => Err(AgentsError::provider(
                 provider_id,
                 format!(
-                    "model '{id}' must be 'provider/model' for Pi set_model; bare model ids are not forwarded"
+                    "model '{id}' must be 'provider/model' for Pi set_model; bare model ids are not forwarded live (Pi resolves a bare --model at create/resume, so start or resume a session with '{id}', or set an explicit 'provider/model')"
                 ),
             )),
         },
@@ -1599,8 +1646,18 @@ impl AgentSession for PiSession {
             let current = self.model.lock().unwrap().clone();
             return match &self.default_model {
                 Some(default) if current.as_deref() != Some(default.as_str()) => {
+                    // A bare catalog default applies at
+                    // create/resume (`--model`) but has no
+                    // live RPC shape: refuse the clear with
+                    // that guidance, stamp untouched. (Already
+                    // on the default is the `Some(_)` no-op.)
                     let (provider, model) =
-                        pi_set_model_target(&self.provider_id, Some(default))?.unwrap();
+                        pi_set_model_target(&self.provider_id, Some(default)).map_err(|e| {
+                            AgentsError::InvalidConfig(format!(
+                                "model cannot be cleared to the catalog default '{default}' on a live session of provider '{}': {e}",
+                                self.provider_id
+                            ))
+                        })?.unwrap();
                     self.request_draining(
                         json!({ "type": "set_model", "provider": provider, "modelId": model }),
                         Some(self.rpc_timeout),
@@ -1623,10 +1680,18 @@ impl AgentSession for PiSession {
             };
         }
         let model_id = model_id.unwrap();
-        // Pi set_model wants provider + modelId separately. A bare
-        // model id cannot be resolved unambiguously, so refuse it
-        // typed instead of reporting success while Pi keeps the
-        // old model. The local model only moves after Pi acks.
+        // Malformed rejects as at create/resume, even when it
+        // matches a legacy stamp. Re-selecting the model
+        // already running is a no-op success — including a
+        // bare id launched via `--model`, which has no live
+        // RPC shape to re-send. Any other bare id refuses
+        // typed (see `pi_set_model_target`) instead of
+        // reporting success while Pi keeps the old model.
+        // The local model only moves after Pi acks.
+        validate_pi_model_shape(&self.provider_id, Some(model_id))?;
+        if self.model.lock().unwrap().as_deref() == Some(model_id) {
+            return Ok(());
+        }
         let (provider, model) = pi_set_model_target(&self.provider_id, Some(model_id))?.unwrap();
         self.request_draining(
             json!({ "type": "set_model", "provider": provider, "modelId": model }),
@@ -1894,18 +1959,78 @@ mod tests {
 
     #[test]
     fn bare_model_id_is_typed_error_not_silent_success() {
+        // Bare is valid at create/resume (Pi resolves
+        // `--model` itself; proven bare `xxx`) but has no
+        // live set_model shape: the refusal says so and
+        // points at create/resume, instead of a bare rule
+        // that contradicts the launch path.
+        assert!(validate_pi_model_shape("pi", Some("bare-model")).is_ok());
+        assert!(validate_pi_model_shape("pi", Some("openai/gpt-x")).is_ok());
+        assert!(validate_pi_model_shape("pi", None).is_ok());
         let err = pi_set_model_target("pi-ultra", Some("bare-model")).unwrap_err();
         assert!(
             err.to_string().starts_with("provider error (pi-ultra):"),
             "{err}"
         );
-        assert!(pi_set_model_target("pi", Some("/model")).is_err());
-        assert!(pi_set_model_target("pi", Some("provider/")).is_err());
+        assert!(
+            err.to_string()
+                .contains("must be 'provider/model' for Pi set_model")
+                && err.to_string().contains("create/resume"),
+            "{err}"
+        );
+        // Malformed rejects under the same shape rule at
+        // create/resume and on set_model.
+        for malformed in ["/model", "provider/", "/", ""] {
+            let err = validate_pi_model_shape("pi", Some(malformed)).unwrap_err();
+            assert!(
+                err.to_string().contains("malformed") || err.to_string().contains("empty"),
+                "{malformed}: {err}"
+            );
+            assert!(pi_set_model_target("pi", Some(malformed)).is_err());
+        }
         assert_eq!(
             pi_set_model_target("pi", Some("openai/gpt-x")).unwrap(),
             Some(("openai", "gpt-x"))
         );
         assert_eq!(pi_set_model_target("pi", None).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn malformed_model_rejects_at_create_and_resume_before_spawn() {
+        // Shape gate runs before the binary is even looked
+        // up, so a nonexistent command still surfaces the
+        // malformed model, never a spawn of `--model /x`.
+        let client =
+            PiClient::with_command(std::path::PathBuf::from("/nonexistent/pi-binary"), vec![]);
+        for malformed in ["/x", "ultra/", ""] {
+            let config = AgentSessionConfig {
+                provider: "pi".into(),
+                cwd: "/tmp".into(),
+                model: Some(malformed.to_string()),
+                ..Default::default()
+            };
+            let err = client
+                .create_session(&config)
+                .await
+                .err()
+                .expect("create must fail")
+                .to_string();
+            assert!(
+                err.contains("malformed") || err.contains("empty"),
+                "{malformed}: {err}"
+            );
+            let handle = crate::common::persistence_handle("pi".into(), "s1".into());
+            let err = client
+                .resume_session(&handle, &config)
+                .await
+                .err()
+                .expect("resume must fail")
+                .to_string();
+            assert!(
+                err.contains("malformed") || err.contains("empty"),
+                "{malformed}: {err}"
+            );
+        }
     }
 
     /// A custom provider extending `pi` (`pi-ultra`) names
@@ -2673,10 +2798,22 @@ done
             session.get_runtime_info().await.unwrap().model.as_deref(),
             Some("xxx")
         );
+        // Re-selecting the bare model already running, and
+        // clearing while already on the bare default, are
+        // no-ops: no live RPC shape is needed to stay put.
+        session.set_model(Some("xxx")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
         // The bare catalog default has no live set_model
         // shape (provider/model only): clearing an applied
         // model refuses and keeps the current stamp.
         session.set_model(Some("ultra/yyy")).await.unwrap();
+        // Switching live to a different bare id refuses too.
+        let err = session.set_model(Some("zzz")).await.unwrap_err();
+        assert!(err.to_string().contains("create/resume"), "{err}");
         let err = session.set_model(None).await.unwrap_err();
         assert!(
             err.to_string().contains("must be 'provider/model'"),

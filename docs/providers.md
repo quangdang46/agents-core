@@ -232,7 +232,23 @@ Notes:
   `<provider>-default` (ACP) and `pi-default` catalog
   entries are clears in this sense, never sent to the
   agent. With no live session, a cleared config applies
-  the default at the next create/resume.
+  the default at the next create/resume. A requested model
+  the driver cannot send fails at create/resume, on
+  `set_model`, and at the turn instead of being omitted
+  while runtime info stamps it: OpenCode resolves a bare
+  id to the serve provider offering it (`/config/providers`,
+  fallback `/provider`) and rejects a bare id no serve
+  provider offers, a failed lookup, and malformed ids
+  (empty, or a `/` with an empty side) — `provider/model`
+  and resolvable bare ids pass, and a failed `set_model`
+  leaves the current stamp untouched. Pi resolves a bare
+  `--model` itself at launch, so create/resume accept bare
+  ids; the live `set_model` RPC takes `provider` +
+  `modelId` separately with no bare shape, so a live switch
+  to a different bare id rejects with create/resume
+  guidance (re-selecting the bare model already running,
+  and clearing while already on a bare catalog default,
+  are no-ops), and malformed ids reject on both paths.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.
