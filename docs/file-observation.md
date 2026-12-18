@@ -21,7 +21,17 @@
 > instead of polling for the whole subscription. Native setup
 > failures back off independently (5s doubling to 60s, reset on
 > success), so a changing workspace does not repeat the setup walk
-> on every poll. Feature
+> on every poll. Setup runs on a blocking thread raced against
+> shutdown, never in the async loop: the walk streams `read_dir`
+> entries and installs each watch as it goes, stopping at the
+> first subdirectory over the watch cap instead of collecting a
+> directory's subdirectories first, so a flat tree far over the
+> cap degrades to polling after scanning only enough entries to
+> prove it. Each attempt carries a generation and stop flag
+> checked during the walk and again before its reader installs;
+> unsubscribe or a newer attempt makes it stale, and a reader
+> installed in that race is joined before the unsubscribe
+> barrier resolves. Feature
 > `workspaceFileObservation`. Fully git-ignored directory roots
 > (`workspace_ignored_roots`, Git owns ignore evaluation via
 > `ls-files --directory`, so directories containing tracked files
