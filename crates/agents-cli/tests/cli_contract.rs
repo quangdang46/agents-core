@@ -732,6 +732,74 @@ fn run_turn_error_exits_nonzero_secondary_and_routed() {
     );
 }
 
+/// Daemon-routed `run --detach` relays the `agent.prompt`
+/// admission receipt, guidance included (agent-lifecycle.md).
+#[test]
+fn daemon_detach_relays_admission_guidance() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["daemon", "start", "--port", &port.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut routed = None;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            routed = Some(
+                Command::new(env!("CARGO_BIN_EXE_agents"))
+                    .arg("--home")
+                    .arg(home.path())
+                    .arg("--daemon-url")
+                    .arg(&url)
+                    .args([
+                        "--json",
+                        "run",
+                        "hi",
+                        "--provider",
+                        "mock",
+                        "--cwd",
+                        &cwd,
+                        "--detach",
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            break;
+        }
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let out = routed.expect("daemon came up");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    assert_eq!(doc["detached"], true, "{doc}");
+    assert_eq!(doc["status"], "dispatched", "{doc}");
+    assert!(
+        doc["guidance"]
+            .as_str()
+            .is_some_and(|g| g.contains("starts a turn now")),
+        "{doc}"
+    );
+}
+
 /// Regression (dogfood loop 33): a bad-model/bad-provider run
 /// whose session never opens left the agent `initializing`
 /// forever, and the routed `--json` error flattened to

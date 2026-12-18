@@ -67,6 +67,7 @@ agents-schedule = { path = "crates/agents-schedule" }
 agents-config = { path = "crates/agents-config" }
 agents-text = { path = "crates/agents-text" }
 agents-activity = { path = "crates/agents-activity" }
+agents-agent-model = { path = "crates/agents-agent-model" }
 agents-core = { path = "crates/agents-core" }
 agents-providers = { path = "crates/agents-providers" }
 agents-daemon = { path = "crates/agents-daemon" }

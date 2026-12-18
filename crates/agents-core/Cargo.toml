@@ -29,6 +29,7 @@ agents-config.workspace = true
 agents-text.workspace = true
 agents-tools.workspace = true
 agents-activity.workspace = true
+agents-agent-model.workspace = true
 agents-checkout = { path = "../agents-checkout" }
 agents-git = { path = "../agents-git" }
 agents-js = { path = "../agents-js" }

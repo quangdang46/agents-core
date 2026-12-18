@@ -1149,6 +1149,9 @@ fn normalize_routed_result(
                 "messageId": payload["messageId"],
                 "status": payload["status"],
                 "behavior": payload["behavior"],
+                // Destination admission guidance; null when an
+                // older daemon does not send it (local key parity).
+                "guidance": payload["guidance"].as_str(),
                 "serverId": server_id,
             });
             if let Some(id) = finish_subscription_id {
@@ -2519,6 +2522,7 @@ impl ToolExecutor for CoreToolExecutor {
                     "messageId": receipt.message_id,
                     "status": receipt.status.as_str(),
                     "behavior": receipt.behavior.as_str(),
+                    "guidance": receipt.guidance,
                 }))
             }
             "cancel_agent" => {
@@ -6288,13 +6292,20 @@ mod tests {
             "no finish notice queued for opted-out child"
         );
         // Explicit true on a follow-up re-enables it.
-        executor
+        let sent = executor
             .call(
                 "send_agent_message",
                 json!({ "agentId": quiet_id, "message": "again", "notifyOnFinish": true }),
             )
             .await
             .unwrap();
+        // Local admission guidance rides the result.
+        assert!(
+            sent["guidance"]
+                .as_str()
+                .is_some_and(|g| g.contains("starts a turn now")),
+            "{sent}"
+        );
         assert!(!core
             .snapshot(&quiet_id)
             .unwrap()
@@ -7205,6 +7216,26 @@ mod tests {
         )
         .unwrap();
         assert!(params.get("notifyOnFinish").is_none(), "{params}");
+        // Routed result relays the destination guidance; an
+        // older daemon without it answers null (key parity).
+        let out = normalize_routed_result(
+            RoutedTool::SendAgentMessage,
+            json!({ "agentId": "child-1", "messageId": "m1", "status": "queued",
+                    "behavior": "queue", "guidance": "Queued, not delivered yet." }),
+            "dest",
+            None,
+            &json!({ "agentId": "child-1", "message": "again" }),
+        );
+        assert_eq!(out["guidance"], "Queued, not delivered yet.", "{out}");
+        let out = normalize_routed_result(
+            RoutedTool::SendAgentMessage,
+            json!({ "agentId": "child-1", "messageId": "m1", "status": "queued",
+                    "behavior": "queue" }),
+            "dest",
+            None,
+            &json!({ "agentId": "child-1", "message": "again" }),
+        );
+        assert!(out["guidance"].is_null(), "{out}");
     }
     #[test]
     fn routed_schedule_tools_forward_schedule_rpcs() {
@@ -7403,6 +7434,7 @@ mod tests {
                 &[
                     "agentId",
                     "behavior",
+                    "guidance",
                     "messageId",
                     "sent",
                     "serverId",

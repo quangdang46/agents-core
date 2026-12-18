@@ -601,13 +601,37 @@ impl SendMessageStatus {
 /// Receipt for [`AgentsCore::admit_message`] /
 /// [`AgentsCore::send_message`]: the effective message id (the
 /// client's, or the generated queue id when none was supplied),
-/// the admission status, and the effective behaviour.
+/// the admission status, the effective behaviour, and the
+/// sender guidance text computed at admission
+/// (docs/agent-lifecycle.md; transports relay it verbatim as
+/// the additive `guidance` field).
 #[derive(Debug, Clone)]
 pub struct SendMessageReceipt {
     pub message_id: String,
     pub status: SendMessageStatus,
     pub behavior: ActiveTurnBehavior,
+    pub guidance: String,
 }
+
+/// Sender guidance for one admission, from the two facts known
+/// at admission (recipient running, provider can steer) via
+/// the kernel `describe_agent_message`. An idle admission in
+/// this core dispatches at once, so `immediateWhenIdle` is
+/// true; held/duplicate/fallback outcomes override the text
+/// at their return sites instead of describing a dispatch
+/// that did not happen.
+fn admission_guidance(behavior: ActiveTurnBehavior, running: bool, can_steer: bool) -> String {
+    agents_agent_model::agent_message_guidance::describe_agent_message(&serde_json::json!({
+        "activeTurnBehavior": behavior.as_str(),
+        "running": running,
+        "canSteer": can_steer,
+        "immediateWhenIdle": true,
+    }))
+}
+
+const HELD_GUIDANCE: &str = "Queued, not delivered yet. The queue is held, so your message waits until the queue is reopened by a direct prompt or Send now; do not send this message again.";
+const DUPLICATE_GUIDANCE: &str =
+    "Already admitted under this messageId; it was not submitted again. Do not send this message again.";
 
 /// Receipt state a transition may start from (core-local mirror
 /// of the journal states, so signatures do not depend on the
@@ -9748,6 +9772,7 @@ impl AgentsCore {
             message_id: message_id.to_string(),
             status: SendMessageStatus::Duplicate,
             behavior: stored_behavior,
+            guidance: DUPLICATE_GUIDANCE.to_string(),
         })
     }
 
@@ -10183,6 +10208,13 @@ impl AgentsCore {
         // row: it claims `dispatching` up front, so a crash
         // before the handoff reads outcome-unknown, never a
         // duplicate ack for a prompt that never ran.
+        let can_steer = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|s| s.can_steer_active_turn());
         let direct = status == AgentStatus::Running && behavior == ActiveTurnBehavior::Interrupt;
         if direct {
             self.require_generation(generation)?;
@@ -10199,8 +10231,10 @@ impl AgentsCore {
             }
         }
         self.require_generation(generation)?;
-        self.admit_claimed_message(id, text, sender, behavior, status, message_id, generation)
-            .await
+        self.admit_claimed_message(
+            id, text, sender, behavior, status, message_id, generation, can_steer,
+        )
+        .await
     }
 
     /// Admission after the receipt claim (see
@@ -10219,6 +10253,7 @@ impl AgentsCore {
         status: AgentStatus,
         message_id: Option<&str>,
         generation: u64,
+        can_steer: bool,
     ) -> Result<MessageAdmission> {
         self.require_generation(generation)?;
         let effective_id = message_id
@@ -10234,10 +10269,15 @@ impl AgentsCore {
             dispatching: false,
             has_receipt: message_id.is_some(),
         };
-        let receipt = |status: SendMessageStatus| SendMessageReceipt {
+        let running = status == AgentStatus::Running;
+        let receipt_with = |status: SendMessageStatus, guidance: String| SendMessageReceipt {
             message_id: effective_id.clone(),
             status,
             behavior,
+            guidance,
+        };
+        let receipt = |status: SendMessageStatus| {
+            receipt_with(status, admission_guidance(behavior, running, can_steer))
         };
         if status != AgentStatus::Running {
             // Idle: admit and dispatch at once (a queued human
@@ -10327,7 +10367,7 @@ impl AgentsCore {
             if held {
                 rollback.disarm();
                 return Ok(MessageAdmission {
-                    receipt: receipt(SendMessageStatus::Queued),
+                    receipt: receipt_with(SendMessageStatus::Queued, HELD_GUIDANCE.to_string()),
                     dispatch: None,
                 });
             }
@@ -10531,7 +10571,10 @@ impl AgentsCore {
                         self.publish_queue_changed(id);
                         cleanup.disarm();
                         return Ok(MessageAdmission {
-                            receipt: receipt(SendMessageStatus::Queued),
+                            receipt: receipt_with(
+                                SendMessageStatus::Queued,
+                                admission_guidance(behavior, true, false),
+                            ),
                             dispatch: None,
                         });
                     }
@@ -10617,13 +10660,19 @@ impl AgentsCore {
                             let dispatch = self.spawn_queue_drain(id, generation);
                             cleanup.disarm();
                             return Ok(MessageAdmission {
-                                receipt: receipt(SendMessageStatus::Dispatched),
+                                receipt: receipt_with(
+                                    SendMessageStatus::Dispatched,
+                                    admission_guidance(behavior, false, can_steer),
+                                ),
                                 dispatch: Some(dispatch),
                             });
                         }
                         cleanup.disarm();
                         Ok(MessageAdmission {
-                            receipt: receipt(SendMessageStatus::Queued),
+                            receipt: receipt_with(
+                                SendMessageStatus::Queued,
+                                admission_guidance(behavior, true, false),
+                            ),
                             dispatch: None,
                         })
                     }
@@ -10653,7 +10702,10 @@ impl AgentsCore {
                         let dispatch = tokio::spawn(async move { Err(e) });
                         cleanup.disarm();
                         Ok(MessageAdmission {
-                            receipt: receipt(SendMessageStatus::Queued),
+                            receipt: receipt_with(
+                                SendMessageStatus::Queued,
+                                admission_guidance(behavior, true, false),
+                            ),
                             dispatch: Some(dispatch),
                         })
                     }
@@ -10725,7 +10777,10 @@ impl AgentsCore {
                     let dispatch = self.spawn_queue_drain(id, generation);
                     rollback.disarm();
                     return Ok(MessageAdmission {
-                        receipt: receipt(SendMessageStatus::Dispatched),
+                        receipt: receipt_with(
+                            SendMessageStatus::Dispatched,
+                            admission_guidance(behavior, false, can_steer),
+                        ),
                         dispatch: Some(dispatch),
                     });
                 }

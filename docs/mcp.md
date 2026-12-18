@@ -229,7 +229,9 @@ A routed result has the local result's key set plus
 keys such as `requestId` never leak, and list rows keep the
 local row keys. `create_agent` / `send_agent_message` also
 carry `finishSubscriptionId` when a finish watch was
-registered. Settled switch/promote outcomes ride both paths
+registered. `send_agent_message` carries the admission
+`guidance` text on both paths (routed: the destination's,
+`null` from an older daemon; see agent-lifecycle.md). Settled switch/promote outcomes ride both paths
 as `finalText`/`error`/`code`/`canceled` (null/false while
 queued; `finalText` is a convenience copy capped at 1 MiB with a
 `[final text truncated]` marker — the timeline keeps the full

@@ -2744,7 +2744,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 };
                 if detach {
-                    routed_required(
+                    let payload = routed_required(
                         &home,
                         &daemon_url,
                         "agent.prompt",
@@ -2753,12 +2753,21 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         40,
                     )
                     .await?;
+                    // Admission guidance from the daemon receipt
+                    // (docs/agent-lifecycle.md); null/absent on an
+                    // older daemon.
+                    let guidance = payload["guidance"].as_str();
                     if json_mode {
                         outln!(
                             "{}",
-                            serde_json::json!({"agentId": agent_id, "pid": null, "detached": true})
+                            serde_json::json!({"agentId": agent_id, "pid": null, "detached": true,
+                                "messageId": payload["messageId"], "status": payload["status"],
+                                "behavior": payload["behavior"], "guidance": guidance})
                         );
                     } else {
+                        if let Some(guidance) = guidance {
+                            outln!("{}", display_text(guidance));
+                        }
                         outln!(
                             "agent {} running in background (daemon)",
                             display_field(&agent_id)

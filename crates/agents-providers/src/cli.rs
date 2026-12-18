@@ -1170,6 +1170,10 @@ impl AgentSession for CliSession {
         Ok(false) // one-shot CLIs cannot steer a running turn
     }
 
+    fn can_steer_active_turn(&self) -> bool {
+        false
+    }
+
     async fn interrupt(&self) -> Result<()> {
         // run_one_shot polls this flag and kills the child's
         // process group; the run then reports TurnCanceled.

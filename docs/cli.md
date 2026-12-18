@@ -197,7 +197,11 @@ default. `run --agent-id <id> --detach` refuses an unknown
 agent (exit `3`, `agent_not_found`) or an archived one
 (exit `1`, `agent_archived`) before spawning the detached
 worker, so it never reports detached success for a worker
-that cannot run.
+that cannot run. Daemon-routed `--detach` relays the
+`agent.prompt` admission receipt (`messageId`/`status`/
+`behavior`/`guidance`, guidance printed in human mode;
+see agent-lifecycle.md); the local detached worker has no
+admission receipt and reports only `agentId`/`pid`/`detached`.
 
 Background agents and workspaces are excluded from `ls` /
 `workspace ls` by default; `ls --background` and
