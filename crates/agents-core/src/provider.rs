@@ -1761,6 +1761,67 @@ pub fn reject_nonempty_attachments(body: &Value) -> std::result::Result<(), Stri
     Ok(())
 }
 
+/// Recursive form for schedule create/update: the prompt a
+/// schedule stores has no attachment slot either, and the
+/// attachment field a client means for that prompt can sit
+/// nested (`target.config.images`, a flat target sibling, or
+/// anywhere else in the body/args) where a top-level-only
+/// check — and the target parser — would silently drop it
+/// while the text-only schedule is stored. Every nested
+/// `images`/`attachments` key is refused with its path;
+/// absent, `null`, and empty arrays stay compatible at any
+/// depth. `env`/`headers` string maps are not descended
+/// into: their keys are arbitrary variable/header names, not
+/// prompt fields (an MCP server env var may be named
+/// `images`).
+pub fn reject_nonempty_attachments_recursive(body: &Value) -> std::result::Result<(), String> {
+    fn walk(value: &Value, path: &str) -> std::result::Result<(), String> {
+        match value {
+            Value::Object(map) => {
+                for field in ["images", "attachments"] {
+                    let field_path = if path.is_empty() {
+                        field.to_string()
+                    } else {
+                        format!("{path}.{field}")
+                    };
+                    match map.get(field) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(items)) if items.is_empty() => {}
+                        Some(Value::Array(_)) => {
+                            return Err(format!(
+                                "'{field_path}' attachments are not supported by this host yet; send a text-only prompt"
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(format!("'{field_path}' must be an array"));
+                        }
+                    }
+                }
+                for (key, child) in map {
+                    if matches!(key.as_str(), "env" | "headers") {
+                        continue;
+                    }
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(child, &child_path)?;
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}[{index}]"))?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    walk(body, "")
+}
+
 /// Serialized length without allocating the document: a
 /// counting writer that aborts traversal once `cap` is
 /// exceeded (returns `cap + 1` sentinel). Serialize-to-measure
@@ -2280,6 +2341,48 @@ mod tests {
         );
         assert!(reject_nonempty_attachments(&serde_json::json!({"attachments": [{}]})).is_err());
         assert!(reject_nonempty_attachments(&serde_json::json!({"images": "x"})).is_err());
+    }
+
+    #[test]
+    fn nonempty_attachments_rejected_recursively_with_path() {
+        // Nested schedule shapes: target config, flat target
+        // sibling, and inside an array element. The error
+        // names the full path so the caller can find the
+        // field that would otherwise be silently dropped.
+        for (body, path) in [
+            (
+                serde_json::json!({"target": {"type": "new-agent", "config": {
+                    "provider": "mock", "cwd": "/tmp", "images": [{"data": "x"}]
+                }}}),
+                "target.config.images",
+            ),
+            (
+                serde_json::json!({"target": {"type": "agent", "agentId": "a1",
+                    "attachments": [{}]}}),
+                "target.attachments",
+            ),
+            (
+                serde_json::json!({"providerOptions": {"images": [{}]}}),
+                "providerOptions.images",
+            ),
+            (
+                serde_json::json!({"items": [{"attachments": "x"}]}),
+                "items[0].attachments",
+            ),
+        ] {
+            let err = reject_nonempty_attachments_recursive(&body).unwrap_err();
+            assert!(err.contains(path), "{body}: {err}");
+        }
+        // Absent/null/empty at any depth stays compatible, and
+        // env/headers string maps keep arbitrary key names.
+        assert!(reject_nonempty_attachments_recursive(&serde_json::json!({
+            "target": {"type": "new-agent", "config": {
+                "provider": "mock", "cwd": "/tmp", "images": [], "attachments": null,
+                "mcpServers": {"docs": {"type": "stdio", "command": "x",
+                    "env": {"images": "1", "attachments": "2"}}}
+            }}
+        }))
+        .is_ok());
     }
 
     fn timeline_text(text: String) -> AgentStreamEvent {

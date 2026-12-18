@@ -2094,11 +2094,19 @@ impl ToolExecutor for CoreToolExecutor {
         validate_tool_args(name, &args)?;
         // Attachment honesty, before routing rebuilds params from
         // a whitelist and would drop the field silently.
+        // Schedule tools scan recursively: the stored prompt's
+        // attachment field can sit nested in the target fields
+        // (`providerOptions.images`, …) where a top-level-only
+        // check — and the flat target builder — dropped it.
         if matches!(
             name,
             "create_agent" | "send_agent_message" | "switch_provider"
         ) {
             agents_core::provider::reject_nonempty_attachments(&args).map_err(ToolCallError)?;
+        }
+        if matches!(name, "schedule_create" | "schedule_update") {
+            agents_core::provider::reject_nonempty_attachments_recursive(&args)
+                .map_err(ToolCallError)?;
         }
         if let Some(routed) = self.routed_call(name, &args).await {
             return routed;
@@ -3014,6 +3022,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
                     "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                     "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
+                    "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                     "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
                 }),
                 &["scheduleId"],
@@ -3196,6 +3206,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent (Claude/OpenCode drivers only; other providers reject it at run creation)" },
                     "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
                     "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
+                    "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
+                    "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                     "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }
                 }),
                 &["prompt"],
@@ -5929,6 +5941,56 @@ mod tests {
             .unwrap();
         assert!(cleared["schedule"]["name"].is_null());
         assert!(cleared["schedule"]["maxRuns"].is_null());
+        // Attachments refuse recursively on schedule tools:
+        // nested in a target field or top-level, create and
+        // update alike, naming the path — never dropped by
+        // the flat target builder or routed-param whitelist.
+        for (name, args, needle) in [
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                    "providerOptions": { "images": [{ "data": "AA==" }] } }),
+                "providerOptions.images",
+            ),
+            (
+                "schedule_create",
+                json!({ "prompt": "x", "everyMs": 1000, "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                    "attachments": [{ "id": "f1" }] }),
+                "'attachments'",
+            ),
+            (
+                "schedule_update",
+                json!({ "scheduleId": id, "prompt": "must not apply",
+                    "images": [{}] }),
+                "'images'",
+            ),
+        ] {
+            let err = executor.call(name, args).await.unwrap_err();
+            assert!(err.0.contains(needle), "{name}: {}", err.0);
+            assert!(err.0.contains("not supported"), "{name}: {}", err.0);
+        }
+        // Agent-creation fields are not schedule_create args.
+        for field in ["workspaceId", "background", "autoArchive", "notifyOnFinish"] {
+            let mut args = json!({ "prompt": "x", "everyMs": 1000,
+                "provider": "mock", "cwd": home.path().to_string_lossy() });
+            args[field] = json!(true);
+            let err = executor.call("schedule_create", args).await.unwrap_err();
+            assert!(err.0.contains(field), "{field}: {}", err.0);
+        }
+        // Nothing above persisted or mutated; empty images
+        // stay compatible.
+        let listed = executor.call("schedule_list", json!({})).await.unwrap();
+        assert_eq!(listed["schedules"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(listed["schedules"][0]["prompt"], "ping", "{listed}");
+        assert!(executor
+            .call(
+                "schedule_update",
+                json!({ "scheduleId": id, "images": [], "attachments": [] }),
+            )
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

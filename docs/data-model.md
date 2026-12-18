@@ -657,9 +657,19 @@ system_prompt?, mcp_servers? }`, flat camelCase siblings, and
 `{ type: "agent", agent_id }`); when both are present the nested
 `config` value wins per field, and the next rewrite migrates the
 file to the canonical shape. Wrong-typed fields are parse errors,
-never silent drops. Every `config` field reaches the run's agent at
-tick time: `thinkingOptionId`, `title` (falling back to the schedule
-name, then `schedule {id}`), `systemPrompt`, and `mcpServers` pass
+never silent drops, and so is any other key on the target or inside
+`config`: agent-creation fields a schedule target does not carry
+(`workspaceId`, `background`, `autoArchive`, `notifyOnFinish`, …)
+fail admission naming the field instead of storing a schedule that
+ignores them (the opaque `providerOptions`/`featureValues` maps and
+`mcpServers` values keep their own key rules). Schedule
+create/update also refuse a non-empty `images`/`attachments` field
+at any nesting depth (`target.config.images`, …) with
+`attachments_unsupported` naming the path, on daemon RPC and MCP
+alike; absent/`null`/empty stays compatible. Every `config` field
+reaches the run's agent at tick time: `thinkingOptionId`, `title`
+(falling back to the schedule name, then `schedule {id}`),
+`systemPrompt`, and `mcpServers` pass
 through, and legacy `featureValues` fold under `providerOptions`
 (explicit options win per key, plain objects deep-merge) before
 provider-default merging. Creation validates a non-empty prompt,

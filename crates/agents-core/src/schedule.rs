@@ -139,6 +139,13 @@ pub enum ScheduleCadence {
 /// plus flat camelCase siblings; when both are present the nested
 /// `config` value wins per field. Rewriting a legacy file (any
 /// schedule mutation or run record) migrates it to the doc shape.
+/// Any other key — on the target or inside `config` — is a parse
+/// error naming the field, never a silent drop: agent-creation
+/// fields a schedule target does not carry (`workspaceId`,
+/// `background`, `autoArchive`, `notifyOnFinish`, …) must fail
+/// admission instead of storing a schedule that ignores them.
+/// The opaque `providerOptions`/`featureValues` maps and the
+/// `mcpServers` values keep their own key rules.
 // Schedules are few and cloned per tick/list, never a hot
 // per-event value; boxing the config would churn every
 // construction site for no measured gain.
@@ -365,14 +372,65 @@ impl<'de> Deserialize<'de> for ScheduleTarget {
             }
             Ok(None)
         };
+        // Strict key sets: the documented nested shape plus
+        // the legacy flat/snake_case aliases above, nothing
+        // else. An unknown key is a field the schedule would
+        // silently drop (`workspaceId`, `background`,
+        // `autoArchive`, `notifyOnFinish` from agent creation
+        // are the observed cases), so it fails the parse
+        // naming every offending field.
+        const NEW_AGENT_FIELDS: &[&str] = &[
+            "provider",
+            "cwd",
+            "model",
+            "modeId",
+            "mode_id",
+            "thinkingOptionId",
+            "thinking_option_id",
+            "title",
+            "providerOptions",
+            "provider_options",
+            "featureValues",
+            "feature_values",
+            "systemPrompt",
+            "system_prompt",
+            "mcpServers",
+            "mcp_servers",
+        ];
+        let reject_unknown = |map: &serde_json::Map<String, serde_json::Value>,
+                              allowed: &[&str],
+                              label: &str|
+         -> std::result::Result<(), D::Error> {
+            let mut unknown: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !allowed.contains(key))
+                .collect();
+            if unknown.is_empty() {
+                return Ok(());
+            }
+            unknown.sort_unstable();
+            Err(D::Error::custom(format!(
+                "{label} does not accept field(s): {}",
+                unknown.join(", ")
+            )))
+        };
         match kind {
             "agent" => {
+                reject_unknown(
+                    obj,
+                    &["type", "agentId", "agent_id"],
+                    "schedule target 'agent'",
+                )?;
                 let agent_id = str_in(obj, &["agentId", "agent_id"])?.ok_or_else(|| {
                     D::Error::custom("schedule target 'agent' requires 'agentId'")
                 })?;
                 Ok(ScheduleTarget::Agent { agent_id })
             }
             "new-agent" => {
+                let mut outer_allowed: Vec<&str> = vec!["type", "config"];
+                outer_allowed.extend_from_slice(NEW_AGENT_FIELDS);
+                reject_unknown(obj, &outer_allowed, "schedule target 'new-agent'")?;
                 let config = match obj.get("config") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::Object(config)) => Some(config),
@@ -382,6 +440,13 @@ impl<'de> Deserialize<'de> for ScheduleTarget {
                         ));
                     }
                 };
+                if let Some(config) = config {
+                    reject_unknown(
+                        config,
+                        NEW_AGENT_FIELDS,
+                        "schedule target 'new-agent' config",
+                    )?;
+                }
                 // Nested `config` wins per-field over flattened
                 // siblings when both are present.
                 let field = |names: &[&str]| -> std::result::Result<Option<String>, D::Error> {
@@ -1566,6 +1631,69 @@ mod tests {
                 serde_json::json!({ "type": "agent", "agentId": "a1" })
             );
         }
+
+        // Unknown keys are parse errors naming the field, on
+        // the target and inside `config` alike: agent-creation
+        // fields a schedule target does not carry must not be
+        // silently dropped at admission (or on disk load).
+        for (bad, field) in [
+            (
+                serde_json::json!({ "type": "new-agent", "config": {
+                    "provider": "codex", "cwd": "/tmp", "workspaceId": "w1" } }),
+                "workspaceId",
+            ),
+            (
+                serde_json::json!({ "type": "new-agent", "config": {
+                    "provider": "codex", "cwd": "/tmp", "background": true,
+                    "autoArchive": true, "notifyOnFinish": false } }),
+                "autoArchive",
+            ),
+            (
+                serde_json::json!({ "type": "new-agent", "provider": "codex",
+                    "cwd": "/tmp", "background": true }),
+                "background",
+            ),
+            (
+                serde_json::json!({ "type": "new-agent", "config": {
+                    "provider": "codex", "cwd": "/tmp", "images": [{}] } }),
+                "images",
+            ),
+            (
+                serde_json::json!({ "type": "agent", "agentId": "a1",
+                    "workspaceId": "w1" }),
+                "workspaceId",
+            ),
+            (
+                serde_json::json!({ "type": "agent", "agentId": "a1",
+                    "config": { "provider": "codex" } }),
+                "config",
+            ),
+        ] {
+            let err = serde_json::from_value::<ScheduleTarget>(bad.clone()).unwrap_err();
+            assert!(
+                err.to_string().contains("does not accept field(s)")
+                    && err.to_string().contains(field),
+                "{bad}: {err}"
+            );
+        }
+        // Snake_case aliases inside `config` keep parsing
+        // (accepted before strictness; only unknown keys go).
+        let config_snake: ScheduleTarget = serde_json::from_value(serde_json::json!({
+            "type": "new-agent",
+            "config": { "provider": "codex", "cwd": "/tmp", "mode_id": "plan",
+                "provider_options": { "sandbox_mode": "read-only" } }
+        }))
+        .unwrap();
+        let ScheduleTarget::NewAgent {
+            mode_id,
+            provider_options,
+            ..
+        } = &config_snake
+        else {
+            panic!("expected new-agent target");
+        };
+        assert_eq!(mode_id.as_deref(), Some("plan"));
+        assert!(provider_options.is_some());
 
         // Wrong-typed fields are parse errors, never silent drops.
         for bad in [

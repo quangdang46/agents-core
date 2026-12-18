@@ -6191,6 +6191,99 @@ async fn schedule_rpc_permission_matrix_and_target_shapes() {
     );
     assert_eq!(schedules[0]["prompt"], "scheduled ping", "{listed}");
 
+    // Strict target keys + recursive attachments: agent-creation
+    // fields inside the target/config and nested
+    // images/attachments on create/update are refused naming
+    // the field/path, never silently dropped or persisted.
+    for (request_id, frame, code, needle) in [
+        (
+            "s-config-workspace-id",
+            create_body(
+                "s-config-workspace-id",
+                json!({ "type": "new-agent", "config": {
+                    "provider": "mock", "cwd": cwd, "workspaceId": "w1" } }),
+            ),
+            "invalid_request",
+            "workspaceId",
+        ),
+        (
+            "s-config-agent-fields",
+            create_body(
+                "s-config-agent-fields",
+                json!({ "type": "new-agent", "config": {
+                    "provider": "mock", "cwd": cwd, "background": true,
+                    "autoArchive": true, "notifyOnFinish": false } }),
+            ),
+            "invalid_request",
+            "notifyOnFinish",
+        ),
+        (
+            "s-agent-target-background",
+            create_body(
+                "s-agent-target-background",
+                json!({ "type": "agent", "agentId": agent_id, "background": true }),
+            ),
+            "invalid_request",
+            "background",
+        ),
+        (
+            "s-config-images",
+            create_body(
+                "s-config-images",
+                json!({ "type": "new-agent", "config": {
+                    "provider": "mock", "cwd": cwd,
+                    "images": [{ "data": "AA==" }] } }),
+            ),
+            "attachments_unsupported",
+            "target.config.images",
+        ),
+        (
+            "s-flat-attachments",
+            create_body(
+                "s-flat-attachments",
+                json!({ "type": "new-agent", "provider": "mock", "cwd": cwd,
+                    "attachments": [{ "id": "f1" }] }),
+            ),
+            "attachments_unsupported",
+            "target.attachments",
+        ),
+        (
+            "s-update-nested-images",
+            json!({
+                "type": "schedule.update.request",
+                "requestId": "s-update-nested-images",
+                "scheduleId": owner_schedule,
+                "prompt": "must not apply",
+                "target": { "type": "new-agent", "config": {
+                    "provider": "mock", "cwd": cwd, "images": [{}] } },
+            }),
+            "attachments_unsupported",
+            "target.config.images",
+        ),
+    ] {
+        owner.send(frame).await;
+        let err = owner.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], code, "{request_id}: {err}");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(needle)),
+            "{request_id} must name {needle}: {err}"
+        );
+    }
+    let listed = rpc(
+        &mut owner,
+        json!({ "type": "schedule.list.request", "requestId": "s-list-after-strict" }),
+        "schedule.list.response",
+    )
+    .await;
+    let schedules = listed["payload"]["schedules"].as_array().unwrap();
+    assert_eq!(schedules.len(), 1, "strict creates persisted: {listed}");
+    assert_eq!(
+        schedules[0]["prompt"], "scheduled ping",
+        "nested-attachment update mutated: {listed}"
+    );
+
     // workspace.read: list only.
     let (reader_token, _, _) =
         pair_via_rpc(&mut owner, &daemon.url, json!(["workspace.read"])).await;

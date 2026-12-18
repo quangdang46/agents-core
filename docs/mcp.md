@@ -242,3 +242,10 @@ Notes on individual tools:
   (`allow`/`deny`); omission is never consent.
 - `images` / `attachments` arguments exist in some schemas for
   compatibility but non-empty values are rejected as unsupported.
+  On `schedule_create` / `schedule_update` the check is recursive:
+  a non-empty field nested in a target argument (for example
+  `providerOptions.images`) is refused naming its path, local and
+  routed alike, instead of being dropped by the flat target
+  builder. Agent-creation fields (`workspaceId`, `background`,
+  `autoArchive`, `notifyOnFinish`) are not schedule arguments and
+  are refused as unknown.
