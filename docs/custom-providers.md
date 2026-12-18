@@ -777,8 +777,17 @@ explicitly disable it.
 
 Models and modes come from the `configOptions` the agent advertises on
 `session/new`/`session/load` (model/mode selects with current values);
-requested model/mode and later `set_model`/`set_mode` apply through
-`session/set_config_option`, and a rejection surfaces as an error.
+requested model/mode/thinking and later `set_model`/`set_mode` apply
+through `session/set_config_option` only when the agent advertises
+that select and declares the requested value, and the response must
+report the requested value as current — an unadvertised select, an
+undeclared value, an empty response, or a different reported current
+value fails explicitly instead of stamping a selection the agent did
+not apply. Clearing the model returns to the configured catalog
+default (applied at create/resume with no model too) or, with no
+configured models, the agent default learned on `session/new`; when
+neither default is known a live clear refuses rather than stamping
+`null` over the model still running.
 Before any session has advertised options, the catalog is a synthetic
 single default model (`<provider>-default`, `incomplete: true`) and
 no modes (`modes: []`, no `defaultModeId`): the mode set is unknown
@@ -790,10 +799,12 @@ against the advertised values when the session is created (and on
 record carrying the old synthetic `default` — fails explicitly
 instead of running on the agent's default under a stamped fiction.
 The synthetic model entry is selectable and means "the agent's own
-default model": choosing it at create or via `set_model` is
-normalized to no model override and is never sent to the agent
-(which would reject the unknown value). Pi's synthetic `pi-default`
-entry (no configured models) behaves the same way. With configured
+default model": choosing it at create means no model override, and
+via `set_model` it is a clear back to that default; it is never sent
+to the agent (which would reject the unknown value). Pi's synthetic
+`pi-default` entry (no configured models) behaves the same way,
+except a live Pi clear refuses when a model is applied: Pi RPC has
+no clear shape and its own default id is unknown. With configured
 `models` the catalog is exactly those models and no synthetic entry
 exists, but it stays `incomplete: true` with no modes until a
 session advertises them; only then is it complete. If you want to override the model list (e.g., to curate which models appear in the UI), use the `models` field:

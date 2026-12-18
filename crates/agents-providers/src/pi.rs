@@ -643,8 +643,10 @@ fn resolve_fork_entry(messages: &[(String, String)], target: &RewindTarget) -> R
 
 /// Synthetic catalog model id served when no models are
 /// configured: selectable in listings (it means "Pi's own
-/// default"), but never sent to Pi — create/resume and
-/// `set_model` normalize it to no model override. With
+/// default"), but never sent to Pi — create/resume
+/// normalize it to no model override and `set_model`
+/// treats it as a clear (refused live when a model is
+/// applied, since Pi has no clear shape). With
 /// configured models the catalog is those models and this
 /// id is not synthetic (an explicit user model of the same
 /// name passes through).
@@ -792,6 +794,7 @@ impl PiClient {
             dead: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(effective_model),
+            default_model: crate::common::default_model(&self.models),
             thinking_option_id: config.thinking_option_id.clone(),
             synthetic_model: self.models.is_empty(),
             modes: self.modes.clone(),
@@ -920,6 +923,13 @@ pub struct PiSession {
     dead: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Configured catalog default a clear returns to
+    /// (`set_model(None)` / the synthetic id). `None` with
+    /// no configured models: Pi's own default id is
+    /// unknown and Pi RPC has no clear shape, so clearing
+    /// an applied model refuses instead of stamping `None`
+    /// while the process keeps running it.
+    default_model: Option<String>,
     /// Thinking selection this process was launched with
     /// (`--thinking`); immutable for the session's life.
     thinking_option_id: Option<String>,
@@ -941,7 +951,8 @@ pub struct PiSession {
 }
 
 /// Resolve a `set_model` argument to Pi's `(provider, modelId)`
-/// pair. `None` (clear override) forwards nothing; a bare id or
+/// pair. `None` forwards nothing (callers resolve a clear to
+/// the catalog default first, or refuse it); a bare id or
 /// an empty side is a typed error.
 fn pi_set_model_target<'a>(
     provider_id: &str,
@@ -1573,24 +1584,56 @@ impl AgentSession for PiSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        // Synthetic catalog id = Pi's own default: normalize
-        // to no override (no RPC), never forward it.
-        let model_id = match model_id {
-            Some(id) if self.synthetic_model && id == PI_SYNTHETIC_MODEL => None,
-            other => other,
-        };
+        // `None` — and the synthetic catalog id, normalized
+        // to it — is a clear: return to the catalog default
+        // live through the same `set_model` RPC, or refuse
+        // when no default is known / the default has no
+        // `provider/model` shape to send. It never stamps
+        // `None` while the process keeps its current model
+        // (create/resume with no model applies the catalog
+        // default in the launch argv, so live clear must
+        // land on the same effective model).
+        let clear =
+            model_id.is_none() || (self.synthetic_model && model_id == Some(PI_SYNTHETIC_MODEL));
+        if clear {
+            let current = self.model.lock().unwrap().clone();
+            return match &self.default_model {
+                Some(default) if current.as_deref() != Some(default.as_str()) => {
+                    let (provider, model) =
+                        pi_set_model_target(&self.provider_id, Some(default))?.unwrap();
+                    self.request_draining(
+                        json!({ "type": "set_model", "provider": provider, "modelId": model }),
+                        Some(self.rpc_timeout),
+                    )
+                    .await?;
+                    *self.model.lock().unwrap() = Some(default.clone());
+                    Ok(())
+                }
+                Some(_) => Ok(()),
+                None if current.is_none() => Ok(()),
+                None => Err(AgentsError::InvalidConfig(format!(
+                    "model cannot be cleared on a live session of provider '{}' \
+                     (Pi has no clear-model shape and its own default model \
+                     is unknown, so the current model '{}' would keep \
+                     running): set an explicit 'provider/model' or start a \
+                     new session (docs/providers.md capability matrix)",
+                    self.provider_id,
+                    current.unwrap_or_default()
+                ))),
+            };
+        }
+        let model_id = model_id.unwrap();
         // Pi set_model wants provider + modelId separately. A bare
         // model id cannot be resolved unambiguously, so refuse it
         // typed instead of reporting success while Pi keeps the
         // old model. The local model only moves after Pi acks.
-        if let Some((provider, model)) = pi_set_model_target(&self.provider_id, model_id)? {
-            self.request_draining(
-                json!({ "type": "set_model", "provider": provider, "modelId": model }),
-                Some(self.rpc_timeout),
-            )
-            .await?;
-        }
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        let (provider, model) = pi_set_model_target(&self.provider_id, Some(model_id))?.unwrap();
+        self.request_draining(
+            json!({ "type": "set_model", "provider": provider, "modelId": model }),
+            Some(self.rpc_timeout),
+        )
+        .await?;
+        *self.model.lock().unwrap() = Some(model_id.to_string());
         Ok(())
     }
 
@@ -2600,7 +2643,7 @@ done
         std::fs::create_dir_all(&dir).unwrap();
         let argv_file = dir.join("argv.txt");
         let script_text = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n      printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\"\n      ;;\n  esac\ndone\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*)\n      id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n      printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\"\n      ;;\n    *)\n      id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n      printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{}}}}\"\n      ;;\n  esac\ndone\n",
             argv_file.display()
         );
         let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_text);
@@ -2629,6 +2672,63 @@ done
         assert_eq!(
             session.get_runtime_info().await.unwrap().model.as_deref(),
             Some("xxx")
+        );
+        // The bare catalog default has no live set_model
+        // shape (provider/model only): clearing an applied
+        // model refuses and keeps the current stamp.
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        let err = session.set_model(None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("must be 'provider/model'"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/yyy")
+        );
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_returns_to_configured_default_live() {
+        // Configured default in provider/model shape: a
+        // live clear applies it through the set_model RPC,
+        // landing on the same effective model create with
+        // no model launches with.
+        let dir = std::env::temp_dir().join(format!("agents-pi-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("lines.log");
+        let script_text = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | grep -o '\"id\":\"[^\"]*\"' | sed 's/\"id\":\"//;s/\"//')\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{\\\"sessionId\\\":\\\"s1\\\"}}}}\" ;;\n    *) printf '%s\\n' \"{{\\\"type\\\":\\\"response\\\",\\\"id\\\":\\\"$id\\\",\\\"success\\\":true,\\\"data\\\":{{}}}}\" ;;\n  esac\ndone\n",
+            log_file.display()
+        );
+        let script = crate::write_mock_script(&dir, "mock-pi.sh", &script_text);
+        let mut client = PiClient::with_command(script, vec![]);
+        let mut default = crate::common::model("pi", "ultra/xxx", "xxx");
+        default.is_default = Some(true);
+        client.models = vec![default];
+        let config = AgentSessionConfig {
+            provider: "pi".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/xxx")
+        );
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/xxx")
+        );
+        let lines = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            lines.contains(r#""type":"set_model","provider":"ultra","modelId":"xxx""#),
+            "lines: {lines}"
         );
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2671,6 +2771,25 @@ done
         let lines = std::fs::read_to_string(&log_file).unwrap();
         assert!(!lines.contains("set_model"), "lines: {lines}");
         assert!(!lines.contains("pi-default"), "lines: {lines}");
+        // After an explicit model, a clear (None or the
+        // synthetic id) refuses: Pi has no clear shape and
+        // its own default is unknown, so stamping None
+        // would leave the process on ultra/yyy under a
+        // cleared stamp.
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        for clear in [None, Some("pi-default")] {
+            let err = session.set_model(clear).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("model cannot be cleared")
+                    && err.to_string().contains("'ultra/yyy'"),
+                "{clear:?}: {err:?}"
+            );
+            assert_eq!(
+                session.get_runtime_info().await.unwrap().model.as_deref(),
+                Some("ultra/yyy")
+            );
+        }
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

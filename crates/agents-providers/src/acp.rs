@@ -617,6 +617,13 @@ pub struct AcpClient {
     /// Capabilities learned from the last `initialize`;
     /// `capabilities_snapshot` serves these once known.
     learned_capabilities: Arc<Mutex<Option<AgentCapabilityFlags>>>,
+    /// Agent's own default model: the model select's current
+    /// value on a fresh `session/new`, before any selection
+    /// applies. Cached so a later resume (whose `session/load`
+    /// current is the resumed session's model, not the
+    /// default) and a live clear know what "clear" returns
+    /// to. A configured catalog default wins over it.
+    default_model_cache: Arc<Mutex<Option<String>>>,
 }
 
 impl AcpClient {
@@ -632,6 +639,7 @@ impl AcpClient {
             binary_path,
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
+            default_model_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -729,6 +737,7 @@ impl AcpClient {
             binary_path: Some(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
+            default_model_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -760,7 +769,21 @@ impl AcpClient {
         incoming: crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
         learned: AcpLearnedCaps,
         config_options: Vec<AcpConfigOption>,
+        fresh: bool,
     ) -> Arc<AcpSession> {
+        // A fresh session's advertised current model is the
+        // agent's own default; a resumed session's current is
+        // whatever that session last ran, so only `session/new`
+        // teaches the cache.
+        if fresh {
+            if let Some(current) =
+                find_option(&config_options, "model").and_then(|o| o.current.clone())
+            {
+                *self.default_model_cache.lock().unwrap() = Some(current);
+            }
+        }
+        let default_model = crate::common::default_model(&self.spec.models)
+            .or_else(|| self.default_model_cache.lock().unwrap().clone());
         let session = Arc::new(AcpSession {
             provider: self.spec.id.to_string(),
             session_id,
@@ -778,6 +801,7 @@ impl AcpClient {
                 .models
                 .is_empty()
                 .then(|| acp_synthetic_model(&self.spec.id)),
+            default_model,
             capabilities: acp_capabilities(learned.load_session, Some(learned.fork)),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
@@ -868,6 +892,7 @@ impl AgentClient for AcpClient {
             incoming,
             learned,
             parse_config_options(&new_session),
+            true,
         );
         // Requested model/mode/thinking apply through set_config_option; a
         // rejection fails session creation instead of silently
@@ -948,6 +973,7 @@ impl AgentClient for AcpClient {
             incoming,
             learned,
             parse_config_options(&loaded),
+            false,
         );
         if let Err(e) = session.apply_config(overrides).await {
             session.transport.kill_child();
@@ -1025,9 +1051,10 @@ impl AgentClient for AcpClient {
 /// configured models (`<id>-default`): selectable in
 /// listings (it means "the agent's own default"), but never
 /// sent to the agent — `apply_config`/`set_model` normalize
-/// it to no model override, which the agent would otherwise
-/// reject as an unknown model value. With configured models
-/// the catalog is those models and this id is not synthetic.
+/// it to a clear (return to the default model), which the
+/// agent would otherwise reject as an unknown model value.
+/// With configured models the catalog is those models and
+/// this id is not synthetic.
 fn acp_synthetic_model(provider: &str) -> String {
     format!("{provider}-default")
 }
@@ -1048,6 +1075,15 @@ pub struct AcpSession {
     /// Synthetic catalog model id to normalize away, when
     /// no models are configured (see `acp_synthetic_model`).
     synthetic_model: Option<String>,
+    /// Effective model a clear (`set_model(None)` / the
+    /// synthetic id / no model in session config) returns
+    /// to: the configured catalog default, else the agent's
+    /// own default learned on `session/new`. `None` when
+    /// neither is known (no model select advertised, or a
+    /// resume before any fresh session taught it) — a live
+    /// clear then refuses instead of stamping `None` while
+    /// the agent keeps its current model.
+    default_model: Option<String>,
     capabilities: AgentCapabilityFlags,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     /// Grace for `session/cancel` to resolve the prompt before
@@ -1061,9 +1097,19 @@ pub struct AcpSession {
 
 impl AcpSession {
     fn refresh_catalog_cache(&self) {
-        if let Some(catalog) =
+        if let Some(mut catalog) =
             catalog_from_options(&self.provider, &self.config_options.lock().unwrap())
         {
+            // `catalog_from_options` flags the current model
+            // as default (all it can see); once the real
+            // default is known (configured, or learned on
+            // `session/new`), the catalog must keep flagging
+            // that one after a live model change.
+            if let Some(default) = &self.default_model {
+                for model in &mut catalog.models {
+                    model.is_default = Some(&model.id == default);
+                }
+            }
             *self.catalog_cache.lock().unwrap() = Some(catalog);
         }
     }
@@ -1111,21 +1157,92 @@ impl AcpSession {
         option.and_then(|o| o.current.clone())
     }
 
-    /// `session/set_config_option {sessionId, configId, value}` for the
-    /// model/mode select. The response carries the complete option
-    /// list, which replaces ours; a rejection propagates.
+    /// `session/set_config_option {sessionId, configId, value}`
+    /// for the model/mode/thought_level select, mirroring the
+    /// thinking hardening for every kind: the agent must
+    /// advertise the select (never send blind to a configId
+    /// it never offered), the value must be one of the
+    /// declared values when it declares any, and the
+    /// response must report the requested value as current.
+    /// An empty response, a response without the select, or
+    /// a different current value is an explicit failure —
+    /// the requested value is never tracked locally as if
+    /// the agent had applied it, so runtime info only ever
+    /// stamps what the agent reported.
     async fn set_config_option(&self, kind: &str, value: &str) -> Result<()> {
-        let config_id = {
+        if value.trim().is_empty() {
+            let field = match kind {
+                "mode" => "modeId",
+                "thought_level" => "thinkingOptionId",
+                _ => "modelId",
+            };
+            return Err(AgentsError::InvalidConfig(format!(
+                "{field} must not be empty"
+            )));
+        }
+        let (config_id, values) = {
             let options = self.config_options.lock().unwrap();
             let option = if kind == "thought_level" {
                 find_thought_option(&options)
             } else {
                 find_option(&options, kind)
             };
-            option
-                .map(|o| o.id.clone())
-                .unwrap_or_else(|| kind.to_string())
+            match option {
+                Some(option) => (
+                    option.id.clone(),
+                    option
+                        .values
+                        .iter()
+                        .map(|(value, _, _)| value.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                None => {
+                    return Err(AgentsError::InvalidConfig(match kind {
+                        "mode" => format!(
+                            "modeId '{value}' is not supported by provider '{}' \
+                             (the ACP agent does not advertise a mode config \
+                             option): remove modeId or choose a provider \
+                             that supports it (docs/providers.md capability matrix)",
+                            self.provider
+                        ),
+                        "thought_level" => format!(
+                            "thinkingOptionId '{value}' is not supported by provider '{}' \
+                             (the ACP agent does not advertise a thought_level config \
+                             option): remove thinkingOptionId or choose a provider \
+                             that supports it (docs/providers.md capability matrix)",
+                            self.provider
+                        ),
+                        _ => format!(
+                            "model '{value}' is not supported by provider '{}' \
+                             (the ACP agent does not advertise a model config \
+                             option): remove model or choose a provider \
+                             that supports it (docs/providers.md capability matrix)",
+                            self.provider
+                        ),
+                    }))
+                }
+            }
         };
+        if !values.is_empty() && !values.iter().any(|declared| declared == value) {
+            return Err(AgentsError::InvalidConfig(match kind {
+                "mode" => format!(
+                    "unknown mode '{value}' for provider '{}' (known: {})",
+                    self.provider,
+                    values.join(", ")
+                ),
+                "thought_level" => format!(
+                    "unknown thinkingOptionId '{value}' for provider '{}' \
+                     (advertised thought_level values: {})",
+                    self.provider,
+                    values.join(", ")
+                ),
+                _ => format!(
+                    "unknown model '{value}' for provider '{}' (known: {})",
+                    self.provider,
+                    values.join(", ")
+                ),
+            }));
+        }
         let result = self
             .request_draining(
                 "session/set_config_option",
@@ -1137,28 +1254,31 @@ impl AcpSession {
             )
             .await?;
         let options = parse_config_options(&result);
-        if options.is_empty() {
-            // Agent answered without the list: track the value locally.
-            let mut held = self.config_options.lock().unwrap();
-            let existing = if kind == "thought_level" {
-                held.iter_mut()
-                    .find(|o| o.is("thought_level") || (o.id == "effort" && o.category.is_none()))
-            } else {
-                held.iter_mut().find(|o| o.is(kind))
-            };
-            match existing {
-                Some(option) => option.current = Some(value.to_string()),
-                None => held.push(AcpConfigOption {
-                    id: config_id,
-                    category: Some(kind.to_string()),
-                    current: Some(value.to_string()),
-                    values: Vec::new(),
-                }),
-            }
+        let reported = if kind == "thought_level" {
+            find_thought_option(&options)
         } else {
-            *self.config_options.lock().unwrap() = options;
+            find_option(&options, kind)
         }
-        self.refresh_catalog_cache();
+        .and_then(|option| option.current.clone());
+        if !options.is_empty() {
+            // The response list is the agent's reported truth
+            // even when it did not apply the request: adopt
+            // it so runtime info stamps the actual current
+            // value, then fail below.
+            *self.config_options.lock().unwrap() = options;
+            self.refresh_catalog_cache();
+        }
+        if reported.as_deref() != Some(value) {
+            return Err(AgentsError::provider(
+                &self.provider,
+                format!(
+                    "ACP agent did not apply {kind} '{value}' via \
+                     session/set_config_option (reported current: {}); \
+                     the selection was not stamped",
+                    reported.as_deref().unwrap_or("none")
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -1166,7 +1286,9 @@ impl AcpSession {
     /// `thought_level` select. No advertised select, or an
     /// id outside its declared values, is an explicit
     /// refusal: the selection must never stamp runtime info
-    /// the agent did not apply. `None` clears nothing (ACP
+    /// the agent did not apply, and the applied value is
+    /// verified against the response current value
+    /// (`set_config_option`). `None` clears nothing (ACP
     /// has no clear; the agent keeps its current level).
     async fn apply_thinking_option(&self, thinking: Option<&str>) -> Result<()> {
         let Some(thinking) = thinking.filter(|id| !id.trim().is_empty()) else {
@@ -1232,44 +1354,64 @@ impl AcpSession {
             .unwrap_or_default()
     }
 
-    /// Validate a requested mode against the advertised
-    /// values when the agent advertised any: an id outside
-    /// them rejects explicitly instead of being sent to an
-    /// agent that may ignore it while runtime info stamps
-    /// the request. Nothing advertised means the mode set
-    /// is unknown, so the id passes to the agent, whose
-    /// own rejection (if any) propagates. Blank never passes.
-    fn validate_advertised_mode(&self, mode_id: &str) -> Result<()> {
-        if mode_id.trim().is_empty() {
-            return Err(AgentsError::InvalidConfig(
-                "modeId must not be empty".into(),
-            ));
+    /// Return to the default model (a clear): apply
+    /// `default_model` through the verified
+    /// `set_config_option` when the agent is not already on
+    /// it. With no known default there is no clear shape:
+    /// a live clear refuses explicitly (the agent would
+    /// keep its current model under a stamped `None`),
+    /// while session creation/resume with no model simply
+    /// leaves the agent's/resumed current model in place
+    /// and runtime info reports it truthfully — a fresh
+    /// session's current is the agent default by
+    /// construction, and a resume cannot distinguish its
+    /// default from a previously selected model.
+    async fn apply_default_model(&self, live_clear: bool) -> Result<()> {
+        match &self.default_model {
+            Some(default) => {
+                if self.current_value("model").as_deref() != Some(default.as_str()) {
+                    self.set_config_option("model", default).await?;
+                }
+                Ok(())
+            }
+            None if !live_clear || self.current_value("model").is_none() => Ok(()),
+            None => Err(AgentsError::InvalidConfig(format!(
+                "model cannot be cleared on a live session of provider '{}' \
+                 (the ACP agent's default model is unknown and ACP has no \
+                 clear-model shape, so the current model '{}' would keep \
+                 running): set an explicit model or start a new session \
+                 (docs/providers.md capability matrix)",
+                self.provider,
+                self.current_value("model").unwrap_or_default()
+            ))),
         }
-        let advertised = self.advertised_modes();
-        if advertised.is_empty() {
-            return Ok(());
-        }
-        crate::common::validate_mode(&self.provider, &advertised, Some(mode_id))
     }
 
     /// Apply requested model/mode/thinking from session config,
     /// skipping values the agent already reports as current.
+    /// No model (or the synthetic default id) applies the
+    /// catalog/agent default like the other drivers, so a
+    /// clear persisted offline takes effect on resume the
+    /// same way a live clear does; an explicit model/mode
+    /// the agent does not advertise, or a value outside the
+    /// advertised values, fails session creation.
     async fn apply_config(&self, config: &AgentSessionConfig) -> Result<()> {
-        if let Some(model) = config
+        match config
             .model
             .as_deref()
             .filter(|model| self.synthetic_model.as_deref() != Some(model))
         {
-            if self.current_value("model").as_deref() != Some(model) {
-                self.set_config_option("model", model).await?;
+            Some(model) => {
+                if self.current_value("model").as_deref() != Some(model) || model.trim().is_empty()
+                {
+                    self.set_config_option("model", model).await?;
+                }
             }
+            None => self.apply_default_model(false).await?,
         }
         if let Some(mode) = config.mode_id.as_deref() {
-            if self.current_value("mode").as_deref() != Some(mode) {
-                self.validate_advertised_mode(mode)?;
+            if self.current_value("mode").as_deref() != Some(mode) || mode.trim().is_empty() {
                 self.set_config_option("mode", mode).await?;
-            } else if mode.trim().is_empty() {
-                self.validate_advertised_mode(mode)?;
             }
         }
         self.apply_thinking_option(config.thinking_option_id.as_deref())
@@ -1748,19 +1890,24 @@ impl AgentSession for AcpSession {
         if self.current_value("mode").as_deref() == Some(mode_id) {
             return Ok(());
         }
-        self.validate_advertised_mode(mode_id)?;
+        // Advertised + declared-value check and response
+        // verification live in `set_config_option`: an
+        // unadvertised mode select or an undeclared value
+        // refuses instead of sending blind.
         self.set_config_option("mode", mode_id).await
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        // ACP has no "clear model"; `None` — and the synthetic
-        // catalog id, normalized to it — keeps the agent's
-        // current model and sends nothing.
+        // `None` — and the synthetic catalog id, normalized
+        // to it — is a clear: return to the default model
+        // live, or refuse when no default is known (ACP has
+        // no clear-model shape to send). It never stamps
+        // `None` while the agent keeps its current model.
         let Some(model_id) = model_id.filter(|id| self.synthetic_model.as_deref() != Some(id))
         else {
-            return Ok(());
+            return self.apply_default_model(true).await;
         };
-        if self.current_value("model").as_deref() == Some(model_id) {
+        if self.current_value("model").as_deref() == Some(model_id) && !model_id.trim().is_empty() {
             return Ok(());
         }
         self.set_config_option("model", model_id).await
@@ -1929,6 +2076,7 @@ mod tests {
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
             synthetic_model: None,
+            default_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
@@ -1991,6 +2139,7 @@ mod tests {
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
             synthetic_model: None,
+            default_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
@@ -2048,6 +2197,7 @@ mod tests {
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
             synthetic_model: None,
+            default_model: None,
             capabilities: acp_capabilities(true, None),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
@@ -2884,6 +3034,378 @@ done
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(!logged.contains("set_config_option"), "log: {logged}");
         assert!(!logged.contains("mock-acp-default"), "log: {logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_set_config_option_requires_advertised_declared_and_verified() {
+        // Model/mode mirror the thinking hardening: an
+        // undeclared value refuses before anything is sent,
+        // an empty set_config_option response is a failure
+        // (never self-tracked as applied), and a response
+        // reporting a different current value fails with
+        // runtime info stamping the reported value. A clear
+        // returns to the agent default learned on
+        // session/new, and the catalog keeps flagging it.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+opts() {
+  model=$(cat "$MOCK_LOG.model" 2>/dev/null || printf 'ultra/xxx')
+  mode=$(cat "$MOCK_LOG.mode" 2>/dev/null || printf 'build')
+  printf '[{"id":"model","category":"model","type":"select","currentValue":"%s","options":[{"value":"ultra/xxx","name":"XXX"},{"value":"ultra/yyy","name":"YYY"},{"value":"ultra/empty","name":"Empty"},{"value":"ultra/mismatch","name":"Mismatch"}]},{"id":"mode","category":"mode","type":"select","currentValue":"%s","options":[{"value":"build","name":"Build"},{"value":"plan","name":"Plan"},{"value":"empty","name":"Empty"}]}]' "$model" "$mode"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf 'ultra/xxx' > "$MOCK_LOG.model"
+      printf 'build' > "$MOCK_LOG.mode"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":$(opts)}}"
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      case "$val" in
+        *empty*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+          ;;
+        *mismatch*)
+          printf 'ultra/xxx' > "$MOCK_LOG.model"
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}"
+          ;;
+        *)
+          case "$line" in
+            *'"configId":"model"'*) printf '%s' "$val" > "$MOCK_LOG.model" ;;
+            *'"configId":"mode"'*) printf '%s' "$val" > "$MOCK_LOG.mode" ;;
+          esac
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let log = dir.join("mock.log");
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            model: Some("ultra/yyy".into()),
+            mode_id: Some("plan".into()),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let runtime = session.get_runtime_info().await.unwrap();
+        assert_eq!(runtime.model.as_deref(), Some("ultra/yyy"));
+        assert_eq!(runtime.mode_id.as_deref(), Some("plan"));
+        // Catalog default stays the session/new current
+        // (ultra/xxx), not the live selection.
+        let catalog = client.fetch_catalog().await.unwrap();
+        let defaults: Vec<(&str, Option<bool>)> = catalog
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.is_default))
+            .collect();
+        assert!(
+            defaults.contains(&("ultra/xxx", Some(true))),
+            "{defaults:?}"
+        );
+        assert!(
+            defaults.contains(&("ultra/yyy", Some(false))),
+            "{defaults:?}"
+        );
+
+        // Undeclared model refuses before sending.
+        let sent = std::fs::read_to_string(&log).unwrap().lines().count();
+        let err = session.set_model(Some("ultra/nope")).await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains(
+                    "unknown model 'ultra/nope' for provider 'mock-acp' \
+                     (known: ultra/xxx, ultra/yyy, ultra/empty, ultra/mismatch)"
+                ),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), sent);
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/yyy")
+        );
+
+        // Empty response: failure, current not self-tracked.
+        let err = session.set_model(Some("ultra/empty")).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("did not apply model 'ultra/empty'")
+                && err.to_string().contains("reported current: none"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/yyy")
+        );
+        let err = session.set_mode("empty").await.unwrap_err();
+        assert!(
+            err.to_string().contains("did not apply mode 'empty'"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("plan")
+        );
+
+        // Mismatched response: failure, reported current adopted.
+        let err = session.set_model(Some("ultra/mismatch")).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("did not apply model 'ultra/mismatch'")
+                && err.to_string().contains("reported current: ultra/xxx"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/xxx")
+        );
+
+        // Clear (None and the synthetic id) returns to the
+        // agent default live instead of stamping None.
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/xxx")
+        );
+        session.set_model(Some("ultra/yyy")).await.unwrap();
+        session.set_model(Some("mock-acp-default")).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("ultra/xxx")
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(r#""configId":"model","value":"ultra/xxx""#),
+            "{logged}"
+        );
+        assert!(!logged.contains("mock-acp-default"), "{logged}");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_unadvertised_model_and_mode_reject_without_sending() {
+        // No model/mode select advertised: an explicit
+        // model/mode at create or on the setters refuses
+        // instead of sending blind to a configId the agent
+        // never offered. A clear with nothing applied is
+        // already the agent default and sends nothing.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\"}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-noopts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let log = dir.join("mock.log");
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        for (config, needle) in [
+            (
+                AgentSessionConfig {
+                    provider: "mock-acp".into(),
+                    cwd: "/tmp".into(),
+                    model: Some("m1".into()),
+                    ..Default::default()
+                },
+                "does not advertise a model config option",
+            ),
+            (
+                AgentSessionConfig {
+                    provider: "mock-acp".into(),
+                    cwd: "/tmp".into(),
+                    mode_id: Some("plan".into()),
+                    ..Default::default()
+                },
+                "does not advertise a mode config option",
+            ),
+        ] {
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)) && err.to_string().contains(needle),
+                "{err:?}"
+            );
+        }
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        let err = session.set_model(Some("m1")).await.unwrap_err();
+        assert!(
+            err.to_string().contains("does not advertise a model"),
+            "{err}"
+        );
+        let err = session.set_mode("plan").await.unwrap_err();
+        assert!(
+            err.to_string().contains("does not advertise a mode"),
+            "{err}"
+        );
+        session.set_model(None).await.unwrap();
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!logged.contains("set_config_option"), "{logged}");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acp_configured_default_applies_and_unknown_default_clear_refuses() {
+        // Configured catalog default: create with no model
+        // and a live clear both land on it (verified), like
+        // the other drivers. A resume-first client that
+        // never learned the agent default refuses a live
+        // clear instead of stamping None over the resumed
+        // model.
+        const MOCK_SCRIPT: &str = r#"#!/bin/sh
+opts() {
+  model=$(cat "$MOCK_LOG.model" 2>/dev/null || printf 'smart')
+  printf '[{"id":"model","category":"model","type":"select","currentValue":"%s","options":[{"value":"fast","name":"Fast"},{"value":"smart","name":"Smart"}]},{"id":"mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"build","name":"Build"}]}]' "$model"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}"
+      ;;
+    *'"method":"session/new"'*)
+      printf 'smart' > "$MOCK_LOG.model"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"acp-sess-1\",\"configOptions\":$(opts)}}"
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' "$line" >> "$MOCK_LOG"
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      printf '%s' "$val" > "$MOCK_LOG.model"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":$(opts)}}"
+      ;;
+  esac
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("agents-acp-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-acp.sh", MOCK_SCRIPT);
+        let log = dir.join("mock.log");
+        let mut fast = crate::common::model("mock-acp", "fast", "Fast");
+        fast.is_default = Some(true);
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+            models: vec![fast, crate::common::model("mock-acp", "smart", "Smart")],
+        };
+        let client = AcpClient::with_binary(spec, script.clone());
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("fast"),
+            "configured default applies at create"
+        );
+        session.set_model(Some("smart")).await.unwrap();
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("fast"),
+            "live clear returns to the configured default"
+        );
+        session.set_model(Some("smart")).await.unwrap();
+        session.close().await.unwrap();
+
+        // Resume-first, no configured models: default
+        // unknown, resumed current is smart, clear refuses.
+        let spec = AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::from([("MOCK_LOG".to_string(), log.to_string_lossy().into_owned())]),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+        };
+        let client = AcpClient::with_binary(spec, script);
+        let handle = PersistenceHandle {
+            provider: "mock-acp".into(),
+            session_id: "acp-sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let resumed = client.resume_session(&handle, &config).await.unwrap();
+        assert_eq!(
+            resumed.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("smart")
+        );
+        let err = resumed.set_model(None).await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("model cannot be cleared")
+                && err.to_string().contains("'smart'"),
+            "{err:?}"
+        );
+        assert_eq!(
+            resumed.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("smart")
+        );
+        resumed.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

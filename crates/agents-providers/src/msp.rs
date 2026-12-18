@@ -1081,8 +1081,23 @@ impl AgentSession for MspSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
-        Ok(())
+        // Model rides `session/start` only; no live MSP
+        // model shape is wired in-tree. The already-applied
+        // value is a no-op, a different value — clearing an
+        // applied model included — refuses instead of
+        // stamping a model this process does not run with.
+        let current = self.model.lock().unwrap().clone();
+        if current.as_deref() == model_id {
+            return Ok(());
+        }
+        Err(AgentsError::InvalidConfig(format!(
+            "model cannot be changed on a live session of provider 'muse' \
+             (no proven live model surface is wired for this driver, so \
+             the current model '{}' would keep running): start a new \
+             session with the desired model (docs/providers.md \
+             capability matrix)",
+            current.as_deref().unwrap_or("none")
+        )))
     }
 
     fn is_dead(&self) -> bool {
@@ -1307,9 +1322,26 @@ done
         let config = AgentSessionConfig {
             provider: "muse".into(),
             cwd: "/tmp".into(),
+            model: Some("m1".into()),
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
+        // No live model shape: same value is a no-op, a
+        // change or a clear refuses and keeps the stamp.
+        session.set_model(Some("m1")).await.unwrap();
+        for next in [Some("m2"), None] {
+            let err = session.set_model(next).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("model cannot be changed")
+                    && err.to_string().contains("'m1'"),
+                "{next:?}: {err:?}"
+            );
+        }
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("m1")
+        );
         // Unknown mode refuses on the setter, current unchanged.
         let err = session.set_mode("paln").await.unwrap_err();
         assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");

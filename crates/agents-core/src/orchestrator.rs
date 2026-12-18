@@ -7324,6 +7324,20 @@ impl AgentsCore {
         let mut config = prospective.config.clone().unwrap_or_default();
         if switch.model.is_some() {
             config.model = switch.model.clone();
+            // Runtime info stamps the session's effective
+            // model (the live setter applied it), not a
+            // stale previous model the wire projection
+            // would prefer over the new config value.
+            if let Some(info) = &mut prospective.runtime_info {
+                info.model = match &session {
+                    Some(session) => session
+                        .get_runtime_info()
+                        .await
+                        .map(|runtime| runtime.model)
+                        .unwrap_or_else(|_| switch.model.clone()),
+                    None => switch.model.clone(),
+                };
+            }
         }
         if switch.mode_id.is_some() {
             config.mode_id = switch.mode_id.clone();
@@ -11292,7 +11306,15 @@ impl AgentsCore {
     /// Set the agent's model (live session when attached) and
     /// persist it in `record.config.model` so a restart resumes
     /// with the chosen model. Unknown agent is `AgentNotFound`
-    /// (never a silent success); `None` clears the override.
+    /// (never a silent success); `None` clears the override:
+    /// a live session returns to its catalog/agent default
+    /// (or refuses the clear when it has no shape to apply
+    /// it, leaving config and stamp untouched), and runtime
+    /// info stamps the session's reported effective model —
+    /// the default after a clear, not `None` while the
+    /// process keeps the old model. With no live session
+    /// the cleared config applies the default at the next
+    /// create/resume.
     pub async fn set_model(&self, id: &str, model_id: Option<&str>) -> Result<()> {
         self.require_writable("set_model")?;
         if let Some(model) = model_id {
@@ -11311,8 +11333,17 @@ impl AgentsCore {
                 return Err(AgentsError::AgentNotFound(id.to_string()));
             }
         }
+        let mut effective_model = model_id.map(str::to_string);
+        let mut live_runtime = None;
         if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
             session.set_model(model_id).await?;
+            // Stamp what the session reports applied (the
+            // catalog/agent default after a clear); only a
+            // failed runtime read falls back to the request.
+            if let Ok(runtime) = session.get_runtime_info().await {
+                effective_model = runtime.model.clone();
+                live_runtime = Some(runtime);
+            }
         }
         let owned_id = id.to_string();
         let owned_model = model_id.map(str::to_string);
@@ -11320,9 +11351,14 @@ impl AgentsCore {
             let record = registry
                 .get_mut(&owned_id)
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            record.config.get_or_insert_with(Default::default).model = owned_model.clone();
-            if let Some(info) = &mut record.runtime_info {
-                info.model = owned_model;
+            record.config.get_or_insert_with(Default::default).model = owned_model;
+            match &mut record.runtime_info {
+                Some(info) => info.model = effective_model,
+                // No stamp yet but a live session applied
+                // the selection: adopt its reported runtime
+                // so the wire model is the effective model
+                // (the default after a clear), not null.
+                None => record.runtime_info = live_runtime,
             }
             record.touch();
             let snapshot = record.clone();
@@ -15200,6 +15236,10 @@ mod idle_collection_tests {
         interrupts: std::sync::atomic::AtomicUsize,
         archive_native_calls: std::sync::atomic::AtomicUsize,
         archive_native_fail: AtomicBool,
+        /// Effective model the fake session reports; a
+        /// clear lands on its catalog default, like the
+        /// real drivers.
+        model: std::sync::Mutex<Option<String>>,
     }
 
     impl FakeBehavior {
@@ -15267,7 +15307,7 @@ mod idle_collection_tests {
             Ok(RuntimeInfo {
                 provider: "mock".into(),
                 session_id: None,
-                model: None,
+                model: self.behavior.model.lock().unwrap().clone(),
                 thinking_option_id: None,
                 mode_id: None,
                 extra: None,
@@ -15292,7 +15332,10 @@ mod idle_collection_tests {
         async fn set_mode(&self, _m: &str) -> Result<()> {
             Ok(())
         }
-        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+        async fn set_model(&self, m: Option<&str>) -> Result<()> {
+            *self.behavior.model.lock().unwrap() = m
+                .map(str::to_string)
+                .or_else(|| Some("mock-default".into()));
             Ok(())
         }
         async fn set_thinking_option(&self, _t: Option<&str>) -> Result<()> {
@@ -16758,6 +16801,23 @@ mod idle_collection_tests {
             snap.record.config.as_ref().and_then(|c| c.model.as_deref()),
             Some("mock-9")
         );
+        // Live clear: config clears, runtime stamps the
+        // session's effective default, not None.
+        core.run_agent(&record.id, "hi").await.unwrap();
+        core.set_model(&record.id, None).await.unwrap();
+        let snap = core.snapshot(&record.id).unwrap();
+        assert_eq!(
+            snap.record.config.as_ref().and_then(|c| c.model.clone()),
+            None
+        );
+        assert_eq!(
+            snap.record
+                .runtime_info
+                .as_ref()
+                .and_then(|i| i.model.as_deref()),
+            Some("mock-default")
+        );
+        core.set_model(&record.id, Some("mock-9")).await.unwrap();
         core.stop().await.unwrap();
         // Restart on the same home: model + mode survive.
         let core2 = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));

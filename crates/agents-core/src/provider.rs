@@ -1180,6 +1180,22 @@ pub trait AgentSession: Send + Sync {
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>>;
     async fn get_current_mode(&self) -> Result<Option<String>>;
     async fn set_mode(&self, mode_id: &str) -> Result<()>;
+
+    /// Apply a model selection to this live session.
+    /// `None` clears the override: the session returns to
+    /// its catalog/agent default — the same effective
+    /// model session creation/resume with no model lands
+    /// on — and `get_runtime_info` reports that effective
+    /// model, never a stamped `None` while the process
+    /// keeps running the previously selected model. A
+    /// driver with no shape to apply the default live
+    /// (ACP/Pi when the default is unknown or unsendable,
+    /// MSP) refuses the clear explicitly, leaving the
+    /// current model and its stamp untouched; clearing
+    /// when already on the default is a no-op success.
+    /// The core persists `config.model = None` for a
+    /// clear and stamps runtime info from the session's
+    /// reported effective model.
     async fn set_model(&self, model_id: Option<&str>) -> Result<()>;
 
     /// Apply a thinking selection to this live session.

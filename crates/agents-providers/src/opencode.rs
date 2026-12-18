@@ -1583,6 +1583,7 @@ impl OpenCodeClient {
                     .clone()
                     .or_else(|| crate::common::default_model(&self.models)),
             ),
+            default_model: crate::common::default_model(&self.models),
             mode: Mutex::new(
                 config
                     .mode_id
@@ -1812,6 +1813,11 @@ pub struct OpenCodeSession {
     active: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Catalog default a clear (`set_model(None)`) returns
+    /// to, matching create/resume with no model; `None`
+    /// means the serve default (no `model` in the prompt
+    /// body).
+    default_model: Option<String>,
     mode: Mutex<String>,
     /// Merged `providerOptions` from creation/resume, mapped
     /// into every prompt body.
@@ -2949,7 +2955,14 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        // Model rides the prompt body, so the next turn
+        // picks this up live. Clear returns to the catalog
+        // default, the same effective model create/resume
+        // with no model stamps — never bare `None` past a
+        // configured default serve would not pick.
+        *self.model.lock().unwrap() = model_id
+            .map(str::to_string)
+            .or_else(|| self.default_model.clone());
         Ok(())
     }
 
@@ -3024,6 +3037,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn clear_model_returns_to_catalog_default() {
+        // Model rides the prompt body: live clear stamps
+        // the catalog default the next turn carries,
+        // matching create/resume with no model; no catalog
+        // default clears to the serve default (None).
+        let mut session = test_session(1, "build", false);
+        session.default_model = Some("xxx".into());
+        *session.model.lock().unwrap() = Some("yyy".into());
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        session.default_model = None;
+        session.set_model(None).await.unwrap();
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+    }
+
+    #[tokio::test]
     async fn can_stop_vetoes_active_execution_and_pending_permission() {
         let session = OpenCodeSession {
             provider_id: "opencode".into(),
@@ -3038,6 +3070,7 @@ mod tests {
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
+            default_model: None,
             mode: Mutex::new("build".into()),
             provider_options: None,
             system_prompt: None,
@@ -3105,6 +3138,7 @@ mod tests {
             active: AtomicBool::new(true),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
+            default_model: None,
             mode: Mutex::new("build".into()),
             provider_options: None,
             system_prompt: None,
@@ -3182,6 +3216,7 @@ mod tests {
             active: AtomicBool::new(active),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
+            default_model: None,
             mode: Mutex::new(mode.into()),
             provider_options: None,
             system_prompt: None,

@@ -639,6 +639,7 @@ impl CodexClient {
                     .clone()
                     .or_else(|| crate::common::default_model(&self.models)),
             ),
+            default_model: crate::common::default_model(&self.models),
             mode: Mutex::new(config.mode_id.clone().unwrap_or_else(|| "auto".to_string())),
             cwd: config.cwd.clone(),
             pending_permissions: Mutex::new(HashMap::new()),
@@ -871,6 +872,11 @@ pub struct CodexSession {
     native_turn_id: Mutex<Option<String>>,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
+    /// Catalog default a clear (`set_model(None)`) returns
+    /// to, matching create/resume with no model; `None`
+    /// means AppServer's own default (no `model` on
+    /// `turn/start`).
+    default_model: Option<String>,
     mode: Mutex<String>,
     cwd: String,
     /// Server approval requests awaiting respond_to_permission,
@@ -1585,7 +1591,14 @@ impl AgentSession for CodexSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
-        *self.model.lock().unwrap() = model_id.map(str::to_string);
+        // Model rides `turn/start`, so the next turn picks
+        // this up live. Clear returns to the catalog
+        // default, the same effective model create/resume
+        // with no model stamps — never bare `None` past a
+        // configured default AppServer would not pick.
+        *self.model.lock().unwrap() = model_id
+            .map(str::to_string)
+            .or_else(|| self.default_model.clone());
         Ok(())
     }
 
@@ -1938,6 +1951,7 @@ mod tests {
             native_turn_id: Mutex::new(None),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
+            default_model: None,
             mode: Mutex::new("auto".into()),
             cwd: "/tmp".into(),
             pending_permissions: Mutex::new(HashMap::new()),
@@ -2030,6 +2044,30 @@ done
         assert_eq!(turn["input"][0]["text"], "hi");
         assert_eq!(turn["effort"], "high");
         assert_eq!(turn["serviceTier"], "default");
+    }
+
+    #[tokio::test]
+    async fn clear_model_returns_to_catalog_default() {
+        // Model rides turn/start: live clear stamps the
+        // catalog default the next turn carries, matching
+        // create/resume with no model; no catalog default
+        // clears to AppServer's own default (None).
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "codex-test")
+                .await
+                .unwrap();
+        let mut session = test_session(transport, incoming);
+        session.default_model = Some("xxx".into());
+        *session.model.lock().unwrap() = Some("yyy".into());
+        session.set_model(None).await.unwrap();
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("xxx")
+        );
+        session.default_model = None;
+        session.set_model(None).await.unwrap();
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
