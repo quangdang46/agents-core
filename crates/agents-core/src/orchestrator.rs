@@ -107,6 +107,50 @@ pub struct ProviderRegistry {
     clients: HashMap<String, Arc<dyn AgentClient>>,
     metadata: HashMap<String, ProviderMetadata>,
     diagnostics: Vec<ProviderDiagnostic>,
+    /// Per-provider config fingerprint
+    /// ([`provider_config_fingerprint`]): hash of the
+    /// provider's override JSON + resolved `extends` (plus
+    /// builder-supplied resolved env / discovered models).
+    /// A registry replace evicts idle sessions whose
+    /// provider fingerprint changed, so a same-id rebuild
+    /// with new env/command/models/options respawns instead
+    /// of serving the old process indefinitely; an unchanged
+    /// fingerprint (rebuild-all on an unrelated patch or
+    /// MCP reload) keeps live sessions. Absent = unknown
+    /// (manually registered client).
+    fingerprints: HashMap<String, String>,
+}
+
+/// Config fingerprint for one provider: SHA-256 (hex) of
+/// the canonical JSON of `{provider, extends, override,
+/// extra}`. `extends` is the resolved base (the override's
+/// `extends`, else the provider id itself); `extra` carries
+/// builder-resolved inputs that are not in the override
+/// JSON (resolved `envPassThrough` values, Claude
+/// settings-discovered models) so a change there also
+/// respawns idle sessions on the next registry replace.
+/// The hash is in-memory only and never logged, so secret
+/// env values in the input do not leak through it.
+pub fn provider_config_fingerprint(
+    provider: &str,
+    over: Option<&crate::config::ProviderOverride>,
+    extra: serde_json::Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let extends = over
+        .and_then(|over| over.extends.as_deref())
+        .unwrap_or(provider);
+    let payload = serde_json::json!({
+        "provider": provider,
+        "extends": extends,
+        "override": over,
+        "extra": extra,
+    });
+    let canonical = canonical_json(&payload);
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl ProviderRegistry {
@@ -120,7 +164,20 @@ impl ProviderRegistry {
         // over a broken one must not keep listing its error).
         self.diagnostics
             .retain(|existing| existing.provider != client.provider());
+        // A manually (re)registered client has no known
+        // config fingerprint until the builder sets one.
+        self.fingerprints.remove(client.provider());
         self.clients.insert(client.provider().to_string(), client);
+    }
+
+    /// Record the config fingerprint for a provider id
+    /// (registry builders, after registering clients).
+    pub fn set_fingerprint(&mut self, provider: &str, fingerprint: String) {
+        self.fingerprints.insert(provider.to_string(), fingerprint);
+    }
+
+    pub fn fingerprint(&self, provider: &str) -> Option<&str> {
+        self.fingerprints.get(provider).map(String::as_str)
     }
 
     pub fn register_with_metadata(
@@ -180,6 +237,7 @@ impl ProviderRegistry {
     pub fn unregister(&mut self, provider: &str) {
         self.clients.remove(provider);
         self.metadata.remove(provider);
+        self.fingerprints.remove(provider);
     }
 
     pub fn get(&self, provider: &str) -> Option<Arc<dyn AgentClient>> {
@@ -242,6 +300,9 @@ impl ProviderRegistry {
         }
         for (id, metadata) in other.metadata {
             self.metadata.insert(id, metadata);
+        }
+        for (id, fingerprint) in other.fingerprints {
+            self.fingerprints.insert(id, fingerprint);
         }
         for diagnostic in other.diagnostics {
             self.add_diagnostic(diagnostic);
@@ -1774,6 +1835,18 @@ struct Inner {
     /// Entries for ids no longer in `sessions` are ignored
     /// and cleaned by prune.
     session_clients: Mutex<HashMap<String, Arc<dyn AgentClient>>>,
+    /// Config fingerprint of the provider registry the live
+    /// session was created under, by agent id (`None` =
+    /// unknown/manual registration). A registry replace
+    /// whose fingerprint for the session's provider differs
+    /// evicts the session once idle (mid-turn/pending at
+    /// replace time evicts at the next `ensure_session`),
+    /// so a same-id config change respawns with the new
+    /// env/command/models instead of serving the old
+    /// process indefinitely. Entries for ids no longer in
+    /// `sessions` are cleaned by prune, like
+    /// `session_clients`.
+    session_fingerprints: Mutex<HashMap<String, Option<String>>>,
     queues: Mutex<HashMap<String, MessageQueue>>,
     /// Serializes queue snapshot+persist so a stale snapshot taken
     /// before a concurrent admission cannot overwrite the newer
@@ -2134,6 +2207,7 @@ impl AgentsCore {
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 session_clients: Mutex::new(HashMap::new()),
+                session_fingerprints: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
                 queue_persist_lock: Mutex::new(()),
                 queue_persisted_fingerprints: std::sync::Mutex::new(HashMap::new()),
@@ -2546,13 +2620,20 @@ impl AgentsCore {
     /// lingering from the launch registry. Idle sessions of a
     /// provider absent from the new registry are evicted and
     /// closed (a disabled provider must not keep serving turns
-    /// from cache); a session mid-turn or holding pending
-    /// permissions finishes its turn, and a later replace (or
-    /// `ensure_session`) evicts it once idle. Retired clients
-    /// (removed, or same id rebuilt) whose provider has no live
-    /// session and no in-flight session creation shut down now;
-    /// the rest stay retired until a later replace prunes them
-    /// or core stop shuts them down.
+    /// from cache), and so are idle sessions whose provider's
+    /// config fingerprint changed (same id rebuilt with new
+    /// env/command/models/options: the next turn respawns
+    /// under the new config instead of serving the old
+    /// process indefinitely). An unchanged fingerprint —
+    /// rebuild-all on an unrelated daemon patch or an MCP
+    /// reload — keeps live sessions. A session mid-turn or
+    /// holding pending permissions finishes its turn, and a
+    /// later replace (or `ensure_session`) evicts it once
+    /// idle. Retired clients (removed, or same id rebuilt)
+    /// whose provider has no live session and no in-flight
+    /// session creation shut down now; the rest stay retired
+    /// until a later replace prunes them or core stop shuts
+    /// them down.
     pub async fn replace_provider_registry(&self, registry: ProviderRegistry) {
         let retired = {
             let mut current = self.inner.providers.write().await;
@@ -2573,30 +2654,46 @@ impl AgentsCore {
         if !retired.is_empty() {
             self.inner.retired_clients.lock().await.extend(retired);
         }
-        // Evict idle sessions whose provider is absent from the
-        // new registry — removed by this replace, or by an
-        // earlier one while the session was mid-turn.
-        let live_providers: HashSet<String> = self
-            .inner
-            .providers
-            .read()
-            .await
-            .clients
-            .keys()
-            .cloned()
-            .collect();
+        // Evict idle sessions whose provider is absent from
+        // the new registry or whose recorded config
+        // fingerprint no longer matches it — removed/changed
+        // by this replace, or by an earlier one while the
+        // session was mid-turn.
+        let (live_providers, fingerprints): (HashSet<String>, HashMap<String, Option<String>>) = {
+            let registry = self.inner.providers.read().await;
+            (
+                registry.clients.keys().cloned().collect(),
+                registry
+                    .clients
+                    .keys()
+                    .map(|id| (id.clone(), registry.fingerprint(id).map(str::to_string)))
+                    .collect(),
+            )
+        };
+        let recorded = self.inner.session_fingerprints.lock().await.clone();
         let evicted: Vec<Arc<dyn AgentSession>> = {
             let mut sessions = self.inner.sessions.lock().await;
             let ids: Vec<String> = sessions
                 .iter()
-                .filter(|(_, session)| {
-                    !live_providers.contains(session.provider())
+                .filter(|(id, session)| {
+                    let stale = !live_providers.contains(session.provider())
+                        || recorded.get(*id).cloned().flatten()
+                            != fingerprints.get(session.provider()).cloned().flatten();
+                    stale
                         && !session.is_turn_active()
                         && session.get_pending_permissions().is_empty()
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+            let evicted: Vec<Arc<dyn AgentSession>> =
+                ids.iter().filter_map(|id| sessions.remove(id)).collect();
+            if !ids.is_empty() {
+                let mut recorded = self.inner.session_fingerprints.lock().await;
+                for id in &ids {
+                    recorded.remove(id);
+                }
+            }
+            evicted
         };
         close_sessions_parallel(evicted).await;
         self.prune_retired_clients().await;
@@ -2615,6 +2712,11 @@ impl AgentsCore {
             map.retain(|id, _| live_ids.contains(id));
             map.values().cloned().collect()
         };
+        self.inner
+            .session_fingerprints
+            .lock()
+            .await
+            .retain(|id, _| live_ids.contains(id));
         // Sessions with no recorded client instance still
         // back their provider's retired clients.
         let untracked_providers: HashSet<String> = {
@@ -3468,6 +3570,7 @@ impl AgentsCore {
             self.inner.projections.lock().await.remove(id);
             self.inner.idle_collect_not_before.lock().await.remove(id);
             self.inner.session_clients.lock().await.remove(id);
+            self.inner.session_fingerprints.lock().await.remove(id);
             self.inner.queue_versions.lock().unwrap().remove(id);
             self.inner
                 .queue_persisted_fingerprints
@@ -4674,23 +4777,31 @@ impl AgentsCore {
         // the eviction re-lock below.
         let cached = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = cached {
-            // A session whose provider was removed/disabled by
-            // a registry replace while it was mid-turn is
+            // A session whose provider was removed/disabled —
+            // or whose config fingerprint changed — in a
+            // registry replace while it was mid-turn is
             // evicted once idle instead of serving new turns
-            // from cache forever; the lookup below then fails
-            // ProviderUnavailable. Mid-turn/pending sessions
-            // keep serving their current turn.
-            let provider_gone = self
+            // from cache forever (removed: the lookup below
+            // then fails ProviderUnavailable; changed: it
+            // respawns under the new config). Mid-turn/pending
+            // sessions keep serving their current turn.
+            let (provider_gone, current_fingerprint) = {
+                let registry = self.inner.providers.read().await;
+                (
+                    registry.get(session.provider()).is_none(),
+                    registry.fingerprint(session.provider()).map(str::to_string),
+                )
+            };
+            let recorded_fingerprint = self
                 .inner
-                .providers
-                .read()
+                .session_fingerprints
+                .lock()
                 .await
-                .get(session.provider())
-                .is_none();
-            if provider_gone
-                && !session.is_turn_active()
-                && session.get_pending_permissions().is_empty()
-            {
+                .get(id)
+                .cloned()
+                .flatten();
+            let stale = provider_gone || recorded_fingerprint != current_fingerprint;
+            if stale && !session.is_turn_active() && session.get_pending_permissions().is_empty() {
                 let removed = {
                     let mut sessions = self.inner.sessions.lock().await;
                     match sessions.get(id) {
@@ -4699,6 +4810,7 @@ impl AgentsCore {
                     }
                 };
                 if let Some(evicted) = removed {
+                    self.inner.session_fingerprints.lock().await.remove(id);
                     let _ = evicted.close().await;
                 }
             } else if !session.is_dead() {
@@ -4734,13 +4846,14 @@ impl AgentsCore {
         // in the sessions map until it is inserted).
         let _creation =
             SessionCreationGuard::new(self.inner.session_creations.clone(), &record.provider);
-        let client = self
-            .inner
-            .providers
-            .read()
-            .await
-            .get(&record.provider)
-            .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?;
+        let (client, fingerprint) = {
+            let registry = self.inner.providers.read().await;
+            let client = registry
+                .get(&record.provider)
+                .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?;
+            let fingerprint = registry.fingerprint(&record.provider).map(str::to_string);
+            (client, fingerprint)
+        };
         let config = self.session_config_for_async(&record).await;
         let handle = dead_handle.or_else(|| record.persistence.clone());
         let session = if let Some(handle) = &handle {
@@ -4780,6 +4893,11 @@ impl AgentsCore {
             .lock()
             .await
             .insert(id.to_string(), client);
+        self.inner
+            .session_fingerprints
+            .lock()
+            .await
+            .insert(id.to_string(), fingerprint);
         Ok(session)
     }
 
@@ -6222,6 +6340,18 @@ impl AgentsCore {
             .lock()
             .await
             .insert(id.to_string(), client);
+        let fingerprint = self
+            .inner
+            .providers
+            .read()
+            .await
+            .fingerprint(target)
+            .map(str::to_string);
+        self.inner
+            .session_fingerprints
+            .lock()
+            .await
+            .insert(id.to_string(), fingerprint);
         let from_session_id = old_session
             .as_ref()
             .and_then(|s| s.id())
@@ -9721,6 +9851,7 @@ impl AgentsCore {
         // creation receipts stay: deleting the agent must not
         // make its creation key reusable.
         self.inner.session_clients.lock().await.remove(id);
+        self.inner.session_fingerprints.lock().await.remove(id);
         self.inner.idle_collect_not_before.lock().await.remove(id);
         self.clear_rewind_intent_async(id).await;
         self.inner
@@ -15903,6 +16034,8 @@ mod start_mode_tests {
     /// Provider client that only counts session creations and
     /// turns, so a test can prove startup ran no recovery turn.
     struct CountingClient {
+        provider: &'static str,
+        pending: Arc<AtomicBool>,
         sessions: Arc<AtomicUsize>,
         turns: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
@@ -15925,6 +16058,8 @@ mod start_mode_tests {
     }
 
     struct CountingSession {
+        provider: &'static str,
+        pending: Arc<AtomicBool>,
         turns: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
         dead: bool,
@@ -15936,7 +16071,7 @@ mod start_mode_tests {
     #[async_trait::async_trait]
     impl AgentSession for CountingSession {
         fn provider(&self) -> &str {
-            "mock"
+            self.provider
         }
         fn id(&self) -> Option<String> {
             Some("counting".into())
@@ -15981,7 +16116,7 @@ mod start_mode_tests {
         }
         async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
             Ok(RuntimeInfo {
-                provider: "mock".into(),
+                provider: self.provider.into(),
                 session_id: None,
                 model: None,
                 thinking_option_id: None,
@@ -16002,7 +16137,20 @@ mod start_mode_tests {
             Ok(())
         }
         fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
-            vec![]
+            if self.pending.load(Ordering::SeqCst) {
+                vec![crate::provider::AgentPermissionRequest {
+                    id: "perm-1".into(),
+                    provider: self.provider.into(),
+                    name: "Bash".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                }]
+            } else {
+                vec![]
+            }
         }
         async fn respond_to_permission(
             &self,
@@ -16023,7 +16171,7 @@ mod start_mode_tests {
     #[async_trait::async_trait]
     impl AgentClient for CountingClient {
         fn provider(&self) -> &str {
-            "mock"
+            self.provider
         }
         fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
             &self.flags
@@ -16031,6 +16179,8 @@ mod start_mode_tests {
         async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
             let generation = self.sessions.fetch_add(1, Ordering::SeqCst);
             Ok(Arc::new(CountingSession {
+                provider: self.provider,
+                pending: self.pending.clone(),
                 turns: self.turns.clone(),
                 flags: self.flags.clone(),
                 dead: self.dead_first && generation == 0,
@@ -16144,6 +16294,8 @@ mod start_mode_tests {
         let turns = Arc::new(AtomicUsize::new(0));
         let core = AgentsCore::new(CoreConfig::new(home.to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: sessions.clone(),
             turns: turns.clone(),
             flags: Default::default(),
@@ -16582,6 +16734,8 @@ mod start_mode_tests {
         let turns = Arc::new(AtomicUsize::new(0));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: sessions.clone(),
             turns: turns.clone(),
             flags: Default::default(),
@@ -16624,6 +16778,8 @@ mod start_mode_tests {
         let resume_failure = Arc::new(AtomicUsize::new(1));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: sessions.clone(),
             turns: Arc::new(AtomicUsize::new(0)),
             flags: Default::default(),
@@ -16682,6 +16838,8 @@ mod start_mode_tests {
         let home = tempfile::tempdir().unwrap();
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: Arc::new(AtomicUsize::new(0)),
             turns: Arc::new(AtomicUsize::new(0)),
             flags: Default::default(),
@@ -16745,6 +16903,8 @@ mod start_mode_tests {
         let shutdown_started = Arc::new(AtomicBool::new(false));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: Arc::new(AtomicUsize::new(0)),
             turns: Arc::new(AtomicUsize::new(0)),
             flags: Default::default(),
@@ -16795,8 +16955,33 @@ mod start_mode_tests {
         active: Arc<AtomicBool>,
         close_release: Arc<AtomicBool>,
     ) -> CountingClient {
+        counting_client_for(
+            "mock",
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            shutdown_started,
+            shutdown_release,
+            closes,
+            active,
+            close_release,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn counting_client_for(
+        provider: &'static str,
+        sessions: Arc<AtomicUsize>,
+        pending: Arc<AtomicBool>,
+        shutdown_started: Arc<AtomicBool>,
+        shutdown_release: Arc<AtomicBool>,
+        closes: Arc<AtomicUsize>,
+        active: Arc<AtomicBool>,
+        close_release: Arc<AtomicBool>,
+    ) -> CountingClient {
         CountingClient {
-            sessions: Arc::new(AtomicUsize::new(0)),
+            provider,
+            pending,
+            sessions,
             turns: Arc::new(AtomicUsize::new(0)),
             flags: Default::default(),
             dead_first: false,
@@ -16886,9 +17071,12 @@ mod start_mode_tests {
 
     #[tokio::test]
     async fn registry_replace_rebuilt_client_kept_while_session_live() {
-        // Same provider id rebuilt: the old client backs the
-        // live session, so it is kept; after the session closes,
-        // the next replace prunes the old client only.
+        // Same provider id rebuilt with an unchanged config
+        // fingerprint (both unknown here): the live session is
+        // kept and the old client backs it; after the session
+        // closes, the next replace prunes the old client only.
+        // A changed fingerprint evicts instead — see
+        // registry_replace_changed_fingerprint_evicts_idle_only.
         let home = tempfile::tempdir().unwrap();
         let old_shutdown = Arc::new(AtomicBool::new(false));
         let new_shutdown = Arc::new(AtomicBool::new(false));
@@ -16917,6 +17105,10 @@ mod start_mode_tests {
             !old_shutdown.load(Ordering::SeqCst),
             "old client backs live session"
         );
+        assert!(
+            core.inner.sessions.lock().await.contains_key(&record.id),
+            "unchanged fingerprint keeps the live session"
+        );
         core.close_agent(&record.id).await.unwrap();
         let mut registry = ProviderRegistry::new();
         registry.register(Arc::new(counting_client(
@@ -16933,6 +17125,132 @@ mod start_mode_tests {
             new_shutdown.load(Ordering::SeqCst),
             "current client shuts at stop"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_replace_changed_fingerprint_evicts_idle_only() {
+        // Patch provider A's env: idle A respawns under the
+        // new config on the next turn, B is untouched, and a
+        // rebuild-all with unchanged fingerprints (unrelated
+        // daemon patch / MCP reload) evicts nobody. A
+        // mid-turn/pending A session finishes first and
+        // evicts at the next ensure.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let fp = |provider: &str, env: &str| {
+            let over: crate::config::ProviderOverride = serde_json::from_value(
+                serde_json::json!({ "extends": "mock", "env": { "TOKEN": env } }),
+            )
+            .unwrap();
+            provider_config_fingerprint(provider, Some(&over), serde_json::json!({}))
+        };
+        // (sessions, closes, active, pending) per client.
+        type Counters = (
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+            Arc<AtomicBool>,
+            Arc<AtomicBool>,
+        );
+        let counters = || -> Counters {
+            (
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let client = |provider: &'static str, c: &Counters| {
+            counting_client_for(
+                provider,
+                c.0.clone(),
+                c.3.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+                c.1.clone(),
+                c.2.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )
+        };
+        let a_old = counters();
+        let b_old = counters();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(client("prov-a", &a_old)));
+        registry.set_fingerprint("prov-a", fp("prov-a", "old"));
+        registry.register(Arc::new(client("prov-b", &b_old)));
+        registry.set_fingerprint("prov-b", fp("prov-b", "same"));
+        core.register_provider_registry(registry).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let mut records = Vec::new();
+        for provider in ["prov-a", "prov-b"] {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            core.run_agent(&record.id, "hello").await.unwrap();
+            records.push(record);
+        }
+        assert_eq!(a_old.0.load(Ordering::SeqCst), 1);
+        assert_eq!(b_old.0.load(Ordering::SeqCst), 1);
+
+        // Rebuild-all, fingerprints unchanged: nobody evicts,
+        // next turns reuse the old sessions.
+        let a_rebuilt = counters();
+        let b_rebuilt = counters();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(client("prov-a", &a_rebuilt)));
+        registry.set_fingerprint("prov-a", fp("prov-a", "old"));
+        registry.register(Arc::new(client("prov-b", &b_rebuilt)));
+        registry.set_fingerprint("prov-b", fp("prov-b", "same"));
+        core.replace_provider_registry(registry).await;
+        assert_eq!(a_old.1.load(Ordering::SeqCst), 0, "unchanged A kept");
+        assert_eq!(b_old.1.load(Ordering::SeqCst), 0, "unchanged B kept");
+        core.run_agent(&records[0].id, "again").await.unwrap();
+        assert_eq!(a_rebuilt.0.load(Ordering::SeqCst), 0, "A session reused");
+
+        // A's env changes while A is mid-turn with a pending
+        // permission: no eviction at replace.
+        a_old.2.store(true, Ordering::SeqCst);
+        a_old.3.store(true, Ordering::SeqCst);
+        let a_new = counters();
+        let b_new = counters();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(client("prov-a", &a_new)));
+        registry.set_fingerprint("prov-a", fp("prov-a", "new"));
+        registry.register(Arc::new(client("prov-b", &b_new)));
+        registry.set_fingerprint("prov-b", fp("prov-b", "same"));
+        core.replace_provider_registry(registry).await;
+        assert_eq!(a_old.1.load(Ordering::SeqCst), 0, "mid-turn A kept");
+        assert_eq!(b_old.1.load(Ordering::SeqCst), 0, "B untouched");
+
+        // Once idle, the next A turn evicts the old session
+        // and respawns under the new client (new env).
+        a_old.2.store(false, Ordering::SeqCst);
+        a_old.3.store(false, Ordering::SeqCst);
+        core.run_agent(&records[0].id, "new env").await.unwrap();
+        assert_eq!(a_old.1.load(Ordering::SeqCst), 1, "stale A evicted");
+        assert_eq!(a_new.0.load(Ordering::SeqCst), 1, "A respawned new");
+        // B never respawned: its old session still serves.
+        core.run_agent(&records[1].id, "still").await.unwrap();
+        assert_eq!(b_old.1.load(Ordering::SeqCst), 0, "B session kept");
+        assert_eq!(b_new.0.load(Ordering::SeqCst), 0, "B not respawned");
+        assert_eq!(b_old.0.load(Ordering::SeqCst), 1);
+        // Idle at replace time: B's fingerprint change evicts
+        // immediately, without waiting for the next turn.
+        let b_changed = counters();
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(client("prov-a", &counters())));
+        registry.set_fingerprint("prov-a", fp("prov-a", "new"));
+        registry.register(Arc::new(client("prov-b", &b_changed)));
+        registry.set_fingerprint("prov-b", fp("prov-b", "changed"));
+        core.replace_provider_registry(registry).await;
+        assert_eq!(b_old.1.load(Ordering::SeqCst), 1, "idle stale B evicted");
+        core.run_agent(&records[1].id, "new env").await.unwrap();
+        assert_eq!(b_changed.0.load(Ordering::SeqCst), 1, "B respawned new");
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -18530,6 +18848,8 @@ mod start_mode_tests {
         let shutdown_release = Arc::new(AtomicBool::new(false));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(CountingClient {
+            provider: "mock",
+            pending: Arc::new(AtomicBool::new(false)),
             sessions: Arc::new(AtomicUsize::new(0)),
             turns: Arc::new(AtomicUsize::new(0)),
             flags: Default::default(),

@@ -9,7 +9,10 @@ use crate::mock::MockClient;
 use crate::opencode::OpenCodeClient;
 use crate::pi::PiClient;
 use agents_core::provider::AgentModelDefinition;
-use agents_core::{ProviderDiagnostic, ProviderMetadata, ProviderOverride, ProviderRegistry};
+use agents_core::{
+    provider_config_fingerprint, ProviderDiagnostic, ProviderMetadata, ProviderOverride,
+    ProviderRegistry,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -672,6 +675,27 @@ fn registry_with_discovered_claude_models(
         let metadata = metadata(over, &spec.label);
         register_cli(&mut registry, spec, metadata);
     }
+    // Per-provider config fingerprints for registry-replace
+    // eviction: hash of override JSON + resolved extends,
+    // plus resolved env (envPassThrough values can change
+    // without a config edit) and, for built-in claude, the
+    // settings-discovered models. Rebuild-all with the same
+    // config yields identical fingerprints, so live sessions
+    // of unchanged providers are kept; a changed provider's
+    // idle sessions respawn under the new config.
+    for id in registry.listing_ids() {
+        let over = overrides.get(&id);
+        let extra = serde_json::json!({
+            "resolvedEnv": over.map(resolved_env).unwrap_or_default(),
+            "discoveredClaudeModels": if id == "claude" {
+                discovered_claude_models
+            } else {
+                &[][..]
+            },
+        });
+        let fingerprint = provider_config_fingerprint(&id, over, extra);
+        registry.set_fingerprint(&id, fingerprint);
+    }
     registry
 }
 
@@ -982,6 +1006,33 @@ mod tests {
 
     fn overrides_from_json(json: serde_json::Value) -> HashMap<String, ProviderOverride> {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn provider_fingerprints_stable_across_rebuild_and_change_with_env() {
+        // Rebuild-all (daemon patch / MCP reload) with the
+        // same config yields identical fingerprints, so live
+        // sessions are kept; changing one provider's env
+        // changes only that provider's fingerprint.
+        let build = |env: &str| {
+            registry_with_overrides_and_claude_settings(
+                &overrides_from_json(serde_json::json!({
+                    "prov-a": { "extends": "mock", "env": { "TOKEN": env } },
+                    "prov-b": { "extends": "mock", "env": { "TOKEN": "same" } }
+                })),
+                None,
+            )
+        };
+        let first = build("old");
+        let rebuilt = build("old");
+        for id in ["prov-a", "prov-b", "claude", "codex"] {
+            assert!(first.fingerprint(id).is_some(), "{id}");
+            assert_eq!(first.fingerprint(id), rebuilt.fingerprint(id), "{id}");
+        }
+        let changed = build("new");
+        assert_ne!(first.fingerprint("prov-a"), changed.fingerprint("prov-a"));
+        assert_eq!(first.fingerprint("prov-b"), changed.fingerprint("prov-b"));
+        assert_eq!(first.fingerprint("claude"), changed.fingerprint("claude"));
     }
 
     #[tokio::test]

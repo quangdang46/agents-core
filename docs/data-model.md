@@ -326,7 +326,12 @@ Known provider registry fields — `extends`, `label`, `description`, `order`, `
 `args`, `env`, `envPassThrough`, `enabled`, `models`, `additionalModels`, and
 `options.rpcTimeoutMs` — apply when patched through `daemon.config.update`, because the
 daemon rebuilds the registry; editing `config.json` directly takes effect on restart or
-the next such patch.
+the next such patch. Applying includes live sessions: each provider's config
+fingerprint (hash of its override JSON and resolved `extends`, plus resolved
+env) is compared on replace, idle sessions of a changed provider are evicted
+and respawn under the new config on the next turn, unchanged providers keep
+their sessions across the rebuild-all, and a mid-turn/permission-pending
+session is evicted once idle (docs/custom-providers.md).
 Startup-only fields — `daemon.listen`, `daemon.hostnames`, `daemon.cors.allowedOrigins`,
 `daemon.git.*`, `agents.resumeOnStartup`/`resumePrompt`, `pluginsEnabled`, known
 `plugins.<id>` fields, and unknown top-level sections — are written immediately but
