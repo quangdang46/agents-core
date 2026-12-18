@@ -6,7 +6,44 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 51 (2026-12-18, stacked on main `b28cd1e`, 12 units
+- Loop 52 (2026-12-18, stacked on main `d506088`, 12 units
+  + docs): size estimators charge deep subtrees past the
+  former depth cut and empty containers in stored extras;
+  legacy config password cleanup is best-effort after the
+  password commit lands (eviction/epoch refresh always run);
+  undeliverable permission-response fields (selectedActionId,
+  deny message) refuse per driver before the pending request
+  is consumed; live set_mode refuses a selection a
+  mode-overriding providerOptions value would undo, naming
+  the mismatching keys, offline checks included; ACP learns
+  mcpCapabilities (http/sse transports gated on the
+  advertisement), protocolVersion must be exactly integer 1,
+  dynamic modes follow the advertised mode select; catalog
+  completeness: additionalModels-only stays incomplete,
+  defaultModeId only from a reported current value, mock
+  catalog/flags and supportsMcpServers typing honest; plugin
+  initialize declarations strict (unknown keys, hook and
+  capability names, capability/collection match) and tool
+  inputSchema enforced host-side; core teardown resumable
+  after an aborted start/stop instead of an ok no-op; daemon
+  plugin startup concurrent while accepting, RAII serve
+  cleanup on abort/shutdown; flock-bound RPCs spawn under
+  the long-RPC cap, password hashing capped at 2 concurrent,
+  external-state fingerprint mixes stat fields so same-len
+  mtime-restored edits are seen; MCP slug-less worktree
+  create records the existing worktree, explicit null means
+  absent for optionals, notification envelope exact; CLI
+  plugin/doctor/logs/forge/status parity and typed daemon
+  startup exits (policy/config 2, OS bind/IO 1). Tests 1763
+  passed / 0 failed / 2 ignored measured workspace stack
+  head (loop 51 baseline 1727); fmt --check CI package list
+  clean on every loop-52 branch. Real 4-provider dogfood
+  NOT claimed in coordinator env (key absent) — parent
+  re-runs real gate before shipping. Backlog remaining:
+  schedule claim / pairing redeem detached-commit audit,
+  receipt retention TTL (owner); owner/design/external list
+  otherwise unchanged.
+- Loop 51 (2026-12-18, merged to main `d506088` through PR #679, 12 units
   + docs): provider honesty audit — providerOptions rejected
   key-specifically on drivers that consume none
   (supportsProviderOptions, Claude/Codex/OpenCode serve
