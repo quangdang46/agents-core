@@ -6596,10 +6596,11 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
     );
 
     // Provider patch classification through the registry
-    // rebuild: known registry paths (label, rpcTimeoutMs) and
-    // the live disallowedTools apply; a far-unknown override
-    // key and options.clientCapabilities have no consumer and
-    // stay stored-no-consumer, never applied.
+    // rebuild: the known registry path (label) and the live
+    // disallowedTools apply; a far-unknown override key,
+    // options.clientCapabilities, and options.rpcTimeoutMs
+    // on claude (Pi-only) have no consumer and stay
+    // stored-no-consumer, never applied.
     owner
         .send(json!({
             "type": "daemon.config.update.request",
@@ -6621,7 +6622,6 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
         json!([
             "agents.providers.claude.disallowedTools",
             "agents.providers.claude.label",
-            "agents.providers.claude.options.rpcTimeoutMs",
         ]),
         "{provider}"
     );
@@ -6631,6 +6631,7 @@ async fn daemon_config_get_update_permissions_redaction_and_classification() {
         json!([
             "agents.providers.claude.futureKnob",
             "agents.providers.claude.options.clientCapabilities.fs",
+            "agents.providers.claude.options.rpcTimeoutMs",
         ]),
         "{provider}"
     );

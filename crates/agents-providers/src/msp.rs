@@ -362,7 +362,12 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
     static CAPS: std::sync::OnceLock<AgentCapabilityFlags> = std::sync::OnceLock::new();
     CAPS.get_or_init(|| AgentCapabilityFlags {
         supports_session_persistence: true,
-        supports_dynamic_modes: true,
+        // Mode is never sent: session/start hardcodes
+        // approvalMode "onRequest" and no proven mapping
+        // from a mode id to an approvalMode is wired, so
+        // only the default mode is accepted (validate_msp_mode)
+        // and dynamic modes are not claimed.
+        supports_dynamic_modes: false,
         // session/start + session/resume send mcpServers: []
         // and no proven shape carries the configured servers:
         // reject them, never drop.
@@ -382,21 +387,35 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
     })
 }
 
-/// MSP catalog modes. The MSP client is library-only and
-/// unproven against a live Muse host, so no mode's
-/// unattended semantics are known — `is_unattended: None`
-/// (absent on the wire) for every mode, including
-/// `full-access`, never a guessed attended `false`.
+/// MSP catalog modes: only `default`. The mode id is never
+/// sent on the wire — `session/start` hardcodes
+/// `approvalMode: "onRequest"` and no proven mapping from a
+/// mode id (`ask`/`strict`/`full-access`) to an MSP
+/// approvalMode is wired in-tree — so publishing those modes
+/// claimed a selection the session would silently not apply.
+/// The MSP client is library-only and unproven against a
+/// live Muse host, so even `default`'s unattended semantics
+/// are unknown — `is_unattended: None` (absent on the wire),
+/// never a guessed attended `false`.
 fn msp_modes() -> Vec<AgentMode> {
-    [
-        ("default", "Default"),
-        ("ask", "Ask"),
-        ("strict", "Strict"),
-        ("full-access", "Full access"),
-    ]
-    .into_iter()
-    .map(|(id, label)| crate::common::mode(id, label, None))
-    .collect()
+    vec![crate::common::mode("default", "Default", None)]
+}
+
+/// Reject any non-default mode at create/resume/set: it
+/// cannot reach the provider (see [`msp_modes`]), so
+/// accepting it would stamp runtime info the session never
+/// applied. Previously catalogued ids get the explicit
+/// not-deliverable error; anything else is unknown.
+fn validate_msp_mode(mode_id: Option<&str>) -> Result<()> {
+    match mode_id {
+        None | Some("default") => Ok(()),
+        Some(mode @ ("ask" | "strict" | "full-access")) => {
+            Err(AgentsError::InvalidConfig(format!(
+ "mode '{mode}' cannot be applied on provider 'muse': no proven MSP approvalMode mapping is wired for this driver (session/start always sends approvalMode 'onRequest'), so only the 'default' mode is accepted (docs/providers.md capability matrix)"
+            )))
+        }
+        Some(_) => crate::common::validate_mode("muse", &msp_modes(), mode_id),
+    }
 }
 
 #[async_trait]
@@ -418,7 +437,7 @@ impl AgentClient for MspClient {
             config.model.as_deref(),
             None,
         )?;
-        crate::common::validate_mode("muse", &msp_modes(), config.mode_id.as_deref())?;
+        validate_msp_mode(config.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -507,7 +526,7 @@ impl AgentClient for MspClient {
             overrides.model.as_deref(),
             None,
         )?;
-        crate::common::validate_mode("muse", &msp_modes(), overrides.mode_id.as_deref())?;
+        validate_msp_mode(overrides.mode_id.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -541,6 +560,26 @@ impl AgentClient for MspClient {
                 AgentsError::provider("muse", "MSP session/resume gave no sessionId")
             })?
             .to_string();
+        // session/resume carries no modelId: the resumed
+        // session keeps the model it was created with. Stamp
+        // only what the server reports, and refuse a
+        // requested model it does not confirm instead of
+        // stamping the request locally (the live set_model
+        // refusal is the same rule).
+        let resumed_model = resumed
+            .get("session")
+            .and_then(|s| s.get("modelId"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(requested) = overrides.model.as_deref() {
+            if resumed_model.as_deref() != Some(requested) {
+                transport.kill_child();
+                return Err(AgentsError::InvalidConfig(format!(
+ "model '{requested}' cannot be applied on resume of provider 'muse': session/resume sends no model and the resumed session reports model '{}'; start a new session with the desired model (docs/providers.md capability matrix)",
+                    resumed_model.as_deref().unwrap_or("none")
+                )));
+            }
+        }
         let view_cursor = resumed
             .get("viewCursor")
             .and_then(|v| v.as_str())
@@ -555,7 +594,7 @@ impl AgentClient for MspClient {
             active_turn_id: Mutex::new(None),
             native_turn_id: Mutex::new(None),
             turn_counter: AtomicU64::new(0),
-            model: Mutex::new(overrides.model.clone()),
+            model: Mutex::new(resumed_model),
             mode: Mutex::new(
                 overrides
                     .mode_id
@@ -1075,7 +1114,11 @@ impl AgentSession for MspSession {
     }
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
-        crate::common::validate_mode("muse", &msp_modes(), Some(mode_id))?;
+        // No live mode surface is wired: re-selecting the
+        // current (default) mode is a no-op, any change
+        // refuses instead of stamping a mode this process
+        // does not run with.
+        validate_msp_mode(Some(mode_id))?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         Ok(())
     }
@@ -1138,9 +1181,12 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_modes_publish_unknown_is_unattended() {
-        // Library-only/unproven: every mode, `full-access`
-        // included, publishes absent rather than a guessed
-        // attended `false`.
+        // Only `default` is published: the mode id is never
+        // sent (approvalMode is hardcoded), so ask/strict/
+        // full-access would claim a selection the session
+        // does not apply. Library-only/unproven: `default`
+        // publishes absent isUnattended rather than a guessed
+        // attended `false`, and dynamic modes are not claimed.
         let client = MspClient::with_command(PathBuf::from("/nonexistent/muse"), Vec::new());
         let catalog = client.fetch_catalog().await.unwrap();
         let modes: Vec<(&str, Option<bool>)> = catalog
@@ -1148,15 +1194,8 @@ mod tests {
             .iter()
             .map(|m| (m.id.as_str(), m.is_unattended))
             .collect();
-        assert_eq!(
-            modes,
-            vec![
-                ("default", None),
-                ("ask", None),
-                ("strict", None),
-                ("full-access", None),
-            ]
-        );
+        assert_eq!(modes, vec![("default", None)]);
+        assert!(!client.capabilities().supports_dynamic_modes);
         assert_eq!(msp_modes().len(), catalog.modes.len());
         // Unknown mode rejects at create/resume before spawn
         // and on the setter, against the MSP catalog modes.
@@ -1182,6 +1221,38 @@ mod tests {
         };
         let err = client.resume_session(&handle, &bad).await.err().unwrap();
         assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        // Previously catalogued non-default modes reject at
+        // create/resume before spawn with the explicit
+        // not-deliverable error, never a local-only stamp.
+        for mode in ["ask", "strict", "full-access"] {
+            let config = AgentSessionConfig {
+                mode_id: Some(mode.into()),
+                ..bad.clone()
+            };
+            for err in [
+                client.create_session(&config).await.err().unwrap(),
+                client.resume_session(&handle, &config).await.err().unwrap(),
+            ] {
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_))
+                        && err.to_string().contains(&format!(
+                            "mode '{mode}' cannot be applied on provider 'muse'"
+                        )),
+                    "{mode}: {err:?}"
+                );
+            }
+        }
+        // The default mode passes validation (spawn then
+        // fails on the nonexistent binary, not InvalidConfig).
+        let config = AgentSessionConfig {
+            mode_id: Some("default".into()),
+            ..bad.clone()
+        };
+        let err = client.create_session(&config).await.err().unwrap();
+        assert!(
+            !matches!(err, AgentsError::InvalidConfig(_)),
+            "default mode must pass validation: {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1342,13 +1413,23 @@ done
             session.get_runtime_info().await.unwrap().model.as_deref(),
             Some("m1")
         );
-        // Unknown mode refuses on the setter, current unchanged.
-        let err = session.set_mode("paln").await.unwrap_err();
-        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        // Unknown and non-default modes refuse on the
+        // setter, current unchanged; re-selecting default
+        // is a no-op.
+        session.set_mode("default").await.unwrap();
+        for mode in ["paln", "ask", "full-access"] {
+            let err = session.set_mode(mode).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{mode}: {err:?}"
+            );
+        }
         assert_eq!(
             session.get_current_mode().await.unwrap().as_deref(),
             Some("default")
         );
+        assert!(!session.capabilities().supports_dynamic_modes);
+        assert_eq!(session.get_available_modes().await.unwrap().len(), 1);
         let (tx, mut rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.session_id, "muse-sess-1");
@@ -1362,6 +1443,71 @@ done
         assert!(saw_completed);
         let handle = session.describe_persistence().unwrap();
         assert_eq!(handle.session_id, "muse-sess-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_model_must_be_confirmed_by_server() {
+        // session/resume sends no model: a requested model
+        // the resumed session does not report refuses instead
+        // of stamping locally; a confirmed model (and no
+        // request, stamping the server's model) resumes.
+        let fingerprint = MSP_FINGERPRINT;
+        let mock_script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"schema\":{{\"fingerprint\":\"{fingerprint}\"}}}}}}"
+      ;;
+    *'"method":"session/resume"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"session\":{{\"sessionId\":\"muse-sess-1\",\"modelId\":\"m1\"}},\"viewCursor\":\"cur-1\"}}}}"
+      ;;
+  esac
+done
+"#
+        );
+        let dir = std::env::temp_dir().join(format!("agents-msp-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "mock-muse.sh", &mock_script);
+        let handle = PersistenceHandle {
+            provider: "muse".into(),
+            session_id: "muse-sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        for (requested, ok) in [(Some("m1"), true), (Some("m2"), false), (None, true)] {
+            let client = MspClient::with_command(script.clone(), vec![]);
+            let config = AgentSessionConfig {
+                provider: "muse".into(),
+                cwd: "/tmp".into(),
+                model: requested.map(str::to_string),
+                ..Default::default()
+            };
+            match client.resume_session(&handle, &config).await {
+                Ok(session) => {
+                    assert!(ok, "resume with {requested:?} must refuse");
+                    assert_eq!(
+                        session.get_runtime_info().await.unwrap().model.as_deref(),
+                        Some("m1"),
+                        "stamp is the server-reported model"
+                    );
+                    session.close().await.unwrap();
+                }
+                Err(err) => {
+                    assert!(!ok, "resume with {requested:?} must succeed: {err:?}");
+                    assert!(
+                        matches!(err, AgentsError::InvalidConfig(_))
+                            && err.to_string().contains("model 'm2'")
+                            && err.to_string().contains("reports model 'm1'"),
+                        "{err:?}"
+                    );
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

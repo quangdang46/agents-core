@@ -59,8 +59,8 @@
 //! the home cannot lose each other's fields.
 
 use crate::config::{
-    ensure_core_home, near_miss_config_key, parse_listen, DaemonConfig,
-    MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
+    ensure_core_home, near_miss_config_key, parse_listen, provider_override_field_no_consumer,
+    DaemonConfig, MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
 };
 use crate::{AgentsError, Result};
 use serde_json::{Map, Value};
@@ -279,14 +279,14 @@ impl DaemonConfigStore {
                 let dirty = &next_value != current;
                 let mut applied: Vec<String> = changed
                     .iter()
-                    .filter(|path| is_live_path(path))
+                    .filter(|path| is_live_path(path, &next_value))
                     .map(|path| path.join("."))
                     .collect();
                 applied.sort();
                 applied.dedup();
                 let mut stored_no_consumer: Vec<String> = changed
                     .iter()
-                    .filter(|path| is_stored_no_consumer_path(path))
+                    .filter(|path| is_stored_no_consumer_path(path, &next_value))
                     .map(|path| path.join("."))
                     .collect();
                 stored_no_consumer.sort();
@@ -735,14 +735,21 @@ fn reject_near_miss(key: &str, known: &[&str], path: &str) -> Result<()> {
 /// so a patch applies without a restart. Provider
 /// `options`/`disallowedTools`/`paseoTools` resolve per
 /// session, while the provider registry itself (command, env,
-/// enabled, models, `options.rpcTimeoutMs`) is built at launch
-/// and rebuilt by the daemon on a provider patch. Paths that
-/// are neither live nor stored-no-consumer are startup-only.
-fn is_live_path(path: &[String]) -> bool {
+/// enabled, models, and Pi's `options.rpcTimeoutMs`) is built
+/// at launch and rebuilt by the daemon on a provider patch.
+/// Paths that are neither live nor stored-no-consumer are
+/// startup-only. `doc` is the stored document after the
+/// patch, used to resolve each provider's base driver for
+/// the per-base no-consumer fields.
+fn is_live_path(path: &[String], doc: &Value) -> bool {
+    if is_stored_no_consumer_path(path, doc) {
+        return false;
+    }
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
     // Known leaves only: a typo'd subkey must not report applied.
-    // rpcTimeoutMs is captured at registry construction
-    // (restart-required); clientCapabilities has no consumer.
+    // Pi rpcTimeoutMs is captured at registry construction
+    // (restart-required); off Pi it and clientCapabilities
+    // have no consumer (stored, excluded above).
     if matches!(
         segments.as_slice(),
         ["agents", "providers", _, "options", "rpcTimeoutMs", ..]
@@ -793,11 +800,44 @@ fn is_live_path(path: &[String]) -> bool {
 /// restart cannot deliver. Far-unknown keys inside a known
 /// section (provider overrides included) are the same class;
 /// an unknown top-level section is startup-only instead.
-fn is_stored_no_consumer_path(path: &[String]) -> bool {
+/// Provider fields are per base driver
+/// (`provider_override_field_no_consumer`): mock/muse launch
+/// fields, mock models, and `options.rpcTimeoutMs` off Pi
+/// are stored here, never restart-required or applied by a
+/// registry rebuild — the registry also refuses to register
+/// such an entry as written. `doc` resolves the base from
+/// the entry's `extends` (else the provider id itself).
+fn is_stored_no_consumer_path(path: &[String], doc: &Value) -> bool {
     if is_unknown_in_known_section(path) {
         return true;
     }
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    if let ["agents", "providers", id, field @ ..] = segments.as_slice() {
+        let base = doc
+            .get("agents")
+            .and_then(|agents| agents.get("providers"))
+            .and_then(|providers| providers.get(id))
+            .and_then(|entry| entry.get("extends"))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        if provider_override_field_no_consumer(base, field) {
+            return true;
+        }
+        // A Pi rpcTimeoutMs that is not a positive integer is
+        // ignored by the driver (registry diagnostic), so it
+        // is stored, not restart-required.
+        if base == "pi" && matches!(field, ["options", "rpcTimeoutMs", ..]) {
+            let value = doc
+                .get("agents")
+                .and_then(|agents| agents.get("providers"))
+                .and_then(|providers| providers.get(id))
+                .and_then(|entry| entry.get("options"))
+                .and_then(|options| options.get("rpcTimeoutMs"));
+            if let Some(value) = value.filter(|value| !value.is_null()) {
+                return !value.as_u64().is_some_and(|ms| ms > 0);
+            }
+        }
+    }
     matches!(
         segments.as_slice(),
         // No file/console logging consumer: the daemon logs to
@@ -830,7 +870,7 @@ fn stored_no_consumer_paths(raw: &Value) -> Vec<String> {
     collect_leaves(raw, &mut Vec::new(), &mut leaves);
     let mut paths: Vec<String> = leaves
         .iter()
-        .filter(|path| is_stored_no_consumer_path(path))
+        .filter(|path| is_stored_no_consumer_path(path, raw))
         .map(|path| path.join("."))
         .collect();
     paths.sort();
@@ -853,7 +893,14 @@ fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
     );
     let mut paths: Vec<String> = leaves
         .iter()
-        .filter(|path| !is_live_path(path) && !is_stored_no_consumer_path(path))
+        .filter(|path| {
+            !is_live_path(path, current)
+                && !is_stored_no_consumer_path(path, current)
+                // A field stored-no-consumer under the launch
+                // base stays out even if the entry (and its
+                // `extends`) was removed since.
+                && !is_stored_no_consumer_path(path, launch)
+        })
         .map(|path| path.join("."))
         .collect();
     paths.sort();
@@ -1803,13 +1850,61 @@ mod tests {
                 &["agents.providers.claude.options.clientCapabilities.fs"],
             ),
             (
-                "rpcTimeoutMs",
+                // rpcTimeoutMs is Pi-only: off Pi it has no
+                // consumer, never restart-required/applied.
+                "rpcTimeoutMs off Pi",
                 json!({"agents": {"providers": {"claude": {
                     "options": {"rpcTimeoutMs": 5000},
                 }}}}),
                 &[],
-                &["agents.providers.claude.options.rpcTimeoutMs"],
                 &[],
+                &["agents.providers.claude.options.rpcTimeoutMs"],
+            ),
+            (
+                "rpcTimeoutMs on Pi",
+                json!({"agents": {"providers": {"pi": {
+                    "options": {"rpcTimeoutMs": 5000},
+                }}}}),
+                &[],
+                &["agents.providers.pi.options.rpcTimeoutMs"],
+                &[],
+            ),
+            (
+                "rpcTimeoutMs invalid on Pi",
+                json!({"agents": {"providers": {"pi": {
+                    "options": {"rpcTimeoutMs": 0},
+                }}}}),
+                &[],
+                &[],
+                &["agents.providers.pi.options.rpcTimeoutMs"],
+            ),
+            (
+                // Mock is in-process with a fixed catalog:
+                // launch and model fields are inert per base,
+                // resolved through `extends`.
+                "mock launch/models fields",
+                json!({"agents": {"providers": {"mine": {
+                    "extends": "mock",
+                    "env": {"TOKEN": "x"},
+                    "models": ["m1"],
+                }}}}),
+                &[],
+                &["agents.providers.mine.extends"],
+                &[
+                    "agents.providers.mine.env.TOKEN",
+                    "agents.providers.mine.models",
+                ],
+            ),
+            (
+                // Muse is catalog-only: launch fields inert,
+                // models reach the catalog (restart class).
+                "muse launch field",
+                json!({"agents": {"providers": {"muse": {
+                    "command": ["muse", "serve"],
+                }}}}),
+                &[],
+                &[],
+                &["agents.providers.muse.command"],
             ),
             (
                 "disallowedTools",

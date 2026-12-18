@@ -74,7 +74,8 @@ pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
 pub use config::{
-    near_miss_config_key, parse_listen, resolve_catalog_refresh_timeout, resolve_listen,
+    near_miss_config_key, parse_listen, provider_override_field_no_consumer,
+    provider_override_no_consumer_fields, resolve_catalog_refresh_timeout, resolve_listen,
     AgentsSettings, CoreConfig, CorsSettings, DaemonConfig, DaemonToolGroups, DaemonToolsConfig,
     PluginSourceConfig, ProviderCommand, ProviderModel, ProviderModelDetailed, ProviderOverride,
     ProviderThinkingOption, RelaySettings, SkillsSettings, ToolPolicyConfig,

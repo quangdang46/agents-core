@@ -70,7 +70,17 @@ Notes:
   respawns the session with `--resume` and the new mode on the next
   turn. Codex likewise respawns and `thread/resume`s; OpenCode reads
   the mode per prompt/permission ask; Pi accepts only its `default`
-  mode, hence no dynamic modes.
+  mode, hence no dynamic modes. The library-only MSP client
+  is the same: its mode id is never sent (`session/start`
+  hardcodes `approvalMode: "onRequest"` and no proven
+  mode-to-approvalMode mapping is wired), so its catalog
+  publishes only `default`, `supportsDynamicModes` is
+  `false`, and a non-default mode rejects at create, resume,
+  and `set_mode`. Its model rides `session/start` only:
+  `session/resume` sends no model, so a requested resume
+  model the resumed session does not report rejects instead
+  of stamping locally, and a live `set_model` change rejects
+  the same way.
 - Catalog modes carry `isUnattended` only when the semantics are
   known: `true` for Claude `bypassPermissions` and Codex/OpenCode
   `full-access`, `false` for the other built-in Claude/Codex/
@@ -158,7 +168,11 @@ Notes:
   the same error. The injected core-tools server is stdio with no
   `alwaysLoad`, so injection is unaffected; the operator
   `options.supportsMcpServers: false` opt-out still governs only
-  that injection, not operator-configured servers.
+  that injection, not operator-configured servers. A stored
+  server on the agent record that no longer parses
+  (hand-edited or legacy record) fails session
+  creation/resume naming the server; it is never dropped
+  silently and the agent never runs without it.
 - Provider options (`supportsProviderOptions`): only Claude
   (launch argv), Codex (AppServer thread config), and OpenCode
   serve (prompt body / session title) consume the merged

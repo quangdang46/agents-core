@@ -5157,26 +5157,37 @@ impl AgentsCore {
     /// agents-mcp binary is discoverable. The injected server is
     /// how `paseoTools`/`daemon.tools` reach a live session: the
     /// MCP process re-resolves the same policy for the provider.
+    ///
+    /// A stored server that no longer parses (hand-edited or
+    /// legacy record) fails session creation/resume naming the
+    /// server: silently dropping it would run the agent
+    /// without tools the record claims it has. The parse
+    /// error names fields/types only, never env/header values.
     fn session_mcp_servers(
         &self,
         record: &AgentRecord,
         cfg: &SerializableConfig,
         daemon: &std::result::Result<DaemonConfig, String>,
-    ) -> Option<HashMap<String, McpServerConfig>> {
-        let mut servers: HashMap<String, McpServerConfig> = cfg
-            .mcp_servers
-            .as_ref()
-            .map(|stored| {
-                stored
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        serde_json::from_value::<McpServerConfig>(value.clone())
-                            .ok()
-                            .map(|server| (name.clone(), server))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    ) -> Result<Option<HashMap<String, McpServerConfig>>> {
+        let mut servers: HashMap<String, McpServerConfig> = HashMap::new();
+        if let Some(stored) = cfg.mcp_servers.as_ref() {
+            // Sorted so the named server is deterministic when
+            // more than one stored entry is invalid.
+            let mut names: Vec<&String> = stored.keys().collect();
+            names.sort();
+            for name in names {
+                let server =
+                    serde_json::from_value::<McpServerConfig>(stored[name].clone()).map_err(
+                        |e| {
+                            AgentsError::InvalidConfig(format!(
+ "stored MCP server '{name}' for agent '{}' is invalid and cannot be delivered to the session: {e}; fix or remove it on the agent record instead of resuming without it",
+                                record.id
+                            ))
+                        },
+                    )?;
+                servers.insert(name.clone(), server);
+            }
+        }
         if record.provider != "mock"
             && !servers.contains_key("agents-core")
             && !servers.contains_key("paseo")
@@ -5185,11 +5196,11 @@ impl AgentsCore {
                 Ok(config) => config,
                 Err(e) => {
                     eprintln!("agents-core: config load failed, MCP injection disabled: {e}");
-                    return if servers.is_empty() {
+                    return Ok(if servers.is_empty() {
                         None
                     } else {
                         Some(servers)
-                    };
+                    });
                 }
             };
             let provider_override = daemon.agents.providers.get(&record.provider);
@@ -5232,17 +5243,17 @@ impl AgentsCore {
                 }
             }
         }
-        if servers.is_empty() {
+        Ok(if servers.is_empty() {
             None
         } else {
             Some(servers)
-        }
+        })
     }
 
     /// Sync variant for tests; async paths use
     /// [`Self::session_config_for_async`].
     #[cfg(test)]
-    fn session_config_for(&self, record: &AgentRecord) -> AgentSessionConfig {
+    fn session_config_for(&self, record: &AgentRecord) -> Result<AgentSessionConfig> {
         let daemon = self.load_daemon_config().map_err(|e| e.to_string());
         self.session_config_with_daemon(record, &daemon)
     }
@@ -5254,7 +5265,7 @@ impl AgentsCore {
     /// injection, `appendSystemPrompt`, and provider-option
     /// defaults, so the three can no longer observe different
     /// config versions within one session build.
-    async fn session_config_for_async(&self, record: &AgentRecord) -> AgentSessionConfig {
+    async fn session_config_for_async(&self, record: &AgentRecord) -> Result<AgentSessionConfig> {
         let daemon = self
             .load_daemon_config_async()
             .await
@@ -5266,9 +5277,9 @@ impl AgentsCore {
         &self,
         record: &AgentRecord,
         daemon: &std::result::Result<DaemonConfig, String>,
-    ) -> AgentSessionConfig {
+    ) -> Result<AgentSessionConfig> {
         let cfg = record.config.clone().unwrap_or_default();
-        let mcp_servers = self.session_mcp_servers(record, &cfg, daemon);
+        let mcp_servers = self.session_mcp_servers(record, &cfg, daemon)?;
         // `daemon.appendSystemPrompt` (config.json) and the
         // embedder's `CoreConfig.append_system_prompt` append to
         // the agent's own system prompt at session creation, so a
@@ -5284,7 +5295,7 @@ impl AgentsCore {
                 daemon_append.as_deref(),
             ],
         );
-        AgentSessionConfig {
+        Ok(AgentSessionConfig {
             provider: record.provider.clone(),
             cwd: record.cwd.clone(),
             system_prompt,
@@ -5307,7 +5318,7 @@ impl AgentsCore {
             background: record.background,
             auto_archive: record.auto_archive,
             notify_on_finish: None,
-        }
+        })
     }
 
     /// Ensure a live provider session exists for the agent (create or
@@ -5407,7 +5418,7 @@ impl AgentsCore {
             let fingerprint = registry.fingerprint(&record.provider).map(str::to_string);
             (client, fingerprint)
         };
-        let config = self.session_config_for_async(&record).await;
+        let config = self.session_config_for_async(&record).await?;
         let handle = dead_handle.or_else(|| record.persistence.clone());
         let session = if let Some(handle) = &handle {
             match client.resume_session(handle, &config).await {
@@ -7448,7 +7459,10 @@ impl AgentsCore {
         prospective.touch();
         // Session config overrides from the prospective record, so
         // MCP injection/policy resolve for the target provider.
-        let session_config = self.session_config_for_async(&prospective).await;
+        let session_config = self
+            .session_config_for_async(&prospective)
+            .await
+            .map_err(DispatchFailure::return_batch)?;
         // No new provider session after stop, and none
         // registered if stop lands during creation.
         self.require_generation(generation)
@@ -17730,7 +17744,7 @@ mod schedule_safety_tests {
             system_prompt: Some("base prompt".into()),
             ..Default::default()
         });
-        let session = core.session_config_for(&record);
+        let session = core.session_config_for(&record).unwrap();
         assert_eq!(
             session.system_prompt.as_deref(),
             Some("base prompt\n\nembedder append\n\ndaemon append")
@@ -17738,7 +17752,10 @@ mod schedule_safety_tests {
         // No base prompt: the appends alone become the prompt.
         record.config = Some(SerializableConfig::default());
         assert_eq!(
-            core.session_config_for(&record).system_prompt.as_deref(),
+            core.session_config_for(&record)
+                .unwrap()
+                .system_prompt
+                .as_deref(),
             Some("embedder append\n\ndaemon append")
         );
         assert_eq!(compose_system_prompt(None, [None, Some("  ")]), None);
@@ -21794,6 +21811,64 @@ mod provider_options_tests {
         .await
         .unwrap();
         core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn invalid_stored_mcp_server_fails_session_config_naming_it() {
+        // A stored server that no longer parses (hand-edited /
+        // legacy record) must fail session creation/resume
+        // naming the server, never silently drop it and run
+        // without the tools the record claims. The planted
+        // env value must not leak into the error.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut record = AgentRecord::new(
+            "a1".into(),
+            "claude".into(),
+            home.path().to_string_lossy().into_owned(),
+        );
+        record.config = Some(SerializableConfig {
+            mcp_servers: Some(HashMap::from([
+                (
+                    "good".to_string(),
+                    serde_json::json!({"type": "stdio", "command": "good-mcp"}),
+                ),
+                (
+                    "broken".to_string(),
+                    serde_json::json!({
+                        "type": "stdio",
+                        "command": "broken-mcp",
+                        "envv": {"TOKEN": "PLANTED-SECRET"}
+                    }),
+                ),
+            ])),
+            ..Default::default()
+        });
+        let err = core.session_config_for(&record).unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("stored MCP server 'broken'")
+                && err.to_string().contains("envv")
+                && !err.to_string().contains("PLANTED-SECRET"),
+            "{err:?}"
+        );
+        // The valid stored server alone still delivers.
+        record.config = Some(SerializableConfig {
+            mcp_servers: Some(HashMap::from([(
+                "good".to_string(),
+                serde_json::json!({"type": "stdio", "command": "good-mcp"}),
+            )])),
+            ..Default::default()
+        });
+        let config = core.session_config_for(&record).unwrap();
+        assert!(
+            config
+                .mcp_servers
+                .as_ref()
+                .is_some_and(|servers| servers.contains_key("good")),
+            "{:?}",
+            config.mcp_servers
+        );
     }
 
     #[tokio::test]
