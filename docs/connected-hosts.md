@@ -175,7 +175,10 @@ response retains the pending intent because the destination may have admitted it
 guarded until the child is seen running, so a prompt that never landed reports nothing. A confirmed
 missing child reports unavailability. Observers in several processes may watch one intent; dispatch
 carries a stable `messageId` derived from the subscription, so the durable prompt receipt admits one
-notice and the other observers stand down.
+notice and the other observers stand down. Live observers per executor are capped at 1024, the
+registration cap: a legacy or hand-written store holding more intent resumes up to the cap and
+queues the remainder FIFO, promoting each as an observer finishes. Excess intent stays in the store
+until its observer consumes it; it is neither dropped nor spawned unboundedly.
 
 Remote creation and local subscription persistence are separate commits. A failed local write reports
 failure even if the destination already created the child; inspect it before retrying creation.

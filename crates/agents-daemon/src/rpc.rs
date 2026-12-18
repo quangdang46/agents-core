@@ -978,6 +978,181 @@ pub const MAX_FORGE_GLOBAL: usize = 8;
 /// work; this bounds the total the daemon carries at once.
 pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 
+/// Commit gate for a detached multi-step mutation whose later
+/// steps must run once the first step commits, even if the
+/// requesting handler is aborted (session revoke aborts long
+/// RPCs, disconnect drops them).
+///
+/// `daemon.config.update` is the user: patch commit and
+/// provider-registry reload are separate awaits, and aborting
+/// between them left the stored config ahead of the live
+/// registry indefinitely — a disabled provider kept serving,
+/// a new one stayed invisible, until some later provider
+/// patch happened to reload. Running the whole patch+reload
+/// in a detached task fixes that, but a plain detach would
+/// also apply a patch whose handler was aborted while it was
+/// still queued behind the config lock, after its authority
+/// was revoked. The gate splits the difference: the handler's
+/// drop cancels only while `Pending` (nothing committed);
+/// once the detached task claims `Committing` under the
+/// config lock, handler abort no longer stops it and the
+/// reload always follows the patch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitPhase {
+    Pending,
+    Committing,
+    Cancelled,
+}
+
+struct CommitGate {
+    phase: std::sync::Mutex<CommitPhase>,
+}
+
+impl CommitGate {
+    fn new() -> Arc<Self> {
+        Arc::new(CommitGate {
+            phase: std::sync::Mutex::new(CommitPhase::Pending),
+        })
+    }
+
+    /// Claim the commit point. `false` when the handler was
+    /// aborted before the commit point: nothing may commit.
+    fn claim(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Committing;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_if_pending(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Cancelled;
+        }
+    }
+}
+
+/// Handler-side guard: dropping it (handler return, abort, or
+/// disconnect) cancels a still-pending detached commit and is
+/// a no-op once the commit point was claimed.
+struct CancelCommitOnDrop(Arc<CommitGate>);
+
+impl Drop for CancelCommitOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel_if_pending();
+    }
+}
+
+/// Run `op` in a detached task gated by a [`CommitGate`]: the
+/// caller awaits the result, but aborting the caller after
+/// `op` claims the gate leaves `op` running to completion
+/// (dropping the join handle detaches it); aborting before
+/// the claim makes `op`'s claim fail so it commits nothing.
+async fn run_detached_commit<T, F, Fut>(op: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce(Arc<CommitGate>) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let gate = CommitGate::new();
+    let _cancel_on_drop = CancelCommitOnDrop(gate.clone());
+    tokio::spawn(op(gate)).await
+}
+
+/// One `daemon.config.update`: sparse patch plus, for a patch
+/// touching `agents.providers`, the provider-registry live
+/// reload and live-applied mark. Runs detached behind a
+/// [`CommitGate`] (see its docs): serialized on
+/// `config_update_lock`, claims the commit point under that
+/// lock, and after the patch commits the reload always runs
+/// to completion even if the requesting handler is aborted.
+/// A reload that still fails after bounded retries leaves the
+/// provider paths in `restartRequired` — reported, never
+/// silently claimed applied.
+async fn apply_daemon_config_update(
+    ctx: RpcContext,
+    patch: Value,
+    gate: Arc<CommitGate>,
+) -> Result<agents_core::ConfigPatchResult, agents_core::AgentsError> {
+    // Held across every await below (patch, provider reload,
+    // live-applied mark): config updates stay serialized, and
+    // the commit claim under this lock is what makes a queued
+    // update cancellable until its turn actually starts.
+    let _config_guard = ctx.config_update_lock.lock().await;
+    if !gate.claim() {
+        return Err(agents_core::AgentsError::Other(
+            "daemon.config.update cancelled before patch commit".to_string(),
+        ));
+    }
+    // `agents: null` removes the whole section (providers
+    // included) and must reload too.
+    let touches_providers = match patch.get("agents") {
+        Some(Value::Null) => true,
+        Some(agents) => agents.get("providers").is_some(),
+        None => false,
+    };
+    let mut result = ctx.core.update_daemon_config_async(patch).await?;
+    if touches_providers {
+        // Provider registry live reload: a patch touching
+        // agents.providers rebuilds the registry now instead
+        // of requiring a daemon restart (real dogfood: new
+        // custom provider invisible until restart). Known
+        // provider paths move from restartRequired to applied;
+        // stored-no-consumer paths (unknown override keys,
+        // `options.clientCapabilities`) never do — the rebuild
+        // has no consumer for them. Bounded retries reconcile
+        // a transient load/mark failure instead of leaving
+        // the registry stale until the next provider patch;
+        // the reload reads the stored config, so a retry also
+        // picks up any external edit that landed meanwhile.
+        let mut reloaded = false;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+            }
+            let config = match ctx.core.load_daemon_config_async().await {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!(
+                        "daemon.config.update: provider reload load failed (attempt {}): {e}",
+                        attempt + 1
+                    );
+                    continue;
+                }
+            };
+            let registry = agents_providers::registry_with_overrides(&config.agents.providers);
+            ctx.core.replace_provider_registry(registry).await;
+            match ctx.core.mark_provider_config_live_applied_async().await {
+                Ok(()) => {
+                    reloaded = true;
+                    break;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "daemon.config.update: provider live-applied mark failed (attempt {}): {e}",
+                        attempt + 1
+                    );
+                }
+            }
+        }
+        if reloaded {
+            let stored_no_consumer = result.stored_no_consumer.clone();
+            let (provider_paths, rest): (Vec<String>, Vec<String>) =
+                result.restart_required.drain(..).partition(|path| {
+                    path.starts_with("agents.providers.") && !stored_no_consumer.contains(path)
+                });
+            result.restart_required = rest;
+            result.applied.extend(provider_paths);
+            result.applied.sort();
+            result.applied.dedup();
+        }
+    }
+    Ok(result)
+}
+
 /// Everything an RPC handler needs besides the core.
 #[derive(Clone)]
 pub struct RpcContext {
@@ -4746,48 +4921,21 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            // Held across every await below (patch, provider
-            // reload, live-applied mark): config updates stay
-            // serialized exactly as before; the flock wait +
-            // fsync just run on the blocking pool instead of
-            // pinning this async worker.
-            let _config_guard = ctx.config_update_lock.lock().await;
-            match ctx.core.update_daemon_config_async(patch.clone()).await {
-                Ok(mut result) => {
-                    // Provider registry live reload: a patch
-                    // touching agents.providers rebuilds the
-                    // registry now instead of requiring a daemon
-                    // restart (real dogfood: new custom provider
-                    // invisible until restart). Known provider
-                    // paths move from restartRequired to applied;
-                    // stored-no-consumer paths (unknown override
-                    // keys, `options.clientCapabilities`) never
-                    // do — the rebuild has no consumer for them.
-                    // `agents: null` removes the whole section
-                    // (providers included) and must reload too.
-                    let touches_providers = match patch.get("agents") {
-                        Some(Value::Null) => true,
-                        Some(agents) => agents.get("providers").is_some(),
-                        None => false,
-                    };
-                    if touches_providers {
-                        if let Ok(config) = ctx.core.load_daemon_config_async().await {
-                            let registry =
-                                agents_providers::registry_with_overrides(&config.agents.providers);
-                            ctx.core.replace_provider_registry(registry).await;
-                            let _ = ctx.core.mark_provider_config_live_applied_async().await;
-                            let stored_no_consumer = result.stored_no_consumer.clone();
-                            let (provider_paths, rest): (Vec<String>, Vec<String>) =
-                                result.restart_required.drain(..).partition(|path| {
-                                    path.starts_with("agents.providers.")
-                                        && !stored_no_consumer.contains(path)
-                                });
-                            result.restart_required = rest;
-                            result.applied.extend(provider_paths);
-                            result.applied.sort();
-                            result.applied.dedup();
-                        }
-                    }
+            // Patch + provider reload run detached behind a
+            // commit gate: aborting this handler (revoke,
+            // disconnect) before the patch commits cancels the
+            // update, but after the commit point the reload
+            // always follows, so the live registry can never be
+            // left stale behind the stored config (see
+            // `CommitGate` / `apply_daemon_config_update`).
+            let update_ctx = ctx.clone();
+            let update_patch = patch.clone();
+            match run_detached_commit(move |gate| {
+                apply_daemon_config_update(update_ctx, update_patch, gate)
+            })
+            .await
+            {
+                Ok(Ok(result)) => {
                     send(
                         out,
                         rpc_response(
@@ -4802,14 +4950,20 @@ async fn dispatch_admitted_inner(
                         ),
                     );
                 }
-                Err(ref e @ agents_core::AgentsError::InvalidConfig(ref message)) => {
+                Ok(Err(ref e @ agents_core::AgentsError::InvalidConfig(ref message))) => {
                     err(out, request_id, e.wire_code(), message)
                 }
-                Err(e) => err(
+                Ok(Err(e)) => err(
                     out,
                     request_id,
                     core_error_code(&e, "daemon_config_update_failed"),
                     &e.to_string(),
+                ),
+                Err(join_error) => err(
+                    out,
+                    request_id,
+                    "daemon_config_update_failed",
+                    &format!("daemon.config.update task failed: {join_error}"),
                 ),
             }
         }
@@ -10927,6 +11081,130 @@ mod bounds_tests {
             permissions: [PERM_WORKSPACE_WRITE.to_string()].into_iter().collect(),
             ..Default::default()
         }))
+    }
+
+    #[tokio::test]
+    async fn detached_commit_completes_after_handler_abort_post_claim() {
+        // The config-update shape: claim, commit, then a
+        // second step (registry reload) that must run even
+        // though the requesting handler is aborted between
+        // the steps.
+        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let op_steps = steps.clone();
+        let handler = tokio::spawn(run_detached_commit(move |gate| async move {
+            assert!(gate.claim(), "first claim wins");
+            op_steps.lock().unwrap().push("patched");
+            let _ = ready_tx.send(());
+            let _ = release_rx.await;
+            op_steps.lock().unwrap().push("reloaded");
+        }));
+        ready_rx.await.unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        // The detached task finishes the reload despite the abort.
+        for _ in 0..100 {
+            if steps.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(*steps.lock().unwrap(), vec!["patched", "reloaded"]);
+    }
+
+    #[tokio::test]
+    async fn detached_commit_aborted_before_claim_commits_nothing() {
+        // Queued behind a lock when its handler is aborted
+        // (authority revoked): the claim must fail and nothing
+        // may commit afterwards.
+        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let op_steps = steps.clone();
+        let handler = tokio::spawn(run_detached_commit(move |gate| async move {
+            let _ = ready_tx.send(());
+            let _ = release_rx.await;
+            if gate.claim() {
+                op_steps.lock().unwrap().push("patched");
+            }
+            let _ = done_tx.send(());
+        }));
+        ready_rx.await.unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        done_rx.await.unwrap();
+        assert!(
+            steps.lock().unwrap().is_empty(),
+            "cancelled update committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_update_queued_behind_lock_cancelled_by_abort_applies_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        // Hold the config lock so the update queues pre-claim,
+        // then abort its handler: the patch must never land.
+        let lock_guard = ctx.config_update_lock.clone().lock_owned().await;
+        let update_ctx = ctx.clone();
+        let handler = tokio::spawn(run_detached_commit(move |gate| {
+            apply_daemon_config_update(
+                update_ctx,
+                json!({"agents": {"providers": {"claude": {"label": "Nope"}}}}),
+                gate,
+            )
+        }));
+        // Let the detached task reach the lock wait.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(lock_guard);
+        // Give the detached task its chance to (not) commit.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let view = ctx.core.daemon_config_view_async().await.unwrap();
+        assert!(
+            view.config["agents"]["providers"]["claude"]["label"].is_null(),
+            "aborted queued update patched config: {}",
+            view.config
+        );
+        // A non-aborted provider patch still commits, reloads,
+        // and classifies the registry path applied.
+        let result = run_detached_commit(|gate| {
+            apply_daemon_config_update(
+                ctx.clone(),
+                json!({"agents": {"providers": {"claude": {"label": "Claude 2"}}}}),
+                gate,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            result
+                .applied
+                .contains(&"agents.providers.claude.label".to_string()),
+            "applied: {:?}",
+            result.applied
+        );
+        assert!(
+            result.restart_required.is_empty(),
+            "{:?}",
+            result.restart_required
+        );
+        let view = ctx.core.daemon_config_view_async().await.unwrap();
+        assert_eq!(
+            view.config["agents"]["providers"]["claude"]["label"],
+            json!("Claude 2")
+        );
+        assert!(
+            view.restart_required.is_empty(),
+            "{:?}",
+            view.restart_required
+        );
     }
 
     /// Dispatch one `agent.create` with an initial prompt and
