@@ -4547,6 +4547,46 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             }
+            // The initial turn outlives this request: it runs
+            // detached after the create response, so this
+            // request's own long-RPC permits and inbound charge
+            // (released when the handler returns) never bounded
+            // it — create+prompt churn spawned unbounded turns
+            // past both caps, and eviction could not abort a
+            // turn that was never registered. Admit the turn as
+            // its own long RPC before creating anything: a
+            // second permit pair plus an inbound charge for
+            // the retained prompt, both moved into the spawned
+            // run below. No slot (or no budget) refuses with
+            // `resource_limit` and no agent is created, instead
+            // of creating one whose prompt silently never runs
+            // or runs unbounded.
+            let detached_admission = match &prompt {
+                None => None,
+                Some(prompt) => {
+                    let permits =
+                        match try_admit_long_rpc(session, &ctx.global_long_rpc_slots).await {
+                            Ok(permits) => permits,
+                            Err(message) => {
+                                err(out, request_id, "resource_limit", message);
+                                return;
+                            }
+                        };
+                    let Some(inbound_guard) = ctx
+                        .global_inbound
+                        .try_acquire(prompt.len().saturating_add(64))
+                    else {
+                        err(
+                            out,
+                            request_id,
+                            "resource_limit",
+                            "daemon inbound budget exceeded; retry",
+                        );
+                        return;
+                    };
+                    Some((permits, inbound_guard))
+                }
+            };
             let created = match &idempotency_key {
                 Some(key) => ctx
                     .core
@@ -4558,12 +4598,23 @@ async fn dispatch_admitted_inner(
             match created {
                 Ok(record) => {
                     let agent_id = record.id.clone();
-                    if let Some(prompt) = prompt {
+                    if let (Some(prompt), Some((permits, inbound_guard))) =
+                        (prompt, detached_admission)
+                    {
                         let core = ctx.core.clone();
                         let run_id = agent_id.clone();
-                        tokio::spawn(async move {
+                        // Registered like every long RPC:
+                        // eviction/attenuation aborts the
+                        // initial turn mid-flight (the core's
+                        // turn-abort guard settles the agent),
+                        // and the permits/inbound charge release
+                        // when the turn finishes or is aborted.
+                        spawn_long_rpc(session, async move {
+                            let _permits = permits;
+                            let _inbound_guard = inbound_guard;
                             let _ = core.run_agent(&run_id, &prompt).await;
-                        });
+                        })
+                        .await;
                     }
                     let snapshot = ctx.core.snapshot_async(&agent_id).await;
                     let payload = match snapshot {
@@ -9400,6 +9451,229 @@ mod bounds_tests {
         drop(permits_b);
         let _permits_c = try_admit_long_rpc(&session_c, &global).await.unwrap();
         drop(permits_a);
+    }
+
+    /// Context whose mock provider hangs each turn for
+    /// `run_delay`, with a small daemon-wide long-RPC cap so a
+    /// test can fill it with detached initial turns.
+    async fn create_prompt_ctx(
+        home: &std::path::Path,
+        global_slots: usize,
+        run_delay: std::time::Duration,
+    ) -> RpcContext {
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.to_path_buf()));
+        core.register_provider(Arc::new(
+            agents_providers::MockClient::new().with_run_delay(run_delay),
+        ))
+        .await;
+        core.start().await.expect("core starts");
+        let hosts = Arc::new(agents_core::HostRegistry::new(home));
+        RpcContext {
+            core,
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: Arc::new(AuthManager::new(home.to_path_buf(), None)),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.to_path_buf(),
+                home,
+                &home.join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(global_slots)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        }
+    }
+
+    fn create_prompt_session() -> Arc<Mutex<SessionState>> {
+        Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [PERM_WORKSPACE_WRITE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }))
+    }
+
+    /// Dispatch one `agent.create` with an initial prompt and
+    /// return its response/error frame.
+    async fn dispatch_create_with_prompt(
+        ctx: &RpcContext,
+        session: &Arc<Mutex<SessionState>>,
+        channel: &mut OutChannel,
+        cwd: &std::path::Path,
+        request_id: &str,
+        prompt: &str,
+    ) -> Value {
+        dispatch_admitted(
+            ctx,
+            session,
+            &channel.out,
+            "agent.create.request",
+            Some(request_id),
+            &json!({
+                "provider": "mock",
+                "cwd": cwd.to_string_lossy(),
+                "prompt": prompt,
+            }),
+        )
+        .await;
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv())
+                .await
+                .expect("create response in time")
+                .expect("outbound channel open");
+            if let Outbound::Text(text) = frame {
+                let value: Value = serde_json::from_str(&text).expect("JSON frame");
+                if value["requestId"] == request_id {
+                    return value;
+                }
+            }
+        }
+    }
+
+    async fn wait_for_slots(ctx: &RpcContext, available: usize, inbound_used: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if ctx.global_long_rpc_slots.available_permits() == available
+                && ctx.global_inbound.used_bytes() == inbound_used
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slots never settled: available={} inbound_used={} \
+                 (want available={available} inbound_used={inbound_used})",
+                ctx.global_long_rpc_slots.available_permits(),
+                ctx.global_inbound.used_bytes(),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn create_with_prompt_refused_when_detached_turn_slots_full() {
+        // Two daemon-wide slots: the first create+prompt holds
+        // both transiently (create handler + detached initial
+        // turn), then the hanging turn keeps one. The second
+        // create+prompt takes the last slot for its handler
+        // and cannot admit its detached turn, so it refuses
+        // with `resource_limit` before creating — no orphan
+        // record whose prompt never runs, and no unbounded
+        // detached turn past the cap.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 2, std::time::Duration::from_secs(60)).await;
+        let session = create_prompt_session();
+        let mut channel = Out::channel(1 << 20);
+
+        let created = dispatch_create_with_prompt(
+            &ctx,
+            &session,
+            &mut channel,
+            home.path(),
+            "r-create-1",
+            "first",
+        )
+        .await;
+        assert_eq!(created["type"], "agent.create.response", "{created}");
+        let agent_id = created["payload"]["agent"]["id"]
+            .as_str()
+            .expect("agent id")
+            .to_string();
+        // Handler permit + body charge released; the hanging
+        // initial turn holds one slot and the prompt charge.
+        wait_for_slots(&ctx, 1, "first".len() + 64).await;
+
+        let refused = dispatch_create_with_prompt(
+            &ctx,
+            &session,
+            &mut channel,
+            home.path(),
+            "r-create-2",
+            "second",
+        )
+        .await;
+        assert_eq!(refused["type"], "rpc_error", "{refused}");
+        assert_eq!(refused["error"]["code"], "resource_limit", "{refused}");
+        let agents = ctx.core.list_snapshots_async(true, true).await;
+        assert_eq!(agents.len(), 1, "refused create left a record behind");
+        assert_eq!(agents[0].record.id, agent_id);
+
+        evict_session_state(&session).await;
+        wait_for_slots(&ctx, 2, 0).await;
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
+    async fn evict_aborts_create_initial_turn_and_releases_permit() {
+        // The detached initial turn is registered like any
+        // long RPC: evicting the session mid-turn aborts it
+        // (the core settles the agent to error instead of the
+        // mock reply landing a minute later) and releases the
+        // permit pair + inbound charge it held.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 2, std::time::Duration::from_secs(60)).await;
+        let session = create_prompt_session();
+        let mut channel = Out::channel(1 << 20);
+
+        let created = dispatch_create_with_prompt(
+            &ctx,
+            &session,
+            &mut channel,
+            home.path(),
+            "r-create",
+            "hang please",
+        )
+        .await;
+        assert_eq!(created["type"], "agent.create.response", "{created}");
+        let agent_id = created["payload"]["agent"]["id"]
+            .as_str()
+            .expect("agent id")
+            .to_string();
+        wait_for_slots(&ctx, 1, "hang please".len() + 64).await;
+        // The turn is actually in flight before eviction.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
+            if agents_core::agent_status_wire(snapshot.record.last_status) == "running" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial turn never reached running: {:?}",
+                snapshot.record.last_status
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        evict_session_state(&session).await;
+        wait_for_slots(&ctx, 2, 0).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
+            if agents_core::agent_status_wire(snapshot.record.last_status) == "error" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "aborted initial turn never settled: {:?}",
+                snapshot.record.last_status
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = ctx.core.stop().await;
     }
 
     #[test]
