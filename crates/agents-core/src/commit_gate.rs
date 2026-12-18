@@ -2,7 +2,8 @@
 //! multi-step mutations, shared by the core and transports.
 //!
 //! A mutation whose commit can queue behind a cross-process
-//! flock (up to 10s) or another lock cannot rely on the
+//! flock (schedule 10s, skills 60s) or another lock cannot
+//! rely on the
 //! caller's permission check alone: the issuing session may be
 //! evicted/attenuated, or its handler aborted, while the
 //! commit waits on a blocking thread abort cannot recall.

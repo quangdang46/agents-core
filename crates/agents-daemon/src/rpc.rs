@@ -1015,13 +1015,13 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// Detached multi-step mutations (config patch + reload,
 /// password commit + eviction, host registry + invalidate,
 /// agent create + initial turn, schedule persist/remove +
-/// map insert/remove) run behind a [`CommitGate`]: aborting
-/// the handler while the unit is still queued cancels it
-/// before anything commits, and aborting after the claim
-/// leaves the detached task to run its post-commit steps to
-/// completion instead of stranding them. Auth-store and
-/// schedule mutations claim the gate inside the flock (see
-/// `agents_core::CommitGuard`).
+/// map insert/remove, skills convergence/import) run behind
+/// a [`CommitGate`]: aborting the handler while the unit is
+/// still queued cancels it before anything commits, and
+/// aborting after the claim leaves the detached task to run
+/// its post-commit steps to completion instead of stranding
+/// them. Auth-store, schedule, and skills mutations claim
+/// the gate inside the flock (see `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -1791,7 +1791,8 @@ async fn capture_commit_authority(
 /// Permission gate + epoch snapshot for a core mutation that
 /// claims a [`CommitGuard`](agents_core::CommitGuard) at its
 /// commit point inside a flock (schedule create/update/
-/// pause/resume/delete): the grant check and the epoch
+/// pause/resume/delete, skills save-selection/reconcile/
+/// uninstall/import-legacy): the grant check and the epoch
 /// capture happen under the same session lock, so an
 /// attenuation/eviction between them cannot leave the
 /// snapshot holding the new epoch under the old grants.
@@ -4495,6 +4496,61 @@ async fn skills_rpc<F>(
             core_error_code(&e, "skills_error"),
             &e.to_string(),
         ),
+        Err(e) => err(out, request_id, "skills_error", &e.to_string()),
+    }
+}
+
+/// Mutating skills RPC (save-selection/reconcile/uninstall/
+/// import-legacy): the operation runs as a detached unit on
+/// the blocking pool behind a [`CommitGate`] plus the epoch
+/// snapshot captured atomically with the `daemon.manage`
+/// grant check. The controller queues on the controller
+/// mutex and the `skills.lock` flock (60s) inside
+/// `spawn_blocking`, which handler abort cannot recall, so
+/// the guard claims inside the flock after transaction
+/// recovery and before `Transaction::begin`/`patch_config`:
+/// eviction/attenuation/abort during the wait commits
+/// nothing (`permission_denied`), and abort after the claim
+/// leaves the detached convergence/import (and its status
+/// snapshot) to finish instead of stranding a half-applied
+/// transaction. Read-only status stays on [`skills_rpc`].
+async fn skills_rpc_gated<F>(
+    ctx: &RpcContext,
+    out: &Out,
+    request_id: Option<&str>,
+    rpc_name: &str,
+    epoch: agents_core::AuthorityEpochSnapshot,
+    operation: F,
+) where
+    F: FnOnce(
+            &agents_core::SkillsController,
+            Option<agents_core::CommitGuard>,
+        ) -> agents_core::Result<agents_core::SkillsSnapshot>
+        + Send
+        + 'static,
+{
+    let skills = ctx.skills.clone();
+    let outcome = run_detached_commit(move |gate| async move {
+        let guard = Some(agents_core::CommitGuard::new(gate, epoch));
+        tokio::task::spawn_blocking(move || operation(&skills, guard)).await
+    })
+    .await;
+    match outcome {
+        Ok(Ok(Ok(snapshot))) => send(
+            out,
+            rpc_response(
+                rpc_name,
+                request_id,
+                serde_json::to_value(snapshot).unwrap_or_default(),
+            ),
+        ),
+        Ok(Ok(Err(e))) => err(
+            out,
+            request_id,
+            core_error_code(&e, "skills_error"),
+            &e.to_string(),
+        ),
+        Ok(Err(e)) => err(out, request_id, "skills_error", &e.to_string()),
         Err(e) => err(out, request_id, "skills_error", &e.to_string()),
     }
 }
@@ -8235,30 +8291,46 @@ async fn dispatch_admitted_inner(
             .await;
         }
         "agent.skills.reconcile.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(confirm) = opt_bool_or_err(body, "confirm", false, out, request_id) else {
                 return;
             };
-            skills_rpc(ctx, out, request_id, "agent.skills.reconcile", move |c| {
-                c.reconcile(confirm)
-            })
+            skills_rpc_gated(
+                ctx,
+                out,
+                request_id,
+                "agent.skills.reconcile",
+                epoch,
+                move |c, guard| c.reconcile_gated(confirm, guard),
+            )
             .await;
         }
         "agent.skills.uninstall.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
-            skills_rpc(ctx, out, request_id, "agent.skills.uninstall", |c| {
-                c.uninstall()
-            })
+            };
+            skills_rpc_gated(
+                ctx,
+                out,
+                request_id,
+                "agent.skills.uninstall",
+                epoch,
+                |c, guard| c.uninstall_gated(guard),
+            )
             .await;
         }
         "agent.skills.save_selection.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let selection = match agents_core::skills::parse_skill_selection_strict(
                 body.get("selection").unwrap_or(&Value::Null),
             ) {
@@ -8271,40 +8343,39 @@ async fn dispatch_admitted_inner(
             let Some(confirm) = opt_bool_or_err(body, "confirm", false, out, request_id) else {
                 return;
             };
-            skills_rpc(
+            skills_rpc_gated(
                 ctx,
                 out,
                 request_id,
                 "agent.skills.save_selection",
-                move |c| c.save_selection(selection, confirm),
+                epoch,
+                move |c, guard| c.save_selection_gated(selection, confirm, guard),
             )
             .await;
         }
         "agent.skills.import_legacy_selection.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
-            let skills = ctx.skills.clone();
-            match tokio::task::spawn_blocking(move || skills.import_legacy_selection()).await {
-                Ok(Ok(imported)) => {
-                    skills_rpc(
-                        ctx,
-                        out,
-                        request_id,
-                        "agent.skills.import_legacy_selection",
-                        |c| c.status(),
-                    )
-                    .await;
-                    let _ = imported;
-                }
-                Ok(Err(e)) => err(
-                    out,
-                    request_id,
-                    core_error_code(&e, "skills_error"),
-                    &e.to_string(),
-                ),
-                Err(e) => err(out, request_id, "skills_error", &e.to_string()),
-            }
+            };
+            // Import + status snapshot as one detached gated
+            // unit: abort after the import claim cannot strand
+            // the patch without its response snapshot, and
+            // eviction/abort during the flock wait patches
+            // nothing.
+            skills_rpc_gated(
+                ctx,
+                out,
+                request_id,
+                "agent.skills.import_legacy_selection",
+                epoch,
+                |c, guard| {
+                    c.import_legacy_selection_gated(guard)?;
+                    c.status()
+                },
+            )
+            .await;
         }
         "agent.permission.respond.request" => {
             if !require_any(

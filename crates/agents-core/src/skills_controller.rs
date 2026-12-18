@@ -15,6 +15,7 @@
 //! the snapshot). Roots are recorded as explicit paths, so backup
 //! indices never depend on install-root ordering across versions.
 
+use crate::commit_gate::{claim_guard, CommitGuard};
 use crate::config::DaemonConfig;
 use crate::config_store::DaemonConfigStore;
 use crate::skills::{
@@ -491,20 +492,45 @@ impl SkillsController {
     /// Converge to `selection`. Removals need `confirm`; without it the
     /// frozen plan is returned with `requires_confirmation` and nothing
     /// changes. Selection persists only after a clean convergence.
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::save_selection_gated`].
     pub fn save_selection(
         &self,
         selection: SkillSelection,
         confirm: bool,
     ) -> crate::Result<SkillsSnapshot> {
+        self.save_selection_gated(selection, confirm, None)
+    }
+
+    /// [`Self::save_selection`] with a commit guard claimed
+    /// after the in-process lock, the `skills.lock` flock
+    /// (60s wait), transaction recovery, and the frozen plan,
+    /// immediately before `Transaction::begin` (see
+    /// [`CommitGuard`]): a session evicted or attenuated, or a
+    /// handler aborted, while this convergence queued on a
+    /// blocking thread commits nothing instead of installing/
+    /// removing skills and persisting the selection under
+    /// revoked `daemon.manage` authority. The
+    /// requires-confirmation plan writes nothing, so it needs
+    /// no claim; once claimed, the transaction (including a
+    /// rollback-and-retry attempt) runs as the caller's
+    /// detached unit to completion.
+    pub fn save_selection_gated(
+        &self,
+        selection: SkillSelection,
+        confirm: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
-        self.save_selection_locked(selection, confirm)
+        self.save_selection_locked(selection, confirm, guard.as_ref())
     }
 
     fn save_selection_locked(
         &self,
         selection: SkillSelection,
         confirm: bool,
+        guard: Option<&CommitGuard>,
     ) -> crate::Result<SkillsSnapshot> {
         self.recover_txn()?;
         // Normalize (sort/dedup) so the manifest pending
@@ -515,6 +541,11 @@ impl SkillsController {
         if plan.ops.iter().any(|op| op.is_delete()) && !confirm {
             return Ok(snapshot(&plan, &selection, true));
         }
+        // Commit point: claim gate + epoch inside the flock,
+        // after recovery, before the transaction captures or
+        // applies anything (and before the selection store
+        // that follows a clean convergence).
+        claim_guard(guard)?;
         let mut last_error = None;
         for _ in 0..MAX_ATTEMPTS {
             let mut txn = Transaction::begin(&self.home, &self.targets, Some(selection.clone()))?;
@@ -549,7 +580,22 @@ impl SkillsController {
     }
 
     /// Apply the stored selection (adds/updates/deletes).
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::reconcile_gated`].
     pub fn reconcile(&self, confirm: bool) -> crate::Result<SkillsSnapshot> {
+        self.reconcile_gated(confirm, None)
+    }
+
+    /// [`Self::reconcile`] with a commit guard: the stored
+    /// selection is read under the locks after recovery, then
+    /// the guard claims inside `save_selection_locked` after
+    /// its recovery/plan and before `Transaction::begin`, so
+    /// eviction/abort during the flock wait converges nothing.
+    pub fn reconcile_gated(
+        &self,
+        confirm: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<SkillsSnapshot> {
         // Read the stored selection under the same locks that
         // apply it: reading first could converge to a selection
         // another process just replaced.
@@ -557,10 +603,12 @@ impl SkillsController {
         let _file_lock = self.file_lock()?;
         self.recover_txn()?;
         let selection = self.selection()?;
-        self.save_selection_locked(selection, confirm)
+        self.save_selection_locked(selection, confirm, guard.as_ref())
     }
 
     /// Startup convergence: adds/updates only, never deletes.
+    /// Local daemon-startup path with no issuing session, so
+    /// no commit guard (the `None` path).
     pub fn auto_update(&self) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
@@ -580,11 +628,22 @@ impl SkillsController {
     }
 
     /// Remove every managed skill; the stored selection is retained.
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::uninstall_gated`].
     pub fn uninstall(&self) -> crate::Result<SkillsSnapshot> {
+        self.uninstall_gated(None)
+    }
+
+    /// [`Self::uninstall`] with a commit guard claimed after
+    /// the locks and transaction recovery, immediately before
+    /// `Transaction::begin`: eviction/abort during the flock
+    /// wait removes nothing.
+    pub fn uninstall_gated(&self, guard: Option<CommitGuard>) -> crate::Result<SkillsSnapshot> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
         self.recover_txn()?;
         let selection = self.selection()?;
+        claim_guard(guard.as_ref())?;
         let txn = Transaction::begin(&self.home, &self.targets, None)?;
         match uninstall_skills(&self.targets, &selection) {
             Ok(status) => {
@@ -600,7 +659,18 @@ impl SkillsController {
 
     /// Import a legacy top-level `skills.selection` into
     /// `agents.skills.selection`. Returns whether anything was imported.
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::import_legacy_selection_gated`].
     pub fn import_legacy_selection(&self) -> crate::Result<bool> {
+        self.import_legacy_selection_gated(None)
+    }
+
+    /// [`Self::import_legacy_selection`] with a commit guard
+    /// claimed after the locks, transaction recovery, and the
+    /// raw config read, immediately before `patch_config`:
+    /// eviction/abort during the flock wait patches nothing.
+    /// No legacy selection writes nothing, so it needs no claim.
+    pub fn import_legacy_selection_gated(&self, guard: Option<CommitGuard>) -> crate::Result<bool> {
         let _guard = self.lock.lock().unwrap();
         let _file_lock = self.file_lock()?;
         self.recover_txn()?;
@@ -627,6 +697,9 @@ impl SkillsController {
                 "skills": { "selection": serde_json::to_value(&selection)? }
             });
         }
+        // Commit point: claim gate + epoch inside the flock,
+        // after recovery, before the config patch lands.
+        claim_guard(guard.as_ref())?;
         self.patch_config(patch)?;
         Ok(true)
     }
@@ -926,6 +999,158 @@ mod tests {
         let err = copy_dir(&src, &dst).unwrap_err();
         assert!(err.to_string().contains("maximum total size"), "{err}");
         assert!(!dst.exists(), "nothing copied before the cap check");
+    }
+
+    /// A gated skills mutation queued on `skills.lock` (60s
+    /// flock wait on a blocking thread abort cannot recall)
+    /// must commit nothing when the issuing session is evicted
+    /// (epoch bump) or its handler aborted (gate cancel)
+    /// during the wait: save/reconcile/uninstall change no
+    /// installed skill or stored selection, and legacy import
+    /// patches no config.
+    #[cfg(unix)]
+    #[test]
+    fn gated_skills_mutations_refused_when_evicted_or_aborted_during_flock_wait() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let (home, user, _s, controller) = fixture();
+        let controller = Arc::new(controller);
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guard = |epoch: &Arc<AtomicU64>| {
+            Some(CommitGuard::new(
+                CommitGate::new(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ))
+        };
+        let hold_flock = || {
+            agents_fs::file_lock::FileLock::acquire(
+                &home.path().join("skills.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        // Wait until the spawned mutation holds the controller
+        // mutex, i.e. it is queued on the externally held
+        // flock and has not reached its commit point.
+        let wait_queued = |controller: &Arc<SkillsController>| {
+            for _ in 0..400 {
+                if controller.lock.try_lock().is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("gated mutation never queued on skills.lock");
+        };
+        let alpha = user.path().join(".agents/skills/alpha/SKILL.md");
+        let beta = user.path().join(".agents/skills/beta/SKILL.md");
+
+        // Save, evicted during the flock wait: nothing
+        // installed/removed, selection not persisted.
+        let external = hold_flock();
+        let save_controller = controller.clone();
+        let save_guard = guard(&epoch);
+        let save = std::thread::spawn(move || {
+            save_controller.save_selection_gated(
+                SkillSelection::Custom {
+                    skills: vec!["alpha".into()],
+                },
+                true,
+                save_guard,
+            )
+        });
+        wait_queued(&controller);
+        epoch.fetch_add(1, Ordering::SeqCst); // eviction
+        drop(external);
+        let err = save.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert!(alpha.exists() && beta.exists(), "revoked save converged");
+        assert_eq!(controller.selection().unwrap(), SkillSelection::All);
+        assert!(!home.path().join(TRANSACTION_DIR).exists());
+
+        // Reconcile, handler aborted during the flock wait:
+        // the drifted (deleted) skill is not reinstalled.
+        std::fs::remove_dir_all(user.path().join(".agents/skills/alpha")).unwrap();
+        std::fs::remove_dir_all(user.path().join(".claude/skills/alpha")).unwrap();
+        let external = hold_flock();
+        let gate = CommitGate::new();
+        let reconcile_controller = controller.clone();
+        let reconcile_guard = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let reconcile =
+            std::thread::spawn(move || reconcile_controller.reconcile_gated(true, reconcile_guard));
+        wait_queued(&controller);
+        gate.cancel_if_pending(); // handler abort
+        drop(external);
+        let err = reconcile.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert!(!alpha.exists(), "aborted reconcile reinstalled alpha");
+        assert!(beta.exists());
+
+        // Uninstall, evicted during the flock wait.
+        let external = hold_flock();
+        let uninstall_controller = controller.clone();
+        let uninstall_guard = guard(&epoch);
+        let uninstall =
+            std::thread::spawn(move || uninstall_controller.uninstall_gated(uninstall_guard));
+        wait_queued(&controller);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(external);
+        let err = uninstall.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert!(beta.exists(), "revoked uninstall removed beta");
+
+        // Legacy import, aborted during the flock wait: the
+        // config file is byte-for-byte untouched.
+        let legacy = r#"{"skills":{"selection":{"mode":"custom","skills":["beta"]}}}"#;
+        std::fs::write(home.path().join("config.json"), legacy).unwrap();
+        let external = hold_flock();
+        let gate = CommitGate::new();
+        let import_controller = controller.clone();
+        let import_guard = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let import = std::thread::spawn(move || {
+            import_controller.import_legacy_selection_gated(import_guard)
+        });
+        wait_queued(&controller);
+        gate.cancel_if_pending();
+        drop(external);
+        let err = import.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            legacy,
+            "aborted import patched config"
+        );
+
+        // Positive controls: current-epoch gated import,
+        // reconcile, save, and uninstall commit normally.
+        assert!(controller
+            .import_legacy_selection_gated(guard(&epoch))
+            .unwrap());
+        assert_eq!(
+            controller.selection().unwrap(),
+            SkillSelection::Custom {
+                skills: vec!["beta".into()]
+            }
+        );
+        let snap = controller.reconcile_gated(true, guard(&epoch)).unwrap();
+        assert_eq!(snap.installed, vec!["beta"]);
+        let snap = controller
+            .save_selection_gated(SkillSelection::All, true, guard(&epoch))
+            .unwrap();
+        assert_eq!(snap.installed, vec!["alpha", "beta"]);
+        let snap = controller.uninstall_gated(guard(&epoch)).unwrap();
+        assert!(snap.installed.is_empty());
+        assert_eq!(controller.selection().unwrap(), SkillSelection::All);
     }
 
     #[test]
