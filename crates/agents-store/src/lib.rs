@@ -197,8 +197,8 @@ pub fn agents_db_path_read_only(home: &std::path::Path) -> std::path::PathBuf {
 // Re-exported backend types, so `agents-core` depends on this crate only.
 pub use crate::queue_store::{
     assert_valid_recipient_id, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
-    PromoteStoreResult, QueueStoreError, QueuedMessageState, QueuedMessageUrgency,
-    SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
+    PromoteStoreResult, QueueRecipientSummary, QueueStoreError, QueuedMessageState,
+    QueuedMessageUrgency, SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
 };
 pub use crate::timeline_backend::{
     AppendResult, CommitProviderSwitchResult, RetireLightResult, RetireResult, RewindCut,

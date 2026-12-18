@@ -294,7 +294,11 @@ before dispatch keeps its `admitted` receipt, so its id stays spent. Deleting an
 deletes its own prompt receipts (the id is never reused); daemon-wide creation receipts
 stay, so a creation key does not become reusable. The queue itself is durable: every queue mutation mirrors the recipient's queue into
 `agent_message_queue_items`, and startup restores it (held queues stay held) and drains
-non-held queues. An `admitted` receipt found after a restart answers `duplicate` without
+non-held queues. Restore streams one recipient at a time from a light recipient list: a
+corrupt queue row or receipt freezes only that agent's queue (persisted rows preserved,
+admission refused) while other agents restore normally, and a queue whose mirror already
+matches skips the restore re-sync. Only a store that cannot be opened or enumerated
+freezes every queue. An `admitted` receipt found after a restart answers `duplicate` without
 resubmitting; the restored queued copy is what dispatches. A receipted item left
 `dispatching` by a previous process is dropped from the restored queue instead — its
 outcome is unknown and it is never resubmitted blindly. Creation idempotency keys are covered by `idempotencyKey` on `agent.create.request` /

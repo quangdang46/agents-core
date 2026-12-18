@@ -2283,20 +2283,37 @@ struct Inner {
     /// with nothing changed (interrupt/rewind reopen paths
     /// re-persist after reopening an already-open queue) skips
     /// the whole-queue replace instead of rewriting every row.
-    /// In-memory only and cleared on queue restore: the first
-    /// persist after a restart always writes, preserving the
-    /// restore re-sync (unknown/archived rows cleared,
-    /// dispatching rows rewritten as queued). A failed persist
-    /// records nothing, so the next call retries the sync.
+    /// In-memory only and cleared on queue restore. Restore
+    /// re-syncs dirty groups (unknown/archived rows cleared,
+    /// dispatching rows rewritten as queued, settled rows
+    /// dropped), which records the fingerprint on success; a
+    /// group whose durable mirror light-verifies clean skips
+    /// the re-sync and records its fingerprint directly, so
+    /// the first unchanged persist after a restart skips too.
+    /// A failed persist records nothing, so the next call
+    /// retries the sync.
     queue_persisted_fingerprints: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Set when the durable queue store was expected (writable
-    /// start) but could not be opened, or persisted queues could
-    /// not be loaded (corrupt row/db). While set, queue
-    /// persistence is frozen/fail-closed: admission must not ack
-    /// a volatile-only queued message, and an empty in-memory
-    /// mirror must never overwrite the persisted rows we failed
-    /// to read. Timeline JSONL fallback is unaffected.
+    /// start) but could not be opened, or the persisted-queue
+    /// recipient list could not be read — failures that cannot
+    /// be attributed to one agent. While set, queue persistence
+    /// is frozen/fail-closed for every agent: admission must
+    /// not ack a volatile-only queued message, and an empty
+    /// in-memory mirror must never overwrite persisted rows we
+    /// failed to read. Timeline JSONL fallback is unaffected.
+    /// Cleared when a later restore enumerates recipients
+    /// successfully (the store repaired / reopened).
     queue_store_error: Mutex<Option<String>>,
+    /// Per-agent queue freeze: one agent's persisted queue
+    /// could not be loaded (corrupt row), or a queued item's
+    /// receipt state could not be read, at restore. Only that
+    /// agent's queue persistence/admission fails closed — its
+    /// persisted rows are preserved untouched — while every
+    /// other agent restores, persists, and dispatches normally.
+    /// Re-derived from scratch on each restore; entries also
+    /// leave with the agent on delete/external-removal prune
+    /// (ids are never reused).
+    queue_frozen_agents: Mutex<HashMap<String, String>>,
     /// Batches currently dispatching to the provider, by agent.
     /// `take_dispatch_batch` removes a batch from the queue before
     /// dispatch, so this is what keeps dispatching rows visible in
@@ -2640,6 +2657,7 @@ impl AgentsCore {
                 queue_persist_test_gate: std::sync::Mutex::new(None),
                 queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 queue_store_error: Mutex::new(None),
+                queue_frozen_agents: Mutex::new(HashMap::new()),
                 dispatching: Mutex::new(HashMap::new()),
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
                 queue_version_counter: AtomicU64::new(0),
@@ -4028,6 +4046,7 @@ impl AgentsCore {
                 .lock()
                 .unwrap()
                 .remove(id);
+            self.inner.queue_frozen_agents.lock().await.remove(id);
         }
     }
 
@@ -5666,6 +5685,88 @@ impl AgentsCore {
         result.map_err(DispatchFailure::return_batch)
     }
 
+    /// The queue-freeze error applying to `agent_id`, if any:
+    /// the global store error first, then the agent's own
+    /// per-agent freeze (see `Inner::queue_frozen_agents`).
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    async fn queue_freeze_error(&self, agent_id: &str) -> Option<String> {
+        if let Some(error) = self.inner.queue_store_error.lock().await.clone() {
+            return Some(error);
+        }
+        self.inner
+            .queue_frozen_agents
+            .lock()
+            .await
+            .get(agent_id)
+            .cloned()
+    }
+
+    /// Freeze one agent's queue persistence fail-closed,
+    /// preserving its persisted rows. The first error wins:
+    /// it names the original failure, later ones are usually
+    /// its consequences.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    async fn freeze_queue_agent(&self, agent_id: &str, error: String) {
+        self.inner
+            .queue_frozen_agents
+            .lock()
+            .await
+            .entry(agent_id.to_string())
+            .or_insert(error);
+    }
+
+    /// Light-verify that a restored queue's durable mirror
+    /// already matches it exactly, so restore can skip the
+    /// re-sync and record the persist fingerprint directly:
+    /// same row count the recipient list reported, unique ids,
+    /// every row's stored fingerprint equals the descriptor's
+    /// derived one (covering id/text/switch/sender/behaviour/
+    /// receipt), uniform held, urgency matching behaviour,
+    /// state queued with no dispatch attempt, and a sequence
+    /// counter ahead of every row (a lagging/missing/corrupt
+    /// counter is dirty: the re-sync heals it). Anything else
+    /// — legacy fingerprints, mixed held, dispatching rows —
+    /// is dirty and takes the re-sync, which rewrites/heals
+    /// exactly those rows. Depth/byte caps are not checked:
+    /// a grandfathered over-cap queue verifies and restores
+    /// like any other, and its dirty re-sync is same-size,
+    /// which the store allows.
+    #[cfg(feature = "sqlite")]
+    fn restored_queue_mirror_is_clean(
+        summary: &agents_store::QueueRecipientSummary,
+        stamps: &[crate::store::QueueRowStamp],
+        queue: &MessageQueue,
+        held: bool,
+    ) -> bool {
+        if summary.row_count != i64::try_from(stamps.len()).unwrap_or(-1)
+            || queue.len() != stamps.len()
+        {
+            return false;
+        }
+        let (Some(max_seq), Some(next_seq)) = (summary.max_seq, summary.next_seq) else {
+            return false;
+        };
+        if next_seq <= max_seq {
+            return false;
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(stamps.len());
+        let rows = queue.persist_rows();
+        stamps.iter().zip(&rows).all(|(stamp, row)| {
+            seen.insert(stamp.message_id.as_str())
+                && stamp.message_id == row.message_id
+                && stamp.fingerprint.as_deref() == Some(row.store_fingerprint.as_str())
+                && stamp.held == held
+                && !stamp.dispatching
+                && !stamp.dispatch_attempted
+                && stamp.urgency
+                    == match row.behavior {
+                        ActiveTurnBehavior::Steer => Some("steer"),
+                        ActiveTurnBehavior::Interrupt => Some("interrupt"),
+                        ActiveTurnBehavior::Queue => None,
+                    }
+        })
+    }
+
     /// Restore persisted queues into memory at startup; returns
     /// agent ids with a non-held, non-empty restored queue for
     /// the caller to drain once started. Items for unknown or
@@ -5674,53 +5775,69 @@ impl AgentsCore {
     /// previous process is dropped too: its outcome is unknown
     /// and resubmitting could duplicate provider work — the
     /// receipt journal answers outcome-unknown on retry.
+    ///
+    /// Streaming and isolated per recipient: a light recipient
+    /// list first (no payloads), then each recipient is
+    /// loaded, receipt-checked, and settled before the next
+    /// loads, so peak memory is one queue and one corrupt
+    /// row/receipt freezes only its own agent (fail-closed:
+    /// persisted rows preserved, admission/persist refused)
+    /// while the rest restore normally. Only a recipient-list
+    /// failure — unattributable to one agent — freezes every
+    /// queue. A group whose mirror light-verifies clean skips
+    /// the re-sync and records its persist fingerprint; dirty
+    /// groups re-sync as before.
     async fn restore_queues(&self) -> Vec<String> {
         #[cfg(feature = "sqlite")]
         {
-            // Restart (or stop/start of this core): no queue
-            // counts as already persisted, so the restore
-            // re-sync below always writes (see
-            // `Inner::queue_persisted_fingerprints`).
+            // Restart (or stop/start of this core): persist
+            // fingerprints and per-agent freezes are re-derived
+            // below (see `Inner::queue_persisted_fingerprints`).
             self.inner
                 .queue_persisted_fingerprints
                 .lock()
                 .unwrap()
                 .clear();
-            let grouped = {
-                match self.sqlite_blocking(|sqlite| sqlite.load_queues()).await {
-                    Some(loaded) => match loaded {
-                        Ok(grouped) => grouped,
-                        Err(e) => {
-                            // A corrupt row/db must not read as an
-                            // empty queue: freeze persistence so
-                            // the in-memory mirror can never
-                            // overwrite rows we failed to load.
-                            eprintln!(
-                                "error: persisted queues could not be loaded: {e}; \
-                                 queue persistence frozen, persisted rows preserved"
-                            );
-                            *self.inner.queue_store_error.lock().await =
-                                Some(format!("persisted queues could not be loaded: {e}"));
-                            return Vec::new();
-                        }
-                    },
-                    None => Vec::new(),
+            self.inner.queue_frozen_agents.lock().await.clear();
+            let recipients = match self
+                .sqlite_blocking(|sqlite| sqlite.queue_recipients())
+                .await
+            {
+                Some(Ok(recipients)) => {
+                    // The store answered: any global freeze from
+                    // a previous epoch's failed open/list is
+                    // repaired. Per-agent failures below freeze
+                    // only their agent.
+                    *self.inner.queue_store_error.lock().await = None;
+                    recipients
                 }
+                Some(Err(e)) => {
+                    // Cannot tell whose rows exist: freeze every
+                    // queue so no empty mirror overwrites rows
+                    // we failed to enumerate.
+                    eprintln!(
+                        "error: persisted queue recipients could not be listed: {e}; \
+                         queue persistence frozen, persisted rows preserved"
+                    );
+                    *self.inner.queue_store_error.lock().await =
+                        Some(format!("persisted queues could not be loaded: {e}"));
+                    return Vec::new();
+                }
+                // No store open: a writable start already
+                // recorded the global freeze at open time.
+                None => return Vec::new(),
             };
-            if grouped.is_empty() {
+            if recipients.is_empty() {
                 return Vec::new();
             }
-            // One registry pass for every group, then one
-            // batched (chunked) receipt-state query for every
-            // receipted item of a known agent, instead of a
-            // registry read per group and a blocking receipt
-            // lookup per item. Group/item order, held flags,
-            // and the persist/insert sequence below are
-            // unchanged; only the reads are hoisted.
+            // One registry pass over the light list, before any
+            // payload loads: unknown/archived recipients are
+            // cleared without ever loading their rows, so even
+            // a corrupt row there cannot freeze anyone.
             let known: Vec<bool> = {
-                let ids: Vec<String> = grouped
+                let ids: Vec<String> = recipients
                     .iter()
-                    .map(|(agent_id, _, _)| agent_id.clone())
+                    .map(|summary| summary.recipient_id.clone())
                     .collect();
                 self.registry_read(move |registry| {
                     ids.iter()
@@ -5729,72 +5846,115 @@ impl AgentsCore {
                 })
                 .await
             };
-            let receipt_keys: Vec<(String, String)> = grouped
-                .iter()
-                .zip(&known)
-                .filter(|(_, known)| **known)
-                .flat_map(|((agent_id, items, _), _)| {
-                    items
-                        .iter()
-                        .filter(|item| item.has_receipt)
-                        .map(|item| (agent_id.clone(), item.message_id.clone()))
-                })
-                .collect();
-            // Per-key results aligned with `receipt_keys`.
-            let mut receipt_states: Vec<
-                std::result::Result<Option<agents_store::ReceiptState>, String>,
-            > = Vec::with_capacity(receipt_keys.len());
-            if !receipt_keys.is_empty() {
-                let query_keys = receipt_keys.clone();
-                match self
-                    .sqlite_blocking(move |sqlite| {
-                        sqlite.receipt_states(PROMPT_RECEIPT_NAMESPACE, &query_keys)
-                    })
-                    .await
-                {
-                    Some(Ok(states)) if states.len() == receipt_keys.len() => {
-                        receipt_states.extend(states.into_iter().map(Ok));
-                    }
-                    Some(Ok(_)) | Some(Err(_)) => {
-                        // Batch failed (or answered misaligned):
-                        // fall back to per-key reads on this
-                        // error path only, so one corrupt receipt
-                        // row freezes/skips exactly its own item
-                        // below instead of holding out every
-                        // receipted item in its chunk.
-                        for (agent_owned, message_owned) in &receipt_keys {
-                            let (agent_owned, message_owned) =
-                                (agent_owned.clone(), message_owned.clone());
-                            let state = match self
-                                .sqlite_blocking(move |sqlite| {
-                                    sqlite.get_receipt(
-                                        PROMPT_RECEIPT_NAMESPACE,
-                                        &agent_owned,
-                                        &message_owned,
-                                    )
-                                })
-                                .await
-                            {
-                                Some(Ok(record)) => Ok(record.map(|r| r.state)),
-                                Some(Err(e)) => Err(e.to_string()),
-                                None => Ok(None),
-                            };
-                            receipt_states.push(state);
-                        }
-                    }
-                    None => {
-                        receipt_states.resize_with(receipt_keys.len(), || Ok(None));
-                    }
-                }
-            }
-            let mut receipt_states = receipt_states.into_iter();
             let mut drain = Vec::new();
-            for ((agent_id, items, held), known) in grouped.into_iter().zip(known) {
+            for (summary, known) in recipients.into_iter().zip(known) {
+                let agent_id = summary.recipient_id.clone();
                 if !known {
+                    // Drop any stale in-memory queue from a
+                    // previous epoch of this core first, or the
+                    // clear below would re-sync it back.
+                    self.inner.queues.lock().await.remove(&agent_id);
                     self.persist_queue_logged(&agent_id).await;
                     continue;
                 }
-                let mut kept = Vec::new();
+                let loaded = {
+                    let agent_owned = agent_id.clone();
+                    match self
+                        .sqlite_blocking(move |sqlite| sqlite.load_queue(&agent_owned))
+                        .await
+                    {
+                        Some(Ok(loaded)) => loaded,
+                        Some(Err(e)) => {
+                            // Corrupt row for this agent only:
+                            // freeze it fail-closed (rows
+                            // preserved, no admission/persist, no
+                            // dispatch of a queue we could not
+                            // read) and restore everyone else.
+                            eprintln!(
+                                "error: persisted queue for agent {agent_id} could not \
+                                 be loaded: {e}; that agent's queue persistence frozen, \
+                                 persisted rows preserved"
+                            );
+                            self.freeze_queue_agent(
+                                &agent_id,
+                                format!("persisted queue could not be loaded: {e}"),
+                            )
+                            .await;
+                            self.inner.queues.lock().await.remove(&agent_id);
+                            continue;
+                        }
+                        None => {
+                            // Store vanished mid-restore (stop
+                            // racing start): freeze this agent
+                            // rather than guess at its rows.
+                            self.freeze_queue_agent(
+                                &agent_id,
+                                "durable queue store unavailable during restore".to_string(),
+                            )
+                            .await;
+                            self.inner.queues.lock().await.remove(&agent_id);
+                            continue;
+                        }
+                    }
+                };
+                let crate::store::LoadedQueue {
+                    items,
+                    held,
+                    stamps,
+                } = loaded;
+                // This recipient's receipted items only, in one
+                // batched (chunked) query; the per-key fallback
+                // on a batch failure isolates a corrupt receipt
+                // to its own item, as before.
+                let receipt_keys: Vec<(String, String)> = items
+                    .iter()
+                    .filter(|item| item.has_receipt)
+                    .map(|item| (agent_id.clone(), item.message_id.clone()))
+                    .collect();
+                let mut receipt_states: Vec<
+                    std::result::Result<Option<agents_store::ReceiptState>, String>,
+                > = Vec::with_capacity(receipt_keys.len());
+                if !receipt_keys.is_empty() {
+                    let query_keys = receipt_keys.clone();
+                    match self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.receipt_states(PROMPT_RECEIPT_NAMESPACE, &query_keys)
+                        })
+                        .await
+                    {
+                        Some(Ok(states)) if states.len() == receipt_keys.len() => {
+                            receipt_states.extend(states.into_iter().map(Ok));
+                        }
+                        Some(Ok(_)) | Some(Err(_)) => {
+                            for (agent_owned, message_owned) in &receipt_keys {
+                                let (agent_owned, message_owned) =
+                                    (agent_owned.clone(), message_owned.clone());
+                                let state = match self
+                                    .sqlite_blocking(move |sqlite| {
+                                        sqlite.get_receipt(
+                                            PROMPT_RECEIPT_NAMESPACE,
+                                            &agent_owned,
+                                            &message_owned,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    Some(Ok(record)) => Ok(record.map(|r| r.state)),
+                                    Some(Err(e)) => Err(e.to_string()),
+                                    None => Ok(None),
+                                };
+                                receipt_states.push(state);
+                            }
+                        }
+                        None => {
+                            receipt_states.resize_with(receipt_keys.len(), || Ok(None));
+                        }
+                    }
+                }
+                let mut receipt_states = receipt_states.into_iter();
+                let mut kept = Vec::with_capacity(items.len());
+                let mut dropped = false;
+                let mut frozen = false;
                 for item in items {
                     if item.has_receipt {
                         let state = match receipt_states
@@ -5805,37 +5965,71 @@ impl AgentsCore {
                             Err(e) => {
                                 // Unknown receipt state: neither
                                 // resubmit (could duplicate) nor
-                                // drop-and-overwrite. Freeze
-                                // persistence and hold the row
-                                // out of dispatch this start.
+                                // drop-and-overwrite. Freeze this
+                                // agent only and hold the row out
+                                // of dispatch this start; siblings
+                                // and other agents proceed. The
+                                // drain's pre-dispatch persist
+                                // then fails closed and holds the
+                                // queue instead of dispatching
+                                // past the frozen mirror.
                                 eprintln!(
                                     "error: receipt lookup for queued {} failed: {e}; \
-                                     queue persistence frozen",
+                                     queue persistence frozen for agent {agent_id}",
                                     item.message_id
                                 );
-                                *self.inner.queue_store_error.lock().await =
-                                    Some(format!("receipt lookup failed: {e}"));
+                                self.freeze_queue_agent(
+                                    &agent_id,
+                                    format!("receipt lookup failed: {e}"),
+                                )
+                                .await;
+                                frozen = true;
+                                dropped = true;
                                 continue;
                             }
                         };
                         if state == Some(agents_store::ReceiptState::Dispatching)
                             || state == Some(agents_store::ReceiptState::Completed)
                         {
+                            dropped = true;
                             continue;
                         }
                     }
                     kept.push(item);
                 }
                 if kept.is_empty() {
-                    self.persist_queue_logged(&agent_id).await;
+                    self.inner.queues.lock().await.remove(&agent_id);
+                    if !frozen {
+                        // All settled: clear the mirror. Frozen
+                        // (corrupt receipt): preserve the rows.
+                        self.persist_queue_logged(&agent_id).await;
+                    }
                     continue;
                 }
+                let queue = MessageQueue::restore(kept, held);
+                let clean = !dropped
+                    && !frozen
+                    && Self::restored_queue_mirror_is_clean(&summary, &stamps, &queue, held);
+                let fingerprint = queue.persist_fingerprint(held);
                 self.inner
                     .queues
                     .lock()
                     .await
-                    .insert(agent_id.clone(), MessageQueue::restore(kept, held));
-                self.persist_queue_logged(&agent_id).await;
+                    .insert(agent_id.clone(), queue);
+                if clean {
+                    // Mirror already exact: record the
+                    // fingerprint the re-sync would have
+                    // recorded, without paying the whole-queue
+                    // replace (inputs, diff query, transaction)
+                    // for every clean queue at every startup.
+                    self.inner
+                        .queue_persisted_fingerprints
+                        .lock()
+                        .unwrap()
+                        .insert(agent_id.clone(), fingerprint);
+                } else if !frozen {
+                    self.persist_queue_logged(&agent_id).await;
+                }
                 if !held {
                     drain.push(agent_id);
                 }
@@ -5908,7 +6102,7 @@ impl AgentsCore {
         }
         #[cfg(feature = "sqlite")]
         {
-            if let Some(error) = self.inner.queue_store_error.lock().await.clone() {
+            if let Some(error) = self.queue_freeze_error(id).await {
                 return Err(AgentsError::storage(format!(
                     "{error}; queued message not acknowledged as durable"
                 )));
@@ -9039,7 +9233,7 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         {
             use agents_store::ReceiptClaim;
-            if let Some(error) = self.inner.queue_store_error.lock().await.clone() {
+            if let Some(error) = self.queue_freeze_error(agent_id).await {
                 return Err(AgentsError::storage(format!(
                     "{error}; queued message not acknowledged as durable"
                 )));
@@ -10758,6 +10952,11 @@ impl AgentsCore {
             .lock()
             .unwrap()
             .remove(id);
+        // After the persist attempt: a frozen agent's rows
+        // stay preserved through the delete itself, and the
+        // freeze entry does not leak for a gone id (the next
+        // restore clears unknown recipients' rows anyway).
+        self.inner.queue_frozen_agents.lock().await.remove(id);
         self.publish_queue_changed(id);
         // Timeline teardown under the per-agent timeline lock:
         // an append in flight either lands before the remove
@@ -17285,11 +17484,11 @@ mod start_mode_tests {
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn corrupt_queue_row_freezes_persistence_and_preserves_rows() {
+    async fn corrupt_queue_row_freezes_only_its_agent_and_preserves_rows() {
         let home = tempfile::tempdir().unwrap();
         let seeded = seed_home(home.path());
-        // A row whose providerSwitch cannot deserialize: load_queues
-        // errors instead of returning the seeded queue.
+        // A row whose providerSwitch cannot deserialize: this
+        // recipient's load errors instead of returning its queue.
         {
             let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
             ensured
@@ -17315,9 +17514,25 @@ mod start_mode_tests {
         }
         let (core, _sessions, _turns) = counting_core(home.path()).await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
-        // Persistence is frozen: the empty in-memory mirror must
-        // not overwrite the rows that failed to load.
+        // Only this agent is frozen: its empty in-memory mirror
+        // must not overwrite the rows that failed to load, while
+        // other agents' persistence stays open.
         assert!(core.persist_queue(&seeded.agent_id).await.is_err());
+        assert!(
+            core.inner.queue_store_error.lock().await.is_none(),
+            "one corrupt row must not freeze every agent"
+        );
+        assert_eq!(
+            core.inner
+                .queue_frozen_agents
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![seeded.agent_id.clone()]
+        );
+        core.persist_queue("other-agent").await.unwrap();
         core.stop().await.unwrap();
         let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
         let rows = ensured.store.queue_store().list_all().unwrap();
@@ -17481,11 +17696,16 @@ mod start_mode_tests {
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn restore_queues_corrupt_receipt_freezes_and_isolates_its_item() {
+    async fn restore_queues_corrupt_receipt_freezes_only_its_agent() {
         let home = tempfile::tempdir().unwrap();
         let (core, _sessions, _turns) = counting_core(home.path()).await;
         core.start_with_mode(StartMode::Primary).await.unwrap();
         let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        let good_agent = core
             .create_agent(mock_config(home.path()))
             .await
             .unwrap()
@@ -17504,6 +17724,9 @@ mod start_mode_tests {
                     ],
                     true,
                 )
+                .unwrap();
+            timeline
+                .sync_queue(&good_agent, &[seed_queued("m-good", false)], true)
                 .unwrap();
             let now = Utc::now().to_rfc3339();
             for key in ["m-ok", "m-corrupt"] {
@@ -17555,16 +17778,374 @@ mod start_mode_tests {
             );
         }
         assert!(
-            core.inner.queue_store_error.lock().await.is_some(),
-            "receipt lookup failure freezes queue persistence"
+            core.inner.queue_store_error.lock().await.is_none(),
+            "one corrupt receipt must not freeze every agent"
+        );
+        assert_eq!(
+            core.inner
+                .queue_frozen_agents
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![agent_id.clone()],
+            "only the corrupt receipt's agent is frozen"
         );
         assert!(core.persist_queue(&agent_id).await.is_err());
+        // The other agent restored and persists normally.
+        assert_eq!(
+            core.queued_messages(&good_agent).await.len(),
+            1,
+            "good agent's queue restored"
+        );
+        core.persist_queue(&good_agent).await.unwrap();
         core.stop().await.unwrap();
         assert_eq!(
             persisted_queue_len(home.path(), &agent_id),
             3,
             "frozen mirror never overwrote the persisted rows"
         );
+        assert_eq!(persisted_queue_len(home.path(), &good_agent), 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_queues_corrupt_and_unknown_recipients_isolated() {
+        // Streaming per recipient: a corrupt row freezes only
+        // its agent, a corrupt row for an unknown agent is
+        // cleared without ever being loaded, and the good
+        // agent restores and persists normally.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let good_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        let corrupt_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        core.stop().await.unwrap();
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            timeline
+                .sync_queue(&good_agent, &[seed_queued("m-good", false)], true)
+                .unwrap();
+            timeline
+                .sync_queue(&corrupt_agent, &[seed_queued("m-kept", false)], true)
+                .unwrap();
+            for recipient in [&corrupt_agent, &"unknown-agent".to_string()] {
+                timeline
+                    .store()
+                    .queue_store()
+                    .enqueue(agents_store::EnqueueStoreInput {
+                        id: "corrupt-row".into(),
+                        recipient_id: recipient.clone(),
+                        enqueued_at: Utc::now().to_rfc3339(),
+                        text: "keep me".into(),
+                        attachments: serde_json::json!([]),
+                        source: None,
+                        session_mode: None,
+                        provider_switch: Some(serde_json::json!(123)),
+                        unarchive: false,
+                        clear_pending_permissions: false,
+                        urgency: None,
+                        held: true,
+                        fingerprint: None,
+                        insert_before_id: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        assert_eq!(core.queued_messages(&good_agent).await.len(), 1);
+        assert!(
+            core.queued_messages(&corrupt_agent).await.is_empty(),
+            "unreadable queue is not restored or dispatched"
+        );
+        assert!(core.inner.queue_store_error.lock().await.is_none());
+        assert_eq!(
+            core.inner
+                .queue_frozen_agents
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![corrupt_agent.clone()]
+        );
+        core.persist_queue(&good_agent).await.unwrap();
+        assert!(core.persist_queue(&corrupt_agent).await.is_err());
+        core.stop().await.unwrap();
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        let rows = |agent: &str| {
+            ensured
+                .store
+                .queue_store()
+                .list_by_recipient(agent)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(rows(&good_agent), 1);
+        assert_eq!(rows(&corrupt_agent), 2, "frozen rows preserved");
+        assert_eq!(rows("unknown-agent"), 0, "unknown rows cleared unread");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_queues_clean_group_skips_resync_dirty_groups_heal() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let mut agents = Vec::new();
+        for _ in 0..5 {
+            agents.push(
+                core.create_agent(mock_config(home.path()))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        core.stop().await.unwrap();
+        let (clean, legacy, mixed, dispatching, lagging) = (
+            agents[0].clone(),
+            agents[1].clone(),
+            agents[2].clone(),
+            agents[3].clone(),
+            agents[4].clone(),
+        );
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            for agent in &agents {
+                timeline
+                    .sync_queue(
+                        agent,
+                        &[seed_queued("m1", false), seed_queued("m2", false)],
+                        true,
+                    )
+                    .unwrap();
+            }
+            let conn = timeline.store().queue_store().connection();
+            // Dirty variants a clean verify must reject, each
+            // healed by the restore re-sync: legacy fingerprint,
+            // mixed held, dispatching+attempted rows, and a
+            // lagging sequence counter.
+            conn.execute(
+                "UPDATE agent_message_queue_items SET fingerprint_json = '\"legacy\"' \
+                 WHERE recipient_id = ?1",
+                [legacy.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agent_message_queue_items SET held = 0 \
+                 WHERE recipient_id = ?1 AND id_json = '\"m2\"'",
+                [mixed.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agent_message_queue_items \
+                 SET state = 'dispatching', dispatch_attempted_at = '2026-12-18T00:00:00Z' \
+                 WHERE recipient_id = ?1",
+                [dispatching.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agent_message_queue_recipients SET next_seq = 1 \
+                 WHERE recipient_id = ?1",
+                [lagging.as_str()],
+            )
+            .unwrap();
+        }
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        for agent in &agents {
+            let queues = core.inner.queues.lock().await;
+            let restored = queues.get(agent).expect("queue restored");
+            assert!(restored.is_held());
+            assert_eq!(restored.len(), 2);
+            drop(queues);
+            assert!(
+                core.inner
+                    .queue_persisted_fingerprints
+                    .lock()
+                    .unwrap()
+                    .contains_key(agent),
+                "clean groups record the fingerprint after light verify; \
+                 dirty groups record it after the healing re-sync"
+            );
+        }
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let store = ensured.store.queue_store();
+            let legacy_rows = store.list_by_recipient(&legacy).unwrap();
+            assert!(
+                legacy_rows
+                    .iter()
+                    .all(|row| row.fingerprint.as_deref().is_some_and(|fp| fp.len() == 64)),
+                "legacy fingerprints rewritten by the re-sync"
+            );
+            assert!(
+                store
+                    .list_by_recipient(&mixed)
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.held),
+                "mixed held unified by the re-sync"
+            );
+            assert!(
+                store
+                    .list_by_recipient(&dispatching)
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.state == agents_store::QueuedMessageState::Queued
+                        && row.dispatch_attempted_at.is_none()),
+                "dispatching rows rewritten as queued"
+            );
+            let next_seq: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT next_seq FROM agent_message_queue_recipients \
+                     WHERE recipient_id = ?1",
+                    [lagging.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(next_seq > 2, "lagging counter healed, got {next_seq}");
+            // Clean skip proof: the fingerprint was recorded
+            // without a re-sync, so an unchanged persist skips
+            // and does not overwrite an external change. (Had
+            // restore skipped without recording, this persist
+            // would sync and rewrite the fingerprint.)
+            store
+                .connection()
+                .execute(
+                    "UPDATE agent_message_queue_items \
+                     SET fingerprint_json = '\"external\"' WHERE recipient_id = ?1",
+                    [clean.as_str()],
+                )
+                .unwrap();
+        }
+        core.persist_queue(&clean).await.unwrap();
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        assert!(
+            ensured
+                .store
+                .queue_store()
+                .list_by_recipient(&clean)
+                .unwrap()
+                .iter()
+                .all(|row| row.fingerprint.as_deref() == Some("external")),
+            "unchanged persist after clean restore must skip"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_queues_grandfathered_over_cap_clean_and_dirty() {
+        // 101 held rows (past the 100 depth cap): restore keeps
+        // every row whether the mirror verifies clean (skip)
+        // or dirty (same-size re-sync, which the store allows
+        // for grandfathered queues), and shrinking syncs.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let clean_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        let dirty_agent = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        core.stop().await.unwrap();
+        let clean_fingerprint =
+            QueuedPersistRow::from_message(&seed_queued("m100", false)).store_fingerprint;
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            let hundred: Vec<QueuedMessage> = (0..100)
+                .map(|i| seed_queued(&format!("m{i}"), false))
+                .collect();
+            for agent in [&clean_agent, &dirty_agent] {
+                timeline.sync_queue(agent, &hundred, true).unwrap();
+            }
+            // The 101st row lands directly: admission/sync from
+            // a smaller queue would (correctly) refuse growth.
+            let conn = timeline.store().queue_store().connection();
+            let now = Utc::now().to_rfc3339();
+            let source = r#"{"sender":"human","behavior":"queue","hasReceipt":false}"#;
+            for (agent, fingerprint_json) in [
+                (&clean_agent, format!("\"{clean_fingerprint}\"")),
+                (&dirty_agent, "\"legacy\"".to_string()),
+            ] {
+                conn.execute(
+                    "INSERT INTO agent_message_queue_items \
+                     (recipient_id, id_json, seq, enqueued_at, text_json, \
+                      attachments_json, source_json, session_mode_json, \
+                      provider_switch_json, unarchive, clear_pending_permissions, \
+                      urgency, held, state, dispatch_attempted_at, fingerprint_json) \
+                     VALUES (?1, '\"m100\"', 101, ?2, '\"text m100\"', '[]', ?3, \
+                             NULL, NULL, 0, 0, NULL, 1, 'queued', NULL, ?4)",
+                    [
+                        agent.as_str(),
+                        now.as_str(),
+                        source,
+                        fingerprint_json.as_str(),
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE agent_message_queue_recipients SET next_seq = 102 \
+                     WHERE recipient_id = ?1",
+                    [agent.as_str()],
+                )
+                .unwrap();
+            }
+        }
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        for agent in [&clean_agent, &dirty_agent] {
+            assert_eq!(
+                core.queued_messages(agent).await.len(),
+                101,
+                "over-cap queue grandfathered, no rows dropped"
+            );
+            assert!(core.inner.queue_frozen_agents.lock().await.is_empty());
+            core.persist_queue(agent).await.unwrap();
+        }
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let store = ensured.store.queue_store();
+            let clean_rows = store.list_by_recipient(&clean_agent).unwrap();
+            assert_eq!(clean_rows.len(), 101);
+            assert_eq!(
+                clean_rows[100].fingerprint.as_deref(),
+                Some(clean_fingerprint.as_str())
+            );
+            let dirty_rows = store.list_by_recipient(&dirty_agent).unwrap();
+            assert_eq!(dirty_rows.len(), 101, "same-size re-sync kept every row");
+            assert!(
+                dirty_rows[100]
+                    .fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| fp.len() == 64),
+                "dirty over-cap mirror healed by the re-sync"
+            );
+        }
+        // Shrinking below the cap syncs normally.
+        core.withdraw_queued(&clean_agent, "m100").await.unwrap();
+        assert_eq!(persisted_queue_len(home.path(), &clean_agent), 100);
+        core.stop().await.unwrap();
     }
 
     #[cfg(feature = "sqlite")]
