@@ -25,6 +25,18 @@
 //! watcher on the recreated root, degrading to bounded polling
 //! with native retry when the root is not back yet.
 //!
+//! Setup runs on a blocking thread, never the async loop: the
+//! tree walk streams `read_dir` entries and installs each watch
+//! as it goes, stopping as soon as the watch budget is exceeded
+//! instead of collecting a directory's subdirectories first, so
+//! a flat tree far over the cap degrades to polling after
+//! scanning only enough entries to prove it. Each attempt carries
+//! a generation and stop flag checked during the walk and again
+//! before the reader thread is installed; shutdown (or a newer
+//! attempt) bumps the generation and sets stop, so a stale setup
+//! cannot install a watcher after `unsubscribe`, and any handle
+//! installed in the race is joined before the barrier resolves.
+//!
 //! Deferred from the full contract, documented in
 //! `docs/file-observation.md`: macOS/Windows native inventory, the
 //! git-directory canary and the setup-timeout
@@ -33,8 +45,10 @@
 //! including when the root was renamed or removed.
 
 use crate::events::CoreEvent;
+#[cfg(target_os = "linux")]
+use crate::workspace_git::workspace_git_dirs;
 use crate::workspace_git::{
-    workspace_git_dirs, workspace_git_status_waiter, workspace_ignored_roots, WorkspaceGitStatus,
+    workspace_git_status_waiter, workspace_ignored_roots, WorkspaceGitStatus,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -226,16 +240,15 @@ async fn refresh(
     .flatten()
 }
 
-async fn git_dirs(cwd: &str) -> Option<(PathBuf, PathBuf)> {
-    let cwd = cwd.to_string();
-    tokio::task::spawn_blocking(move || {
-        crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
-            workspace_git_dirs(&cwd)
-        })
+/// Resolve git dirs on the watcher-setup blocking thread (see
+/// `start_native_watcher`): the `git rev-parse` subprocess and the
+/// tree walk it feeds are one blocking unit, raced as a whole
+/// against shutdown instead of awaiting each step in the loop.
+#[cfg(target_os = "linux")]
+fn git_dirs_blocking(cwd: &str) -> Option<(PathBuf, PathBuf)> {
+    crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
+        workspace_git_dirs(cwd)
     })
-    .await
-    .ok()
-    .flatten()
 }
 
 async fn ignored_roots(cwd: &str) -> Vec<PathBuf> {
@@ -279,15 +292,32 @@ async fn observe_loop(
     } else {
         Vec::new()
     };
+    // One generation counter for the whole subscription: every
+    // native attempt captures the next value, and shutdown or
+    // superseding an attempt bumps it, so a setup still walking
+    // on its blocking thread is stale the moment it is replaced
+    // or unsubscribed and can no longer install its reader.
+    let generation = Arc::new(AtomicU64::new(0));
     let mut stop = Arc::new(AtomicBool::new(false));
     let mut watcher = if is_git {
-        start_native_watcher(
-            PathBuf::from(&cwd),
-            git_dirs(&cwd).await,
+        let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        match start_native_watcher(
+            cwd.clone(),
             exclusions.clone(),
             notify_tx.clone(),
             stop.clone(),
+            generation.clone(),
+            expected,
+            &mut shutdown,
         )
+        .await
+        {
+            NativeSetup::Watcher(watcher) => watcher,
+            // Unsubscribed during setup: the stale attempt was
+            // stopped and joined inside the helper; nothing was
+            // installed and nothing may publish after this.
+            NativeSetup::Shutdown => return,
+        }
     } else {
         None
     };
@@ -350,6 +380,7 @@ async fn observe_loop(
         if signal == Notify::Restart {
             health.restarts.fetch_add(1, Ordering::SeqCst);
             restarted = true;
+            generation.fetch_add(1, Ordering::SeqCst);
             stop.store(true, Ordering::SeqCst);
             if let Some(old) = watcher.take() {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -362,13 +393,21 @@ async fn observe_loop(
             while notify_rx.try_recv().is_ok() {}
             exclusions = ignored_roots(&cwd).await;
             stop = Arc::new(AtomicBool::new(false));
-            watcher = start_native_watcher(
-                PathBuf::from(&cwd),
-                git_dirs(&cwd).await,
+            let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            watcher = match start_native_watcher(
+                cwd.clone(),
                 exclusions.clone(),
                 notify_tx.clone(),
                 stop.clone(),
-            );
+                generation.clone(),
+                expected,
+                &mut shutdown,
+            )
+            .await
+            {
+                NativeSetup::Watcher(watcher) => watcher,
+                NativeSetup::Shutdown => break,
+            };
             // Root not recreated yet (or cap/error): bounded polling
             // retries native once a poll sees a git repository,
             // after the setup-failure backoff.
@@ -390,6 +429,7 @@ async fn observe_loop(
             let current = ignored_roots(&cwd).await;
             if current != exclusions {
                 exclusions = current;
+                generation.fetch_add(1, Ordering::SeqCst);
                 stop.store(true, Ordering::SeqCst);
                 if let Some(old) = watcher.take() {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -397,14 +437,25 @@ async fn observe_loop(
                     })
                     .await;
                 }
+                // Drain the old generation's queued signals so
+                // they cannot wake the new watcher.
+                while notify_rx.try_recv().is_ok() {}
                 stop = Arc::new(AtomicBool::new(false));
-                watcher = start_native_watcher(
-                    PathBuf::from(&cwd),
-                    git_dirs(&cwd).await,
+                let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                watcher = match start_native_watcher(
+                    cwd.clone(),
                     exclusions.clone(),
                     notify_tx.clone(),
                     stop.clone(),
-                );
+                    generation.clone(),
+                    expected,
+                    &mut shutdown,
+                )
+                .await
+                {
+                    NativeSetup::Watcher(watcher) => watcher,
+                    NativeSetup::Shutdown => break,
+                };
                 if watcher.is_none() {
                     // Restart failed (cap/error): degrade to bounded
                     // polling rather than retaining a half-pruned
@@ -444,13 +495,21 @@ async fn observe_loop(
         {
             exclusions = ignored_roots(&cwd).await;
             stop = Arc::new(AtomicBool::new(false));
-            watcher = start_native_watcher(
-                PathBuf::from(&cwd),
-                git_dirs(&cwd).await,
+            let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            watcher = match start_native_watcher(
+                cwd.clone(),
                 exclusions.clone(),
                 notify_tx.clone(),
                 stop.clone(),
-            );
+                generation.clone(),
+                expected,
+                &mut shutdown,
+            )
+            .await
+            {
+                NativeSetup::Watcher(watcher) => watcher,
+                NativeSetup::Shutdown => break,
+            };
             polling = watcher.is_none();
             health.set_mode(polling);
             if polling {
@@ -475,6 +534,7 @@ async fn observe_loop(
         });
     }
 
+    generation.fetch_add(1, Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
     if let Some(watcher) = watcher {
         // The blocking reader polls the stop flag and exits on its
@@ -487,24 +547,121 @@ async fn observe_loop(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn start_native_watcher(
-    root: PathBuf,
-    git_dirs: Option<(PathBuf, PathBuf)>,
+/// Outcome of one native setup attempt. `Watcher(None)` is the
+/// degraded-polling outcome (cap, setup error, non-Linux, or a
+/// panicked setup thread); `Shutdown` means unsubscribe won the
+/// race and the caller must tear down instead of installing.
+enum NativeSetup {
+    Watcher(Option<std::thread::JoinHandle<()>>),
+    Shutdown,
+}
+
+/// Run one native setup attempt on a blocking thread, raced
+/// against shutdown. The walk itself is synchronous filesystem
+/// work over up to the watch cap; running it in the async loop
+/// stalled the runtime worker and delayed unsubscribe behind
+/// the whole walk. On shutdown the attempt is made stale
+/// (generation bump + stop) before waiting for it, so its walk
+/// aborts at the next entry and its install check fails; a
+/// reader installed in the narrow race before the bump is
+/// joined here, so no native handle outlives the barrier.
+#[allow(clippy::too_many_arguments)]
+async fn start_native_watcher(
+    cwd: String,
     exclusions: Vec<PathBuf>,
     notify: mpsc::Sender<Notify>,
     stop: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    expected: u64,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> NativeSetup {
+    let setup_stop = stop.clone();
+    let setup_generation = generation.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        setup_native_watcher_blocking(
+            &cwd,
+            exclusions,
+            notify,
+            setup_stop,
+            setup_generation,
+            expected,
+        )
+    });
+    await_native_setup(task, &stop, &generation, shutdown).await
+}
+
+/// Race a spawned setup task against shutdown. Split from
+/// `start_native_watcher` so tests can drive the race with a
+/// controlled blocking closure instead of filesystem timing.
+async fn await_native_setup(
+    mut task: tokio::task::JoinHandle<Option<std::thread::JoinHandle<()>>>,
+    stop: &Arc<AtomicBool>,
+    generation: &Arc<AtomicU64>,
+    shutdown: &mut oneshot::Receiver<()>,
+) -> NativeSetup {
+    tokio::select! {
+        // Shutdown first: if both are ready, the subscription is
+        // ending and the setup result must not be installed.
+        biased;
+        _ = shutdown => {
+            generation.fetch_add(1, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+            // The walk checks stop/generation per entry and again
+            // before installing its reader, so this wait is the
+            // abort unwinding, not the rest of the tree. A handle
+            // installed before the bump is joined, never dropped
+            // detached.
+            if let Ok(Some(installed)) = task.await {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = installed.join();
+                })
+                .await;
+            }
+            NativeSetup::Shutdown
+        }
+        result = &mut task => {
+            // A panicked setup thread degrades to polling like
+            // any other setup failure, never a dead loop.
+            NativeSetup::Watcher(result.ok().flatten())
+        }
+    }
+}
+
+/// The blocking half of setup: resolve git dirs and walk the
+/// tree, aborting as soon as the attempt goes stale. `None`
+/// degrades to bounded polling.
+#[cfg(target_os = "linux")]
+fn setup_native_watcher_blocking(
+    cwd: &str,
+    exclusions: Vec<PathBuf>,
+    notify: mpsc::Sender<Notify>,
+    stop: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    expected: u64,
 ) -> Option<std::thread::JoinHandle<()>> {
-    linux::start(root, git_dirs, exclusions, notify, stop)
+    if stop.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != expected {
+        return None;
+    }
+    let git_dirs = git_dirs_blocking(cwd);
+    linux::start(
+        PathBuf::from(cwd),
+        git_dirs,
+        exclusions,
+        notify,
+        stop,
+        generation,
+        expected,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn start_native_watcher(
-    _root: PathBuf,
-    _git_dirs: Option<(PathBuf, PathBuf)>,
+fn setup_native_watcher_blocking(
+    _cwd: &str,
     _exclusions: Vec<PathBuf>,
     _notify: mpsc::Sender<Notify>,
     _stop: Arc<AtomicBool>,
+    _generation: Arc<AtomicU64>,
+    _expected: u64,
 ) -> Option<std::thread::JoinHandle<()>> {
     None
 }
@@ -519,7 +676,7 @@ mod linux {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
@@ -546,12 +703,15 @@ mod linux {
     /// vanished before its queued event was processed (routine in
     /// builds); `Cap`/`Fatal` mean the topology cannot be kept
     /// complete and the watcher must restart (degrading to polling
-    /// when the restart hits the same wall).
+    /// when the restart hits the same wall); `Stale` is this
+    /// attempt's generation superseded or stopped (unsubscribe /
+    /// replacement), so the walk aborts and nothing installs.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum AddError {
         Cap,
         Churn,
         Fatal,
+        Stale,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,9 +753,26 @@ mod linux {
         /// below them never relevant. A set: membership is checked
         /// per ancestor of a path, not per exclusion root.
         exclusions: HashSet<PathBuf>,
+        /// This attempt's stop flag and generation: checked per
+        /// streamed entry during setup (and runtime subtree
+        /// scans) and again before the reader installs, so a
+        /// superseded or unsubscribed attempt aborts instead of
+        /// finishing its walk or leaking a watcher.
+        stop: Arc<AtomicBool>,
+        generation: Arc<AtomicU64>,
+        expected_generation: u64,
+        /// Entries streamed by `add_tree`, for tests proving an
+        /// over-cap tree is abandoned early instead of scanned.
+        #[cfg(test)]
+        scanned_entries: usize,
     }
 
     impl Watcher {
+        fn stale(&self) -> bool {
+            self.stop.load(Ordering::SeqCst)
+                || self.generation.load(Ordering::SeqCst) != self.expected_generation
+        }
+
         fn excluded(&self, path: &Path) -> bool {
             path.ancestors()
                 .any(|ancestor| self.exclusions.contains(ancestor))
@@ -652,15 +829,33 @@ mod linux {
         /// mid-scan is churn and skipped; cap/permission failures
         /// propagate.
         fn add_tree(&mut self, dir: &Path, scope: Option<Scope>) -> Result<i32, AddError> {
-            // Iterative DFS: directory depth is filesystem data,
+            // Iterative walk: directory depth is filesystem data,
             // not call stack — a tree nested near PATH_MAX must
-            // not overflow the watcher thread. Pre-order and
-            // error semantics match the recursive walk: churn
-            // subdirectories are skipped, cap/permission
-            // failures propagate.
+            // not overflow the watcher thread. Error semantics:
+            // churn subdirectories are skipped, cap/permission
+            // failures propagate, a stale attempt aborts.
+            //
+            // Entries stream one at a time and each subdirectory
+            // is watched as it is seen. Collecting a directory's
+            // subdirectories first made memory and scan time
+            // unbounded in that directory's fan-out: a flat tree
+            // with far more subdirectories than the watch cap
+            // was fully collected before the cap was ever
+            // checked. Streaming stops at the first subdirectory
+            // over budget, so setup work and memory stay bounded
+            // by the cap (the stack only holds watched dirs).
+            // Sibling descent order is stack order, not read_dir
+            // order; the installed watch set is the same, and an
+            // over-cap walk degrades whole, never partial.
+            if self.stale() {
+                return Err(AddError::Stale);
+            }
             let top_wd = self.add_watch(dir)?;
             let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
             while let Some(current) = stack.pop() {
+                if self.stale() {
+                    return Err(AddError::Stale);
+                }
                 let entries = match std::fs::read_dir(&current) {
                     Ok(entries) => entries,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -669,19 +864,29 @@ mod linux {
                     }
                     Err(_) => continue,
                 };
-                let mut subdirs: Vec<PathBuf> = Vec::new();
-                for entry in entries.flatten() {
+                for entry in entries {
+                    if self.stale() {
+                        return Err(AddError::Stale);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.scanned_entries += 1;
+                    }
+                    // An entry that vanished mid-scan is churn,
+                    // same as a subdirectory add hitting ENOENT.
+                    let Ok(entry) = entry else { continue };
                     let path = entry.path();
                     let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                     if is_dir && !self.pruned(&path, scope) {
-                        subdirs.push(path);
-                    }
-                }
-                for path in subdirs.into_iter().rev() {
-                    match self.add_watch(&path) {
-                        Ok(_) => stack.push(path),
-                        Err(AddError::Churn) => {}
-                        Err(err) => return Err(err),
+                        match self.add_watch(&path) {
+                            Ok(_) => stack.push(path),
+                            Err(AddError::Churn) => {}
+                            // Cap included: budget exhausted, stop
+                            // streaming this directory (and the
+                            // whole walk) instead of scanning the
+                            // remaining fan-out.
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             }
@@ -782,7 +987,10 @@ mod linux {
                 let scope = self.git_scope(&path).map(|(_, scope)| scope);
                 if !self.pruned(&path, scope) {
                     match self.add_tree(&path, scope) {
-                        Ok(_) | Err(AddError::Churn) => {}
+                        // Stale: this watcher is being replaced or
+                        // torn down; the reader loop exits on the
+                        // stop flag instead of restarting.
+                        Ok(_) | Err(AddError::Churn) | Err(AddError::Stale) => {}
                         Err(AddError::Cap) | Err(AddError::Fatal) => return Action::Restart,
                     }
                 }
@@ -915,12 +1123,15 @@ mod linux {
         paths
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         root: PathBuf,
         git_dirs: Option<(PathBuf, PathBuf)>,
         exclusions: Vec<PathBuf>,
         notify: mpsc::Sender<Notify>,
         stop: Arc<AtomicBool>,
+        generation: Arc<AtomicU64>,
+        expected_generation: u64,
     ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -951,6 +1162,11 @@ mod linux {
             root: root.clone(),
             git_roots,
             exclusions: exclusions.into_iter().collect(),
+            stop: stop.clone(),
+            generation,
+            expected_generation,
+            #[cfg(test)]
+            scanned_entries: 0,
         };
         let mut ok = match watcher.add_tree(&root, None) {
             Ok(top_wd) => {
@@ -975,7 +1191,12 @@ mod linux {
                 }
             }
         }
-        if !ok {
+        // Install check: an attempt made stale during the walk
+        // (unsubscribe or a newer generation) must not spawn its
+        // reader after the barrier, even if the walk itself
+        // finished. The caller joins a handle installed in the
+        // remaining race, and `run` rechecks stop before polling.
+        if !ok || watcher.stale() {
             unsafe { libc::close(fd) };
             return None;
         }
@@ -1092,6 +1313,10 @@ mod linux {
                 root: root.to_path_buf(),
                 git_roots: Vec::new(),
                 exclusions: HashSet::new(),
+                stop: Arc::new(AtomicBool::new(false)),
+                generation: Arc::new(AtomicU64::new(1)),
+                expected_generation: 1,
+                scanned_entries: 0,
             }
         }
 
@@ -1231,6 +1456,79 @@ mod linux {
             assert_eq!(watcher.dirs.len(), 1);
             unsafe { libc::close(watcher.fd) };
         }
+
+        #[test]
+        fn add_tree_streams_and_stops_at_watch_budget() {
+            // Flat fan-out far over the budget: collecting the
+            // root's subdirectories before checking the cap would
+            // scan (and allocate for) every one of them. Streaming
+            // must stop at the first subdirectory over budget.
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..4096 {
+                std::fs::create_dir(dir.path().join(format!("d{i:04}"))).unwrap();
+            }
+            let mut watcher = watcher(dir.path(), 8);
+            assert_eq!(watcher.add_tree(dir.path(), None), Err(AddError::Cap));
+            assert_eq!(watcher.dirs.len(), 8, "watches bounded by the budget");
+            assert!(
+                watcher.scanned_entries <= 16,
+                "walk stopped early, scanned {} of 4096 entries",
+                watcher.scanned_entries
+            );
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn stale_attempt_aborts_walk_and_cannot_install() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+            // Stop set before the walk: nothing is watched.
+            let mut stopped_watcher = watcher(dir.path(), MAX_WATCHES);
+            stopped_watcher.stop.store(true, Ordering::SeqCst);
+            assert_eq!(
+                stopped_watcher.add_tree(dir.path(), None),
+                Err(AddError::Stale)
+            );
+            assert!(stopped_watcher.dirs.is_empty());
+            assert_eq!(stopped_watcher.scanned_entries, 0);
+            unsafe { libc::close(stopped_watcher.fd) };
+
+            // Generation superseded before the walk: same abort.
+            let mut superseded_watcher = watcher(dir.path(), MAX_WATCHES);
+            superseded_watcher.generation.store(2, Ordering::SeqCst);
+            assert_eq!(
+                superseded_watcher.add_tree(dir.path(), None),
+                Err(AddError::Stale)
+            );
+            assert!(superseded_watcher.dirs.is_empty());
+            unsafe { libc::close(superseded_watcher.fd) };
+
+            // A stale attempt reaching `start` installs no reader
+            // (degrades to polling), whether staleness came from
+            // the stop flag or a generation bump.
+            let (notify_tx, _notify_rx) = mpsc::channel::<Notify>(1);
+            let stopped = start(
+                dir.path().to_path_buf(),
+                None,
+                Vec::new(),
+                notify_tx.clone(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicU64::new(1)),
+                1,
+            );
+            assert!(stopped.is_none(), "stopped attempt must not install");
+            let superseded = start(
+                dir.path().to_path_buf(),
+                None,
+                Vec::new(),
+                notify_tx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(2)),
+                1,
+            );
+            assert!(superseded.is_none(), "superseded attempt must not install");
+        }
     }
 }
 
@@ -1258,6 +1556,75 @@ mod tests {
                 Duration::from_secs(60),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn native_setup_shutdown_makes_attempt_stale_and_joins_installed_handle() {
+        // Deterministic shutdown-during-setup: the blocking setup
+        // signals it is walking, then waits for the stop flag
+        // only unsubscribe can set, and finally returns a reader
+        // handle as if it installed in the race before noticing.
+        // The helper must make the attempt stale (stop +
+        // generation bump), join that handle, and only then
+        // report Shutdown — nothing installs past the barrier.
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let setup_stop = stop.clone();
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_flag = reader_finished.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            while !setup_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Some(std::thread::spawn(move || {
+                reader_flag.store(true, Ordering::SeqCst);
+            }))
+        });
+        let helper_stop = stop.clone();
+        let helper_generation = generation.clone();
+        let helper = tokio::spawn(async move {
+            await_native_setup(task, &helper_stop, &helper_generation, &mut shutdown_rx).await
+        });
+        // Wait until setup is actually in flight, then unsubscribe.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match started_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    Err(err) => panic!("setup never started: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("setup in flight");
+        let _ = shutdown_tx.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), helper)
+            .await
+            .expect("shutdown during setup resolves promptly")
+            .expect("helper task alive");
+        assert!(matches!(outcome, NativeSetup::Shutdown));
+        assert!(stop.load(Ordering::SeqCst), "attempt stopped");
+        assert_eq!(generation.load(Ordering::SeqCst), 2, "attempt stale");
+        assert!(
+            reader_finished.load(Ordering::SeqCst),
+            "handle installed in the race was joined before Shutdown"
+        );
+
+        // A setup that finishes first degrades to polling on
+        // `None` instead of reporting shutdown.
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (_shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::task::spawn_blocking(|| None);
+        let outcome = await_native_setup(task, &stop, &generation, &mut shutdown_rx).await;
+        assert!(matches!(outcome, NativeSetup::Watcher(None)));
+        assert!(!stop.load(Ordering::SeqCst));
+        assert_eq!(generation.load(Ordering::SeqCst), 1);
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1612,6 +1979,42 @@ mod tests {
         let status = next_status(&mut rx).await;
         assert!(status.clean, "committed after move back: {status:?}");
         observation.unsubscribe().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn observer_over_watch_cap_degrades_to_polling_and_unsubscribes_promptly() {
+        // Flat fan-out over the real cap: setup must stream, hit
+        // the budget, and degrade to polling early instead of
+        // collecting every subdirectory in the async loop.
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+        for i in 0..(MAX_WATCHES + 512) {
+            std::fs::create_dir(dir.path().join(format!("d{i:05}"))).unwrap();
+        }
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let observation = subscribe_ready("ws-over-cap", cwd.clone(), bus.clone()).await;
+        let health = observation.health();
+        assert!(health.polling, "over-cap tree degrades: {health:?}");
+        assert!(!health.native_active, "{health:?}");
+        tokio::time::timeout(Duration::from_secs(5), observation.unsubscribe())
+            .await
+            .expect("unsubscribe after early degrade");
+
+        // Unsubscribing without waiting for setup also resolves:
+        // shutdown races the blocking setup and makes it stale.
+        let observation = observe_workspace("ws-over-cap-2".into(), cwd, bus);
+        tokio::time::timeout(Duration::from_secs(10), observation.unsubscribe())
+            .await
+            .expect("unsubscribe during over-cap setup");
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        assert_no_status(&mut rx, "no event after unsubscribe").await;
     }
 
     #[tokio::test]
