@@ -1014,15 +1014,15 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 
 /// Detached multi-step mutations (config patch + reload,
 /// password commit + eviction, host registry + invalidate,
-/// agent create + initial turn) run behind a
-/// [`CommitGate`]: aborting the handler while the unit is
-/// still queued cancels it before anything commits, and
-/// aborting after the claim leaves the detached task to run
-/// its post-commit steps to completion instead of stranding
-/// them. Auth-store mutations claim the gate inside the
-/// store closure under the flock (see
-/// `crate::auth::CommitGate`).
-
+/// agent create + initial turn, schedule persist/remove +
+/// map insert/remove) run behind a [`CommitGate`]: aborting
+/// the handler while the unit is still queued cancels it
+/// before anything commits, and aborting after the claim
+/// leaves the detached task to run its post-commit steps to
+/// completion instead of stranding them. Auth-store and
+/// schedule mutations claim the gate inside the flock (see
+/// `agents_core::CommitGuard`).
+///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
 /// a no-op once the commit point was claimed.
@@ -1773,8 +1773,7 @@ async fn capture_commit_authority(
             s.principal_id.clone(),
             s.credential_id.clone(),
             all_of.iter().map(|p| p.to_string()).collect(),
-            s.authority_epoch.clone(),
-            s.authority_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()),
         )
     });
     drop(s);
@@ -1787,6 +1786,39 @@ async fn capture_commit_authority(
         );
     }
     authority
+}
+
+/// Permission gate + epoch snapshot for a core mutation that
+/// claims a [`CommitGuard`](agents_core::CommitGuard) at its
+/// commit point inside a flock (schedule create/update/
+/// pause/resume/delete): the grant check and the epoch
+/// capture happen under the same session lock, so an
+/// attenuation/eviction between them cannot leave the
+/// snapshot holding the new epoch under the old grants.
+/// Admission, attenuation, and eviction each bump the epoch
+/// (`SessionState::admit`/`attenuate`/`evict`), so any of
+/// them landing while the mutation queues on the flock
+/// refuses the commit. Sends `permission_denied` and returns
+/// `None` when the session holds none of `any_of`.
+async fn capture_epoch_snapshot(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    any_of: &[&str],
+) -> Option<agents_core::AuthorityEpochSnapshot> {
+    let s = session.lock().await;
+    let snapshot = (s.authenticated && any_of.iter().any(|p| s.has_permission(p)))
+        .then(|| agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()));
+    drop(s);
+    if snapshot.is_none() {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            &format!("requires one of: {}", any_of.join(", ")),
+        );
+    }
+    snapshot
 }
 
 /// Close every live session matching `pred` (except `exclude`), clearing
@@ -3664,8 +3696,7 @@ async fn handle_pairing_redeem(
             None,
             None,
             Vec::new(),
-            s.authority_epoch.clone(),
-            s.authority_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()),
         )
     };
     let gate = CommitGate::new();
@@ -8355,16 +8386,16 @@ async fn dispatch_admitted_inner(
             );
         }
         "schedule.create.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             // Parse failures name the malformed field (a strict
             // target parse rejects unknown config keys by name);
             // only a genuinely absent field gets the requires
@@ -8436,11 +8467,32 @@ async fn dispatch_admitted_inner(
                     }
                 },
             };
-            match ctx
-                .core
-                .create_schedule_detailed(prompt, cadence, target, name, max_runs)
-                .await
-            {
+            // Detached unit (persist + map insert) behind the
+            // commit gate: aborting/evicting while the create
+            // queues on the schedule flock commits nothing;
+            // aborting after the claim inside the flock leaves
+            // the insert to land with the persist instead of
+            // stranding a firing schedule the map cannot see.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_commit(move |gate| async move {
+                detached_core
+                    .create_schedule_detailed_gated(
+                        prompt,
+                        cadence,
+                        target,
+                        name,
+                        max_runs,
+                        Some(agents_core::CommitGuard::new(gate, epoch)),
+                    )
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "schedule.create task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(schedule) => send(
                     out,
                     rpc_response(
@@ -8453,16 +8505,16 @@ async fn dispatch_admitted_inner(
             }
         }
         "schedule.pause.request" | "schedule.resume.request" | "schedule.delete.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(id) = req_str(body, "scheduleId") else {
                 err(
                     out,
@@ -8472,40 +8524,53 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let name = msg_type.trim_end_matches(".request");
-            let result = match name {
-                "schedule.pause" => ctx
-                    .core
-                    .pause_schedule(&id)
-                    .await
-                    .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
-                "schedule.resume" => ctx
-                    .core
-                    .resume_schedule(&id)
-                    .await
-                    .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
-                _ => ctx
-                    .core
-                    .delete_schedule(&id)
-                    .await
-                    .map(|()| json!({ "scheduleId": id })),
-            };
+            let name = msg_type.trim_end_matches(".request").to_string();
+            // Detached unit (persist/remove + map
+            // insert/remove) behind the commit gate, as in
+            // schedule.create: eviction/abort during the
+            // flock wait pauses/resumes/deletes nothing.
+            let detached_core = ctx.core.clone();
+            let detached_name = name.clone();
+            let detached_id = id.clone();
+            let result = run_detached_commit(move |gate| async move {
+                let guard = Some(agents_core::CommitGuard::new(gate, epoch));
+                match detached_name.as_str() {
+                    "schedule.pause" => detached_core
+                        .pause_schedule_gated(&detached_id, guard)
+                        .await
+                        .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
+                    "schedule.resume" => detached_core
+                        .resume_schedule_gated(&detached_id, guard)
+                        .await
+                        .map(|s| json!({ "schedule": agents_core::schedule_wire_json(&s) })),
+                    _ => detached_core
+                        .delete_schedule_gated(&detached_id, guard)
+                        .await
+                        .map(|()| json!({ "scheduleId": detached_id })),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "schedule operation task failed".to_string(),
+                ))
+            });
             match result {
-                Ok(payload) => send(out, rpc_response(name, request_id, payload)),
+                Ok(payload) => send(out, rpc_response(&name, request_id, payload)),
                 Err(e) => err(out, request_id, schedule_error_code(&e), &e.to_string()),
             }
         }
         "schedule.update.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(id) = req_str(body, "scheduleId") else {
                 err(
                     out,
@@ -8522,7 +8587,24 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            match ctx.core.update_schedule(&id, update).await {
+            // Detached gated unit, as in schedule.create.
+            let detached_core = ctx.core.clone();
+            let outcome = run_detached_commit(move |gate| async move {
+                detached_core
+                    .update_schedule_gated(
+                        &id,
+                        update,
+                        Some(agents_core::CommitGuard::new(gate, epoch)),
+                    )
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "schedule.update task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(schedule) => send(
                     out,
                     rpc_response(
@@ -11289,6 +11371,66 @@ mod bounds_tests {
             session.lock().await.authority_epoch.load(Ordering::SeqCst),
             epoch_before
         );
+    }
+
+    #[tokio::test]
+    async fn capture_epoch_snapshot_stales_on_attenuate_and_evict() {
+        // Schedule mutations capture this snapshot at their
+        // gate and the core rechecks it inside the schedule
+        // flock: attenuation or eviction during the flock
+        // wait must stale it, and a fresh capture after
+        // either must refuse.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [PERM_AUTOMATION_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let out = Out::channel(1 << 20).out;
+        let snapshot = capture_epoch_snapshot(
+            &session,
+            &out,
+            Some("r"),
+            &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
+        )
+        .await
+        .expect("automation.manage captures");
+        assert!(snapshot.is_current());
+        // Attenuation dropping automation.manage bumps the
+        // epoch: the captured snapshot is stale at commit.
+        session.lock().await.attenuate(&[]).await;
+        assert!(!snapshot.is_current());
+        assert!(capture_epoch_snapshot(
+            &session,
+            &out,
+            Some("r"),
+            &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
+        )
+        .await
+        .is_none());
+        // hub.execute alone also captures; eviction stales it.
+        session
+            .lock()
+            .await
+            .permissions
+            .insert(PERM_HUB_EXECUTE.to_string());
+        let snapshot = capture_epoch_snapshot(
+            &session,
+            &out,
+            Some("r"),
+            &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
+        )
+        .await
+        .expect("hub.execute captures");
+        evict_session_state(&session).await;
+        assert!(!snapshot.is_current());
+        assert!(capture_epoch_snapshot(
+            &session,
+            &out,
+            Some("r"),
+            &[PERM_AUTOMATION_MANAGE, PERM_HUB_EXECUTE],
+        )
+        .await
+        .is_none());
     }
 
     #[test]

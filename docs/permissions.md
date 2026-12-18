@@ -183,11 +183,13 @@ and its mutating inline RPCs (prompt/stop/permission-respond/
 queue-withdraw, awaited on the reader, abort-registered the
 same way) and bumps its
 admission generation, so work dispatched
-before eviction cannot complete a mutation after it. Auth-store
-commits additionally recheck the caller's authority under the store
-flock immediately before writing, since abort cannot recall a
-started blocking write and the flock wait itself is part of the
-window a revocation can land in.
+before eviction cannot complete a mutation after it. Auth-store and
+schedule commits additionally recheck the caller's authority under
+their flock immediately before writing/removing, since abort cannot
+recall a started blocking write and the flock wait itself is part
+of the window a revocation can land in: a schedule create/update/
+pause/resume/delete queued on its flock when the session is
+evicted or attenuated commits nothing.
 
 ## Resources
 

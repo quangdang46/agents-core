@@ -48,7 +48,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -259,53 +261,12 @@ impl From<std::io::Error> for AuthError {
 
 pub type AuthResult<T> = Result<T, AuthError>;
 
-/// Commit gate for a detached/queued multi-step mutation:
-/// the handler's drop cancels only while `Pending` (nothing
-/// committed); once the commit point is claimed — for auth
-/// store mutations, inside the `with_store` closure under
-/// the flock, immediately before the mutation — aborting the
-/// handler no longer stops the detached unit, so its
-/// post-commit steps (eviction, fire-spawn, reload) always
-/// follow the commit. Aborting while queued behind the
-/// flock therefore commits nothing, and aborting after the
-/// claim cannot strand a half-finished mutation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommitPhase {
-    Pending,
-    Committing,
-    Cancelled,
-}
-
-pub(crate) struct CommitGate {
-    phase: Mutex<CommitPhase>,
-}
-
-impl CommitGate {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(CommitGate {
-            phase: Mutex::new(CommitPhase::Pending),
-        })
-    }
-
-    /// Claim the commit point. `false` when the handler was
-    /// aborted before the commit point: nothing may commit.
-    pub(crate) fn claim(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if *phase == CommitPhase::Pending {
-            *phase = CommitPhase::Committing;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn cancel_if_pending(&self) {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if *phase == CommitPhase::Pending {
-            *phase = CommitPhase::Cancelled;
-        }
-    }
-}
+/// The commit gate + authority-epoch snapshot live in
+/// `agents-core` (`commit_gate`) so core mutations that queue
+/// on a flock (schedules) claim the same gate the daemon
+/// handler cancels on abort; re-exported here for the auth
+/// call sites that grew up around them.
+pub use agents_core::{AuthorityEpochSnapshot, CommitGate};
 
 /// Authority snapshot captured when an auth-mutation RPC
 /// passes its gate, rechecked at commit time inside
@@ -330,8 +291,7 @@ pub struct CommitAuthority {
     principal_id: Option<String>,
     credential_id: Option<String>,
     required_permissions: Vec<String>,
-    session_epoch: Arc<AtomicU64>,
-    captured_epoch: u64,
+    epoch: AuthorityEpochSnapshot,
 }
 
 impl CommitAuthority {
@@ -339,20 +299,18 @@ impl CommitAuthority {
         principal_id: Option<String>,
         credential_id: Option<String>,
         required_permissions: Vec<String>,
-        session_epoch: Arc<AtomicU64>,
-        captured_epoch: u64,
+        epoch: AuthorityEpochSnapshot,
     ) -> Self {
         Self {
             principal_id,
             credential_id,
             required_permissions,
-            session_epoch,
-            captured_epoch,
+            epoch,
         }
     }
 
     fn check(&self, store: &AuthStore) -> AuthResult<()> {
-        if self.session_epoch.load(Ordering::SeqCst) != self.captured_epoch {
+        if !self.epoch.is_current() {
             return Err(AuthError::AuthorityChanged);
         }
         if let Some(principal_id) = &self.principal_id {
@@ -3587,8 +3545,7 @@ mod tests {
             Some(issuer.principal_id.clone()),
             Some(issuer.credential_id.clone()),
             vec![PERM_ACCESS_MANAGE.to_string()],
-            epoch.clone(),
-            0,
+            AuthorityEpochSnapshot::capture(epoch.clone()),
         );
         // Positive control: live authority commits.
         auth.create_invitation_from_issuer_guarded(
@@ -3673,8 +3630,7 @@ mod tests {
                 PERM_DAEMON_MANAGE.to_string(),
                 PERM_ACCESS_MANAGE.to_string(),
             ],
-            owner_epoch.clone(),
-            0,
+            AuthorityEpochSnapshot::capture(owner_epoch.clone()),
         );
         let lock =
             agents_fs::file_lock::FileLock::try_acquire(&home.path().join("daemon-auth.json.lock"))

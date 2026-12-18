@@ -12,6 +12,7 @@
 use crate::agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
 };
+use crate::commit_gate::{claim_guard, CommitGuard};
 use crate::config::{resolve_catalog_refresh_timeout, CoreConfig, DaemonConfig};
 use crate::config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 use crate::error::{AgentsError, Result};
@@ -14371,6 +14372,8 @@ impl AgentsCore {
 
     /// Create with the optional display name / run cap persisted
     /// in the same write (MCP `schedule_create` name/maxRuns).
+    /// Unguarded local/CLI/MCP path; daemon RPCs use
+    /// [`Self::create_schedule_detailed_gated`].
     pub async fn create_schedule_detailed(
         &self,
         prompt: String,
@@ -14378,6 +14381,26 @@ impl AgentsCore {
         target: ScheduleTarget,
         name: Option<String>,
         max_runs: Option<u32>,
+    ) -> Result<Schedule> {
+        self.create_schedule_detailed_gated(prompt, cadence, target, name, max_runs, None)
+            .await
+    }
+
+    /// [`Self::create_schedule_detailed`] with a commit guard
+    /// claimed inside the schedule flock, immediately before
+    /// the persist (see [`CommitGuard`]): a session evicted or
+    /// attenuated, or a handler aborted, while this create
+    /// queued on `schedules_io`/the flock (up to 10s) commits
+    /// nothing instead of persisting a schedule that then
+    /// fires under revoked `automation.manage` authority.
+    pub async fn create_schedule_detailed_gated(
+        &self,
+        prompt: String,
+        cadence: ScheduleCadence,
+        target: ScheduleTarget,
+        name: Option<String>,
+        max_runs: Option<u32>,
+        guard: Option<CommitGuard>,
     ) -> Result<Schedule> {
         self.require_writable("create_schedule")?;
         validate_schedule_prompt(&prompt)?;
@@ -14461,7 +14484,7 @@ impl AgentsCore {
         let created_at = schedule.created_at;
         schedule.refresh_completion(created_at);
         crate::schedule::validate_schedule_admission(&schedule)?;
-        self.create_schedule_record(schedule).await
+        self.create_schedule_record(schedule, guard).await
     }
 
     /// Persist a settled new schedule and insert it into the
@@ -14475,7 +14498,11 @@ impl AgentsCore {
     /// in-process because every map writer holds
     /// `schedules_io`, and an external creator racing the same
     /// id is caught by the file re-check under the flock.
-    async fn create_schedule_record(&self, mut schedule: Schedule) -> Result<Schedule> {
+    async fn create_schedule_record(
+        &self,
+        mut schedule: Schedule,
+        guard: Option<CommitGuard>,
+    ) -> Result<Schedule> {
         let _io = self.inner.schedules_io.lock().await;
         let taken: HashSet<String> = self.inner.schedules.lock().await.keys().cloned().collect();
         let dir = self.schedules_path();
@@ -14497,6 +14524,13 @@ impl AgentsCore {
             };
             schedule.id = id;
             let _lock = Self::acquire_schedule_file_lock(&dir, &schedule.id)?;
+            // Commit point: claim gate + epoch inside the
+            // flock, before the duplicate check/persist, so
+            // an eviction/abort that landed during the flock
+            // wait refuses here and nothing is written (the
+            // map insert after this closure is part of the
+            // caller's detached unit once claimed).
+            claim_guard(guard.as_ref())?;
             if taken.contains(&schedule.id) || dir.join(format!("{}.json", schedule.id)).exists() {
                 return Err(AgentsError::Other(format!(
                     "schedule '{}' already exists",
@@ -14537,7 +14571,12 @@ impl AgentsCore {
         self.inner.schedules.lock().await.get(id).cloned()
     }
 
-    async fn mutate_schedule<F>(&self, id: &str, mutate: F) -> Result<Schedule>
+    async fn mutate_schedule<F>(
+        &self,
+        id: &str,
+        mutate: F,
+        guard: Option<CommitGuard>,
+    ) -> Result<Schedule>
     where
         F: FnOnce(&mut Schedule) -> Result<()> + Send + 'static,
     {
@@ -14557,6 +14596,14 @@ impl AgentsCore {
         let id_owned = id.to_string();
         let stored = tokio::task::spawn_blocking(move || -> Result<Option<Schedule>> {
             let _lock = Self::acquire_schedule_file_lock(&dir, &id_owned)?;
+            // Commit point inside the flock, before the
+            // read/mutate/persist — and before the map
+            // insert/remove after this closure, which the
+            // caller's detached unit owns once claimed. An
+            // eviction/abort during the flock wait refuses
+            // here; even the not-found map removal below is
+            // gated, so a revoked session changes nothing.
+            claim_guard(guard.as_ref())?;
             let mut stored = match Self::read_schedule_file_at(&dir, &id_owned)? {
                 Some(schedule) => schedule,
                 None => return Ok(None),
@@ -14585,22 +14632,55 @@ impl AgentsCore {
     }
 
     pub async fn pause_schedule(&self, id: &str) -> Result<Schedule> {
-        self.mutate_schedule(id, |s| {
-            s.pause(Utc::now());
-            Ok(())
-        })
+        self.pause_schedule_gated(id, None).await
+    }
+
+    pub async fn pause_schedule_gated(
+        &self,
+        id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<Schedule> {
+        self.mutate_schedule(
+            id,
+            |s| {
+                s.pause(Utc::now());
+                Ok(())
+            },
+            guard,
+        )
         .await
     }
 
     pub async fn resume_schedule(&self, id: &str) -> Result<Schedule> {
-        self.mutate_schedule(id, |s| {
-            s.resume(Utc::now());
-            Ok(())
-        })
+        self.resume_schedule_gated(id, None).await
+    }
+
+    pub async fn resume_schedule_gated(
+        &self,
+        id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<Schedule> {
+        self.mutate_schedule(
+            id,
+            |s| {
+                s.resume(Utc::now());
+                Ok(())
+            },
+            guard,
+        )
         .await
     }
 
     pub async fn update_schedule(&self, id: &str, update: ScheduleUpdate) -> Result<Schedule> {
+        self.update_schedule_gated(id, update, None).await
+    }
+
+    pub async fn update_schedule_gated(
+        &self,
+        id: &str,
+        update: ScheduleUpdate,
+        guard: Option<CommitGuard>,
+    ) -> Result<Schedule> {
         // An empty update is refused here, in the core, so CLI,
         // daemon RPC, and MCP all refuse the same no-op instead
         // of one surface succeeding on a change that never was.
@@ -14621,19 +14701,27 @@ impl AgentsCore {
         if let Some(prompt) = update.prompt.as_deref() {
             validate_schedule_prompt(prompt)?;
         }
-        self.mutate_schedule(id, |s| {
-            // Settles cap transitions (lowering to/below the
-            // count completes, raising on a completed schedule
-            // reactivates), resets the baseline on a cadence
-            // change, and recomputes nextRunAt.
-            s.apply_update(update, Utc::now());
-            crate::schedule::validate_schedule_admission(s)?;
-            Ok(())
-        })
+        self.mutate_schedule(
+            id,
+            |s| {
+                // Settles cap transitions (lowering to/below the
+                // count completes, raising on a completed schedule
+                // reactivates), resets the baseline on a cadence
+                // change, and recomputes nextRunAt.
+                s.apply_update(update, Utc::now());
+                crate::schedule::validate_schedule_admission(s)?;
+                Ok(())
+            },
+            guard,
+        )
         .await
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
+        self.delete_schedule_gated(id, None).await
+    }
+
+    pub async fn delete_schedule_gated(&self, id: &str, guard: Option<CommitGuard>) -> Result<()> {
         self.require_writable("delete_schedule")?;
         validate_schedule_id(id)?;
         // Flock wait + durable remove on the blocking pool,
@@ -14644,6 +14732,11 @@ impl AgentsCore {
         let id_owned = id.to_string();
         let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
             let _lock = Self::acquire_schedule_file_lock(&dir, &id_owned)?;
+            // Commit point inside the flock, before the
+            // durable remove (and the map removal after this
+            // closure): eviction/abort during the flock wait
+            // deletes nothing.
+            claim_guard(guard.as_ref())?;
             let path = dir.join(format!("{id_owned}.json"));
             if !path.exists() {
                 return Ok(false);
@@ -17430,7 +17523,7 @@ mod schedule_safety_tests {
                 .unwrap();
         let create_core = core.clone();
         let create =
-            tokio::spawn(async move { create_core.create_schedule_record(candidate).await });
+            tokio::spawn(async move { create_core.create_schedule_record(candidate, None).await });
         // Wait until the create holds `schedules_io` (it is in
         // the pick/flock phase), then give the blocking closure
         // a moment to reach the flock wait.
@@ -17472,6 +17565,176 @@ mod schedule_safety_tests {
             "rival"
         );
         assert!(core.get_schedule("candid01").await.is_none());
+    }
+
+    /// A gated schedule mutation queued on the schedule flock
+    /// must commit nothing when the issuing session is evicted
+    /// (epoch bump) or its handler aborted (gate cancel) during
+    /// the wait: create persists no firing schedule, and
+    /// pause/update/delete leave disk and map untouched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_schedule_mutations_refused_when_evicted_or_aborted_during_flock_wait() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guard = |epoch: &Arc<AtomicU64>| {
+            Some(CommitGuard::new(
+                CommitGate::new(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ))
+        };
+        let hold_flock = |core: &AgentsCore, id: &str| {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&core.schedule_file(id)),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        // Wait until the spawned mutation holds `schedules_io`
+        // and has had a moment to reach the flock wait.
+        async fn wait_queued(core: &AgentsCore) {
+            for _ in 0..200 {
+                if core.inner.schedules_io.try_lock().is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // Create, evicted during the flock wait.
+        let mut candidate = Schedule::new(
+            "candidate".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            target(),
+        )
+        .unwrap();
+        candidate.id = "gated001".into();
+        let created_at = candidate.created_at;
+        candidate.refresh_completion(created_at);
+        let external = hold_flock(&core, "gated001");
+        let create_core = core.clone();
+        let create_guard = guard(&epoch);
+        let create = tokio::spawn(async move {
+            create_core
+                .create_schedule_record(candidate, create_guard)
+                .await
+        });
+        wait_queued(&core).await;
+        epoch.fetch_add(1, Ordering::SeqCst); // eviction
+        drop(external);
+        let err = create.await.unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert!(!core.schedule_file("gated001").exists());
+        assert!(core.get_schedule("gated001").await.is_none());
+
+        let schedule = core
+            .create_schedule(
+                "original".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+
+        // Pause, handler aborted during the flock wait.
+        let external = hold_flock(&core, &schedule.id);
+        let gate = CommitGate::new();
+        let pause_core = core.clone();
+        let pause_id = schedule.id.clone();
+        let pause_guard = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let pause = tokio::spawn(async move {
+            pause_core
+                .pause_schedule_gated(&pause_id, pause_guard)
+                .await
+        });
+        wait_queued(&core).await;
+        gate.cancel_if_pending(); // handler abort
+        drop(external);
+        let err = pause.await.unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_ne!(
+            core.read_schedule_file(&schedule.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ScheduleStatus::Paused
+        );
+        assert_ne!(
+            core.get_schedule(&schedule.id).await.unwrap().status,
+            ScheduleStatus::Paused
+        );
+
+        // Update, evicted (attenuation bumps the same epoch).
+        let external = hold_flock(&core, &schedule.id);
+        let update_core = core.clone();
+        let update_id = schedule.id.clone();
+        let update_guard = guard(&epoch);
+        let update = tokio::spawn(async move {
+            update_core
+                .update_schedule_gated(
+                    &update_id,
+                    ScheduleUpdate {
+                        prompt: Some("revoked edit".into()),
+                        ..Default::default()
+                    },
+                    update_guard,
+                )
+                .await
+        });
+        wait_queued(&core).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(external);
+        let err = update.await.unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(
+            core.read_schedule_file(&schedule.id)
+                .unwrap()
+                .unwrap()
+                .prompt,
+            "original"
+        );
+        assert_eq!(
+            core.get_schedule(&schedule.id).await.unwrap().prompt,
+            "original"
+        );
+
+        // Delete, evicted during the flock wait: file and map
+        // entry both survive.
+        let external = hold_flock(&core, &schedule.id);
+        let delete_core = core.clone();
+        let delete_id = schedule.id.clone();
+        let delete_guard = guard(&epoch);
+        let delete = tokio::spawn(async move {
+            delete_core
+                .delete_schedule_gated(&delete_id, delete_guard)
+                .await
+        });
+        wait_queued(&core).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(external);
+        let err = delete.await.unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert!(core.schedule_file(&schedule.id).exists());
+        assert!(core.get_schedule(&schedule.id).await.is_some());
+
+        // Positive control: a current-epoch gated pause and
+        // resume commit normally.
+        let paused = core
+            .pause_schedule_gated(&schedule.id, guard(&epoch))
+            .await
+            .unwrap();
+        assert_eq!(paused.status, ScheduleStatus::Paused);
+        let resumed = core
+            .resume_schedule_gated(&schedule.id, guard(&epoch))
+            .await
+            .unwrap();
+        assert_ne!(resumed.status, ScheduleStatus::Paused);
     }
 
     /// The load scan (every tick/start/reload) runs on the

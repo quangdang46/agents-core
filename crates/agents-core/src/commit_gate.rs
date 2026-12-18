@@ -1,0 +1,214 @@
+//! Commit gate + authority-epoch snapshot for detached/queued
+//! multi-step mutations, shared by the core and transports.
+//!
+//! A mutation whose commit can queue behind a cross-process
+//! flock (up to 10s) or another lock cannot rely on the
+//! caller's permission check alone: the issuing session may be
+//! evicted/attenuated, or its handler aborted, while the
+//! commit waits on a blocking thread abort cannot recall.
+//! Two signals, checked at the commit point inside the flock
+//! immediately before anything persists, close that window:
+//!
+//! - [`CommitGate`]: the handler's drop cancels only while
+//!   `Pending` (nothing committed); once claimed, aborting
+//!   the handler no longer stops the detached unit, so its
+//!   post-commit steps (map insert/remove, eviction, reload)
+//!   always follow the commit. Aborting while queued
+//!   therefore commits nothing, and aborting after the claim
+//!   cannot strand a half-finished mutation.
+//! - [`AuthorityEpochSnapshot`]: a shared counter the
+//!   transport bumps on admission, attenuation, and eviction,
+//!   captured when the mutation passes its permission gate.
+//!   A moved value at commit refuses the write (covers owner
+//!   sessions, which have no principal row to revalidate).
+//!
+//! [`CommitGuard`] bundles the pair. `None` at a call site is
+//! the unguarded local/CLI/MCP path (filesystem trust, no
+//! issuing session).
+
+use crate::error::{AgentsError, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitPhase {
+    Pending,
+    Committing,
+    Cancelled,
+}
+
+/// See the module docs. Claimed at the commit point, inside
+/// whatever lock/flock serializes the durable write.
+pub struct CommitGate {
+    phase: Mutex<CommitPhase>,
+}
+
+impl CommitGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(CommitGate {
+            phase: Mutex::new(CommitPhase::Pending),
+        })
+    }
+
+    /// Claim the commit point. `false` when the handler was
+    /// aborted before the commit point: nothing may commit.
+    pub fn claim(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Committing;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel a still-pending commit (handler drop/abort).
+    /// A no-op once the commit point was claimed.
+    pub fn cancel_if_pending(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Cancelled;
+        }
+    }
+}
+
+/// Captured value of a session's authority epoch. The
+/// transport owns the counter and bumps it wherever authority
+/// changes (admission, attenuation, eviction); a snapshot is
+/// current only while the counter still holds the captured
+/// value.
+#[derive(Debug, Clone)]
+pub struct AuthorityEpochSnapshot {
+    epoch: Arc<AtomicU64>,
+    captured: u64,
+}
+
+impl AuthorityEpochSnapshot {
+    /// Capture the counter's current value. Callers must
+    /// capture under the same lock that verified the issuing
+    /// session's grants, so a concurrent attenuation cannot
+    /// slip between the grant check and the capture and leave
+    /// the snapshot holding the new epoch under old grants.
+    pub fn capture(epoch: Arc<AtomicU64>) -> Self {
+        let captured = epoch.load(Ordering::SeqCst);
+        Self { epoch, captured }
+    }
+
+    pub fn from_parts(epoch: Arc<AtomicU64>, captured: u64) -> Self {
+        Self { epoch, captured }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) == self.captured
+    }
+}
+
+/// The gate + epoch pair a gated mutation claims at its
+/// commit point. Either half may be absent (a detached unit
+/// with no issuing session, or an authority recheck with no
+/// handler to abort); both absent is the unguarded path.
+#[derive(Clone, Default)]
+pub struct CommitGuard {
+    gate: Option<Arc<CommitGate>>,
+    authority: Option<AuthorityEpochSnapshot>,
+}
+
+impl CommitGuard {
+    pub fn new(gate: Arc<CommitGate>, authority: AuthorityEpochSnapshot) -> Self {
+        Self {
+            gate: Some(gate),
+            authority: Some(authority),
+        }
+    }
+
+    pub fn gate_only(gate: Arc<CommitGate>) -> Self {
+        Self {
+            gate: Some(gate),
+            authority: None,
+        }
+    }
+
+    pub fn authority_only(authority: AuthorityEpochSnapshot) -> Self {
+        Self {
+            gate: None,
+            authority: Some(authority),
+        }
+    }
+
+    /// Claim the commit point: claim the gate first, then
+    /// recheck the epoch. Claiming first means an eviction
+    /// landing after the claim but before the epoch recheck
+    /// is still caught by the recheck, and an eviction after
+    /// the recheck linearizes after this commit (the detached
+    /// unit runs its post-commit steps to completion). A
+    /// refusal is `permission_denied`: the issuing authority
+    /// ended, or its handler aborted, before anything
+    /// persisted.
+    pub fn claim(&self) -> Result<()> {
+        if let Some(gate) = &self.gate {
+            if !gate.claim() {
+                return Err(authority_changed());
+            }
+        }
+        if let Some(authority) = &self.authority {
+            if !authority.is_current() {
+                return Err(authority_changed());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Claim an optional guard (`None` is unguarded local trust).
+pub(crate) fn claim_guard(guard: Option<&CommitGuard>) -> Result<()> {
+    match guard {
+        Some(guard) => guard.claim(),
+        None => Ok(()),
+    }
+}
+
+fn authority_changed() -> AgentsError {
+    AgentsError::PermissionDenied(
+        "session authority changed before the mutation committed".to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_claims_once_and_cancel_only_while_pending() {
+        let gate = CommitGate::new();
+        assert!(gate.claim());
+        gate.cancel_if_pending();
+        // Already claimed: a second claim refuses, and the
+        // cancel above did not un-claim the commit.
+        assert!(!gate.claim());
+
+        let gate = CommitGate::new();
+        gate.cancel_if_pending();
+        assert!(!gate.claim());
+    }
+
+    #[test]
+    fn guard_refuses_after_epoch_bump_or_cancel() {
+        let epoch = Arc::new(AtomicU64::new(7));
+        let guard = CommitGuard::new(
+            CommitGate::new(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = guard.claim().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied");
+
+        let gate = CommitGate::new();
+        let guard = CommitGuard::new(gate.clone(), AuthorityEpochSnapshot::capture(epoch.clone()));
+        gate.cancel_if_pending();
+        assert!(guard.claim().is_err());
+
+        // Unguarded local path always claims.
+        assert!(claim_guard(None).is_ok());
+        assert!(CommitGuard::default().claim().is_ok());
+    }
+}

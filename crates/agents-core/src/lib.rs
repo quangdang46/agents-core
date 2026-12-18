@@ -37,6 +37,7 @@
 //! ```
 
 pub mod agent;
+pub mod commit_gate;
 pub mod config;
 pub mod config_store;
 pub mod error;
@@ -73,6 +74,7 @@ pub mod workspace_git;
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
 };
+pub use commit_gate::{AuthorityEpochSnapshot, CommitGate, CommitGuard};
 pub use config::{
     near_miss_config_key, parse_listen, provider_override_field_no_consumer,
     provider_override_no_consumer_fields, resolve_catalog_refresh_timeout, resolve_listen,

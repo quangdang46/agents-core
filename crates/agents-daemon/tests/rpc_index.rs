@@ -5,11 +5,11 @@
 //! `src/rpc.rs`, alphabetically, and its forwardable marks (with
 //! the canonical grant) must match the allowlist in
 //! `agents-host-link`'s `forwarded_rpc_permission`. The permission
-//! column is checked against the `require_any` / `require_all`
-//! gate parsed from each dispatch arm (combined arms, auth
-//! helper arms, and the variable-`allowed` workspace arm are
-//! allowlisted with reasons in the test), and each row's
-//! detail-doc link target must exist. The server-events
+//! column is checked against the `require_any` / `require_all` /
+//! `capture_epoch_snapshot` gate parsed from each dispatch arm
+//! (combined arms, auth helper arms, and the variable-`allowed`
+//! workspace arm are allowlisted with reasons in the test), and
+//! each row's detail-doc link target must exist. The server-events
 //! list between the `server-events:begin` / `server-events:end`
 //! markers must name exactly the fan-out frame types constructed
 //! in `src/server.rs`.
@@ -498,9 +498,19 @@ fn perm_consts() -> BTreeMap<String, String> {
 /// One parsed gate: `(all_of, permissions)`. A gate whose
 /// argument is a variable (`allowed`) parses to an empty set;
 /// the caller allowlists those arms explicitly.
+/// `capture_epoch_snapshot` is an any-of gate (it refuses
+/// unless the session holds one of its permissions, then
+/// snapshots the authority epoch), so it parses like
+/// `require_any`; arms may carry both (a conditional
+/// `require_any` beside the capture), and the caller unions
+/// every parsed gate.
 fn gates_in(body: &str, consts: &BTreeMap<String, String>) -> Vec<(bool, BTreeSet<String>)> {
     let mut gates = Vec::new();
-    for (needle, all_of) in [("require_any(", false), ("require_all(", true)] {
+    for (needle, all_of) in [
+        ("require_any(", false),
+        ("require_all(", true),
+        ("capture_epoch_snapshot(", false),
+    ] {
         let mut rest = body;
         while let Some(start) = rest.find(needle) {
             let segment = &rest[start..];
@@ -541,7 +551,11 @@ fn dispatch_arms(source: &str) -> Vec<(Vec<String>, String)> {
     let mut i = match_start + 1;
     while i < lines.len() {
         let line = lines[i];
-        if line.starts_with("        _ =>") {
+        // The wildcard arm binds `other`; without stopping
+        // there the last arm's body swallows the rest of the
+        // file, test module included, and its gate calls
+        // pollute that arm's parsed permissions.
+        if line.starts_with("        _ =>") || line.starts_with("        other =>") {
             end = i;
             break;
         }
@@ -800,6 +814,17 @@ fn rpc_index_permission_column_matches_dispatch_gates() {
                     row.method
                 );
             }
+            // The slices must still be gated on, not just
+            // present: every parsed gate in the arm takes the
+            // variable (empty permission set), and at least
+            // one such gate remains.
+            let variable_gates = gates_in(body, &consts);
+            assert!(
+                !variable_gates.is_empty()
+                    && variable_gates.iter().all(|(_, perms)| perms.is_empty()),
+                "{}: variable-allowed arm gates changed: {variable_gates:?}; update VARIABLE",
+                row.method
+            );
             vec![(
                 false,
                 expected.iter().map(|perm| perm.to_string()).collect(),
@@ -809,7 +834,7 @@ fn rpc_index_permission_column_matches_dispatch_gates() {
         };
         assert!(
             !gates.is_empty(),
-            "{}: no require_any/require_all gate parsed from its arm",
+            "{}: no require_any/require_all/capture_epoch_snapshot gate parsed from its arm",
             row.method
         );
         let gate_perms: BTreeSet<String> = gates
