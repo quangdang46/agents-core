@@ -552,7 +552,10 @@ enum PermissionCommands {
 enum HostCommands {
     /// List registered hosts (credentials never shown).
     Ls,
-    /// Register a host (direct WebSocket, or SSH transport).
+    /// Register a host (direct WebSocket, or SSH transport;
+    /// routed through the daemon when it holds the home, so a
+    /// retarget invalidates its cached link; otherwise direct
+    /// registry update).
     Add {
         /// Stable registration key for this producer (re-adding the
         /// same key unchanged returns the saved entry).
@@ -613,7 +616,9 @@ enum HostCommands {
         /// Registration id from `host ls` (not the serverId).
         registration_id: String,
     },
-    /// Remove a registration by id.
+    /// Remove a registration by id (routed through the daemon
+    /// when it holds the home, so its cached link closes;
+    /// otherwise direct registry update).
     Remove {
         /// Registration id from `host ls` (not the serverId).
         registration_id: String,
@@ -2431,10 +2436,10 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("forge pr poll", "in-process"),
     ("forge pr view", "in-process"),
     ("fork", "daemon if it holds home"),
-    ("host add", "in-process"),
+    ("host add", "daemon if it holds home"),
     ("host ls", "in-process"),
     ("host probe", "daemon if it holds home"),
-    ("host remove", "in-process"),
+    ("host remove", "daemon if it holds home"),
     ("host update", "daemon if it holds home"),
     ("inspect", "in-process"),
     ("logs", "in-process"),
@@ -3755,27 +3760,55 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         }),
                         None => None,
                     };
-                    let host = registry.add(
-                        "local",
-                        &source_key,
-                        label,
-                        agents_core::HostTarget {
-                            kind,
-                            url,
-                            credential,
-                            auth_kind,
-                            extra: Default::default(),
-                        },
-                        update,
-                    )?;
+                    // Through the daemon when it holds the home
+                    // (host.update/probe parity): an in-process
+                    // retarget left the daemon's cached link
+                    // open to the old destination, against the
+                    // documented invalidation. The local
+                    // credential session registers under the
+                    // same "local" producer as the direct path,
+                    // and the credential rides only the
+                    // loopback daemon call that stores it.
+                    let mut params = serde_json::json!({
+                        "sourceKey": &source_key,
+                        "url": &url,
+                        "kind": &kind,
+                        "update": update,
+                    });
+                    if let Some(label) = &label {
+                        params["label"] = serde_json::json!(label);
+                    }
+                    if let Some(credential) = &credential {
+                        params["credential"] = serde_json::json!(credential);
+                    }
+                    if let Some(auth_kind) = &auth_kind {
+                        params["authKind"] = serde_json::json!(auth_kind);
+                    }
+                    let host = match routed(&home, &daemon_url, "host.add", params, 40).await? {
+                        Some(payload) => payload["host"].clone(),
+                        None => serde_json::to_value(registry.add(
+                            "local",
+                            &source_key,
+                            label,
+                            agents_core::HostTarget {
+                                kind,
+                                url,
+                                credential,
+                                auth_kind,
+                                extra: Default::default(),
+                            },
+                            update,
+                        )?)
+                        .unwrap_or_default(),
+                    };
                     if json_mode {
                         print_json(true, &host);
                     } else {
                         outln!(
                             "{}  {}  {}",
-                            display_field(&host.registration_id),
-                            display_field(&host.source_key),
-                            display_field(&host.status)
+                            display_field(host["registrationId"].as_str().unwrap_or_default()),
+                            display_field(host["sourceKey"].as_str().unwrap_or_default()),
+                            display_field(host["status"].as_str().unwrap_or_default())
                         );
                     }
                     Ok(())
@@ -3891,7 +3924,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     Ok(())
                 }
                 HostCommands::Remove { registration_id } => {
-                    let removed = registry.remove(&registration_id)?;
+                    // Routed like host update: the daemon
+                    // invalidates (closes) its cached link for
+                    // the removed registration. Unknown id is
+                    // the same report + exit 3 on both paths:
+                    // the daemon answers `removed: false`, not
+                    // an RPC error.
+                    let removed = match routed(
+                        &home,
+                        &daemon_url,
+                        "host.remove",
+                        serde_json::json!({ "registrationId": &registration_id }),
+                        40,
+                    )
+                    .await?
+                    {
+                        Some(payload) => payload["removed"].as_bool().unwrap_or(false),
+                        None => registry.remove(&registration_id)?,
+                    };
                     if json_mode {
                         outln!(
                             "{}",

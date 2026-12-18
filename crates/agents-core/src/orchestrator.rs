@@ -4330,6 +4330,26 @@ impl AgentsCore {
         }
     }
 
+    /// Primary read-visibility refresh for schedules: reload
+    /// the schedule files another process (CLI/MCP secondary)
+    /// created, changed, or deleted, gated by the same stat
+    /// fingerprint the tick uses, so an unchanged directory
+    /// costs one stat walk and no re-parse. Kept out of
+    /// `refresh_external_state`: schedule files change on
+    /// every run record the daemon itself persists, and
+    /// folding them into that fingerprint would re-merge
+    /// every agent/workspace record after each run. A failed
+    /// reload keeps the last map and clears the fingerprint,
+    /// so the next read retries (tick parity). No-op for
+    /// non-primary cores.
+    pub async fn refresh_external_schedules(&self) {
+        if !matches!(self.start_mode(), Some(StartMode::Primary)) {
+            return;
+        }
+        let mut io = self.inner.schedules_io.lock().await;
+        let _ = self.load_schedules_locked(&mut io, false).await;
+    }
+
     /// Stop the core: close all live sessions, keep durable
     /// state. Serializes with concurrent start/stop on the
     /// lifecycle lock and flips to `Stopping` first, so new

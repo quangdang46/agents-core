@@ -89,10 +89,10 @@ as a positional, so its paths below omit it; see
 | `forge pr poll` | in-process |
 | `forge pr view` | in-process |
 | `fork` | daemon if it holds home |
-| `host add` | in-process |
+| `host add` | daemon if it holds home |
 | `host ls` | in-process |
 | `host probe` | daemon if it holds home |
-| `host remove` | in-process |
+| `host remove` | daemon if it holds home |
 | `host update` | daemon if it holds home |
 | `inspect` | in-process |
 | `logs` | in-process |

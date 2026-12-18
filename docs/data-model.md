@@ -716,7 +716,12 @@ blank `provider`/`cwd` (it could only fail every run); blank
 still load, since run time filters them to absent. A schedule file that cannot be read
 or parsed is skipped with a warning naming the file (left in place
 for the operator); the remaining schedules still load and fire.
-Schedule RPC authority is in [permissions.md](permissions.md).
+`schedule.list.request` reloads the directory first when its
+stat fingerprint changed, so a schedule a secondary process
+(CLI/MCP) created, edited, or deleted lists immediately
+instead of at the next tick; `workspace.labels.list.request`
+refreshes external state the same way for a secondary label
+edit. Schedule RPC authority is in [permissions.md](permissions.md).
 
 ### Nested: ScheduleRun
 
