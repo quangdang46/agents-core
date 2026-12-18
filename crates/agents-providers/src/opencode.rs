@@ -3167,22 +3167,32 @@ impl AgentSession for OpenCodeSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
-        let reply = match response {
-            AgentPermissionResponse::Allow { .. } => "once",
-            AgentPermissionResponse::Deny { .. } => "reject",
-        };
+        // Validate BEFORE the reply (and before the pending
+        // entry below is removed): `selectedActionId` names
+        // no OpenCode permission action, so it refuses with
+        // the request still answerable instead of being acked
+        // and dropped. A deny `message` IS deliverable: the
+        // serve reply body is `{ reply, message? }`, where
+        // `message` is the reject feedback the model sees, so
+        // it rides on the wire below.
+        let (approve, selected, message) = crate::common::permission_response_fields(&response);
+        if selected.is_some() {
+            return Err(crate::common::undeliverable_permission_field(
+                &self.provider_id,
+                "selectedActionId",
+            ));
+        }
+        let mut body = json!({ "reply": if approve { "once" } else { "reject" } });
+        if let Some(message) = message {
+            body["message"] = json!(message);
+        }
         let path = format!(
             "/permission/{}/reply",
             agents_js::js_text::encode_uri_component(request_id)
         );
         let (status, value, _parse_guard) = self
             .http()
-            .request(
-                "POST",
-                &path,
-                Some(json!({ "reply": reply })),
-                Some(DEFAULT_TIMEOUT),
-            )
+            .request("POST", &path, Some(body), Some(DEFAULT_TIMEOUT))
             .await?;
         if !(200..300).contains(&status) {
             return Err(AgentsError::provider(
@@ -3657,6 +3667,69 @@ mod tests {
         assert!(excerpt.contains("first-cause"), "{excerpt}");
         assert_eq!(http_error_excerpt(&json!({})), None);
         assert_eq!(http_error_excerpt(&Value::Null), None);
+    }
+
+    #[tokio::test]
+    async fn permission_response_selected_refused_message_delivered() {
+        // selectedActionId names no OpenCode permission
+        // action: refused before any wire reply, pending
+        // kept. A deny message rides the serve reply body
+        // ({ reply, message }) as reject feedback.
+        let (port, log) = recording_server(200).await;
+        let session = test_session(port, "build", true);
+        session
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .push(AgentPermissionRequest {
+                id: "perm-1".into(),
+                provider: "opencode".into(),
+                name: "bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            });
+        let err = session
+            .respond_to_permission(
+                "perm-1",
+                AgentPermissionResponse::Allow {
+                    selected_action_id: Some("always".into()),
+                    updated_input: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err
+                    .to_string()
+                    .contains("selectedActionId is not supported"),
+            "{err:?}"
+        );
+        assert_eq!(session.get_pending_permissions().len(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(log.lock().unwrap().is_empty(), "refusal hit the wire");
+
+        session
+            .respond_to_permission(
+                "perm-1",
+                AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: Some("use the safe path".into()),
+                    interrupt: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(session.get_pending_permissions().is_empty());
+        let wire = log.lock().unwrap().join("\n");
+        assert!(wire.contains("POST /permission/perm-1/reply"), "{wire}");
+        assert!(
+            wire.contains(r#"{"reply":"reject","message":"use the safe path"}"#),
+            "{wire}"
+        );
     }
 
     #[tokio::test]

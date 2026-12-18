@@ -425,20 +425,88 @@ fn parse_permission_options(params: &Value) -> Vec<PermissionOption> {
         .unwrap_or_default()
 }
 
+/// Which side of an approve/deny an offered option's ACP
+/// `kind` sits on: `allow_once`/`allow_always` approve,
+/// `reject_once`/`reject_always` deny. An unrecognized kind
+/// proves neither side.
+fn permission_option_side(kind: &str) -> Option<bool> {
+    if kind.starts_with("allow") {
+        Some(true)
+    } else if kind.starts_with("reject") || kind.starts_with("deny") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Validate a permission response against the options the
+/// agent actually offered, before the pending request is
+/// removed: a deny `message` has no ACP outcome shape to
+/// ride on, an unknown `selectedActionId` must not silently
+/// fall back to a kind heuristic, and a selection whose
+/// offered kind is the opposite of `behavior` must not win
+/// over it. Every refusal leaves the request answerable.
+fn validate_permission_response(
+    provider: &str,
+    options: Option<&[PermissionOption]>,
+    response: &AgentPermissionResponse,
+) -> Result<()> {
+    let (approve, selected, message) = crate::common::permission_response_fields(response);
+    if message.is_some() {
+        return Err(crate::common::undeliverable_permission_field(
+            provider, "message",
+        ));
+    }
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let offered =
+        options.and_then(|options| options.iter().find(|option| option.option_id == selected));
+    let Some(option) = offered else {
+        let known = match options {
+            Some(options) if !options.is_empty() => options
+                .iter()
+                .map(|option| option.option_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "none".to_string(),
+        };
+        return Err(AgentsError::InvalidConfig(format!(
+            "unknown selectedActionId '{selected}' for provider '{provider}' permission response (offered: {known}); the request is still pending"
+        )));
+    };
+    if let Some(side) = permission_option_side(&option.kind) {
+        if side != approve {
+            return Err(AgentsError::InvalidConfig(format!(
+                "selectedActionId '{selected}' is a '{}' option and contradicts behavior '{}' for provider '{provider}'; the request is still pending",
+                option.kind,
+                if approve { "allow" } else { "deny" },
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pick the optionId answering an approve/deny: an explicit
-/// `selected_action_id` matching an offered option wins, then the ACP
-/// kinds (`allow_once` before `allow_always`, `reject_once` before
-/// `reject_always`), then id/name heuristics. `None` = no option fits,
-/// answer `cancelled`.
+/// `selected_action_id` naming an offered option on the same
+/// side as `approve` wins, then the ACP kinds (`allow_once`
+/// before `allow_always`, `reject_once` before
+/// `reject_always`), then id/name heuristics. A selection
+/// that is unknown or opposite-kind yields `None` here too
+/// (the caller refuses it first; never a silent fallback to
+/// a different option than the one named). `None` = no
+/// option fits, answer `cancelled`.
 fn choose_permission_option(
     options: &[PermissionOption],
     approve: bool,
     selected_action_id: Option<&str>,
 ) -> Option<String> {
-    if let Some(selected) = selected_action_id {
-        if options.iter().any(|o| o.option_id == selected) {
-            return Some(selected.to_string());
+    if let Some(selected) = selected_action_id.filter(|id| !id.is_empty()) {
+        let option = options.iter().find(|o| o.option_id == selected)?;
+        if permission_option_side(&option.kind).is_some_and(|side| side != approve) {
+            return None;
         }
+        return Some(selected.to_string());
     }
     let kinds: &[&str] = if approve {
         &["allow_once", "allow_always"]
@@ -1952,25 +2020,38 @@ impl AgentSession for AcpSession {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
+        // Validate against the offered options BEFORE removing
+        // the pending request: an unknown/opposite-kind
+        // `selectedActionId` or an undeliverable deny `message`
+        // refuses with the request still answerable (the core
+        // publishes nothing on this error).
+        {
+            let pending = self.server_requests.lock().unwrap();
+            let options = pending
+                .get(request_id)
+                .map(|(_, options)| options.as_slice());
+            validate_permission_response(&self.provider, options, &response)?;
+        }
         let pending = self.server_requests.lock().unwrap().remove(request_id);
         if let Some((id, options)) = pending {
             // ACP outcome: `selected` + the offered optionId that
             // matches approve/deny, or `cancelled` when none fits.
-            let (approve, selected) = match &response {
-                AgentPermissionResponse::Allow {
-                    selected_action_id, ..
-                } => (true, selected_action_id.as_deref()),
-                AgentPermissionResponse::Deny {
-                    selected_action_id, ..
-                } => (false, selected_action_id.as_deref()),
-            };
+            let (approve, selected, _) = crate::common::permission_response_fields(&response);
             let outcome = match choose_permission_option(&options, approve, selected) {
                 Some(option_id) => {
                     json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
                 }
                 None => json!({ "outcome": { "outcome": "cancelled" } }),
             };
-            self.transport.respond(&id, outcome).await?;
+            if let Err(error) = self.transport.respond(&id, outcome).await {
+                // Nothing was delivered: restore the pending
+                // request so it stays answerable.
+                self.server_requests
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.to_string(), (id, options));
+                return Err(error);
+            }
         }
         self.pending_permissions
             .lock()
@@ -2616,14 +2697,119 @@ done
             choose_permission_option(&options, false, None).as_deref(),
             Some("never")
         );
-        // Explicit selection wins when it was offered.
+        // Explicit selection wins when it was offered on the
+        // same side as the behavior.
         assert_eq!(
-            choose_permission_option(&options, true, Some("never")).as_deref(),
+            choose_permission_option(&options, false, Some("never")).as_deref(),
             Some("never")
+        );
+        // An opposite-kind selection never wins over the
+        // behavior, and an unknown id never falls back to a
+        // heuristic pick (the caller refuses both first).
+        assert_eq!(
+            choose_permission_option(&options, true, Some("never")),
+            None
+        );
+        assert_eq!(
+            choose_permission_option(&options, false, Some("always")),
+            None
+        );
+        assert_eq!(
+            choose_permission_option(&options, true, Some("bogus")),
+            None
         );
         // No fitting option -> cancelled.
         assert_eq!(choose_permission_option(&[], true, None), None);
         assert_eq!(choose_permission_option(&[], false, None), None);
+    }
+
+    #[tokio::test]
+    async fn permission_response_refusals_keep_request_pending() {
+        // Unknown/opposite-kind selectedActionId and a deny
+        // message (no ACP outcome shape carries one) refuse
+        // BEFORE the pending request is consumed: it stays
+        // answerable, and a valid selection then succeeds.
+        let (transport, incoming) =
+            JsonRpcTransport::spawn(std::path::Path::new("/bin/cat"), &[], "/tmp", "acp-test")
+                .await
+                .unwrap();
+        let session = AcpSession {
+            provider: "cursor".into(),
+            session_id: "ses_1".into(),
+            transport: Arc::new(AcpTransport { inner: transport }),
+            incoming: Mutex::new(Some(incoming)),
+            cancelled: AtomicBool::new(false),
+            cancel_notified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            supports_close: false,
+            supports_fork: false,
+            config_options: Mutex::new(Vec::new()),
+            catalog_cache: Arc::new(Mutex::new(None)),
+            synthetic_model: None,
+            default_model: None,
+            capabilities: acp_capabilities(true, None),
+            pending_permissions: Mutex::new(vec![AgentPermissionRequest {
+                id: "77".into(),
+                provider: "cursor".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            }]),
+            cancel_grace: std::time::Duration::from_millis(300),
+            server_requests: Mutex::new(HashMap::from([(
+                "77".to_string(),
+                (
+                    json!(77),
+                    parse_permission_options(&json!({
+                        "options": [
+                            { "optionId": "once", "kind": "allow_once", "name": "Once" },
+                            { "optionId": "never", "kind": "reject_always", "name": "Never" },
+                        ]
+                    })),
+                ),
+            )])),
+            turn_counter: AtomicU64::new(0),
+        };
+        let allow = |selected: &str| AgentPermissionResponse::Allow {
+            selected_action_id: Some(selected.into()),
+            updated_input: None,
+        };
+        let deny = |selected: Option<&str>, message: Option<&str>| AgentPermissionResponse::Deny {
+            selected_action_id: selected.map(str::to_string),
+            message: message.map(str::to_string),
+            interrupt: None,
+        };
+        for (response, needle) in [
+            (allow("bogus"), "unknown selectedActionId 'bogus'"),
+            (allow("never"), "contradicts behavior 'allow'"),
+            (deny(Some("once"), None), "contradicts behavior 'deny'"),
+            (deny(None, Some("do not")), "message is not supported"),
+        ] {
+            let err = session
+                .respond_to_permission("77", response)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)) && err.to_string().contains(needle),
+                "{err:?}"
+            );
+            assert_eq!(session.get_pending_permissions().len(), 1, "{needle}");
+            assert!(
+                session.server_requests.lock().unwrap().contains_key("77"),
+                "{needle}: pending request consumed by a refusal"
+            );
+        }
+        // Still answerable: a same-side selection succeeds
+        // and only then is the pending request consumed.
+        session
+            .respond_to_permission("77", allow("once"))
+            .await
+            .unwrap();
+        assert!(session.get_pending_permissions().is_empty());
+        assert!(session.server_requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

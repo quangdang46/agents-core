@@ -3432,8 +3432,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "agentId": { "type": "string" },
                     "requestId": { "type": "string" },
                     "behavior": { "type": "string", "enum": ["allow", "deny"], "description": "Required; omission is never consent" },
-                    "selectedActionId": { "type": "string" },
-                    "message": { "type": "string", "description": "Deny only; refused with behavior allow" }
+                    "selectedActionId": { "type": "string", "description": "ACP only: must name an option the request offered, on the same side as behavior; refused by drivers that cannot deliver it (Codex, OpenCode), leaving the request pending" },
+                    "message": { "type": "string", "description": "Deny only; refused with behavior allow. Delivered as reject feedback where the driver has a wire shape for it (OpenCode, legacy Codex approvals); refused where it does not (ACP, current Codex approvals), leaving the request pending" }
                 }),
                 &["agentId", "requestId", "behavior"],
             );

@@ -8,9 +8,10 @@
 //! (custom-provider sessions keep the base prefix), and cancel /
 //! error epilogues differ per provider, so those are not unified.
 
+use agents_core::provider::AgentPermissionResponse;
 use agents_core::{
-    AgentMode, AgentModelDefinition, AgentStreamEvent, PersistenceHandle, RuntimeInfo,
-    TimelineItem, TimelineKind,
+    AgentMode, AgentModelDefinition, AgentStreamEvent, AgentsError, PersistenceHandle, Result,
+    RuntimeInfo, TimelineItem, TimelineKind,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -60,6 +61,40 @@ pub(crate) fn persistence_handle(provider: String, session_id: String) -> Persis
         native_handle: None,
         metadata: None,
     }
+}
+
+/// The deliverable-or-refuse fields of a permission
+/// response: `(approve, selected_action_id, deny_message)`,
+/// with empty strings normalized to `None` (an empty value
+/// carries nothing to deliver, like empty `updatedInput`).
+/// Drivers validate these against their own wire shape
+/// BEFORE removing the pending request: a field the driver
+/// cannot deliver is refused with the request still
+/// answerable, never acked and silently dropped.
+pub(crate) fn permission_response_fields(
+    response: &AgentPermissionResponse,
+) -> (bool, Option<&str>, Option<&str>) {
+    fn nonempty(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|v| !v.is_empty())
+    }
+    match response {
+        AgentPermissionResponse::Allow {
+            selected_action_id, ..
+        } => (true, nonempty(selected_action_id), None),
+        AgentPermissionResponse::Deny {
+            selected_action_id,
+            message,
+            ..
+        } => (false, nonempty(selected_action_id), nonempty(message)),
+    }
+}
+
+/// Refusal for a permission-response field this driver has
+/// no proven wire shape to deliver.
+pub(crate) fn undeliverable_permission_field(provider: &str, field: &str) -> AgentsError {
+    AgentsError::InvalidConfig(format!(
+        "{field} is not supported by provider '{provider}' permission responses; answer without it (the request is still pending)"
+    ))
 }
 
 /// One catalog mode. `is_unattended` is explicit at every
@@ -184,7 +219,6 @@ pub(crate) fn models_catalog(
 // prompt body, cli.rs one-shot argv).
 
 use agents_core::provider::{provider_option_error, validate_known_provider_options};
-use agents_core::{AgentsError, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 

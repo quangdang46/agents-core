@@ -240,6 +240,14 @@ Notes on individual tools:
   admission on CLI and daemon RPC too, not only here.
 - `respond_to_permission` requires an explicit `behavior`
   (`allow`/`deny`); omission is never consent.
+  `selectedActionId` is ACP-only (an offered option on the
+  same side as `behavior`; unknown or opposite-kind ids
+  refuse) and a deny `message` is delivered only where the
+  driver has a wire shape for it (OpenCode reject feedback,
+  legacy Codex approvals). A field the driver cannot
+  deliver refuses with the request still pending — it is
+  never acked and silently dropped, and no resolved event
+  is published for a refused response.
 - `images` / `attachments` arguments exist in some schemas for
   compatibility but non-empty values are rejected as unsupported.
   On `schedule_create` / `schedule_update` the check is recursive:
