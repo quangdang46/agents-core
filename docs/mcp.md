@@ -84,7 +84,14 @@ many times past its raw size, so raw-byte budgets alone do not
 bound the parsed trees. Past the budget the request is refused
 pre-parse with `-32603` and a `resource_limit:` message (null
 id — recovering the id would pay the parse being bounded) and
-the executor never runs. Responses are written in 64 KiB
+the executor never runs. A local `create_agent` initial `prompt`
+turn outlives its request, so it is admitted before the agent is
+created under its own bound (32 detached initial turns per executor,
+plus a shared-parse-budget charge for the retained prompt, both held
+until the turn settles); past either bound the create answers
+`resource_limit` and creates no agent. Routed creates are admitted
+by the destination daemon under its long-RPC caps instead.
+Responses are written in 64 KiB
 chunks under a 30 s no-progress deadline per chunk; a client
 that stops reading stdout trips it, in-flight tasks are
 aborted, and the server exits instead of hanging on the dead

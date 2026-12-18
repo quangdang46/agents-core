@@ -1367,10 +1367,10 @@ impl Drop for TurnAbortGuard {
             }
             // A stop+restart superseded this epoch: settle the
             // agent (above) but do not wake a parent in the new
-            // epoch for a turn it never saw run.
-            if core.is_current_generation(core_generation) {
-                core.notify_parent_finished(&agent_id, success);
-            }
+            // epoch for a turn it never saw run. The generation
+            // is rechecked inside the notify spawn, closing the
+            // check-then-spawn window this site used to have.
+            core.notify_parent_finished(&agent_id, success, core_generation);
         });
     }
 }
@@ -4443,6 +4443,24 @@ impl AgentsCore {
     ) -> Result<AgentRunResult> {
         validate_prompt(prompt)?;
         let generation = self.require_started_generation()?;
+        self.run_agent_in_generation(id, prompt, user_message_id, generation)
+            .await
+    }
+
+    /// [`AgentsCore::run_agent_with_user_message_id`] under a
+    /// caller-captured generation: work admitted in one start
+    /// epoch (the parent finish notice) must not re-capture a
+    /// fresh generation after a stop+restart and run in the
+    /// new epoch. The generation is rechecked after the op
+    /// lock, as on the capturing path.
+    async fn run_agent_in_generation(
+        &self,
+        id: &str,
+        prompt: &str,
+        user_message_id: Option<&str>,
+        generation: u64,
+    ) -> Result<AgentRunResult> {
+        validate_prompt(prompt)?;
         self.require_writable("run_agent")?;
         let lock = self.agent_op_lock(id).await;
         let guard = lock.lock().await;
@@ -6263,7 +6281,7 @@ impl AgentsCore {
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
         let timeline = self.timeline_snapshot(id).await;
-        self.notify_parent_finished(id, success);
+        self.notify_parent_finished(id, success, generation);
         turn_guard.disarm();
 
         Ok(AgentRunResult {
@@ -6511,10 +6529,24 @@ impl AgentsCore {
     /// parent gets the notice queued behind its live turn.
     /// Sync + spawn keeps the child's completion from blocking
     /// on the parent (and breaks the run/notify future cycle).
-    fn notify_parent_finished(&self, child_id: &str, success: bool) {
+    ///
+    /// `generation` is the epoch the child's turn ran in,
+    /// rechecked inside the spawn (and again at dispatch):
+    /// a stop+restart landing between the child's settle and
+    /// this task running must not wake a parent in the new
+    /// epoch for a turn it never saw. The parent must still
+    /// exist and not be archived — a missing parent used to
+    /// read as "running" and mint a queue (and a durable
+    /// queue row) for an agent that is gone, and an archived
+    /// running parent queued a notice that could never
+    /// dispatch.
+    fn notify_parent_finished(&self, child_id: &str, success: bool, generation: u64) {
         let core = self.clone();
         let child_id = child_id.to_string();
         tokio::spawn(async move {
+            if !core.is_current_generation(generation) {
+                return;
+            }
             let parent_id = {
                 let owned_id = child_id.clone();
                 core.registry_read(move |registry| {
@@ -6538,36 +6570,77 @@ impl AgentsCore {
             } else {
                 format!("Subagent {child_id} failed its work.")
             };
+            // Hold the registry read guard across the parent
+            // check and, on the queued path, the admit +
+            // persist: archive stamps `archived_at` and clears
+            // the queue under the write guard, and delete
+            // removes the record under it before clearing the
+            // queue, so either teardown lands first (the check
+            // below sees it and no notice queues) or it lands
+            // after and clears the notice with the rest of the
+            // queue — never a ghost row for a gone parent.
+            let registry_guard = core.inner.registry_order.read().await;
             let parent_running = {
                 let owned_id = parent_id.clone();
-                core.registry_read(move |registry| {
+                AgentsCore::registry_read_on(core.inner.registry.clone(), move |registry| {
                     registry
                         .get(&owned_id)
+                        .filter(|r| !r.is_archived())
                         .map(|r| r.last_status == AgentStatus::Running)
-                        .unwrap_or(true)
                 })
                 .await
             };
+            let Some(parent_running) = parent_running else {
+                return;
+            };
+            if !core.is_current_generation(generation) {
+                return;
+            }
             if parent_running {
-                let mut queues = core.inner.queues.lock().await;
-                let queue = queues
-                    .entry(parent_id.clone())
-                    .or_insert_with(MessageQueue::new);
-                let _ = queue.admit(QueuedMessage {
-                    message_id: finish_notice_message_id(&child_id),
-                    text,
-                    sender: MessageSenderKind::Agent,
-                    behavior: ActiveTurnBehavior::Queue,
-                    seq: 0,
-                    provider_switch: None,
-                    dispatching: false,
-                    has_receipt: false,
-                });
-                drop(queues);
+                let admitted = {
+                    let mut queues = core.inner.queues.lock().await;
+                    // Recheck under the queues lock: a stop
+                    // landing after the check above must not
+                    // leave a notice queued in the next epoch.
+                    if !core.is_current_generation(generation) {
+                        return;
+                    }
+                    let queue = queues
+                        .entry(parent_id.clone())
+                        .or_insert_with(MessageQueue::new);
+                    queue.admit(QueuedMessage {
+                        message_id: finish_notice_message_id(&child_id),
+                        text,
+                        sender: MessageSenderKind::Agent,
+                        behavior: ActiveTurnBehavior::Queue,
+                        seq: 0,
+                        provider_switch: None,
+                        dispatching: false,
+                        has_receipt: false,
+                    })
+                };
+                if let Err(e) = admitted {
+                    // Queue full / byte cap: the notice is
+                    // lost, but say so — silently swallowing
+                    // it (and persisting/publishing as if it
+                    // queued) hid a dropped parent wakeup.
+                    eprintln!(
+                        "warning: finish notice for parent {parent_id} \
+                         (child {child_id}) could not be queued: {e}"
+                    );
+                    return;
+                }
                 core.persist_queue_logged(&parent_id).await;
                 core.publish_queue_changed(&parent_id);
+                drop(registry_guard);
             } else {
-                let _ = core.run_agent(&parent_id, &text).await;
+                drop(registry_guard);
+                // Captured generation, not a fresh capture: a
+                // stop+restart before the op lock is taken
+                // refuses instead of running in the new epoch.
+                let _ = core
+                    .run_agent_in_generation(&parent_id, &text, None, generation)
+                    .await;
             }
         });
     }
@@ -14979,6 +15052,181 @@ mod start_mode_tests {
         assert_ne!(run_a, run_b);
         assert!(run_a.starts_with("run-sched-a-"), "{run_a}");
         assert!(run_b.starts_with("run-sched-b-"), "{run_b}");
+    }
+
+    /// Parent + child (notify-on-finish at its default) on a
+    /// started primary core, for the finish-notice tests.
+    async fn parent_child_core(home: &std::path::Path) -> (AgentsCore, AgentRecord, AgentRecord) {
+        let (core, _sessions, _turns) = counting_core(home).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let parent = core.create_agent(mock_config(home)).await.unwrap();
+        let child = core
+            .create_agent(AgentSessionConfig {
+                parent_agent_id: Some(parent.id.clone()),
+                ..mock_config(home)
+            })
+            .await
+            .unwrap();
+        (core, parent, child)
+    }
+
+    #[tokio::test]
+    async fn finish_notice_skips_missing_and_archived_parent_without_ghost_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, parent, child) = parent_child_core(home.path()).await;
+        // Archived while still recorded running (the archive
+        // race the notice can land in): no queue entry and no
+        // durable queue row for the parent.
+        {
+            let owned_id = parent.id.clone();
+            core.registry_blocking(move |registry| {
+                let record = registry.get_mut(&owned_id).unwrap();
+                record.archived_at = Some(Utc::now());
+                record.last_status = AgentStatus::Running;
+            })
+            .await;
+        }
+        core.run_agent(&child.id, "hi").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            core.queued_messages(&parent.id).await.is_empty(),
+            "archived parent must not queue a finish notice"
+        );
+        assert!(
+            !core.inner.queues.lock().await.contains_key(&parent.id),
+            "archived parent must not mint a queue entry"
+        );
+        #[cfg(feature = "sqlite")]
+        assert_eq!(persisted_queue_len(home.path(), &parent.id), 0);
+
+        // Parent gone entirely: a missing parent used to read
+        // as "running" and mint the same ghost queue + row.
+        core.delete_agent(&parent.id).await.unwrap();
+        core.run_agent(&child.id, "again").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !core.inner.queues.lock().await.contains_key(&parent.id),
+            "missing parent must not mint a queue entry"
+        );
+        #[cfg(feature = "sqlite")]
+        assert_eq!(persisted_queue_len(home.path(), &parent.id), 0);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_notice_generation_rechecked_in_spawn_queues_for_running_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, parent, child) = parent_child_core(home.path()).await;
+        // Idle parent, live epoch: the notice runs a turn at
+        // once under the captured generation, as before.
+        let generation = core.current_generation().unwrap();
+        core.notify_parent_finished(&child.id, true, generation);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let timeline = core.timeline_snapshot(&parent.id).await;
+            if timeline
+                .iter()
+                .any(|item| format!("{:?}", item.kind).contains("finished its work"))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle parent never got the finish turn: {timeline:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let owned_id = parent.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+            })
+            .await;
+        }
+        // A superseded epoch's notice (stop+restart landed
+        // between the child's settle and the spawn running)
+        // queues nothing in the live epoch.
+        core.notify_parent_finished(&child.id, true, generation.wrapping_add(1));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            core.queued_messages(&parent.id).await.is_empty(),
+            "stale-generation notice must not queue"
+        );
+        // The live epoch's notice queues behind the running
+        // parent, as before.
+        core.notify_parent_finished(&child.id, true, generation);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let queued = core.queued_messages(&parent.id).await;
+            if queued.len() == 1 {
+                assert!(
+                    queued[0].text.contains("finished its work"),
+                    "{}",
+                    queued[0].text
+                );
+                assert_eq!(queued[0].sender, MessageSenderKind::Agent);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finish notice never queued: {queued:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_notice_queue_full_admit_error_not_published_as_queued() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, parent, child) = parent_child_core(home.path()).await;
+        {
+            let owned_id = parent.id.clone();
+            core.registry_blocking(move |registry| {
+                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+            })
+            .await;
+        }
+        // Fill the parent queue to its 100-message cap so the
+        // notice admit fails.
+        {
+            let mut queues = core.inner.queues.lock().await;
+            let queue = queues
+                .entry(parent.id.clone())
+                .or_insert_with(MessageQueue::new);
+            for i in 0..100 {
+                queue
+                    .admit(QueuedMessage {
+                        message_id: format!("fill-{i}"),
+                        text: "queued".into(),
+                        sender: MessageSenderKind::Human,
+                        behavior: ActiveTurnBehavior::Queue,
+                        seq: 0,
+                        provider_switch: None,
+                        dispatching: false,
+                        has_receipt: false,
+                    })
+                    .unwrap();
+            }
+        }
+        let cursor_before = core.queue_cursor(&parent.id);
+        let generation = core.current_generation().unwrap();
+        core.notify_parent_finished(&child.id, true, generation);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let queued = core.queued_messages(&parent.id).await;
+        assert_eq!(queued.len(), 100);
+        assert!(
+            queued.iter().all(|m| !m.text.contains("finished its work")),
+            "refused notice must not be in the queue"
+        );
+        // The admit error is logged, not swallowed into a
+        // persist+publish that reads as a queued notice.
+        assert_eq!(
+            core.queue_cursor(&parent.id),
+            cursor_before,
+            "failed admit must not publish a queue change"
+        );
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

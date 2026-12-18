@@ -934,7 +934,8 @@ impl AttemptLimiter {
     }
 
     /// Acquire a verify slot, sleeping out any failure backoff
-    /// first. `Err(())` means throttled (queue full).
+    /// first. `Err(())` means throttled (queue full, or the
+    /// caller's wait deadline expired).
     ///
     /// The backoff sleep happens *before* the semaphore permit
     /// is taken, so a permit is held only during the verify
@@ -942,29 +943,41 @@ impl AttemptLimiter {
     /// slots and stall unrelated attempts behind them. The
     /// waiting count still bounds sleepers plus queued callers
     /// together, so the sleep cannot be used to queue without
-    /// limit. After taking a permit the deadline is rechecked:
-    /// a failure recorded while this caller slept or queued
-    /// pushes the deadline out, and the caller drops the
+    /// limit. After taking a permit the backoff deadline is
+    /// rechecked: a failure recorded while this caller slept
+    /// or queued pushes it out, and the caller drops the
     /// permit and sleeps again instead of verifying early —
     /// a batch that slept in parallel cannot burst past the
     /// backoff two verifies at a time.
+    ///
+    /// `deadline` bounds the whole wait (backoff sleeps and
+    /// the semaphore queue together): pre-admission callers
+    /// pass the remaining hello deadline, because the reader
+    /// loop's hello timer only fires while it waits for the
+    /// next frame — a hello already being handled could
+    /// otherwise sleep/queue in here past the deadline,
+    /// pinning the connection and its waiting slot. Expiry
+    /// is the same `Err(())` throttle as a full queue, and
+    /// the waiting slot releases on the way out. Authenticated
+    /// callers pass `None` and wait as before.
     #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
-        self.acquire_from(None).await
+        self.acquire_from(None, None).await
     }
 
     #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
     pub async fn acquire_from(
         &self,
         peer_ip: Option<std::net::IpAddr>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<SemaphorePermit<'_>, ()> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return Err(());
         }
-        // RAII: a caller cancelled while sleeping/queued must
-        // not leak its waiting slot (the queue would throttle
-        // forever).
+        // RAII: a caller cancelled (or deadline-expired) while
+        // sleeping/queued must not leak its waiting slot (the
+        // queue would throttle forever).
         struct WaitingGuard<'a>(&'a AtomicUsize);
         impl Drop for WaitingGuard<'_> {
             fn drop(&mut self) {
@@ -973,11 +986,31 @@ impl AttemptLimiter {
         }
         let _waiting = WaitingGuard(&self.waiting);
         loop {
+            if let Some(deadline) = deadline {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(());
+                }
+            }
             if let Some(remaining) = self.backoff_remaining_from(peer_ip) {
-                tokio::time::sleep(remaining).await;
+                // Sleep only until the wait deadline: waking
+                // at expiry lets the loop head throttle
+                // instead of sleeping out a backoff the hello
+                // no longer has time for.
+                let sleep = match deadline {
+                    Some(deadline) => remaining
+                        .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+                    None => remaining,
+                };
+                tokio::time::sleep(sleep).await;
                 continue;
             }
-            let permit = self.semaphore.acquire().await.map_err(|_| ())?;
+            let permit = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, self.semaphore.acquire())
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?,
+                None => self.semaphore.acquire().await.map_err(|_| ())?,
+            };
             if self.backoff_remaining_from(peer_ip).is_none() {
                 return Ok(permit);
             }
@@ -2249,6 +2282,68 @@ mod tests {
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn wait_deadline_expires_backoff_sleep_as_throttled_and_releases_slot() {
+        // Pre-admission wait bound: a hello whose remaining
+        // deadline is shorter than the failure backoff
+        // throttles at the deadline (the queue-full signal,
+        // close 1013) instead of sleeping the backoff out
+        // past the hello timer, and its waiting slot releases.
+        let limiter = AttemptLimiter::new();
+        for _ in 0..FREE_FAILURES {
+            limiter.record_failure();
+        }
+        let started = Instant::now();
+        let result = limiter
+            .acquire_from(
+                None,
+                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
+        assert!(result.is_err(), "deadline expiry throttles");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "wait ended at the deadline, not the 500ms backoff: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            limiter.semaphore.available_permits(),
+            MAX_CONCURRENT_VERIFIES
+        );
+        // The slot really released: once the backoff clears a
+        // fresh attempt acquires at once.
+        limiter.record_success();
+        let _permit = limiter.acquire().await.expect("not wedged");
+    }
+
+    #[tokio::test]
+    async fn wait_deadline_expires_semaphore_queue_and_releases_slot() {
+        // Same bound on the permit queue itself: both verify
+        // slots held, a deadline-bound waiter throttles at its
+        // deadline instead of queueing until a slot frees.
+        let limiter = AttemptLimiter::new();
+        let _p1 = limiter.acquire().await.unwrap();
+        let _p2 = limiter.acquire().await.unwrap();
+        let started = Instant::now();
+        let result = limiter
+            .acquire_from(
+                None,
+                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
+        assert!(result.is_err(), "deadline expiry throttles");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "wait ended at the deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
+        drop(_p1);
+        drop(_p2);
+        let _permit = limiter.acquire().await.expect("not wedged");
+    }
+
     #[test]
     fn constant_time_eq_cases() {
         assert!(constant_time_eq(b"abc", b"abc"));
@@ -3047,14 +3142,14 @@ mod tests {
         // the attacker's own streak still backs off.
         limiter.record_success_from(Some(owner));
         let start = Instant::now();
-        let _permit = limiter.acquire_from(Some(owner)).await.unwrap();
+        let _permit = limiter.acquire_from(Some(owner), None).await.unwrap();
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "owner not delayed"
         );
         drop(_permit);
         let start = Instant::now();
-        let _permit = limiter.acquire_from(Some(attacker)).await.unwrap();
+        let _permit = limiter.acquire_from(Some(attacker), None).await.unwrap();
         assert!(
             start.elapsed() >= Duration::from_millis(400),
             "attacker waits out per-IP backoff: {:?}",

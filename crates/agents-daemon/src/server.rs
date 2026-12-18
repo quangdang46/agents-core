@@ -1393,8 +1393,13 @@ async fn serve_connection(
     });
 
     // Reader loop: inbound frames -> RPC dispatch, with a hello deadline
-    // until admission completes.
+    // until admission completes. The same instant goes on the
+    // session: this loop's timer only fires while waiting for
+    // the next frame, so a hello/pairing frame already being
+    // handled bounds its attempt-limiter wait by the
+    // remaining deadline instead (expiry throttles 1013).
     let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    session.lock().await.hello_deadline = Some(hello_deadline);
     let mut last_inbound = tokio::time::Instant::now();
     let mut ping_timer = tokio::time::interval_at(
         tokio::time::Instant::now() + IDLE_PING_INTERVAL,
