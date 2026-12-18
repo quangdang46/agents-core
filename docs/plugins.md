@@ -588,8 +588,13 @@ typed `plugins_disabled` error (CLI exit `2`), never
 
 ## Lifecycle
 
-- `initialize` times out after 10s; tool/hook requests after 30s;
-  each stdin write stage (lock, then write+flush) after 10s. A
+- `initialize` times out after 10s; tool/hook and provider
+  status/catalog requests after 30s; provider session runs and
+  worktree create/remove/restore after 540s (they settle when a
+  turn or filesystem/git work does; with a respawn and both
+  write stages the worst case is 590s, inside the CLI's 600s
+  routed deadline below); each stdin write stage (lock, then
+  write+flush) after 10s. A
   timeout fails that request; the process keeps running. On the
   daemon wire a plugin deadline is the typed `timeout` error code
   (never `plugin_error`), and the CLI exits `124` for it local and

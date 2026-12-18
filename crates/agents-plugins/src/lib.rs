@@ -250,10 +250,23 @@ const DEFAULT_RESTART_BACKOFF_CAP: Duration = Duration::from_secs(5);
 /// Default deadline for a plugin to answer `initialize`
 /// ([`PluginManager::initialize_timeout`]).
 pub const PLUGIN_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default deadline for a plugin to answer one request
-/// (tool/usage/tunnel/provider/worktree/hook;
+/// Default deadline for a plugin to answer one prompt request
+/// (tool/usage/tunnel/provider status+catalog/hook;
 /// [`PluginManager::request_timeout`]).
 pub const PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default deadline for a plugin to answer one long request
+/// (`plugin.provider.session.run` and the worktree-manager
+/// operations; [`PluginManager::long_request_timeout`]): a
+/// provider session runs a whole turn and worktree
+/// create/remove/restore does filesystem/git work, so the 30s
+/// prompt deadline cut both off mid-flight while the CLI
+/// already allowed the routed call 600s. 540s leaves room for
+/// a respawn plus both write stages inside that 600s (see
+/// [`PLUGIN_RESPAWN_LONG_REQUEST_WORST_CASE`]), so the
+/// daemon's own typed plugin `timeout` settles the call
+/// instead of a premature CLI deadline reporting outcome
+/// unknown.
+pub const PLUGIN_LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(540);
 /// Default deadline for one stdin write stage — acquiring the
 /// stdin lock, then writing+flushing the frame each get this
 /// budget ([`PluginManager::write_timeout`]), so one request
@@ -276,6 +289,12 @@ pub const PLUGIN_USAGE_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// still inside the plugin's legitimate budget, so the CLI's
 /// routed plugin deadline must exceed it (docs/plugins.md).
 pub const PLUGIN_RESPAWN_REQUEST_WORST_CASE: Duration = Duration::from_secs(80);
+/// Same worst case for one long request
+/// ([`PLUGIN_LONG_REQUEST_TIMEOUT`]): respawn initialize
+/// (30s) plus the request write stages (20s) plus the long
+/// answer deadline (540s) = 590s, inside the CLI's 600s
+/// routed deadline for provider-session/worktree calls.
+pub const PLUGIN_RESPAWN_LONG_REQUEST_WORST_CASE: Duration = Duration::from_secs(590);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -1676,6 +1695,10 @@ pub struct PluginManager {
     settings: Option<PluginSettingsStore>,
     pub initialize_timeout: Duration,
     pub request_timeout: Duration,
+    /// Answer deadline for long requests only: provider
+    /// session runs and worktree-manager operations (see
+    /// [`PLUGIN_LONG_REQUEST_TIMEOUT`]).
+    pub long_request_timeout: Duration,
     /// Total deadline for one [`Self::list_usage_reports`]
     /// call (see [`PLUGIN_USAGE_LIST_TIMEOUT`]).
     pub usage_list_timeout: Duration,
@@ -1739,6 +1762,7 @@ impl PluginManager {
             settings,
             initialize_timeout: PLUGIN_INITIALIZE_TIMEOUT,
             request_timeout: PLUGIN_REQUEST_TIMEOUT,
+            long_request_timeout: PLUGIN_LONG_REQUEST_TIMEOUT,
             usage_list_timeout: PLUGIN_USAGE_LIST_TIMEOUT,
             write_timeout: PLUGIN_WRITE_TIMEOUT,
             auto_restart: true,
@@ -3346,9 +3370,15 @@ impl PluginManager {
         let (process, _provider) = self
             .provider_contribution(plugin_id, provider_id, method, caller_permissions)
             .await?;
-        let result = self
-            .request(&process, method, params, self.request_timeout)
-            .await?;
+        // A session run settles when the turn does, so it gets
+        // the long deadline; status/catalog are prompt reads
+        // and keep the short one.
+        let timeout = if method == "plugin.provider.session.run" {
+            self.long_request_timeout
+        } else {
+            self.request_timeout
+        };
+        let result = self.request(&process, method, params, timeout).await?;
         let mut result = match result {
             Value::Object(map) => Value::Object(map),
             other => {
@@ -3607,12 +3637,15 @@ impl PluginManager {
         let (process, _manager) = self
             .worktree_manager(plugin_id, method, caller_permissions)
             .await?;
+        // Worktree create/remove/restore does filesystem/git
+        // work that routinely outlives the prompt deadline;
+        // the CLI already allows these calls 600s routed.
         let result = self
             .request(
                 &process,
                 method,
                 json!({ "request": request }),
-                self.request_timeout,
+                self.long_request_timeout,
             )
             .await?;
         let mut result = match result {
@@ -4101,7 +4134,10 @@ impl PluginManager {
     /// explicit restart issued after this returns works.
     /// Aborting this future mid-drain also leaves the manager
     /// usable: the active count is RAII, so it cannot leak
-    /// and refuse every later lifecycle transition forever.
+    /// and refuse every later lifecycle transition forever,
+    /// and each stop task's shutdown guard group-kills its
+    /// plugin (grandchildren included) instead of dropping
+    /// only the leader handle mid-grace.
     pub async fn shutdown_all(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
         self.shutdown_active.fetch_add(1, Ordering::SeqCst);
@@ -4141,6 +4177,58 @@ struct ShutdownActiveGuard<'a>(&'a AtomicUsize);
 impl Drop for ShutdownActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII for one generation being shut down: armed the moment
+/// `shutdown_process_inner_locked` takes the child out of
+/// `inner`, disarmed only after its final group-kill. The
+/// shutdown then awaits the `shutdown`-frame write and the
+/// 2s exit grace; aborting there (an aborted `shutdown_all`
+/// drops its JoinSet, aborting each stop task; an aborted
+/// `stop`/restart drops the future directly) dropped the
+/// local `Child`, whose `kill_on_drop` reaches only the
+/// leader — a grandchild survived in the process group, and
+/// a later shutdown saw no child (`had_child` false) and
+/// refused to group-kill the stored pid for fear of reuse,
+/// orphaning the grandchild for good. Dropping an armed
+/// guard group-kills the captured pid while the caller still
+/// holds the child handle (guard declared after `child`, so
+/// it drops first and the pid cannot have been reused
+/// before the kill) and clears the stored pid when this
+/// shutdown still owns the generation. `try_lock` only, no
+/// runtime needed: dropping outside a runtime or during
+/// runtime shutdown must not panic.
+struct ShutdownAbortGuard {
+    process: Arc<PluginProcess>,
+    /// The generation the shutdown bumped to; a successor
+    /// generation's stored pid is never cleared by this guard.
+    generation: u64,
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ShutdownAbortGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ShutdownAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        kill_process_group(self.pid);
+        if self.process.generation.load(Ordering::SeqCst) == self.generation {
+            if let Ok(mut inner) = self.process.inner.try_lock() {
+                if self.process.generation.load(Ordering::SeqCst) == self.generation
+                    && inner.pid == self.pid
+                {
+                    inner.pid = None;
+                }
+            }
+        }
     }
 }
 
@@ -5470,6 +5558,27 @@ async fn shutdown_process_inner_locked(
         let pending: Vec<Pending> = process.drain_pending();
         (inner.child.take(), inner.pid, pending)
     };
+    // Armed until the final group-kill below: aborting this
+    // future across the shutdown-frame write or the exit
+    // grace must group-kill, not just drop the leader handle
+    // into `kill_on_drop` and orphan grandchildren (a later
+    // shutdown sees no child and will not kill the stored
+    // pid). Declared after `child`, so on abort it drops
+    // first, while the pid still names our group. Only armed
+    // when the leader was still ours: with no child, a stored
+    // pid could name an unrelated reused group.
+    let had_child = child.is_some();
+    let group_pid = if had_child {
+        pid.or_else(|| child.as_ref().and_then(|c| c.id()))
+    } else {
+        None
+    };
+    let mut abort_guard = ShutdownAbortGuard {
+        process: process.clone(),
+        generation,
+        pid: group_pid,
+        armed: had_child,
+    };
     // Never queue behind a wedged write for the shutdown
     // frame: if a writer holds stdin, skip the frame (the
     // group-kill below still lands) and leave the tagged
@@ -5508,20 +5617,24 @@ async fn shutdown_process_inner_locked(
     // the child is already gone (crash path killed the group and
     // cleared the pid), a stored pid could name an unrelated
     // reused group — never kill it.
-    let had_child = child.is_some();
     if let Some(child) = child.as_mut() {
         if tokio::time::timeout(Duration::from_secs(2), child.wait())
             .await
             .is_err()
         {
-            kill_process_group(pid.or_else(|| child.id()));
+            kill_process_group(group_pid);
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
     }
     if had_child {
-        kill_process_group(pid);
+        kill_process_group(group_pid);
     }
+    // The group-kill has landed; an abort across the final
+    // `inner` lock await below has nothing left to orphan
+    // (the stored pid is cleared by the next shutdown's
+    // generation check if this one never reaches it).
+    abort_guard.disarm();
     let mut inner = process.inner.lock().await;
     if process.generation.load(Ordering::SeqCst) == generation {
         inner.pid = None;
@@ -6041,7 +6154,7 @@ for line in sys.stdin:
                 f.write("1\n")
         continue
     if method == "shutdown":
-        if mode == "ignore-shutdown":
+        if mode in ("ignore-shutdown", "grandchild-ignore-shutdown"):
             time.sleep(30)
         break
     if method == "initialize":
@@ -6096,7 +6209,7 @@ for line in sys.stdin:
         if mode.startswith("tunnel"):
             result["capabilities"].append("tunnel")
             result["tunnelProviders"] = [{"id":"edge","label":"Edge","requiredPermissions":["daemon.read"]}]
-        if mode == "provider":
+        if mode.startswith("provider"):
             result["capabilities"].append("provider")
             result["providers"] = [{"id":"acme","label":"Acme","hasStatus":True,"hasCatalog":True,"hasSession":True,"requiredPermissions":["daemon.read"]},{"id":"bare","label":"Bare","requiredPermissions":["daemon.read"]}]
         if mode == "slow-hook":
@@ -6131,9 +6244,9 @@ for line in sys.stdin:
             result["usageSources"] = {"id":"quota"}
         if mode == "bad-provider-docs-url":
             result["providers"] = [{"id":"acme","label":"Acme","docsUrl":"http://example.test/docs","requiredPermissions":[]}]
-        if mode == "grandchild":
+        if mode in ("grandchild", "grandchild-ignore-shutdown"):
             subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
-        if mode == "worktree":
+        if mode.startswith("worktree"):
             result["capabilities"].append("worktree")
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
         if mode == "slow-init-v2" and spawn_no >= 2:
@@ -6220,12 +6333,18 @@ for line in sys.stdin:
             time.sleep(0.5)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
+        if mode == "worktree-slow":
+            time.sleep(0.6)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":os.getcwd()}})
     elif method == "plugin.provider.status":
+        if mode == "provider-slow-session":
+            time.sleep(0.6)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.provider.catalog":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1","label":"Acme 1"}],"modes":[{"id":"default"}]}})
     elif method == "plugin.provider.session.run":
+        if mode == "provider-slow-session":
+            time.sleep(0.6)
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
     elif method == "plugin.usage.check":
         if mode.startswith("usage-slow"):
@@ -7984,6 +8103,62 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn provider_session_and_worktree_use_long_request_timeout() {
+        // Session runs and worktree operations answer after
+        // 600ms: past the injected 100ms prompt deadline, well
+        // inside the long one. Provider status is a prompt
+        // read and still times out at 100ms, so the long
+        // deadline is scoped to the settle-answered calls.
+        assert_eq!(
+            PLUGIN_RESPAWN_LONG_REQUEST_WORST_CASE,
+            (PLUGIN_INITIALIZE_TIMEOUT + PLUGIN_WRITE_TIMEOUT * 2)
+                + (PLUGIN_LONG_REQUEST_TIMEOUT + PLUGIN_WRITE_TIMEOUT * 2),
+        );
+        assert!(PLUGIN_RESPAWN_LONG_REQUEST_WORST_CASE < Duration::from_secs(600));
+
+        let dir = write_plugin("provider-slow-session", &["daemon.read"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.request_timeout = Duration::from_millis(100);
+        manager.long_request_timeout = Duration::from_secs(5);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let run = manager
+            .provider_session_run(
+                "test-plugin",
+                "acme",
+                json!({"prompt": "fix it"}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "completed");
+        let err = manager
+            .provider_status("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Timeout { millis: 100, .. }),
+            "{err}"
+        );
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("worktree-slow", &["workspace.write"]);
+        let mut manager = PluginManager::new(None, None);
+        manager.request_timeout = Duration::from_millis(100);
+        manager.long_request_timeout = Duration::from_secs(5);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let created = manager
+            .worktree_create(
+                "test-plugin",
+                json!({"cwd": "/repo", "action": "branch-off", "worktreeSlug": "feat-x"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["op"], "plugin.worktree.create");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn dispatch_hook_does_not_await_slow_plugin() {
         let dir = write_plugin("slow-hook", &["workspace.read"]);
         let manager = PluginManager::new(None, None);
@@ -9102,6 +9277,54 @@ for line in sys.stdin:
         assert_eq!(info.status, PluginStatus::Running);
         manager.shutdown_all().await;
         assert_eq!(manager.shutdown_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn aborted_shutdown_and_stop_group_kill_grandchild() {
+        // The plugin forks a grandchild that touches a marker
+        // after 1s, then ignores `shutdown`, so both
+        // `shutdown_all` and `stop` are still in the 2s exit
+        // grace when aborted. The shutdown guard must
+        // group-kill: dropping only the leader handle
+        // (`kill_on_drop`) orphans the grandchild, and a later
+        // shutdown sees no child and will not kill the stored
+        // pid, so the marker would land.
+        for use_stop in [false, true] {
+            let dir = write_plugin("grandchild-ignore-shutdown", &["workspace.read"]);
+            let manager = Arc::new(PluginManager::new(None, None));
+            manager.start_plugin(dir.path(), None).await.unwrap();
+            let task = {
+                let manager = manager.clone();
+                tokio::spawn(async move {
+                    if use_stop {
+                        let _ = manager.stop("test-plugin").await;
+                    } else {
+                        manager.shutdown_all().await;
+                    }
+                })
+            };
+            // Wait until the shutdown has taken the child and
+            // entered the grace (status flips to Stopped
+            // first), then abort inside it.
+            for _ in 0..200 {
+                if manager.list().await[0].status == PluginStatus::Stopped {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            assert!(
+                !dir.path().join("grandchild-marker").exists(),
+                "grandchild survived aborted {}",
+                if use_stop { "stop" } else { "shutdown_all" }
+            );
+            // The manager is still usable and a follow-up
+            // shutdown completes (no child left to kill).
+            manager.shutdown_all().await;
+        }
     }
 
     #[test]
