@@ -58,6 +58,7 @@
 //! the daemon, CLI skills writer, and any other process sharing
 //! the home cannot lose each other's fields.
 
+use crate::commit_gate::{claim_guard, CommitGuard};
 use crate::config::{
     ensure_core_home, near_miss_config_key, parse_listen, provider_override_field_no_consumer,
     DaemonConfig, MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
@@ -227,8 +228,29 @@ impl DaemonConfigStore {
     }
 
     /// Apply one sparse patch atomically. On any validation
-    /// error the file is unchanged.
+    /// error the file is unchanged. Unguarded local/CLI path;
+    /// daemon RPCs use [`Self::apply_patch_gated`].
     pub fn apply_patch(&self, patch: &Value) -> Result<ConfigPatchResult> {
+        self.apply_patch_gated(patch, None)
+    }
+
+    /// [`Self::apply_patch`] with a commit guard claimed
+    /// inside the `config.json` flock closure, after the
+    /// merged result validates and immediately before it
+    /// replaces the stored document (see [`CommitGuard`]):
+    /// the flock wait (up to 10s on a blocking thread abort
+    /// cannot recall) is part of the window a revocation can
+    /// land in, so claiming before the wait would let an
+    /// evicted/attenuated session, or an aborted handler,
+    /// still patch the config (and trigger the caller's
+    /// detached provider reload). Even a no-op patch claims,
+    /// because that reload follows the commit. Refusal is
+    /// `permission_denied` and writes nothing.
+    pub fn apply_patch_gated(
+        &self,
+        patch: &Value,
+        guard: Option<CommitGuard>,
+    ) -> Result<ConfigPatchResult> {
         let patch = normalize_patch(patch)?;
         validate_patch(&patch)?;
         // As in `save_typed`: the home leaf is ensured 0700
@@ -297,6 +319,10 @@ impl DaemonConfigStore {
                     restart_required: restart_required_paths(&launch, &next_value),
                     stored_no_consumer,
                 };
+                // Commit point: claim gate + epoch inside the
+                // flock, after validation, before the patched
+                // document replaces the stored one.
+                claim_guard(guard.as_ref())?;
                 *current = next_value;
                 Ok((result, dirty))
             },
@@ -345,7 +371,16 @@ impl DaemonConfigStore {
 
     /// [`Self::apply_patch`] on the blocking pool.
     pub async fn apply_patch_async(self: &Arc<Self>, patch: Value) -> Result<ConfigPatchResult> {
-        self.run_blocking(move |store| store.apply_patch(&patch))
+        self.apply_patch_gated_async(patch, None).await
+    }
+
+    /// [`Self::apply_patch_gated`] on the blocking pool.
+    pub async fn apply_patch_gated_async(
+        self: &Arc<Self>,
+        patch: Value,
+        guard: Option<CommitGuard>,
+    ) -> Result<ConfigPatchResult> {
+        self.run_blocking(move |store| store.apply_patch_gated(&patch, guard))
             .await
     }
 
@@ -1720,6 +1755,109 @@ mod tests {
         drop(held);
         saver.join().unwrap().unwrap();
         assert_eq!(stored(home.path())["daemon"]["listen"], "127.0.0.1:6767");
+    }
+
+    /// A gated config patch queued on the `config.json` flock
+    /// (10s wait on a blocking thread abort cannot recall)
+    /// must write nothing when the issuing session is evicted
+    /// (epoch bump) or its handler aborted (gate cancel)
+    /// during the wait.
+    #[cfg(unix)]
+    #[test]
+    fn gated_patch_refused_when_evicted_or_aborted_during_flock_wait() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_with(home.path(), Some(r#"{"version":1}"#)));
+        store
+            .apply_patch(&json!({"daemon": {"appendSystemPrompt": "seed"}}))
+            .unwrap();
+        let seeded = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let hold_flock = || {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        // Wait until the spawned patch holds the store mutex,
+        // i.e. it is queued on the externally held flock and
+        // has not reached its commit point.
+        let wait_queued = |store: &Arc<DaemonConfigStore>| {
+            for _ in 0..400 {
+                if store.lock.try_lock().is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("gated patch never queued on the config flock");
+        };
+
+        // Evicted during the flock wait.
+        let external = hold_flock();
+        let patch_store = store.clone();
+        let patch_guard = Some(CommitGuard::new(
+            CommitGate::new(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let patch = std::thread::spawn(move || {
+            patch_store.apply_patch_gated(
+                &json!({"daemon": {"appendSystemPrompt": "revoked"}}),
+                patch_guard,
+            )
+        });
+        wait_queued(&store);
+        epoch.fetch_add(1, Ordering::SeqCst); // eviction
+        drop(external);
+        let err = patch.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            seeded,
+            "revoked patch wrote config"
+        );
+
+        // Handler aborted during the flock wait.
+        let external = hold_flock();
+        let gate = CommitGate::new();
+        let patch_store = store.clone();
+        let patch_guard = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let patch = std::thread::spawn(move || {
+            patch_store.apply_patch_gated(
+                &json!({"daemon": {"appendSystemPrompt": "aborted"}}),
+                patch_guard,
+            )
+        });
+        wait_queued(&store);
+        gate.cancel_if_pending(); // handler abort
+        drop(external);
+        let err = patch.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            seeded,
+            "aborted patch wrote config"
+        );
+
+        // Positive control: a current-epoch gated patch commits.
+        store
+            .apply_patch_gated(
+                &json!({"daemon": {"appendSystemPrompt": "applied"}}),
+                Some(CommitGuard::new(
+                    CommitGate::new(),
+                    AuthorityEpochSnapshot::capture(epoch.clone()),
+                )),
+            )
+            .unwrap();
+        assert_eq!(
+            stored(home.path())["daemon"]["appendSystemPrompt"],
+            "applied"
+        );
     }
 
     /// Regression: an async config update waiting on a contended

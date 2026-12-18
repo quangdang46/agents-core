@@ -1020,8 +1020,9 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// still queued cancels it before anything commits, and
 /// aborting after the claim leaves the detached task to run
 /// its post-commit steps to completion instead of stranding
-/// them. Auth-store, schedule, and skills mutations claim
-/// the gate inside the flock (see `agents_core::CommitGuard`).
+/// them. Auth-store, schedule, skills, host-registry, and
+/// config mutations claim the gate inside the flock (see
+/// `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -1053,28 +1054,30 @@ where
 /// One `daemon.config.update`: sparse patch plus, for a patch
 /// touching `agents.providers`, the provider-registry live
 /// reload and live-applied mark. Runs detached behind a
-/// [`CommitGate`] (see its docs): serialized on
-/// `config_update_lock`, claims the commit point under that
-/// lock, and after the patch commits the reload always runs
-/// to completion even if the requesting handler is aborted.
-/// A reload that still fails after bounded retries leaves the
-/// provider paths in `restartRequired` — reported, never
-/// silently claimed applied.
+/// [`CommitGate`] plus the epoch snapshot captured atomically
+/// with the `daemon.manage` grant check (see
+/// `agents_core::CommitGuard`): serialized on
+/// `config_update_lock`, but the commit claim itself happens
+/// inside the `config.json` flock closure, so eviction/
+/// attenuation/abort while queued on the serialize lock or
+/// the flock (10s, on a blocking thread abort cannot recall)
+/// patches nothing (`permission_denied`); after the claim the
+/// reload always runs to completion even if the requesting
+/// handler is aborted. A reload that still fails after
+/// bounded retries leaves the provider paths in
+/// `restartRequired` — reported, never silently claimed
+/// applied.
 async fn apply_daemon_config_update(
     ctx: RpcContext,
     patch: Value,
     gate: Arc<CommitGate>,
+    epoch: agents_core::AuthorityEpochSnapshot,
 ) -> Result<agents_core::ConfigPatchResult, agents_core::AgentsError> {
     // Held across every await below (patch, provider reload,
-    // live-applied mark): config updates stay serialized, and
-    // the commit claim under this lock is what makes a queued
-    // update cancellable until its turn actually starts.
+    // live-applied mark): config updates stay serialized. The
+    // claim is deliberately not taken here: it belongs inside
+    // the config flock, after both waits.
     let _config_guard = ctx.config_update_lock.lock().await;
-    if !gate.claim() {
-        return Err(agents_core::AgentsError::Other(
-            "daemon.config.update cancelled before patch commit".to_string(),
-        ));
-    }
     // `agents: null` removes the whole section (providers
     // included) and must reload too.
     let touches_providers = match patch.get("agents") {
@@ -1082,7 +1085,11 @@ async fn apply_daemon_config_update(
         Some(agents) => agents.get("providers").is_some(),
         None => false,
     };
-    let mut result = ctx.core.update_daemon_config_async(patch).await?;
+    let guard = Some(agents_core::CommitGuard::new(gate, epoch));
+    let mut result = ctx
+        .core
+        .update_daemon_config_gated_async(patch, guard)
+        .await?;
     if touches_providers {
         // Provider registry live reload: a patch touching
         // agents.providers rebuilds the registry now instead
@@ -1792,7 +1799,8 @@ async fn capture_commit_authority(
 /// claims a [`CommitGuard`](agents_core::CommitGuard) at its
 /// commit point inside a flock (schedule create/update/
 /// pause/resume/delete, skills save-selection/reconcile/
-/// uninstall/import-legacy): the grant check and the epoch
+/// uninstall/import-legacy, host add/update/remove,
+/// daemon.config.update): the grant check and the epoch
 /// capture happen under the same session lock, so an
 /// attenuation/eviction between them cannot leave the
 /// snapshot holding the new epoch under the old grants.
@@ -5265,9 +5273,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "daemon.config.update.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             // Sparse patch: only the requested fields are
             // written, `null` removes, lists replace whole
             // (docs/data-model.md §2). The store validates
@@ -5283,16 +5293,17 @@ async fn dispatch_admitted_inner(
                 return;
             };
             // Patch + provider reload run detached behind a
-            // commit gate: aborting this handler (revoke,
-            // disconnect) before the patch commits cancels the
-            // update, but after the commit point the reload
-            // always follows, so the live registry can never be
-            // left stale behind the stored config (see
-            // `CommitGate` / `apply_daemon_config_update`).
+            // commit gate + epoch snapshot claimed inside the
+            // config flock: aborting/evicting this session
+            // (revoke, disconnect) before the patch commits
+            // cancels the update, but after the commit point
+            // the reload always follows, so the live registry
+            // can never be left stale behind the stored config
+            // (see `CommitGate` / `apply_daemon_config_update`).
             let update_ctx = ctx.clone();
             let update_patch = patch.clone();
             match run_detached_commit(move |gate| {
-                apply_daemon_config_update(update_ctx, update_patch, gate)
+                apply_daemon_config_update(update_ctx, update_patch, gate, epoch)
             })
             .await
             {
@@ -8709,9 +8720,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "host.add.request" => {
-            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(source_key), Some(url)) = (req_str(body, "sourceKey"), req_str(body, "url"))
             else {
                 err(
@@ -8759,20 +8772,18 @@ async fn dispatch_admitted_inner(
                 extra: Default::default(),
             };
             // Registry commit + link invalidate as one
-            // detached unit: aborting the handler after the
-            // registry write (which abort cannot recall from
-            // the blocking pool) used to leave the old link
-            // riding a retargeted registration.
+            // detached unit behind a commit gate + epoch
+            // snapshot claimed inside the hosts flock:
+            // eviction/attenuation/abort during the flock wait
+            // registers nothing, while aborting after the
+            // claim still invalidates instead of leaving the
+            // old link riding a retargeted registration.
             let detached_ctx = ctx.clone();
             let outcome = run_detached_commit(move |gate| async move {
-                if !gate.claim() {
-                    return Err(agents_core::AgentsError::Other(
-                        "host.add cancelled before registry commit".to_string(),
-                    ));
-                }
+                let guard = Some(agents_core::CommitGuard::new(gate, epoch));
                 let host = detached_ctx
                     .hosts
-                    .add_async(producer, source_key, label, target, update)
+                    .add_gated_async(producer, source_key, label, target, update, guard)
                     .await?;
                 // An update may have retargeted the
                 // registration: never ride the old link.
@@ -8802,9 +8813,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "host.update.request" => {
-            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(registration_id) = req_str(body, "registrationId") else {
                 err(
                     out,
@@ -8850,20 +8863,23 @@ async fn dispatch_admitted_inner(
                     }
                 },
             };
-            // Registry commit + invalidate detached (see
-            // host.add): an abort between them left a disabled
-            // or retargeted registration's link live.
+            // Registry commit + invalidate detached, gate +
+            // epoch claimed inside the hosts flock (see
+            // host.add): eviction/abort during the wait changes
+            // nothing; abort after the claim still invalidates.
             let detached_ctx = ctx.clone();
             let detached_id = registration_id.clone();
             let outcome = run_detached_commit(move |gate| async move {
-                if !gate.claim() {
-                    return Err(agents_core::AgentsError::Other(
-                        "host.update cancelled before registry commit".to_string(),
-                    ));
-                }
+                let guard = Some(agents_core::CommitGuard::new(gate, epoch));
                 let host = detached_ctx
                     .hosts
-                    .update_async(detached_id.clone(), label, enabled, replace_identity)
+                    .update_gated_async(
+                        detached_id.clone(),
+                        label,
+                        enabled,
+                        replace_identity,
+                        guard,
+                    )
                     .await?;
                 // Update/disable invalidates the cached link;
                 // the next call reconnects (or refuses when
@@ -8897,9 +8913,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "host.remove.request" => {
-            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(registration_id) = req_str(body, "registrationId") else {
                 err(
                     out,
@@ -8909,18 +8927,18 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            // Registry commit + invalidate detached (see
-            // host.add): an abort between them left a removed
-            // registration's link live.
+            // Registry commit + invalidate detached, gate +
+            // epoch claimed inside the hosts flock (see
+            // host.add): eviction/abort during the wait removes
+            // nothing; abort after the claim still invalidates.
             let detached_ctx = ctx.clone();
             let detached_id = registration_id.clone();
             let outcome = run_detached_commit(move |gate| async move {
-                if !gate.claim() {
-                    return Err(agents_core::AgentsError::Other(
-                        "host.remove cancelled before registry commit".to_string(),
-                    ));
-                }
-                let removed = detached_ctx.hosts.remove_async(detached_id.clone()).await?;
+                let guard = Some(agents_core::CommitGuard::new(gate, epoch));
+                let removed = detached_ctx
+                    .hosts
+                    .remove_gated_async(detached_id.clone(), guard)
+                    .await?;
                 detached_ctx.host_links.invalidate(&detached_id).await;
                 Ok(removed)
             })
@@ -11962,11 +11980,15 @@ mod bounds_tests {
         // then abort its handler: the patch must never land.
         let lock_guard = ctx.config_update_lock.clone().lock_owned().await;
         let update_ctx = ctx.clone();
+        let epoch = agents_core::AuthorityEpochSnapshot::capture(Arc::new(
+            std::sync::atomic::AtomicU64::new(0),
+        ));
         let handler = tokio::spawn(run_detached_commit(move |gate| {
             apply_daemon_config_update(
                 update_ctx,
                 json!({"agents": {"providers": {"claude": {"label": "Nope"}}}}),
                 gate,
+                epoch,
             )
         }));
         // Let the detached task reach the lock wait.
@@ -11984,11 +12006,15 @@ mod bounds_tests {
         );
         // A non-aborted provider patch still commits, reloads,
         // and classifies the registry path applied.
+        let epoch = agents_core::AuthorityEpochSnapshot::capture(Arc::new(
+            std::sync::atomic::AtomicU64::new(0),
+        ));
         let result = run_detached_commit(|gate| {
             apply_daemon_config_update(
                 ctx.clone(),
                 json!({"agents": {"providers": {"claude": {"label": "Claude 2"}}}}),
                 gate,
+                epoch,
             )
         })
         .await
@@ -12188,12 +12214,14 @@ mod bounds_tests {
     }
 
     /// Abort host.remove while its registry commit queues on
-    /// the hosts flock: the detached registry+invalidate unit
-    /// still removes the registration (and invalidates the
-    /// link) instead of stranding it.
+    /// the hosts flock: the gate + epoch claim inside the
+    /// flock, so the abort cancels the still-pending commit
+    /// and the registration survives (claiming before the
+    /// flock wait let a revoked/aborted session remove it).
+    /// A later un-aborted remove still commits + invalidates.
     #[cfg(unix)]
     #[tokio::test]
-    async fn host_remove_abort_during_registry_flock_hold_still_removes() {
+    async fn host_remove_abort_during_registry_flock_hold_removes_nothing() {
         let home = tempfile::tempdir().unwrap();
         let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
         let host = ctx
@@ -12242,15 +12270,28 @@ mod bounds_tests {
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        for _ in 0..200 {
-            if ctx.hosts.list_async().await.unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Give the detached unit its chance to (not) commit:
+        // its claim inside the flock must refuse.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            ctx.hosts.list_async().await.unwrap().len(),
+            1,
+            "aborted host.remove removed the registration"
+        );
+        // Positive control: an un-aborted remove commits.
+        let out = Out::channel(1 << 20).out;
+        dispatch_admitted_inner(
+            &ctx,
+            &session,
+            &out,
+            "host.remove.request",
+            Some("r-host-remove-2"),
+            &json!({ "registrationId": host.registration_id }),
+        )
+        .await;
         assert!(
             ctx.hosts.list_async().await.unwrap().is_empty(),
-            "aborted host.remove left the registration behind"
+            "un-aborted host.remove did not remove"
         );
         let _ = ctx.core.stop().await;
     }
