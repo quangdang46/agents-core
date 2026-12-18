@@ -520,9 +520,14 @@ The matrix in detail:
 - A turn that settles in error is `1` (canceled: `130`) on every
   foreground path: `run`, a dispatched `switch`, and a dispatched
   `queue promote`, local and daemon-routed alike; their `--json`
-  results carry `error` plus a machine `code` such as
-  `permission_blocked` or `turn_failed` (the daemon switch/promote
-  payloads carry `error`/`code`/`canceled` too). A switch/promote
+  results carry `error` plus a machine `code` — one of
+  `turn_failed` (generic, including a session that never
+  opens), `permission_blocked`, `turn_aborted` (the turn was
+  dropped before it settled), or
+  `turn_event_budget_exceeded` (the queued event/byte budget
+  was exceeded and the event stream truncated); the daemon
+  switch/promote payloads carry `error`/`code`/`canceled`
+  too, and `wait` reports the same settled code. A switch/promote
   that is still queued is accepted success (`0`). A session that
   never opens (bad model, missing provider binary) settles the
   same way: the agent lands in `error` with `code: "turn_failed"`,

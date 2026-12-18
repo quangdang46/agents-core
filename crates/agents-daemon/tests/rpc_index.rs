@@ -436,11 +436,41 @@ fn rpc_index_names_every_error_code() {
             codes.insert(token.to_string());
         }
     }
+    // Settled turn-error codes live in core/providers, not the
+    // daemon dispatch, so the extraction above misses all but
+    // `turn_failed`. Pin the literals: each must still be
+    // emitted by its owning source and named in both
+    // docs/rpc-index.md (Errors) and docs/cli.md (exit matrix).
+    let turn_code_sources = [
+        read("crates/agents-core/src/orchestrator.rs"),
+        read("crates/agents-providers/src/claude.rs"),
+        read("crates/agents-providers/src/cli.rs"),
+    ];
+    let cli_doc = read("docs/cli.md");
+    for code in [
+        "turn_failed",
+        "permission_blocked",
+        "turn_aborted",
+        "turn_event_budget_exceeded",
+    ] {
+        assert!(
+            turn_code_sources
+                .iter()
+                .any(|source| source.contains(&format!("\"{code}\""))),
+            "settled turn code `{code}` no longer emitted by core/providers"
+        );
+        assert!(
+            cli_doc.contains(&format!("`{code}`")),
+            "docs/cli.md exit matrix must name settled turn code `{code}`"
+        );
+        codes.insert(code.to_string());
+    }
     assert!(codes.len() > 40, "error-code extraction broke: {codes:?}");
     for code in &codes {
         // Per-operation *_failed codes are covered by the
-        // documented `*_failed` family, not enumerated.
-        if code.ends_with("_failed") {
+        // documented `*_failed` family, not enumerated;
+        // `turn_failed` is a settled turn code and is named.
+        if code.ends_with("_failed") && code != "turn_failed" {
             continue;
         }
         assert!(

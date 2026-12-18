@@ -1865,8 +1865,6 @@ fn opt_u64_or_err(
     }
 }
 
-/// Map a queue-track core error to its wire code; `fallback` is
-/// the per-operation failure code for anything unmapped.
 /// Schedule core error to wire code: not-found and validation
 /// keep their taxonomy instead of a generic `schedule_error`.
 fn schedule_error_code(error: &agents_core::AgentsError) -> &'static str {
