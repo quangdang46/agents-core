@@ -1,13 +1,14 @@
 //! Shared JSON parse-expansion budget.
 //!
-//! A raw frame cap (100 MiB on the daemon socket, host links, and
-//! plugin stdio lines) does not bound parsed memory: a
-//! number-dense frame (`[0,0,0,…]`, two raw bytes per element)
-//! expands into a `serde_json::Value` tree many times its raw
-//! size, and per-connection caps multiply that by connection /
-//! link / plugin count. Charging raw length against a global
-//! budget therefore admitted parallel parses whose retained
-//! trees dwarfed the budget.
+//! A raw frame cap (100 MiB on the daemon socket, host links,
+//! plugin stdio lines, and provider stdio lines) does not bound
+//! parsed memory: a number-dense frame (`[0,0,0,…]`, two raw
+//! bytes per element) expands into a `serde_json::Value` tree
+//! many times its raw size, and per-connection caps multiply
+//! that by connection / link / plugin / provider-child count.
+//! Charging raw length against a global budget therefore
+//! admitted parallel parses whose retained trees dwarfed the
+//! budget.
 //!
 //! [`estimate_json_parse_charge`] pre-scans the raw bytes —
 //! counting value nodes outside strings and string content
@@ -22,12 +23,16 @@
 //! scan, not a full pass over a 100 MiB frame.
 //!
 //! One process-wide account ([`shared_parse_budget`]) is shared
-//! by the daemon inbound path, host-link readers, and plugin
-//! stdout readers, so expansion is bounded in total rather than
-//! per surface. Try-acquire only: past the cap the caller
-//! refuses (daemon close 1013 / `resource_limit`, host link
-//! dropped outcome-unknown, plugin killed like an oversize
-//! line) instead of queueing raw frames behind the budget.
+//! by the daemon inbound path, host-link readers, plugin
+//! stdout readers, and provider stdio readers (JSON-RPC and
+//! Pi), so expansion is bounded in total rather than per
+//! surface. Try-acquire only: past the cap the caller refuses
+//! (daemon close 1013 / `resource_limit`, host link dropped
+//! outcome-unknown, plugin / provider child killed like an
+//! oversize line) instead of queueing raw frames behind the
+//! budget. Where the parsed tree outlives the reader (a queued
+//! incoming message, a response oneshot), the guard travels
+//! with the item and releases when the consumer drops it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -193,7 +198,8 @@ impl Drop for ParseGuard {
 }
 
 /// The one process-wide parse account shared by the daemon
-/// inbound path, host-link readers, and plugin stdout readers.
+/// inbound path, host-link readers, plugin stdout readers, and
+/// provider stdio readers (JSON-RPC and Pi).
 pub fn shared_parse_budget() -> Arc<ParseBudget> {
     static SHARED: OnceLock<Arc<ParseBudget>> = OnceLock::new();
     SHARED

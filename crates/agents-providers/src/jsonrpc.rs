@@ -7,7 +7,19 @@
 //! `result`/`error`; a server request or notification (a `method` with or
 //! without `id`) is forwarded to the session's incoming channel. When the
 //! child exits, every pending request fails so no caller hangs.
+//!
+//! Every stdout line charges its estimated JSON parse expansion
+//! to the shared parse budget before parsing (the 100 MiB line
+//! cap alone let a number-dense line expand many times past
+//! its raw size, per provider child). Refusal kills the child
+//! group and breaks the reader like an oversize line, so
+//! pending requests fail via the drain instead of hanging on a
+//! dropped response. The guard travels with the parsed item —
+//! queued incoming message or response oneshot — and releases
+//! when the consumer drops it; the incoming channel's raw-byte
+//! budget is charged on top, unchanged.
 
+use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::{AgentsError, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,16 +30,21 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Semaphore};
 
 /// One incoming server-side message that is not a response to our request.
-#[derive(Debug, Clone)]
+/// `guard` is the line's parse-expansion charge: it stays held
+/// while the message queues and while the consumer handles
+/// `params`, and releases when the message drops.
+#[derive(Debug)]
 pub enum JsonRpcIncoming {
     Notification {
         method: String,
         params: Value,
+        guard: ParseGuard,
     },
     Request {
         id: Value,
         method: String,
         params: Value,
+        guard: ParseGuard,
     },
 }
 
@@ -35,9 +52,20 @@ pub enum JsonRpcIncoming {
 /// Pending waiters keyed by request id. The token identifies
 /// one insertion: a guard dropping after its response already
 /// removed the entry (and a new request reused the id) must not
-/// remove the successor's waiter.
-type JsonRpcPending =
-    Mutex<HashMap<Value, (u64, oneshot::Sender<std::result::Result<Value, Value>>)>>;
+/// remove the successor's waiter. The response carries its
+/// parse guard with the `result`/`error` value, so the charge
+/// is held while the response sits in the oneshot for a slow
+/// waiter; `None` is only the reader's synthesized
+/// process-ended error, which parsed nothing.
+type JsonRpcPending = Mutex<
+    HashMap<
+        Value,
+        (
+            u64,
+            oneshot::Sender<(std::result::Result<Value, Value>, Option<ParseGuard>)>,
+        ),
+    >,
+>;
 
 /// RAII: dropping/aborting a request future (caller timeout
 /// wrapper, task abort) must not leak its pending entry — it
@@ -105,6 +133,33 @@ impl JsonRpcTransport {
         Arc<Self>,
         crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
     )> {
+        Self::spawn_with_env_and_parse_budget(
+            binary,
+            args,
+            cwd,
+            label,
+            extra_env,
+            agents_core::parse_budget::shared_parse_budget(),
+        )
+        .await
+    }
+
+    /// `spawn_with_env` against an explicit parse budget
+    /// (production passes the shared account; tests inject a
+    /// small one so refusal is reachable without a 512 MiB
+    /// line, and share one account across transports to prove
+    /// the charge is not per-child).
+    pub(crate) async fn spawn_with_env_and_parse_budget(
+        binary: &std::path::Path,
+        args: &[String],
+        cwd: &str,
+        label: &str,
+        extra_env: &std::collections::HashMap<String, String>,
+        parse_budget: Arc<ParseBudget>,
+    ) -> Result<(
+        Arc<Self>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    )> {
         let (child, stdin, stdout) =
             crate::process::spawn_piped(binary, args, cwd, extra_env, "child process").await?;
         let (incoming_tx, incoming_rx) = crate::transport_channel::transport_incoming_channel();
@@ -135,7 +190,17 @@ impl JsonRpcTransport {
                         if line.trim().is_empty() {
                             continue;
                         }
-                        if !handle_jsonrpc_line(&pending, &incoming_tx, &line).await {
+                        // Charge parse expansion before parsing;
+                        // refusal kills the child group and
+                        // breaks like an oversize line, so
+                        // pending requests fail via the drain
+                        // below instead of hanging.
+                        let Some(parse_guard) = parse_budget.try_acquire_json(line.as_bytes())
+                        else {
+                            kill_weak_child(&child_weak);
+                            break;
+                        };
+                        if !handle_jsonrpc_line(&pending, &incoming_tx, &line, parse_guard).await {
                             // Incoming receiver dropped: the
                             // session is gone, kill the child
                             // instead of reading its stdout into
@@ -166,7 +231,7 @@ impl JsonRpcTransport {
             closed.store(true, Ordering::SeqCst);
             let mut pending = pending.lock().unwrap();
             for (_, (_, tx)) in pending.drain() {
-                let _ = tx.send(Err(Value::String(format!("{label} process ended"))));
+                let _ = tx.send((Err(Value::String(format!("{label} process ended"))), None));
             }
         });
         Ok((transport, incoming_rx))
@@ -195,15 +260,21 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
     }
 }
 
-/// Handle one line. Responses resolve their oneshot waiter
-/// directly and never queue; notifications/requests await space
-/// in the bounded incoming channel (backpressure to the child's
-/// stdout when no turn is draining). Returns false when the
-/// incoming receiver is gone.
+/// Handle one line, already charged to the parse budget
+/// (`guard`). Responses resolve their oneshot waiter directly
+/// and never queue; notifications/requests await space in the
+/// bounded incoming channel (backpressure to the child's
+/// stdout when no turn is draining). The guard travels with
+/// whichever item carries the parsed tree. `result`/`error`/
+/// `params`/`id` move out of the parsed object by value: a
+/// maximum-size line otherwise retained the raw text, the
+/// parsed tree, and a clone of the payload at once. Returns
+/// false when the incoming receiver is gone.
 async fn handle_jsonrpc_line(
     pending: &JsonRpcPending,
     incoming_tx: &crate::transport_channel::ByteBoundedSender<JsonRpcIncoming>,
     line: &str,
+    guard: ParseGuard,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return true;
@@ -213,35 +284,49 @@ async fn handle_jsonrpc_line(
         if value.get("result").is_some() || value.get("error").is_some() {
             let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
             if let Some(tx) = tx {
-                let out = match value.get("result") {
-                    Some(result) => Ok(result.clone()),
+                let mut obj = match value {
+                    Value::Object(obj) => obj,
+                    // `get("id")` matched, so this is an object.
+                    _ => return true,
+                };
+                let out = match obj.remove("result") {
+                    Some(result) => Ok(result),
                     // Keep the whole error object: callers like MSP
                     // classify retries from `error.data.kind`.
-                    None => Err(value.get("error").cloned().unwrap_or(Value::Null)),
+                    None => Err(obj.remove("error").unwrap_or(Value::Null)),
                 };
-                let _ = tx.send(out);
+                let _ = tx.send((out, Some(guard)));
                 return true;
             }
         }
     }
     // Server request (has id + method) or notification (method only).
-    if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
-        let params = value.get("params").cloned().unwrap_or(Value::Null);
-        let incoming = match value.get("id") {
-            Some(id) => JsonRpcIncoming::Request {
-                id: id.clone(),
-                method: method.to_string(),
-                params,
-            },
-            None => JsonRpcIncoming::Notification {
-                method: method.to_string(),
-                params,
-            },
-        };
-        // Charged on the raw line bytes: that is what the queue pins.
-        return incoming_tx.send(incoming, line.len()).await.is_ok();
-    }
-    true
+    let Value::Object(mut obj) = value else {
+        return true;
+    };
+    let Some(method) = obj
+        .get("method")
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+    else {
+        return true;
+    };
+    let params = obj.remove("params").unwrap_or(Value::Null);
+    let incoming = match obj.remove("id") {
+        Some(id) => JsonRpcIncoming::Request {
+            id,
+            method,
+            params,
+            guard,
+        },
+        None => JsonRpcIncoming::Notification {
+            method,
+            params,
+            guard,
+        },
+    };
+    // Charged on the raw line bytes: that is what the queue pins.
+    incoming_tx.send(incoming, line.len()).await.is_ok()
 }
 
 /// Run `fut` (a control-plane request) while draining and
@@ -415,8 +500,13 @@ impl JsonRpcTransport {
             return Err(Value::String(format!("send failed: {e}")));
         }
         let wait = async {
-            rx.await
-                .map_err(|_| Value::String("JSON-RPC request canceled".to_string()))?
+            // The response's parse guard held the charge while
+            // it sat in the oneshot; it releases here, where
+            // the value is handed to the caller.
+            let (result, _parse_guard) = rx
+                .await
+                .map_err(|_| Value::String("JSON-RPC request canceled".to_string()))?;
+            result
         };
         match wait_limit {
             Some(limit) => match tokio::time::timeout(limit, wait).await {
@@ -587,7 +677,7 @@ done
         let result = transport.request("echo", json!({"x": 1})).await.unwrap();
         assert_eq!(result, json!({"echoed": true}));
         match incoming.recv().await.unwrap() {
-            JsonRpcIncoming::Notification { method, params } => {
+            JsonRpcIncoming::Notification { method, params, .. } => {
                 assert_eq!(method, "ping");
                 assert_eq!(params, json!({"n": 1}));
             }
@@ -895,5 +985,217 @@ done
         assert_eq!(result, json!({"ok": true}));
         assert_eq!(drain.await.unwrap(), FLOOD);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parse-budget mock: `hang` never answers, `dense-notify`
+    /// emits a number-dense notification (8000 nodes, ~16 KiB
+    /// raw, >512 KiB charged), `pad-notify`/`pad-result` emit
+    /// one string of `params.size` bytes (charged ~2x raw).
+    const PARSE_SCRIPT: &str = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get('method')
+    params = msg.get('params') or {}
+    if method == 'hang':
+        continue
+    if method == 'dense-notify':
+        print(json.dumps({'jsonrpc':'2.0','method':'dense','params':[0]*8000}), flush=True)
+        continue
+    if method == 'pad-notify':
+        print(json.dumps({'jsonrpc':'2.0','method':'pad','params':{'pad':'x'*params.get('size',0)}}), flush=True)
+    if 'id' in msg:
+        if method == 'pad-result':
+            result = {'pad':'x'*params.get('size',0)}
+        else:
+            result = {'ok':True}
+        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#;
+
+    /// Small enough that the dense line is refused and a
+    /// 64 KiB string-heavy line still fits.
+    const SMALL_PARSE_BUDGET: usize = 256 * 1024;
+
+    async fn spawn_parse_mock(
+        name: &str,
+        budget: Arc<ParseBudget>,
+    ) -> (
+        std::path::PathBuf,
+        Arc<JsonRpcTransport>,
+        crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("agents-jsonrpc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = crate::write_mock_script(&dir, "parse.py", PARSE_SCRIPT);
+        let (transport, incoming) = JsonRpcTransport::spawn_with_env_and_parse_budget(
+            &script,
+            &[],
+            "/tmp",
+            "mock",
+            &std::collections::HashMap::new(),
+            budget,
+        )
+        .await
+        .unwrap();
+        (dir, transport, incoming)
+    }
+
+    async fn wait_child_dead(transport: &JsonRpcTransport) {
+        for _ in 0..50 {
+            if transport
+                ._child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("child was not killed");
+    }
+
+    #[tokio::test]
+    async fn dense_line_refused_child_killed_pending_fails() {
+        // A number-dense line whose parse expansion does not
+        // fit the budget is refused before parsing: the child
+        // group is killed like an oversize line and the
+        // pending request fails via the reader drain instead
+        // of hanging on a dropped line.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, mut incoming) = spawn_parse_mock("parse-dense", budget.clone()).await;
+        let hang = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.request("hang", json!({})).await })
+        };
+        wait_pending(&transport, 1).await;
+        transport.notify("dense-notify", json!({})).await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), hang)
+            .await
+            .expect("pending request must fail, not hang")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.recv())
+            .await
+            .expect("incoming channel must close on refusal");
+        assert!(closed.is_none());
+        assert!(transport.is_closed());
+        wait_child_dead(&transport).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn string_heavy_response_passes_small_budget() {
+        // One large string charges ~2x raw, not per byte of
+        // content as nodes: a 64 KiB pad fits the budget the
+        // 16 KiB dense line blew, and the response guard
+        // releases when the waiter takes the value.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, _incoming) = spawn_parse_mock("parse-string", budget.clone()).await;
+        let result = transport
+            .request("pad-result", json!({ "size": 64 * 1024 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.get("pad").and_then(|p| p.as_str()).map(str::len),
+            Some(64 * 1024)
+        );
+        assert_eq!(budget.used_bytes(), 0);
+        let result = transport.request("echo", json!({})).await.unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_notification_holds_guard_until_dropped() {
+        // The guard travels with the queued message: the
+        // charge is held while it sits in the incoming channel
+        // (on top of the channel's raw-byte charge) and after
+        // receipt, and releases only when the item drops.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir, transport, mut incoming) = spawn_parse_mock("parse-queue", budget.clone()).await;
+        let result = transport
+            .request("pad-notify", json!({ "size": 32 * 1024 }))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(incoming.len(), 1);
+        assert!(incoming.queued_bytes() > 32 * 1024, "raw charge kept");
+        assert!(
+            budget.used_bytes() > 32 * 1024,
+            "queued guard held: {}",
+            budget.used_bytes()
+        );
+        let item = incoming.recv().await.unwrap();
+        match &item {
+            JsonRpcIncoming::Notification {
+                method,
+                params,
+                guard,
+            } => {
+                assert_eq!(method, "pad");
+                assert_eq!(
+                    params.get("pad").and_then(|p| p.as_str()).map(str::len),
+                    Some(32 * 1024)
+                );
+                assert!(guard.charged_bytes() > 32 * 1024);
+                assert_eq!(budget.used_bytes(), guard.charged_bytes());
+            }
+            other => panic!("unexpected incoming: {other:?}"),
+        }
+        drop(item);
+        assert_eq!(budget.used_bytes(), 0);
+        transport.kill_child();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn two_transports_share_one_parse_budget() {
+        // The account is shared, not per child: a 96 KiB pad
+        // queued on the first transport (~192 KiB charged)
+        // leaves no room for the same line on the second,
+        // which is refused and killed while the first keeps
+        // working.
+        let budget = ParseBudget::new(SMALL_PARSE_BUDGET);
+        let (dir_a, first, mut incoming_a) =
+            spawn_parse_mock("parse-shared-a", budget.clone()).await;
+        let (dir_b, second, mut incoming_b) =
+            spawn_parse_mock("parse-shared-b", budget.clone()).await;
+        let result = first
+            .request("pad-notify", json!({ "size": 96 * 1024 }))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        assert!(budget.used_bytes() > 96 * 1024);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            second.request("pad-notify", json!({ "size": 96 * 1024 })),
+        )
+        .await
+        .expect("second transport must be refused, not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("process ended"), "{err}");
+        wait_child_dead(&second).await;
+        assert!(second.is_closed());
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), incoming_b.recv())
+            .await
+            .expect("second incoming channel must close");
+        assert!(closed.is_none());
+        // First transport is untouched: it still answers, and
+        // draining its queued pad releases the whole charge.
+        let result = first.request("echo", json!({})).await.unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        let item = incoming_a.recv().await.unwrap();
+        drop(item);
+        assert_eq!(budget.used_bytes(), 0);
+        first.kill_child();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

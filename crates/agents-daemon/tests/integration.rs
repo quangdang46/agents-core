@@ -4557,8 +4557,12 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
 }
 
 /// Poll until the agent has `count` user rows and is not running.
+/// The deadline is generous (30s): under CI's parallel workspace
+/// load a 5s poll expired before the drain task was scheduled,
+/// failing `queued_prompt_survives_restart_and_dispatches` twice
+/// with the exact-count assertion never actually violated.
 async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<(String, String)> {
-    for _ in 0..100 {
+    for _ in 0..600 {
         let rows = user_rows(core, agent_id).await;
         let running = core
             .snapshot(agent_id)
@@ -4573,8 +4577,10 @@ async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!(
-        "agent {agent_id} never settled with {count} user rows: {:?}",
-        user_rows(core, agent_id).await
+        "agent {agent_id} never settled with {count} user rows: rows={:?} status={:?} queued={}",
+        user_rows(core, agent_id).await,
+        core.snapshot(agent_id).map(|s| s.record.last_status),
+        core.queued_messages(agent_id).await.len(),
     );
 }
 
@@ -5202,13 +5208,41 @@ async fn queued_prompt_survives_restart_and_dispatches() {
     .await;
     assert_eq!(second["payload"]["status"], "queued", "{second}");
     assert_eq!(core.queued_messages(&agent_id).await.len(), 1);
+    // Wait for the interrupted slow turn to actually settle
+    // before the restart, instead of a fixed sleep: under CI
+    // load the 1.6s sleep expired with the old core's turn task
+    // still alive in this process, and its late settle (status
+    // and queue persistence into the shared home) raced the
+    // restarted core. A canceled turn settles to `error`; a
+    // turn that finished before the interrupt landed settles
+    // to `idle` with an assistant row. The held queue must not
+    // dispatch either way.
+    let mut settled = false;
+    for _ in 0..600 {
+        let status = core
+            .snapshot(&agent_id)
+            .map(|s| s.record.last_status)
+            .unwrap_or(agents_core::AgentStatus::Running);
+        let assistant_rows = core
+            .fetch_timeline(&agent_id, 0, 200)
+            .await
+            .iter()
+            .filter(|row| matches!(row.kind, agents_core::TimelineKind::AssistantMessage { .. }))
+            .count();
+        if status == agents_core::AgentStatus::Error
+            || (status == agents_core::AgentStatus::Idle && assistant_rows > 0)
+        {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(settled, "first turn never settled before restart");
+    assert_eq!(core.queued_messages(&agent_id).await.len(), 1);
     client.close().await;
     let _ = shutdown.send(());
     serve.await.expect("first daemon stops");
     core.stop().await.expect("core stops");
-    // Let the interrupted slow turn's task settle so it cannot
-    // dispatch into the restarted core's home from this process.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
 
     // Restart: the held queued prompt is restored (not dropped,
     // not dispatched while held); a retry of its messageId
