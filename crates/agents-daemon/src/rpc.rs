@@ -2365,8 +2365,9 @@ async fn handle_channel_envelope(
         }
     };
     // A virtual session is already admitted under the physical
-    // principal: no second hello, no pairing, no sub-channels, and
-    // no second hop through host management RPCs.
+    // principal: no second hello, no pairing, no sub-channels.
+    // No second hop either: `host.call`/`host.probe` on a
+    // virtual session are refused in `dispatch_admitted`.
     if matches!(
         inner_msg.msg_type.as_str(),
         "hello" | "daemon.auth.pairing.redeem.request"
@@ -4211,6 +4212,25 @@ async fn dispatch_admitted(
     request_id: Option<&str>,
     body: &Value,
 ) {
+    // No second hop: a virtual channel is already one routed
+    // hop from its origin, so it may not select another host
+    // through `host.call`/`host.probe` (docs/connected-hosts.md:
+    // a routed API cannot select a second hop). Registration
+    // management (`host.add`/`update`/`remove`/`list`) stays
+    // available inside the channel under its qualified
+    // producer. Rejected before the long-RPC spawn so the
+    // refusal consumes no slots.
+    if matches!(msg_type, "host.call.request" | "host.probe.request")
+        && session.lock().await.virtual_channel
+    {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            "host.call/host.probe are not available on a virtual channel (no second hop); use a direct session",
+        );
+        return;
+    }
     // Long RPCs run spawned so one slow call does not head-of-line
     // block ping/reads/other channels on this connection. Responses
     // may be out of order; requestId correlates. Cap in-flight.
@@ -11131,6 +11151,169 @@ mod hostlink_daemon_tests {
         ] {
             assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
         }
+    }
+
+    #[tokio::test]
+    async fn virtual_channel_cannot_second_hop_but_manages_registrations() {
+        // A virtual channel is already one routed hop: it
+        // must not select another host via host.call/host.probe
+        // (docs/connected-hosts.md), even holding tunnel.manage.
+        // Registration management stays available under the
+        // qualified producer: host.add/list/update/remove.
+        let home = tempfile::tempdir().unwrap();
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: Arc::new(AuthManager::new(home.path().to_path_buf(), None)),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        let producer = "route:principal-a:server-a:producer-a".to_string();
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            virtual_channel: true,
+            source_id: Some(producer.clone()),
+            permissions: [PERM_TUNNEL_MANAGE.to_string(), PERM_DAEMON_READ.to_string()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }));
+        async fn dispatch(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            msg_type: &str,
+            body: Value,
+        ) -> Value {
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), &body).await;
+            // host.call/probe are long RPCs on a direct session;
+            // on a virtual channel the refusal is synchronous,
+            // and the management RPCs answer inline (add/update/
+            // remove are mutating-inline, awaited by dispatch).
+            match channel.rx.try_recv() {
+                Ok(Outbound::Text(text)) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected text frame for {msg_type}, got {other:?}"),
+            }
+        }
+
+        for (msg_type, body) in [
+            (
+                "host.call.request",
+                json!({ "registrationId": "reg-1", "rpc": "agent.list.request" }),
+            ),
+            ("host.probe.request", json!({ "registrationId": "reg-1" })),
+        ] {
+            let reply = dispatch(&ctx, &session, msg_type, body).await;
+            assert_eq!(
+                reply["error"]["code"], "permission_denied",
+                "{msg_type} on virtual channel: {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("no second hop")),
+                "{msg_type}: {reply}"
+            );
+        }
+
+        // host.add inside the channel registers under the
+        // qualified producer; list/update/remove keep working.
+        let added = dispatch(
+            &ctx,
+            &session,
+            "host.add.request",
+            json!({
+                "sourceKey": "desk",
+                "label": "Desk",
+                "url": "ws://127.0.0.1:6767",
+            }),
+        )
+        .await;
+        let registration_id = added["payload"]["host"]["registrationId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("host.add on virtual channel: {added}"))
+            .to_string();
+        assert_eq!(added["payload"]["host"]["producer"], producer, "{added}");
+
+        let list = dispatch(&ctx, &session, "host.list.request", json!({})).await;
+        assert_eq!(
+            list["payload"]["hosts"].as_array().map(|h| h.len()),
+            Some(1),
+            "{list}"
+        );
+
+        let updated = dispatch(
+            &ctx,
+            &session,
+            "host.update.request",
+            json!({ "registrationId": registration_id, "label": "Desk 2" }),
+        )
+        .await;
+        assert_eq!(updated["payload"]["host"]["label"], "Desk 2", "{updated}");
+
+        let removed = dispatch(
+            &ctx,
+            &session,
+            "host.remove.request",
+            json!({ "registrationId": registration_id }),
+        )
+        .await;
+        assert_eq!(removed["payload"]["removed"], true, "{removed}");
+
+        // A direct (non-virtual) session is not refused by the
+        // second-hop gate: host.probe reaches the link manager
+        // and fails on the unknown registration instead. It is
+        // a long RPC, so await its spawned reply.
+        let direct = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [PERM_TUNNEL_MANAGE.to_string()].into_iter().collect(),
+            ..Default::default()
+        }));
+        let mut channel = Out::channel(1 << 20);
+        dispatch_admitted(
+            &ctx,
+            &direct,
+            &channel.out,
+            "host.probe.request",
+            Some("req-direct"),
+            &json!({ "registrationId": "no-such-registration" }),
+        )
+        .await;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv())
+            .await
+            .expect("direct probe reply in time")
+            .expect("outbound channel open");
+        let Outbound::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_ne!(
+            reply["error"]["code"], "permission_denied",
+            "direct session must pass the second-hop gate: {reply}"
+        );
     }
 
     #[tokio::test]
