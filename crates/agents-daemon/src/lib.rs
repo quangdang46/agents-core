@@ -20,7 +20,7 @@ pub mod protocol;
 pub mod rpc;
 pub mod server;
 
-pub use auth::{AuthManager, Authenticated, PrincipalKind};
+pub use auth::{AuthManager, Authenticated, IssuerBinding, PrincipalKind};
 pub use home_lock::DaemonHomeLock;
 pub use protocol::{DAEMON_VERSION, PROTOCOL_VERSION};
 pub use rpc::{RpcContext, SessionState};

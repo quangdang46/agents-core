@@ -148,6 +148,15 @@ async fn start_daemon_seeded(
     if let Some(config_json) = config_json {
         std::fs::write(home.path().join("config.json"), config_json).expect("seed config.json");
     }
+    start_daemon_in_existing_home(home, configure).await
+}
+
+/// Daemon over an existing home (restart tests: auth store and
+/// config persist, the local credential is rewritten per run).
+async fn start_daemon_in_existing_home(
+    home: tempfile::TempDir,
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> TestDaemon {
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -1646,6 +1655,147 @@ async fn unsafe_disable_auth_admits_owner_on_loopback() {
     assert_eq!(list["payload"]["agents"], json!([]));
     client.close().await;
     let _ = daemon.shutdown.send(());
+}
+
+async fn mint_pairing_code(client: &mut Client) -> String {
+    client
+        .send(json!({
+            "type": "daemon.auth.pairing.create.request",
+            "requestId": "r-mint-bound",
+        }))
+        .await;
+    let created = client
+        .next_of_type("daemon.auth.pairing.create.response")
+        .await;
+    created["payload"]["code"].as_str().unwrap().to_string()
+}
+
+async fn redeem_pairing_code(url: &str, code: &str) -> Value {
+    let mut guest = Client::connect(url).await;
+    guest
+        .send(json!({
+            "type": "daemon.auth.pairing.redeem.request",
+            "requestId": "r-redeem-bound",
+            "code": code,
+        }))
+        .await;
+    let frame = guest.next().await;
+    guest.close().await;
+    frame
+}
+
+#[tokio::test]
+async fn rpc_invitation_binding_dies_on_auth_enable_and_restart_cli_survives() {
+    // Mint in the unsafe auth-disabled mode (no hello: the
+    // socket starts admitted as owner), plus a CLI code.
+    let daemon = start_daemon_with(|config| config.auth_required = false).await;
+    let mut client = Client::connect(&daemon.url).await;
+    let none_code = mint_pairing_code(&mut client).await;
+    client.close().await;
+    let cli_code = AuthManager::new(daemon.home.path().to_path_buf(), None)
+        .create_invitation(&agents_daemon::auth::owner_permissions(), None, 600, None)
+        .unwrap()
+        .code;
+    let TestDaemon {
+        shutdown,
+        home,
+        serve,
+        ..
+    } = daemon;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+
+    // Restart with auth enabled over the same home: the
+    // none-bound code refuses, the CLI code still redeems.
+    let daemon = start_daemon_in_existing_home(home, |_| {}).await;
+    let frame = redeem_pairing_code(&daemon.url, &none_code).await;
+    assert_eq!(frame["type"], "rpc_error", "{frame}");
+    assert_eq!(frame["error"]["code"], "invalid_credential", "{frame}");
+    let frame = redeem_pairing_code(&daemon.url, &cli_code).await;
+    assert_eq!(
+        frame["type"], "daemon.auth.pairing.redeem.response",
+        "{frame}"
+    );
+    // A local-credential session mints a code bound to this
+    // run's token.
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    let local_code = mint_pairing_code(&mut owner).await;
+    owner.close().await;
+    let TestDaemon {
+        shutdown,
+        home,
+        serve,
+        ..
+    } = daemon;
+    let _ = shutdown.send(());
+    serve.await.expect("serve task");
+
+    // Restart rewrites the local credential: the code dies.
+    let daemon = start_daemon_in_existing_home(home, |_| {}).await;
+    let frame = redeem_pairing_code(&daemon.url, &local_code).await;
+    assert_eq!(frame["type"], "rpc_error", "{frame}");
+    assert_eq!(frame["error"]["code"], "invalid_credential", "{frame}");
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
+async fn password_bound_invitation_dies_on_external_rotation() {
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+    owner
+        .send(json!({
+            "type": "daemon.auth.password.set.request",
+            "requestId": "r-set-bound",
+            "password": "first-test-password",
+        }))
+        .await;
+    owner
+        .next_of_type("daemon.auth.password.set.response")
+        .await;
+    // Password session mints; an external (CLI) rotation then
+    // moves the epoch under it.
+    let mut by_password = Client::connect(&daemon.url).await;
+    by_password
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "password", "password": "first-test-password" },
+        }))
+        .await;
+    let resp = by_password.next().await;
+    assert_eq!(resp["type"], "session", "{resp}");
+    let stale_code = mint_pairing_code(&mut by_password).await;
+    by_password.close().await;
+    AuthManager::new(daemon.home.path().to_path_buf(), None)
+        .set_password_hash(Some(
+            AuthManager::hash_password("second-test-password").unwrap(),
+        ))
+        .unwrap();
+    let frame = redeem_pairing_code(&daemon.url, &stale_code).await;
+    assert_eq!(frame["type"], "rpc_error", "{frame}");
+    assert_eq!(frame["error"]["code"], "invalid_credential", "{frame}");
+    // A code minted under the new password redeems.
+    let mut by_new_password = Client::connect(&daemon.url).await;
+    by_new_password
+        .send(json!({
+            "type": "hello",
+            "auth": { "kind": "password", "password": "second-test-password" },
+        }))
+        .await;
+    let resp = by_new_password.next().await;
+    assert_eq!(resp["type"], "session", "{resp}");
+    let fresh_code = mint_pairing_code(&mut by_new_password).await;
+    by_new_password.close().await;
+    let frame = redeem_pairing_code(&daemon.url, &fresh_code).await;
+    assert_eq!(
+        frame["type"], "daemon.auth.pairing.redeem.response",
+        "{frame}"
+    );
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
 }
 
 #[tokio::test]
