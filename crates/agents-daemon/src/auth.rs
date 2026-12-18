@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // ---------------------------------------------------------------------------
 // Permissions (kernel is the source of truth for the permission list)
@@ -258,6 +258,54 @@ impl From<std::io::Error> for AuthError {
 }
 
 pub type AuthResult<T> = Result<T, AuthError>;
+
+/// Commit gate for a detached/queued multi-step mutation:
+/// the handler's drop cancels only while `Pending` (nothing
+/// committed); once the commit point is claimed — for auth
+/// store mutations, inside the `with_store` closure under
+/// the flock, immediately before the mutation — aborting the
+/// handler no longer stops the detached unit, so its
+/// post-commit steps (eviction, fire-spawn, reload) always
+/// follow the commit. Aborting while queued behind the
+/// flock therefore commits nothing, and aborting after the
+/// claim cannot strand a half-finished mutation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitPhase {
+    Pending,
+    Committing,
+    Cancelled,
+}
+
+pub(crate) struct CommitGate {
+    phase: Mutex<CommitPhase>,
+}
+
+impl CommitGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(CommitGate {
+            phase: Mutex::new(CommitPhase::Pending),
+        })
+    }
+
+    /// Claim the commit point. `false` when the handler was
+    /// aborted before the commit point: nothing may commit.
+    pub(crate) fn claim(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Committing;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel_if_pending(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == CommitPhase::Pending {
+            *phase = CommitPhase::Cancelled;
+        }
+    }
+}
 
 /// Authority snapshot captured when an auth-mutation RPC
 /// passes its gate, rechecked at commit time inside
@@ -1121,7 +1169,7 @@ impl AttemptLimiter {
     /// the waiting slot releases on the way out. Authenticated
     /// callers pass `None` and wait as before.
     #[allow(clippy::result_unit_err)] // Err(()) is the documented throttled signal.
-    pub async fn acquire(&self) -> Result<SemaphorePermit<'_>, ()> {
+    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, ()> {
         self.acquire_from(None, None).await
     }
 
@@ -1130,7 +1178,7 @@ impl AttemptLimiter {
         &self,
         peer_ip: Option<std::net::IpAddr>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<SemaphorePermit<'_>, ()> {
+    ) -> Result<OwnedSemaphorePermit, ()> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_VERIFIES {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             return Err(());
@@ -1164,12 +1212,24 @@ impl AttemptLimiter {
                 tokio::time::sleep(sleep).await;
                 continue;
             }
+            // Owned permit: the caller may move it into the
+            // blocking closure that runs the verify/redeem, so
+            // aborting the handler cannot free the slot (or
+            // lose the success/failure record) while the work
+            // is still queued on the store flock.
             let permit = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, self.semaphore.acquire())
+                Some(deadline) => {
+                    tokio::time::timeout_at(deadline, self.semaphore.clone().acquire_owned())
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?
+                }
+                None => self
+                    .semaphore
+                    .clone()
+                    .acquire_owned()
                     .await
-                    .map_err(|_| ())?
                     .map_err(|_| ())?,
-                None => self.semaphore.acquire().await.map_err(|_| ())?,
             };
             if self.backoff_remaining_from(peer_ip).is_none() {
                 return Ok(permit);
@@ -1608,6 +1668,23 @@ impl AuthManager {
         authority: Option<&CommitAuthority>,
         f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
     ) -> AuthResult<T> {
+        self.with_store_gated(authority, None, f)
+    }
+
+    /// `with_store_guarded` plus a [`CommitGate`] claimed
+    /// inside the closure, after the flock is held and the
+    /// authority rechecked, immediately before the mutation:
+    /// a handler aborted while this call queued on the flock
+    /// (its drop cancelled the gate) commits nothing — no
+    /// invitation minted, no code consumed, no password
+    /// rotated without its eviction. Once claimed, the
+    /// caller's detached unit owns the post-commit steps.
+    fn with_store_gated<T>(
+        &self,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+        f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
+    ) -> AuthResult<T> {
         let _guard = self.store_lock.lock().expect("store lock");
         let result = agents_fs::file_lock::update_json_atomic(
             &self.store_path(),
@@ -1623,6 +1700,11 @@ impl AuthManager {
                 check_store_caps(store, &self.store_path())?;
                 if let Some(authority) = authority {
                     authority.check(store)?;
+                }
+                if let Some(gate) = gate {
+                    if !gate.claim() {
+                        return Err(AuthError::AuthorityChanged);
+                    }
                 }
                 let result = f(store)?;
                 // A mutation must not persist a duplicate id
@@ -1970,6 +2052,22 @@ impl AuthManager {
         hash: Option<String>,
         authority: Option<&CommitAuthority>,
     ) -> AuthResult<()> {
+        self.set_password_hash_cas_gated(expected, hash, authority, None)
+    }
+
+    /// `set_password_hash_cas_guarded` with the commit gate
+    /// claimed inside the store closure (see
+    /// `with_store_gated`): the RPC layer runs this plus the
+    /// session refresh/eviction as one detached unit, so an
+    /// abort queued on the flock rotates nothing and an
+    /// abort after the claim still evicts.
+    pub(crate) fn set_password_hash_cas_gated(
+        &self,
+        expected: &Option<String>,
+        hash: Option<String>,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+    ) -> AuthResult<()> {
         if self.password_managed_by_env() {
             return Err(AuthError::ManagedByEnv);
         }
@@ -1986,7 +2084,7 @@ impl AuthManager {
             .and_then(|e| e.strip_prefix("store:"))
             .map(str::to_string);
         let expect_no_store = expected_store.is_none();
-        self.with_store_guarded(authority, |store| {
+        self.with_store_gated(authority, gate, |store| {
             let current_ok = if expect_no_store {
                 store.password_hash.is_none()
             } else {
@@ -2282,6 +2380,39 @@ impl AuthManager {
         issuer_binding: Option<IssuerBinding>,
         authority: Option<&CommitAuthority>,
     ) -> AuthResult<CreatedInvitation> {
+        self.create_invitation_from_issuer_gated(
+            issuer_principal_id,
+            issuer_permissions,
+            requested,
+            ttl_secs,
+            label,
+            kind,
+            external_subject,
+            issuer_binding,
+            authority,
+            None,
+        )
+    }
+
+    /// `create_invitation_from_issuer_guarded` with the
+    /// commit gate claimed inside the store closure: a
+    /// handler aborted while the mint queued on the flock
+    /// mints nothing, instead of orphaning a live invitation
+    /// whose code was never delivered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_invitation_from_issuer_gated(
+        &self,
+        issuer_principal_id: Option<String>,
+        issuer_permissions: &[String],
+        requested: Option<Vec<String>>,
+        ttl_secs: i64,
+        label: Option<String>,
+        kind: PrincipalKind,
+        external_subject: Option<String>,
+        issuer_binding: Option<IssuerBinding>,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+    ) -> AuthResult<CreatedInvitation> {
         if issuer_binding
             .as_ref()
             .is_some_and(|binding| !binding.is_well_formed())
@@ -2311,11 +2442,14 @@ impl AuthManager {
         }
         let ttl = ttl_secs.min(MAX_INVITATION_TTL_SECS);
         let secret = generate_token()?;
-        let now = now_secs();
-        let expires_at = now + ttl;
         // The id is minted inside the store lock against the
-        // current rows, regenerating on collision.
-        let id = self.with_store_guarded(authority, |store| {
+        // current rows, regenerating on collision. `now` is
+        // read inside the closure too: the TTL runs from the
+        // commit, not from before a flock wait that could
+        // eat most of it (or leave a born-expired code).
+        let (id, expires_at) = self.with_store_gated(authority, gate, |store| {
+            let now = now_secs();
+            let expires_at = now + ttl;
             prune_invitations(store, now);
             let live = store
                 .invitations
@@ -2343,7 +2477,7 @@ impl AuthManager {
                 used_by_principal_id: None,
                 extra: Default::default(),
             });
-            Ok((id, true))
+            Ok(((id, expires_at), true))
         })?;
         Ok(CreatedInvitation {
             code: format!("{id}.{secret}"),
@@ -2372,9 +2506,30 @@ impl AuthManager {
         code: &str,
         auth_required: bool,
     ) -> AuthResult<RedeemedInvitation> {
+        self.redeem_invitation_gated(code, auth_required, None, None)
+    }
+
+    /// `redeem_invitation_with_auth_required` with the
+    /// session-epoch authority and commit gate checked
+    /// inside the store closure: a redeem queued on the
+    /// flock whose handler was aborted (gate cancelled) or
+    /// whose session was evicted/disconnected (epoch moved —
+    /// redeem is pre-admission, so eviction cannot abort the
+    /// handler itself) consumes nothing and mints no
+    /// credential whose token would never be delivered.
+    /// Expiry `now` is read inside the closure, so a code
+    /// that expires during the flock wait refuses instead of
+    /// redeeming on a stale pre-wait timestamp.
+    pub(crate) fn redeem_invitation_gated(
+        &self,
+        code: &str,
+        auth_required: bool,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+    ) -> AuthResult<RedeemedInvitation> {
         let (id, secret) = split_token(code).ok_or(AuthError::InvalidCredential)?;
-        let now = now_secs();
-        self.with_store(|store| {
+        self.with_store_gated(authority, gate, |store| {
+            let now = now_secs();
             let idx = store
                 .invitations
                 .iter()

@@ -42,7 +42,7 @@
 //! the TS daemon's envelope; both shapes are accepted.
 
 use crate::auth::{
-    expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated,
+    expand_preset, owner_permissions, validate_permissions, AuthManager, Authenticated, CommitGate,
     IssuerBinding, PrincipalKind, DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS,
     PERM_ACCESS_MANAGE, PERM_AUTOMATION_MANAGE, PERM_DAEMON_MANAGE, PERM_DAEMON_READ,
     PERM_HUB_EXECUTE, PERM_TUNNEL_MANAGE, PERM_WORKSPACE_MANAGE, PERM_WORKSPACE_READ,
@@ -1012,62 +1012,16 @@ pub const MAX_FORGE_GLOBAL: usize = 8;
 /// work; this bounds the total the daemon carries at once.
 pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 
-/// Commit gate for a detached multi-step mutation whose later
-/// steps must run once the first step commits, even if the
-/// requesting handler is aborted (session revoke aborts long
-/// RPCs, disconnect drops them).
-///
-/// `daemon.config.update` is the user: patch commit and
-/// provider-registry reload are separate awaits, and aborting
-/// between them left the stored config ahead of the live
-/// registry indefinitely — a disabled provider kept serving,
-/// a new one stayed invisible, until some later provider
-/// patch happened to reload. Running the whole patch+reload
-/// in a detached task fixes that, but a plain detach would
-/// also apply a patch whose handler was aborted while it was
-/// still queued behind the config lock, after its authority
-/// was revoked. The gate splits the difference: the handler's
-/// drop cancels only while `Pending` (nothing committed);
-/// once the detached task claims `Committing` under the
-/// config lock, handler abort no longer stops it and the
-/// reload always follows the patch.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommitPhase {
-    Pending,
-    Committing,
-    Cancelled,
-}
-
-struct CommitGate {
-    phase: std::sync::Mutex<CommitPhase>,
-}
-
-impl CommitGate {
-    fn new() -> Arc<Self> {
-        Arc::new(CommitGate {
-            phase: std::sync::Mutex::new(CommitPhase::Pending),
-        })
-    }
-
-    /// Claim the commit point. `false` when the handler was
-    /// aborted before the commit point: nothing may commit.
-    fn claim(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if *phase == CommitPhase::Pending {
-            *phase = CommitPhase::Committing;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn cancel_if_pending(&self) {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if *phase == CommitPhase::Pending {
-            *phase = CommitPhase::Cancelled;
-        }
-    }
-}
+/// Detached multi-step mutations (config patch + reload,
+/// password commit + eviction, host registry + invalidate,
+/// agent create + initial turn) run behind a
+/// [`CommitGate`]: aborting the handler while the unit is
+/// still queued cancels it before anything commits, and
+/// aborting after the claim leaves the detached task to run
+/// its post-commit steps to completion instead of stranding
+/// them. Auth-store mutations claim the gate inside the
+/// store closure under the flock (see
+/// `crate::auth::CommitGate`).
 
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -3546,7 +3500,7 @@ async fn handle_pairing_redeem(
     };
     let peer_ip = session_peer_ip(session).await;
     let deadline = session_limiter_deadline(session).await;
-    let _permit = match ctx
+    let permit = match ctx
         .auth
         .pairing_limiter
         .acquire_from(peer_ip, deadline)
@@ -3565,14 +3519,50 @@ async fn handle_pairing_redeem(
             return;
         }
     };
+    // Session-epoch authority + commit gate, both checked
+    // inside the store closure under the flock: redeem is
+    // pre-admission, so eviction/disconnect cannot abort this
+    // handler the way it aborts long RPCs — without the epoch
+    // check a redeem queued on the flock burned the code and
+    // orphaned a credential after its session was gone.
+    // Aborting the handler drops the guard and cancels the
+    // gate the same way. Either way nothing is consumed.
+    let authority = {
+        let s = session.lock().await;
+        crate::auth::CommitAuthority::new(
+            None,
+            None,
+            Vec::new(),
+            s.authority_epoch.clone(),
+            s.authority_epoch.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    let gate = CommitGate::new();
+    let _cancel_on_drop = CancelCommitOnDrop(gate.clone());
     // Redeem reloads/mutates the auth store under its flock:
-    // blocking IO, off the async workers, still bounded by
-    // the pairing limiter permit held above.
+    // blocking IO, off the async workers. The limiter permit
+    // and the success/failure record ride into the blocking
+    // closure: aborting the handler must not free the slot
+    // or lose the record while the redeem is still queued.
+    // A gate/epoch refusal (`AuthorityChanged`, which redeem
+    // otherwise never returns) records neither.
     let redeem_auth = ctx.auth.clone();
     let redeem_code = code.clone();
     let auth_required = ctx.auth_required;
     let redeemed = tokio::task::spawn_blocking(move || {
-        redeem_auth.redeem_invitation_with_auth_required(&redeem_code, auth_required)
+        let _permit = permit;
+        let result = redeem_auth.redeem_invitation_gated(
+            &redeem_code,
+            auth_required,
+            Some(&authority),
+            Some(&gate),
+        );
+        match &result {
+            Ok(_) => redeem_auth.pairing_limiter.record_success_from(peer_ip),
+            Err(crate::auth::AuthError::AuthorityChanged) => {}
+            Err(_) => redeem_auth.pairing_limiter.record_failure_from(peer_ip),
+        }
+        result
     })
     .await
     .unwrap_or(Err(crate::auth::AuthError::Io(std::io::Error::other(
@@ -3580,7 +3570,6 @@ async fn handle_pairing_redeem(
     ))));
     match redeemed {
         Ok(redeemed) => {
-            ctx.auth.pairing_limiter.record_success_from(peer_ip);
             // The token is returned exactly once; only its hash is stored.
             // The session is not admitted yet — hello with the credential.
             send(
@@ -3603,7 +3592,6 @@ async fn handle_pairing_redeem(
             );
         }
         Err(e) => {
-            ctx.auth.pairing_limiter.record_failure_from(peer_ip);
             err(out, request_id, e.code(), &e.to_string());
         }
     }
@@ -3819,8 +3807,14 @@ async fn handle_pairing_create(
     else {
         return;
     };
+    // Gate claimed inside the store closure: aborting this
+    // handler while the mint queues on the flock mints
+    // nothing instead of orphaning a live invitation whose
+    // code was never delivered.
+    let gate = CommitGate::new();
+    let _cancel_on_drop = CancelCommitOnDrop(gate.clone());
     match auth_store_blocking(ctx, move |auth| {
-        auth.create_invitation_from_issuer_guarded(
+        auth.create_invitation_from_issuer_gated(
             issuer_principal,
             &issuer,
             requested,
@@ -3830,6 +3824,7 @@ async fn handle_pairing_create(
             external_subject,
             Some(issuer_binding),
             Some(&authority),
+            Some(&gate),
         )
     })
     .await
@@ -4230,41 +4225,69 @@ async fn handle_password_set(
     let installed_digest = crate::auth::AuthManager::digest_password_epoch(
         &hash.as_ref().map(|hash| format!("store:{hash}")),
     );
-    if let Err(e) = auth_store_blocking(ctx, move |auth| {
-        auth.set_password_hash_cas_guarded(&password_epoch, hash, Some(&authority))
-    })
-    .await
-    {
-        err(out, request_id, e.code(), &e.to_string());
-        return;
-    }
-    // The caller is excluded from the eviction below, so
-    // refresh its admission epoch to the one it just
-    // installed (or `None` on removal, matching the
-    // stay-admitted removal semantics); otherwise the
-    // revalidation tick would evict the caller within a
-    // second for holding the pre-rotation digest. A racing
-    // external rotation after this still mismatches and
-    // evicts, as it should.
-    {
-        let mut s = session.lock().await;
-        if s.authenticated && s.auth_kind.as_deref() == Some("password") {
-            s.password_epoch_digest = installed_digest;
+    // Commit + caller refresh + eviction as one detached
+    // unit, gate claimed inside the store closure: aborting
+    // this handler while the commit queues on the flock
+    // rotates nothing; aborting after the claim (the old
+    // shape lost the eviction here, leaving credential and
+    // local-credential sessions live under the rotated
+    // password) still refreshes and evicts to completion.
+    let detached_ctx = ctx.clone();
+    let detached_session = session.clone();
+    let password_configured = new_password.is_some();
+    let outcome = run_detached_commit(move |gate| async move {
+        auth_store_blocking(&detached_ctx, move |auth| {
+            auth.set_password_hash_cas_gated(&password_epoch, hash, Some(&authority), Some(&gate))
+        })
+        .await?;
+        // The caller is excluded from the eviction below, so
+        // refresh its admission epoch to the one it just
+        // installed (or `None` on removal, matching the
+        // stay-admitted removal semantics); otherwise the
+        // revalidation tick would evict the caller within a
+        // second for holding the pre-rotation digest. A racing
+        // external rotation after this still mismatches and
+        // evicts, as it should.
+        {
+            let mut s = detached_session.lock().await;
+            if s.authenticated && s.auth_kind.as_deref() == Some("password") {
+                s.password_epoch_digest = installed_digest;
+            }
         }
-    }
-    let disconnected = if new_password.is_some() {
-        // Set/change evicts every other session; they must re-admit.
-        evict_sessions(ctx, conn_id, |_| true).await
-    } else {
-        // Removal evicts sessions admitted by that password:
-        // their authority came from a credential that no
-        // longer exists. Other sessions (local credential,
-        // pairing credential, the caller) stay and get fresh
-        // server_info.
-        let evicted =
-            evict_sessions(ctx, conn_id, |s| s.auth_kind.as_deref() == Some("password")).await;
-        broadcast_server_info(ctx).await;
-        evicted
+        let disconnected = if password_configured {
+            // Set/change evicts every other session; they must re-admit.
+            evict_sessions(&detached_ctx, conn_id, |_| true).await
+        } else {
+            // Removal evicts sessions admitted by that password:
+            // their authority came from a credential that no
+            // longer exists. Other sessions (local credential,
+            // pairing credential, the caller) stay and get fresh
+            // server_info.
+            let evicted = evict_sessions(&detached_ctx, conn_id, |s| {
+                s.auth_kind.as_deref() == Some("password")
+            })
+            .await;
+            broadcast_server_info(&detached_ctx).await;
+            evicted
+        };
+        Ok::<usize, crate::auth::AuthError>(disconnected)
+    })
+    .await;
+    let disconnected = match outcome {
+        Ok(Ok(disconnected)) => disconnected,
+        Ok(Err(e)) => {
+            err(out, request_id, e.code(), &e.to_string());
+            return;
+        }
+        Err(_) => {
+            err(
+                out,
+                request_id,
+                "auth_store_error",
+                "password set task failed",
+            );
+            return;
+        }
     };
     send(
         out,
@@ -4272,7 +4295,7 @@ async fn handle_password_set(
             "daemon.auth.password.set",
             request_id,
             json!({
-                "passwordConfigured": new_password.is_some(),
+                "passwordConfigured": password_configured,
                 "disconnectedSessionCount": disconnected,
             }),
         ),
@@ -11551,6 +11574,198 @@ mod bounds_tests {
                 snapshot.record.last_status
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = ctx.core.stop().await;
+    }
+
+    fn hold_auth_store_flock(ctx: &RpcContext) -> agents_fs::file_lock::FileLock {
+        let lock_path = agents_fs::file_lock::lock_path_for(&ctx.auth.store_path());
+        agents_fs::file_lock::FileLock::acquire(&lock_path, std::time::Duration::from_secs(1))
+            .unwrap()
+    }
+
+    /// Abort password.set while its commit queues on the auth
+    /// flock: nothing rotates. Abort after the commit claim
+    /// (eviction blocked on a victim session lock): the
+    /// detached unit still evicts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn password_set_abort_queued_rotates_nothing_abort_after_claim_evicts() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let caller_id = Uuid::new_v4();
+        let caller = Arc::new(Mutex::new(SessionState {
+            conn_id: Some(caller_id),
+            authenticated: true,
+            auth_kind: Some("localCredential".to_string()),
+            permissions: [
+                PERM_DAEMON_MANAGE.to_string(),
+                PERM_ACCESS_MANAGE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        let victim_id = Uuid::new_v4();
+        let victim = Arc::new(Mutex::new(SessionState {
+            conn_id: Some(victim_id),
+            authenticated: true,
+            auth_kind: Some("credential".to_string()),
+            ..Default::default()
+        }));
+        let victim_channel = Out::channel(1 << 20);
+        ctx.registry.lock().await.insert(
+            victim_id,
+            ConnHandle {
+                tx: victim_channel.out.clone(),
+                session: victim.clone(),
+            },
+        );
+        let fake_password = ["fake", "password", "one"].join("-");
+        let body = json!({ "password": fake_password });
+
+        // Queued on the flock, then aborted: no rotation, no eviction.
+        let held = hold_auth_store_flock(&ctx);
+        let handler = {
+            let (ctx, caller, body) = (ctx.clone(), caller.clone(), body.clone());
+            let out = Out::channel(1 << 20).out;
+            tokio::spawn(async move {
+                handle_password_set(&ctx, &caller, &out, Some("r-pw"), &body).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !ctx.auth.password_configured(),
+            "aborted queued password.set rotated the password"
+        );
+        assert!(victim.lock().await.authenticated, "victim evicted early");
+
+        // Post-claim abort: hold the victim session lock so
+        // eviction blocks after the commit lands, abort the
+        // handler, release — the detached unit evicts anyway.
+        let victim_guard = victim.lock().await;
+        let handler = {
+            let (ctx, caller, body) = (ctx.clone(), caller.clone(), body.clone());
+            let out = Out::channel(1 << 20).out;
+            tokio::spawn(async move {
+                handle_password_set(&ctx, &caller, &out, Some("r-pw2"), &body).await
+            })
+        };
+        for _ in 0..200 {
+            if ctx.auth.password_configured() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ctx.auth.password_configured(), "password committed");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(victim_guard);
+        for _ in 0..200 {
+            if !victim.lock().await.authenticated {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !victim.lock().await.authenticated,
+            "post-claim abort lost the eviction"
+        );
+        assert!(
+            !ctx.registry.lock().await.contains_key(&victim_id),
+            "evicted victim still registered"
+        );
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort pairing.create queued on the flock: no orphan
+    /// invitation is minted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pairing_create_abort_during_flock_hold_mints_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            auth_kind: Some("localCredential".to_string()),
+            local_credential_hash: Some("fake-hash".to_string()),
+            permissions: owner_permissions().into_iter().collect(),
+            ..Default::default()
+        }));
+        let held = hold_auth_store_flock(&ctx);
+        let handler = {
+            let (ctx, session) = (ctx.clone(), session.clone());
+            let out = Out::channel(1 << 20).out;
+            tokio::spawn(async move {
+                handle_pairing_create(&ctx, &session, &out, Some("r-pair"), &json!({})).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let store = std::fs::read_to_string(ctx.auth.store_path())
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+            .unwrap_or_else(|_| json!({}));
+        let invitations = store["invitations"].as_array().cloned().unwrap_or_default();
+        assert!(
+            invitations.is_empty(),
+            "aborted queued pairing.create minted {invitations:?}"
+        );
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Abort (or evict) pairing redeem queued on the flock:
+    /// the code is not consumed and no credential is minted;
+    /// it still redeems afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pairing_redeem_abort_or_evict_during_flock_hold_consumes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let owner = owner_permissions();
+        for round in 0..2 {
+            let created = ctx.auth.create_invitation(&owner, None, 600, None).unwrap();
+            let session = Arc::new(Mutex::new(SessionState::default()));
+            let held = hold_auth_store_flock(&ctx);
+            let handler = {
+                let (ctx, session, code) = (ctx.clone(), session.clone(), created.code.clone());
+                let out = Out::channel(1 << 20).out;
+                tokio::spawn(async move {
+                    handle_pairing_redeem(
+                        &ctx,
+                        &session,
+                        &out,
+                        Some("r-redeem"),
+                        &json!({ "code": code }),
+                    )
+                    .await
+                })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if round == 0 {
+                handler.abort();
+                assert!(handler.await.unwrap_err().is_cancelled());
+                drop(held);
+            } else {
+                // Eviction cannot abort the pre-admission
+                // handler; the epoch check must refuse it.
+                evict_session_state(&session).await;
+                drop(held);
+                handler.await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let redeemed = ctx.auth.redeem_invitation(&created.code);
+            assert!(
+                redeemed.is_ok(),
+                "round {round}: queued redeem burned the code: {redeemed:?}"
+            );
         }
         let _ = ctx.core.stop().await;
     }
