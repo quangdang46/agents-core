@@ -71,6 +71,13 @@ Notes:
   turn. Codex likewise respawns and `thread/resume`s; OpenCode reads
   the mode per prompt/permission ask; Pi accepts only its `default`
   mode, hence no dynamic modes.
+- Catalog modes carry `isUnattended` only when the semantics are
+  known: `true` for Claude `bypassPermissions` and Codex/OpenCode
+  `full-access`, `false` for the other built-in Claude/Codex/
+  OpenCode/Pi/mock modes, and absent for ACP-advertised or
+  synthetic modes and the catalog-only Muse/MSP modes, whose
+  approval behaviour the core cannot prove. Absent means unknown,
+  never attended; do not guess it from a mode's name.
 - Pi/Codex rewind+fork are wired (Pi fork-style cut, Codex
   `thread/fork`); Claude/OpenCode/ACP have no wired conversation
   rewind. ACP `session/fork` clones at the current position only.

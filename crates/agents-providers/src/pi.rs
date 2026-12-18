@@ -1545,14 +1545,9 @@ impl AgentSession for PiSession {
 
     async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
         if self.modes.is_empty() {
-            return Ok(vec![AgentMode {
-                id: "default".into(),
-                label: "Default".into(),
-                description: None,
-                icon: None,
-                color_tier: None,
-                is_unattended: Some(false),
-            }]);
+            // No declared modes on this spec: the synthetic
+            // default's unattended semantics are unknown.
+            return Ok(vec![crate::common::mode("default", "Default", None)]);
         }
         Ok(self.modes.clone())
     }

@@ -663,7 +663,17 @@ through, and legacy `featureValues` fold under `providerOptions`
 (explicit options win per key, plain objects deep-merge) before
 provider-default merging. Creation validates a non-empty prompt,
 non-empty `provider`/`cwd` for `new-agent`, and that an `agent`
-target exists at creation time. Optional strings (`name`, and
+target exists at creation time. A `new-agent` target's cwd must
+exist at admission, and its `modeId` must be one the provider
+catalog offers when the provider is registered in the creating
+process (agent creation's catalog rule and errors), so a typo
+fails creation instead of every run. An unregistered provider is
+admitted with its mode unchecked beyond cwd existence: the
+provider may register later (plugin providers, a registry the
+creating process does not share), and tick-time agent creation
+re-validates provider/mode/cwd plus `providerOptions`,
+`systemPrompt`, and `thinkingOptionId`, recording a failed run
+if the provider never appears or the mode is still unknown. Optional strings (`name`, and
 `model`/`modeId`/`thinkingOptionId`/`title`/`systemPrompt` in the
 target config) refuse a present-but-blank value at admission on
 every surface (CLI, daemon RPC, MCP) — omission is the absent

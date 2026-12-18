@@ -784,6 +784,79 @@ mod tests {
         assert_eq!(catalog.models[0].label, "OpenCode (ACP)");
     }
 
+    #[tokio::test]
+    async fn catalog_modes_publish_honest_is_unattended() {
+        // Known unattended modes publish `true`, known
+        // attended modes `false`, and modes whose semantics
+        // are unknown (ACP-advertised/synthetic, catalog-only
+        // muse) publish absent (`None`) — never a guessed
+        // `false` a consumer could read as attended.
+        let registry = builtin_registry();
+        type ExpectedModes = &'static [(&'static str, &'static [(&'static str, Option<bool>)])];
+        let expected: ExpectedModes = &[
+            (
+                "claude",
+                &[
+                    ("default", Some(false)),
+                    ("plan", Some(false)),
+                    ("acceptEdits", Some(false)),
+                    ("bypassPermissions", Some(true)),
+                ],
+            ),
+            (
+                "codex",
+                &[
+                    ("auto", Some(false)),
+                    ("plan", Some(false)),
+                    ("full-access", Some(true)),
+                ],
+            ),
+            (
+                "opencode",
+                &[
+                    ("build", Some(false)),
+                    ("plan", Some(false)),
+                    ("full-access", Some(true)),
+                ],
+            ),
+            ("pi", &[("default", Some(false))]),
+            ("mock", &[("default", Some(false)), ("plan", Some(false))]),
+            // ACP clients: synthetic default before a session
+            // advertises real modes.
+            ("copilot", &[("default", None)]),
+            ("antigravity", &[("default", None)]),
+            ("cursor", &[("default", None)]),
+            ("opencode-acp", &[("default", None)]),
+            // Catalog-only muse spec.
+            ("muse", &[("default", None)]),
+        ];
+        for (provider, modes) in expected {
+            let catalog = registry
+                .get(provider)
+                .unwrap_or_else(|| panic!("{provider} registered"))
+                .fetch_catalog()
+                .await
+                .unwrap();
+            let actual: Vec<(&str, Option<bool>)> = catalog
+                .modes
+                .iter()
+                .map(|m| (m.id.as_str(), m.is_unattended))
+                .collect();
+            assert_eq!(&actual, modes, "{provider} catalog modes");
+            // Wire shape: `isUnattended` present exactly when
+            // the semantics are known.
+            for mode in &catalog.modes {
+                let wire = serde_json::to_value(mode).unwrap();
+                assert_eq!(
+                    wire.get("isUnattended").and_then(|v| v.as_bool()),
+                    mode.is_unattended,
+                    "{provider} mode {} wire isUnattended",
+                    mode.id
+                );
+            }
+        }
+    }
+
     #[test]
     fn capability_matrix_matches_constructors() {
         // docs/providers.md capability matrix vs the actual

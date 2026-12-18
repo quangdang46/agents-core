@@ -233,7 +233,9 @@ appear alongside the built-ins.
   `isDefault`, `contextWindowMaxTokens`, `thinkingOptions`,
   `defaultThinkingOptionId`, and `legacy`; `modes[]` entries
   carry `id` and `label`, with optional `description`, `icon`,
-  `colorTier`, and `isUnattended`. An unknown id is the
+  `colorTier`, and `isUnattended` (absent means the mode's
+  unattended semantics are unknown, see
+  [providers.md](providers.md)). An unknown id is the
   `provider_unavailable` error document (exit `1`); an entry
   carrying `error` prints its one report document and exits
   `1` (see Exit codes).
