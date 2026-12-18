@@ -318,7 +318,8 @@ and auth failures use `invalid_hello`, `invalid_credential`,
 `credential_required`,
 `password_changed`, `not_found`, and `auth_store_error`. Domain failures use their own codes
 (`agent_not_found`, `workspace_not_found`, `schedule_not_found`,
-`host_not_found`, `plugin_not_found`, `project_not_found`,
+`host_not_found`, `plugin_not_found`, `plugins_disabled`
+(named plugin while `pluginsEnabled: false`), `project_not_found`,
 `workspace_label_not_found`, `message_not_found`,
 `permission_request_not_found`, `queue_message_not_found` —
 typed not-found codes are never flattened into a per-operation

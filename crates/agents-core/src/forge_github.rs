@@ -135,7 +135,11 @@ pub struct PollTarget {
 }
 
 /// Hard cap on targets in one poll wave; the wave is one GraphQL
-/// request regardless of target count up to this cap.
+/// request regardless of target count up to this cap. This is
+/// the one cap on every surface (core, daemon RPC gate, CLI):
+/// more than this many entries — duplicates included — or zero
+/// entries is `invalid_request`, never a per-surface bound with
+/// a different code.
 pub const MAX_POLL_TARGETS: usize = 50;
 
 /// Account-wide GraphQL budget guard for polling
@@ -196,10 +200,17 @@ fn valid_repo_part(part: &str) -> bool {
 /// Targets are deduplicated in order; repo parts are validated
 /// before interpolation so no query injection is possible.
 pub fn build_poll_query(targets: &[PollTarget]) -> crate::Result<(String, Vec<PollTarget>)> {
-    // Cap the raw input before dedup: targets arrive in a caller
-    // message, and dedup must not be quadratic in its size.
-    if targets.len() > MAX_POLL_TARGETS * 4 {
-        return Err(crate::AgentsError::Other(format!(
+    // One cap, checked on the raw input before dedup (dedup
+    // must not be quadratic in caller-message size, and
+    // duplicates do not buy a larger wave), plus the empty
+    // wave: both are invalid input on every surface.
+    if targets.is_empty() {
+        return Err(crate::AgentsError::InvalidConfig(
+            "poll wave requires at least one target".into(),
+        ));
+    }
+    if targets.len() > MAX_POLL_TARGETS {
+        return Err(crate::AgentsError::InvalidConfig(format!(
             "poll wave has {} targets, cap is {MAX_POLL_TARGETS}",
             targets.len()
         )));
@@ -211,25 +222,17 @@ pub fn build_poll_query(targets: &[PollTarget]) -> crate::Result<(String, Vec<Po
             deduped.push(target.clone());
         }
     }
-    if deduped.len() > MAX_POLL_TARGETS {
-        return Err(crate::AgentsError::Other(format!(
-            "poll wave has {} targets, cap is {MAX_POLL_TARGETS}",
-            deduped.len()
-        )));
-    }
     let mut query = String::from("query { rateLimit { cost remaining resetAt }");
     for (i, target) in deduped.iter().enumerate() {
+        // Errors never echo the target: it is caller-supplied
+        // and unbounded here.
         let (owner, name) = target.repo.split_once('/').ok_or_else(|| {
-            crate::AgentsError::Other(format!(
-                "poll target repo '{}' is not owner/name",
-                target.repo
-            ))
+            crate::AgentsError::InvalidConfig("poll target repo is not owner/name".into())
         })?;
         if !valid_repo_part(owner) || !valid_repo_part(name) || target.number == 0 {
-            return Err(crate::AgentsError::Other(format!(
-                "invalid poll target {}#{}",
-                target.repo, target.number
-            )));
+            return Err(crate::AgentsError::InvalidConfig(
+                "invalid poll target".into(),
+            ));
         }
         query.push_str(&format!(
             " t{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {}) {{ number title state url headRefName baseRefName mergeable mergedAt headRefOid isDraft reviewDecision updatedAt }} }}",
@@ -661,14 +664,9 @@ impl GitHubClient {
         budget: &mut PollBudget,
         now_unix: i64,
     ) -> crate::Result<Value> {
+        // Empty/over-cap waves refuse in `build_poll_query`
+        // before any request: no empty success.
         let (query, deduped) = build_poll_query(targets)?;
-        if deduped.is_empty() {
-            return Ok(serde_json::json!({
-                "results": [],
-                "rateLimit": null,
-                "budgetExhausted": budget.exhausted(now_unix),
-            }));
-        }
         if budget.exhausted(now_unix) {
             let results: Vec<Value> = deduped
                 .iter()
@@ -1117,6 +1115,29 @@ mod tests {
             number: 1,
         }])
         .is_err());
+        // One cap, invalid-input code: empty wave, 51 entries
+        // (duplicates included), and a malformed target are
+        // all `invalid_request`, never `forge_error`/empty Ok.
+        let target = |number: u64| PollTarget {
+            repo: "o/r".into(),
+            number,
+        };
+        for targets in [
+            Vec::new(),
+            (1..=51).map(target).collect::<Vec<_>>(),
+            vec![target(1); 51],
+            vec![PollTarget {
+                repo: "noslash".into(),
+                number: 1,
+            }],
+            vec![target(0)],
+        ] {
+            let err = build_poll_query(&targets).unwrap_err();
+            assert_eq!(err.wire_code(), "invalid_request", "{err:?}");
+            assert_eq!(err.cli_exit_code(), 2, "{err:?}");
+        }
+        // The cap itself is admitted.
+        assert!(build_poll_query(&(1..=50).map(target).collect::<Vec<_>>()).is_ok());
     }
 
     #[test]

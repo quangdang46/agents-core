@@ -14270,6 +14270,14 @@ impl AgentsCore {
     }
 
     pub async fn update_schedule(&self, id: &str, update: ScheduleUpdate) -> Result<Schedule> {
+        // An empty update is refused here, in the core, so CLI,
+        // daemon RPC, and MCP all refuse the same no-op instead
+        // of one surface succeeding on a change that never was.
+        if update.is_empty() {
+            return Err(AgentsError::InvalidConfig(
+                "schedule update requires at least one field to change".into(),
+            ));
+        }
         // Blank name is refused before the record is touched
         // (clearing is `Some(None)`); same admission rule as
         // create, on every surface.
@@ -17329,6 +17337,19 @@ mod schedule_safety_tests {
             .await
             .unwrap();
         assert_eq!(cleared.name, None);
+        // Empty update: refused in the core (every surface),
+        // record untouched — no no-op success bumping
+        // updated_at.
+        let before = core.get_schedule(&schedule.id).await.unwrap();
+        let err = core
+            .update_schedule(&schedule.id, ScheduleUpdate::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(err.wire_code(), "invalid_request");
+        let after = core.get_schedule(&schedule.id).await.unwrap();
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(after.prompt, before.prompt);
     }
 
     #[tokio::test]

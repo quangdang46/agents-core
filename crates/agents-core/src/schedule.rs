@@ -627,6 +627,19 @@ pub struct ScheduleUpdate {
     pub max_runs: Option<Option<u32>>,
 }
 
+impl ScheduleUpdate {
+    /// No field set: an update that changes nothing. The core
+    /// refuses it (`invalid_request`) on every surface instead
+    /// of reporting a no-op success that still bumps
+    /// `updated_at`.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.prompt.is_none()
+            && self.cadence.is_none()
+            && self.max_runs.is_none()
+    }
+}
+
 impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
         validate_schedule_prompt(&prompt)?;

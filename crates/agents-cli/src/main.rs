@@ -105,6 +105,16 @@ enum Commands {
         /// (daemon `autoArchive` parity).
         #[arg(long)]
         auto_archive: bool,
+        /// Notify the parent agent when the turn finishes
+        /// (daemon `notifyOnFinish: true`; the default).
+        /// Persists on the agent, including with --agent-id.
+        #[arg(long, conflicts_with = "no_notify_on_finish")]
+        notify_on_finish: bool,
+        /// Suppress the parent finish notification (daemon
+        /// `notifyOnFinish: false`). Persists on the agent
+        /// until --notify-on-finish re-enables it.
+        #[arg(long)]
+        no_notify_on_finish: bool,
         /// System prompt for the new agent (Claude/OpenCode drivers only; other providers reject it).
         #[arg(long)]
         system_prompt: Option<String>,
@@ -163,6 +173,15 @@ enum Commands {
         /// (daemon `autoArchive` parity).
         #[arg(long)]
         auto_archive: bool,
+        /// Notify the parent agent when the turn finishes
+        /// (daemon `notifyOnFinish: true`; the default).
+        #[arg(long, conflicts_with = "no_notify_on_finish")]
+        notify_on_finish: bool,
+        /// Suppress the parent finish notification (daemon
+        /// `notifyOnFinish: false`). Persists on the agent
+        /// until a later --notify-on-finish re-enables it.
+        #[arg(long)]
+        no_notify_on_finish: bool,
         /// Creation idempotency key (1..=256 bytes): a retry
         /// with the same key and arguments returns the same
         /// agent instead of creating a second one.
@@ -443,9 +462,12 @@ enum ForgePrCommands {
         #[arg(long)]
         cwd: String,
     },
-    /// GitHub only: one batched poll wave over repo#number targets.
+    /// GitHub only: one batched poll wave over repo#number
+    /// targets (1..=50 entries, duplicates included).
     Poll {
-        /// Comma-separated owner/repo#number targets.
+        /// Comma-separated owner/repo#number targets
+        /// (1..=50 entries; empty entries are dropped, an
+        /// all-empty list is refused).
         #[arg(long)]
         targets: String,
         /// Explicit host: only `github.com` is pinned (GitHub);
@@ -1252,6 +1274,17 @@ fn parse_create_provider_options(
     }
 }
 
+/// `--notify-on-finish` / `--no-notify-on-finish` as the
+/// tri-state creation/prompt field: neither flag leaves the
+/// stored setting (default on) untouched.
+fn notify_on_finish_flag(notify: bool, no_notify: bool) -> Option<bool> {
+    match (notify, no_notify) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// `--workspace-id` must name a workspace: a blank id is a
 /// usage error before routing, never a silently unassigned
 /// agent on one path and a stored blank on the other.
@@ -1909,6 +1942,8 @@ fn routed_daemon_code_exit(code: &str) -> Option<i32> {
 
 /// Local plugin failure in the routed shape: the daemon maps
 /// a plugin manager error to `plugin_not_found` (exit 3),
+/// `plugins_disabled` (exit 2, named plugin while
+/// `pluginsEnabled` is false),
 /// `permission_denied`, `timeout` for a plugin deadline
 /// (exit 124), `invalid_request` for `-32602` invalid
 /// params (CLI `invalid_config`, exit 2), and `plugin_error`
@@ -1921,6 +1956,7 @@ fn local_plugin_error(error: agents_plugins::PluginError) -> agents_core::Agents
     use agents_plugins::PluginError;
     match error {
         PluginError::NotFound(id) => agents_core::AgentsError::PluginNotFound(id),
+        PluginError::Disabled(_) => agents_core::AgentsError::PluginsDisabled,
         PluginError::PermissionDenied { message, .. } => {
             agents_core::AgentsError::PermissionDenied(message)
         }
@@ -2521,12 +2557,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             workspace_id,
             background,
             auto_archive,
+            notify_on_finish,
+            no_notify_on_finish,
             system_prompt,
             mcp_servers,
             detach,
             agent_id,
             worker,
         } => {
+            let notify_on_finish = notify_on_finish_flag(notify_on_finish, no_notify_on_finish);
             if let Some(worker_id) = worker {
                 // Prompt arrives on stdin (see detach spawn): argv
                 // is world-readable via `ps`, prompts are not.
@@ -2559,6 +2598,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if daemon_holds_home(&home) {
                 // Live session/queue belong to the daemon: create
                 // + run/prompt there, never a second session here.
+                // A new agent gets notifyOnFinish at creation
+                // (below); an existing one gets it on the
+                // prompt/run itself (prompt-follow-up parity).
+                let existing_agent = agent_id.is_some();
                 let agent_id = match agent_id {
                     Some(id) => id,
                     None => {
@@ -2571,6 +2614,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 "title": title, "workspaceId": workspace_id,
                                 "background": background.then_some(true),
                                 "autoArchive": auto_archive.then_some(true),
+                                "notifyOnFinish": notify_on_finish,
                                 "systemPrompt": system_prompt,
                                 "mcpServers": mcp_servers.clone(),
                                 "providerOptions": provider_options.clone()}),
@@ -2588,7 +2632,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         &home,
                         &daemon_url,
                         "agent.prompt",
-                        serde_json::json!({"agentId": agent_id, "prompt": prompt}),
+                        serde_json::json!({"agentId": agent_id, "prompt": prompt,
+                            "notifyOnFinish": existing_agent.then_some(notify_on_finish).flatten()}),
                         40,
                     )
                     .await?;
@@ -2614,7 +2659,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &home,
                     &daemon_url,
                     "agent.run",
-                    serde_json::json!({"agentId": agent_id, "prompt": prompt}),
+                    serde_json::json!({"agentId": agent_id, "prompt": prompt,
+                        "notifyOnFinish": existing_agent.then_some(notify_on_finish).flatten()}),
                     3600,
                 )
                 .await?;
@@ -2648,6 +2694,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 return Ok(());
             }
             let core = build_core(home.clone(), StartMode::Secondary).await?;
+            let agent_id_was_existing = agent_id.is_some();
             let agent_id = match agent_id {
                 Some(id) => id,
                 None => {
@@ -2663,6 +2710,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             workspace_id,
                             background: background.then_some(true),
                             auto_archive: auto_archive.then_some(true),
+                            notify_on_finish,
                             system_prompt,
                             mcp_servers,
                             provider_options,
@@ -2672,6 +2720,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     record.id
                 }
             };
+            // Existing agent (--agent-id): persist the notify
+            // setting before the turn, like a prompt follow-up.
+            // A new agent already carries it from creation.
+            // Archived/unknown refuses before any mutation.
+            if agent_id_was_existing {
+                if let Some(notify) = notify_on_finish {
+                    core.require_agent_not_archived(&agent_id).await?;
+                    core.set_notify_on_finish(&agent_id, notify).await?;
+                }
+            }
             if detach {
                 // Preflight before spawning: the worker's stdio
                 // is discarded and it claims the pid file before
@@ -2871,10 +2929,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             workspace_id,
             background,
             auto_archive,
+            notify_on_finish,
+            no_notify_on_finish,
             idempotency_key,
             system_prompt,
             mcp_servers,
         } => {
+            let notify_on_finish = notify_on_finish_flag(notify_on_finish, no_notify_on_finish);
             // Parse/validate before routing (see `run`).
             validate_workspace_id(&workspace_id)?;
             let provider_options = parse_create_provider_options(provider_options, feature_values)?;
@@ -2889,6 +2950,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     "workspaceId": workspace_id,
                     "background": background.then_some(true),
                     "autoArchive": auto_archive.then_some(true),
+                    "notifyOnFinish": notify_on_finish,
                     "idempotencyKey": idempotency_key,
                     "systemPrompt": system_prompt,
                     "mcpServers": mcp_servers.clone(),
@@ -2921,6 +2983,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 workspace_id,
                 background: background.then_some(true),
                 auto_archive: auto_archive.then_some(true),
+                notify_on_finish,
                 system_prompt,
                 mcp_servers,
                 provider_options,
@@ -4295,13 +4358,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             let core = AgentsCore::new(CoreConfig::new(home.clone()));
             let config = core.load_daemon_config()?;
-            if !config.plugins_enabled {
-                return Err(agents_core::AgentsError::InvalidConfig(
-                    "plugins are disabled: set pluginsEnabled=true in config.json".to_string(),
-                ));
-            }
             let manager = agents_plugins::PluginManager::new(None, Some(home.clone()));
-            for (id, entry) in &config.plugins {
+            // `pluginsEnabled: false` is the daemon shape too:
+            // `plugin ls` / usage reports are empty success
+            // (exit 0), and a command naming a plugin is
+            // `plugins_disabled` (exit 2) — never an exit/shape
+            // that depends on whether a daemon holds the home.
+            manager.set_plugins_disabled(!config.plugins_enabled);
+            // Start nothing while disabled.
+            for (id, entry) in config.plugins.iter().filter(|_| config.plugins_enabled) {
                 if !entry.enabled {
                     continue;
                 }
@@ -5768,9 +5833,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
+                // Real status, never hardcoded: a schedule
+                // created already at its cap is `completed`.
                 outln!(
-                    "{}  active  {}",
+                    "{}  {}  {}",
                     display_field(&s.id),
+                    format!("{:?}", s.status).to_lowercase(),
                     display_field(&s.prompt)
                 );
             }
@@ -5853,7 +5921,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                outln!("{}  paused", display_field(&s.id));
+                // Pausing a completed schedule leaves it
+                // completed; print that, not `paused`.
+                outln!(
+                    "{}  {}",
+                    display_field(&s.id),
+                    format!("{:?}", s.status).to_lowercase()
+                );
             }
             Ok(())
         }
@@ -5863,7 +5937,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             if json_mode {
                 print_json(true, &s);
             } else {
-                outln!("{}  active", display_field(&s.id));
+                // Resuming a completed schedule does not
+                // reactivate it; print the real status.
+                outln!(
+                    "{}  {}",
+                    display_field(&s.id),
+                    format!("{:?}", s.status).to_lowercase()
+                );
             }
             Ok(())
         }
@@ -6156,11 +6236,6 @@ async fn run_forge(
                         "forge pr poll is GitHub-only".into(),
                     ));
                 }
-                if targets.trim().is_empty() {
-                    return Err(agents_core::AgentsError::InvalidConfig(
-                        "forge pr poll requires at least one --targets entry".into(),
-                    ));
-                }
                 let mut parsed = Vec::new();
                 for raw in targets.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                     // Errors never echo the target: it carries
@@ -6180,6 +6255,22 @@ async fn run_forge(
                         repo: repo.to_string(),
                         number,
                     });
+                }
+                // Empty after parsing (`--targets ",,,"`) and
+                // the one 50-target cap refuse here, before any
+                // forge CLI spawns — same `invalid_config` the
+                // core/RPC give (docs/forge-providers.md).
+                if parsed.is_empty() {
+                    return Err(agents_core::AgentsError::InvalidConfig(
+                        "forge pr poll requires at least one --targets entry".into(),
+                    ));
+                }
+                if parsed.len() > agents_core::forge_github::MAX_POLL_TARGETS {
+                    return Err(agents_core::AgentsError::InvalidConfig(format!(
+                        "poll wave has {} targets, cap is {}",
+                        parsed.len(),
+                        agents_core::forge_github::MAX_POLL_TARGETS
+                    )));
                 }
                 let client = match &host {
                     Some(h) => agents_core::forge_github::GitHubClient::with_host(

@@ -653,7 +653,10 @@ on a completed schedule reactivates it when a next run can still land
 at or before `expiresAt` (back to `paused` if it was paused before it
 completed); reactivation and cadence changes reset the timing baseline
 to the update instant, like resume, so neither fires immediately off a
-stale `lastRunAt`. Records written before `totalRuns` existed load it
+stale `lastRunAt`. An update with no field set is refused
+(`invalid_request`) in the core, so CLI, daemon RPC, and MCP
+all refuse the empty no-op instead of bumping `updatedAt` on a
+change that never happened. Records written before `totalRuns` existed load it
 as 0 and seed the count from the retained `runs`; a history already
 trimmed to 50 therefore undercounts, and such a schedule may run past
 its cap by the number of runs already trimmed before the counter

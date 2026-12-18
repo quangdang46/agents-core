@@ -1253,7 +1253,7 @@ fn switch_settled_error_and_wait_error_code() {
     }
     std::fs::write(
         home.path().join("config.json"),
-        serde_json::json!({"agents": {"providers": {"fakeclaude": {
+        serde_json::json!({"pluginsEnabled": true, "agents": {"providers": {"fakeclaude": {
             "extends": "claude",
             "command": [script.to_str().unwrap()],
             "models": ["xxx"],
@@ -1609,6 +1609,13 @@ fn invalid_daemon_url_is_usage_error_on_every_command() {
 #[test]
 fn invalid_daemon_url_is_usage_error_with_daemon_holding_home() {
     let home = TempHome::new();
+    // Plugins enabled so the valid-URL routed call reaches the
+    // plugin_not_found path (disabled naming is plugins_disabled).
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"pluginsEnabled": true}"#,
+    )
+    .unwrap();
     let (mut daemon, url) = spawn_daemon(home.path());
     let routed = |daemon_url: &str| {
         Command::new(env!("CARGO_BIN_EXE_agents"))
@@ -3634,4 +3641,375 @@ fn workspace_ls_all_create_background_project_and_logs_paging() {
         &["logs", &agent_id, "--after-seq", "1", "--before-seq", "2"],
     );
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// Loop-51 parity bundle, local path: `pluginsEnabled: false`
+/// lists empty (exit 0) and names `plugins_disabled` (exit 2);
+/// schedule create/pause/resume human output prints the real
+/// status (completed, never hardcoded active/paused); an empty
+/// schedule update refuses; `--no-notify-on-finish` persists on
+/// create/run and `--notify-on-finish` re-enables on
+/// `run --agent-id`.
+#[test]
+fn loop51_cli_parity_bundle_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"version":1,"pluginsEnabled":false,"plugins":{"echo":{"source":"directory","path":"/nonexistent-echo","enabled":true}}}"#,
+    )
+    .unwrap();
+    let doc = |out: &Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not one JSON doc: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+
+    // Plugin ls / usage reports: empty success, both shapes.
+    let out = agents(home.path(), &["--json", "plugin", "ls"]);
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    assert_eq!(doc(&out), serde_json::json!({ "plugins": [] }));
+    let out = agents(home.path(), &["plugin", "ls"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "no plugins configured"
+    );
+    let out = agents(home.path(), &["--json", "plugin", "usage", "reports"]);
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    assert_eq!(doc(&out), serde_json::json!({ "reports": [] }));
+    // Named plugin: plugins_disabled exit 2.
+    for args in [
+        vec!["--json", "plugin", "call", "echo", "echo", "{}"],
+        vec!["--json", "plugin", "settings", "get", "echo"],
+        vec!["--json", "plugin", "usage", "check", "echo", "src"],
+    ] {
+        let out = agents(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", doc(&out));
+        assert_eq!(doc(&out)["code"], "plugins_disabled", "{args:?}");
+    }
+
+    // Schedule created at its cap is completed in human output;
+    // pause/resume of it stay completed.
+    let out = agents(
+        home.path(),
+        &[
+            "schedule",
+            "create",
+            "--prompt",
+            "hi",
+            "--every-ms",
+            "60000",
+            "--max-runs",
+            "0",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(line.contains("  completed  "), "{line}");
+    assert!(!line.contains("active"), "{line}");
+    let id = line.split_whitespace().next().unwrap().to_string();
+    for verb in ["pause", "resume"] {
+        let out = agents(home.path(), &["schedule", verb, &id]);
+        assert_eq!(out.status.code(), Some(0), "{verb}");
+        let line = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(line.trim(), format!("{id}  completed"), "{verb}");
+    }
+    // Empty update refuses; a real one still works.
+    let out = agents(home.path(), &["--json", "schedule", "update", &id]);
+    assert_eq!(out.status.code(), Some(2), "{}", doc(&out));
+    assert_eq!(doc(&out)["code"], "invalid_config", "{}", doc(&out));
+    let out = agents(
+        home.path(),
+        &["--json", "schedule", "update", &id, "--prompt", "bye"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    assert_eq!(doc(&out)["prompt"], "bye");
+
+    // Notify flags: create opt-out persists, run --agent-id
+    // re-enables, run (new) opt-out persists, both flags conflict.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--no-notify-on-finish",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    let created = doc(&out);
+    assert_eq!(
+        created["labels"]["paseo.notify-on-finish"], "false",
+        "{created}"
+    );
+    let agent_id = created["id"].as_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hello",
+            "--agent-id",
+            &agent_id,
+            "--notify-on-finish",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    let out = agents(home.path(), &["--json", "inspect", &agent_id]);
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    assert!(
+        doc(&out)["labels"].get("paseo.notify-on-finish").is_none(),
+        "{}",
+        doc(&out)
+    );
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hello",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--no-notify-on-finish",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    let run_id = doc(&out)["agentId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "inspect", &run_id]);
+    assert_eq!(
+        doc(&out)["labels"]["paseo.notify-on-finish"],
+        "false",
+        "{}",
+        doc(&out)
+    );
+    // Detached existing-agent run applies the flag before
+    // spawning the worker.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hello again",
+            "--agent-id",
+            &agent_id,
+            "--detach",
+            "--no-notify-on-finish",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", doc(&out));
+    let out = agents(home.path(), &["--json", "inspect", &agent_id]);
+    assert_eq!(
+        doc(&out)["labels"]["paseo.notify-on-finish"],
+        "false",
+        "{}",
+        doc(&out)
+    );
+    let out = agents(home.path(), &["wait", &agent_id, "--timeout-secs", "30"]);
+    assert_eq!(out.status.code(), Some(0), "detached worker settles");
+    let out = agents(
+        home.path(),
+        &[
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--notify-on-finish",
+            "--no-notify-on-finish",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "conflicting notify flags");
+}
+
+/// Loop-51 parity bundle, daemon-routed path: the same
+/// `pluginsEnabled: false` shapes as local (empty ls exit 0,
+/// named `plugins_disabled` exit 2, reload included) and the
+/// notify flags on routed create/run.
+#[test]
+fn loop51_cli_parity_bundle_routed() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"version":1,"pluginsEnabled":false,"plugins":{"echo":{"source":"directory","path":"/nonexistent-echo","enabled":true}}}"#,
+    )
+    .unwrap();
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut results: Vec<(&str, Output)> = vec![
+        ("plugin-ls", routed(&["--json", "plugin", "ls"])),
+        (
+            "plugin-call",
+            routed(&["--json", "plugin", "call", "echo", "echo", "{}"]),
+        ),
+        (
+            "plugin-reload",
+            routed(&["--json", "plugin", "reload", "echo"]),
+        ),
+        (
+            "plugin-reports",
+            routed(&["--json", "plugin", "usage", "reports"]),
+        ),
+        (
+            "create",
+            routed(&[
+                "--json",
+                "create",
+                "--provider",
+                "mock",
+                "--cwd",
+                &cwd,
+                "--no-notify-on-finish",
+            ]),
+        ),
+    ];
+    let created: serde_json::Value =
+        serde_json::from_slice(&results[4].1.stdout).unwrap_or(serde_json::Value::Null);
+    let agent_id = created["id"].as_str().unwrap_or_default().to_string();
+    results.push((
+        "run-existing",
+        routed(&[
+            "--json",
+            "run",
+            "hello",
+            "--agent-id",
+            &agent_id,
+            "--notify-on-finish",
+        ]),
+    ));
+    results.push((
+        "run-new",
+        routed(&[
+            "--json",
+            "run",
+            "hello",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--no-notify-on-finish",
+        ]),
+    ));
+    let run_new: serde_json::Value =
+        serde_json::from_slice(&results[6].1.stdout).unwrap_or(serde_json::Value::Null);
+    let run_new_id = run_new["agentId"].as_str().unwrap_or_default().to_string();
+    results.push((
+        "run-detach-existing",
+        routed(&[
+            "--json",
+            "run",
+            "hello again",
+            "--agent-id",
+            &agent_id,
+            "--detach",
+            "--no-notify-on-finish",
+        ]),
+    ));
+    // Inspect is in-process read-only; it sees daemon-persisted labels.
+    results.push((
+        "inspect-existing",
+        agents(home.path(), &["--json", "inspect", &agent_id]),
+    ));
+    results.push((
+        "inspect-new",
+        agents(home.path(), &["--json", "inspect", &run_new_id]),
+    ));
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    let get = |name: &str| {
+        results
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, out)| out)
+            .unwrap()
+    };
+    let doc = |name: &str| -> serde_json::Value {
+        let out = get(name);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{name}: not one JSON doc: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+    assert_eq!(
+        get("plugin-ls").status.code(),
+        Some(0),
+        "{}",
+        doc("plugin-ls")
+    );
+    assert_eq!(doc("plugin-ls"), serde_json::json!({ "plugins": [] }));
+    assert_eq!(
+        get("plugin-reports").status.code(),
+        Some(0),
+        "{}",
+        doc("plugin-reports")
+    );
+    assert_eq!(doc("plugin-reports"), serde_json::json!({ "reports": [] }));
+    for name in ["plugin-call", "plugin-reload"] {
+        assert_eq!(get(name).status.code(), Some(2), "{name}: {}", doc(name));
+        assert_eq!(doc(name)["code"], "plugins_disabled", "{name}");
+    }
+    assert_eq!(get("create").status.code(), Some(0), "{created}");
+    assert_eq!(
+        created["labels"]["paseo.notify-on-finish"], "false",
+        "{created}"
+    );
+    assert_eq!(
+        get("run-existing").status.code(),
+        Some(0),
+        "{}",
+        doc("run-existing")
+    );
+    // Foreground run re-enabled, then detached run opted out
+    // again via agent.prompt: final label is the opt-out.
+    assert_eq!(
+        get("run-detach-existing").status.code(),
+        Some(0),
+        "{}",
+        doc("run-detach-existing")
+    );
+    assert_eq!(
+        doc("inspect-existing")["labels"]["paseo.notify-on-finish"],
+        "false",
+        "{}",
+        doc("inspect-existing")
+    );
+    assert_eq!(get("run-new").status.code(), Some(0), "{run_new}");
+    assert_eq!(
+        doc("inspect-new")["labels"]["paseo.notify-on-finish"],
+        "false",
+        "{}",
+        doc("inspect-new")
+    );
 }

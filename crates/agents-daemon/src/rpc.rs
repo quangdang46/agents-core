@@ -1537,6 +1537,7 @@ fn plugin_error_code(error: &agents_plugins::PluginError, fallback: &'static str
     use agents_plugins::PluginError;
     match error {
         PluginError::NotFound(_) => "plugin_not_found",
+        PluginError::Disabled(_) => "plugins_disabled",
         PluginError::PermissionDenied { .. } => "permission_denied",
         PluginError::Timeout { .. } => "timeout",
         // Invalid params keep their taxonomy routed: CLI
@@ -4805,8 +4806,14 @@ async fn dispatch_admitted_inner(
                 let Some(targets) = targets.as_array() else {
                     return Err("forge 'targets' must be an array".to_string());
                 };
-                if targets.len() > 200 {
-                    return Err("forge 'targets' exceeds 200 entries".to_string());
+                if targets.is_empty() {
+                    return Err("forge 'targets' requires at least one entry".to_string());
+                }
+                if targets.len() > agents_core::forge_github::MAX_POLL_TARGETS {
+                    return Err(format!(
+                        "forge 'targets' exceeds {} entries",
+                        agents_core::forge_github::MAX_POLL_TARGETS
+                    ));
                 }
                 for raw in targets {
                     let repo = raw
@@ -5372,6 +5379,47 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            // Optional strict-boolean `notifyOnFinish`, same
+            // as `agent.prompt`: persisted before the turn so
+            // this run settles under the new setting (CLI
+            // `run --agent-id --no-notify-on-finish` routed).
+            let Some(notify_on_finish) =
+                opt_bool_option_or_err(body, "notifyOnFinish", out, request_id)
+            else {
+                return;
+            };
+            if let Some(notify) = notify_on_finish {
+                match ctx.core.snapshot_async(&agent_id).await {
+                    None => {
+                        err(
+                            out,
+                            request_id,
+                            "agent_not_found",
+                            &format!("no agent '{agent_id}'"),
+                        );
+                        return;
+                    }
+                    Some(snap) if snap.record.is_archived() => {
+                        err(
+                            out,
+                            request_id,
+                            "agent_archived",
+                            &format!("agent {agent_id} is archived"),
+                        );
+                        return;
+                    }
+                    Some(_) => {}
+                }
+                if let Err(e) = ctx.core.set_notify_on_finish(&agent_id, notify).await {
+                    err(
+                        out,
+                        request_id,
+                        core_error_code(&e, "agent_run_failed"),
+                        &e.to_string(),
+                    );
+                    return;
+                }
+            }
             // The response is sent when the turn settles; stream events
             // reach subscribers through the core event bus meanwhile.
             // A long RPC: dispatch spawns it (capped per connection),
@@ -9549,7 +9597,7 @@ async fn dispatch_admitted_inner(
                 err(
                     out,
                     request_id,
-                    "plugin_error",
+                    "plugins_disabled",
                     "plugins are disabled: set pluginsEnabled=true in config.json",
                 );
                 return;
@@ -9567,7 +9615,7 @@ async fn dispatch_admitted_inner(
                 err(
                     out,
                     request_id,
-                    "plugin_error",
+                    "plugins_disabled",
                     &format!("plugin '{plugin_id}' is disabled in config.json"),
                 );
                 return;
@@ -9713,6 +9761,10 @@ mod bounds_tests {
         assert_eq!(
             plugin_error_code(&PluginError::NotFound("p".into()), "plugin_error"),
             "plugin_not_found"
+        );
+        assert_eq!(
+            plugin_error_code(&PluginError::Disabled("p".into()), "plugin_error"),
+            "plugins_disabled"
         );
         assert_eq!(
             plugin_error_code(

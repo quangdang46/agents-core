@@ -2043,6 +2043,9 @@ async fn start_configured_plugins(core: &AgentsCore, plugins: &Arc<agents_plugin
         }
     };
     if !config.plugins_enabled {
+        // Empty list, named-plugin `plugins_disabled` — the
+        // same shape the local CLI gives without a daemon.
+        plugins.set_plugins_disabled(true);
         return;
     }
     for (id, entry) in &config.plugins {

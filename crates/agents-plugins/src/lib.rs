@@ -275,6 +275,12 @@ pub const PLUGIN_RESPAWN_REQUEST_WORST_CASE: Duration = Duration::from_secs(80);
 pub enum PluginError {
     #[error("plugin '{0}' not found")]
     NotFound(String),
+    /// Named-plugin operation while plugins are disabled
+    /// (`pluginsEnabled: false`): wire code `plugins_disabled`
+    /// on every surface, never `plugin_not_found` on one and a
+    /// config error on another. Listing stays empty success.
+    #[error("plugins are disabled: set pluginsEnabled=true in config.json")]
+    Disabled(String),
     #[error("plugin manifest error: {0}")]
     Manifest(String),
     #[error("plugin '{plugin}' permission denied: {message}")]
@@ -1597,6 +1603,13 @@ pub struct PluginManager {
     /// no registry entry (and no `shutdown_all`) could reach.
     /// Gates are pruned when the last holder/waiter releases.
     registration_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Set by the owner (daemon start / local CLI) when
+    /// `pluginsEnabled` is false: no plugin was started, so a
+    /// named lookup answers [`PluginError::Disabled`] instead
+    /// of `NotFound`. Cleared when a registration succeeds
+    /// (reload after enabling) so unknown ids are not-found
+    /// again.
+    plugins_disabled: AtomicBool,
     auto_restart_budget: usize,
     auto_restart_window: Duration,
     restart_backoff_base: Duration,
@@ -1623,11 +1636,18 @@ impl PluginManager {
             shutdown_epoch: AtomicU64::new(0),
             shutdown_active: AtomicUsize::new(0),
             registration_gates: Mutex::new(HashMap::new()),
+            plugins_disabled: AtomicBool::new(false),
             auto_restart_budget: DEFAULT_AUTO_RESTART_BUDGET,
             auto_restart_window: DEFAULT_AUTO_RESTART_WINDOW,
             restart_backoff_base: DEFAULT_RESTART_BACKOFF_BASE,
             restart_backoff_cap: DEFAULT_RESTART_BACKOFF_CAP,
         }
+    }
+
+    /// Record whether `pluginsEnabled` was false when this
+    /// manager was populated (see the field docs).
+    pub fn set_plugins_disabled(&self, disabled: bool) {
+        self.plugins_disabled.store(disabled, Ordering::SeqCst);
     }
 
     fn lock_exposures(&self) -> std::sync::MutexGuard<'_, HashMap<String, TunnelExposure>> {
@@ -2341,12 +2361,13 @@ impl PluginManager {
     }
 
     async fn get(&self, id: &str) -> Result<Arc<PluginProcess>> {
-        self.plugins
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| PluginError::NotFound(id.to_string()))
+        match self.plugins.lock().await.get(id).cloned() {
+            Some(process) => Ok(process),
+            None if self.plugins_disabled.load(Ordering::SeqCst) => {
+                Err(PluginError::Disabled(id.to_string()))
+            }
+            None => Err(PluginError::NotFound(id.to_string())),
+        }
     }
 
     /// Plugins in deterministic id order. The backing map's
@@ -3668,6 +3689,12 @@ impl PluginManager {
             {
                 gates.remove(expected_id);
             }
+        }
+        if result.is_ok() {
+            // A registration landed (reload after enabling):
+            // plugins are evidently on, so unknown ids go back
+            // to `plugin_not_found`.
+            self.plugins_disabled.store(false, Ordering::SeqCst);
         }
         result
     }
@@ -6030,6 +6057,26 @@ for line in sys.stdin:
         assert_eq!(reported, vec!["a-plugin", "b-plugin", "c-plugin"]);
         assert!(reports.iter().all(|r| r["sourceId"] == "quota"));
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_manager_lists_empty_and_names_plugins_disabled() {
+        // `pluginsEnabled: false`: list/reports are empty
+        // success; a named lookup is Disabled (wire
+        // `plugins_disabled`), not NotFound. Clearing the flag
+        // (reload after enabling) restores NotFound.
+        let manager = PluginManager::new(None, None);
+        manager.set_plugins_disabled(true);
+        assert!(manager.list().await.is_empty());
+        assert!(manager
+            .list_usage_reports(&perms(&["daemon.read"]))
+            .await
+            .is_empty());
+        let err = manager.logs("echo").await.unwrap_err();
+        assert!(matches!(err, PluginError::Disabled(_)), "{err:?}");
+        manager.set_plugins_disabled(false);
+        let err = manager.logs("echo").await.unwrap_err();
+        assert!(matches!(err, PluginError::NotFound(_)), "{err:?}");
     }
 
     #[tokio::test]

@@ -6281,18 +6281,21 @@ mod tests {
             let err = executor.call("schedule_create", args).await.unwrap_err();
             assert!(err.0.contains(field), "{field}: {}", err.0);
         }
-        // Nothing above persisted or mutated; empty images
-        // stay compatible.
+        // Nothing above persisted or mutated. An update with
+        // only empty images/attachments carries no field to
+        // change: the core refuses the empty no-op here too
+        // (CLI/daemon parity), it is not a silent success.
         let listed = executor.call("schedule_list", json!({})).await.unwrap();
         assert_eq!(listed["schedules"].as_array().unwrap().len(), 1, "{listed}");
         assert_eq!(listed["schedules"][0]["prompt"], "ping", "{listed}");
-        assert!(executor
+        let err = executor
             .call(
                 "schedule_update",
                 json!({ "scheduleId": id, "images": [], "attachments": [] }),
             )
             .await
-            .is_ok());
+            .unwrap_err();
+        assert!(err.0.contains("at least one field"), "{}", err.0);
     }
 
     #[tokio::test]
