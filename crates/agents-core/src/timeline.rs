@@ -322,6 +322,70 @@ pub struct TimelineProjection {
     mirror_bytes: usize,
 }
 
+/// Undo log for one [`TimelineProjection::append_batch`]: the
+/// counters and row count at batch start, the pre-batch rows
+/// the batch trimmed away (moved, not cloned), and a clone of
+/// each pre-batch row the batch first folded into, keyed by
+/// its pre-batch index. Rollback therefore costs the batch's
+/// footprint, never a clone of the whole mirror — the JSONL
+/// fork copy folds a chunk in place and rolls it back when
+/// the chunk's durable write fails.
+pub(crate) struct ProjectionCheckpoint {
+    next_seq: u64,
+    mirror_bytes: usize,
+    initial_len: usize,
+    /// Rows drained from the front so far, pre-batch and
+    /// batch rows alike: the surviving pre-batch rows are
+    /// always the first `initial_len - drained` rows, since
+    /// batch rows only ever append behind them.
+    drained: usize,
+    drained_initial: Vec<TimelineItem>,
+    mutated_initial: Vec<(usize, TimelineItem)>,
+}
+
+impl ProjectionCheckpoint {
+    fn new(projection: &TimelineProjection) -> Self {
+        ProjectionCheckpoint {
+            next_seq: projection.next_seq,
+            mirror_bytes: projection.mirror_bytes,
+            initial_len: projection.rows.len(),
+            drained: 0,
+            drained_initial: Vec::new(),
+            mutated_initial: Vec::new(),
+        }
+    }
+
+    /// Record the pre-batch original of the row at `pos`
+    /// before a fold mutates it, when that row predates the
+    /// batch and no earlier fold in the batch recorded it.
+    fn record_mutation(&mut self, rows: &[TimelineItem], pos: usize) {
+        let surviving_initial = self.initial_len.saturating_sub(self.drained);
+        if pos >= surviving_initial {
+            return;
+        }
+        let ordinal = self.drained + pos;
+        if self
+            .mutated_initial
+            .iter()
+            .any(|(recorded, _)| *recorded == ordinal)
+        {
+            return;
+        }
+        self.mutated_initial.push((ordinal, rows[pos].clone()));
+    }
+
+    /// Record `drained_rows` leaving the front of the mirror:
+    /// pre-batch rows move into the undo log, batch rows drop.
+    fn record_drain(&mut self, drained_rows: impl IntoIterator<Item = TimelineItem>) {
+        for row in drained_rows {
+            if self.drained < self.initial_len {
+                self.drained_initial.push(row);
+            }
+            self.drained += 1;
+        }
+    }
+}
+
 impl TimelineProjection {
     pub fn new() -> Self {
         TimelineProjection::default()
@@ -377,7 +441,7 @@ impl TimelineProjection {
     /// content-bounded well under the byte cap), so assistant
     /// continuation folding into the last row keeps working.
     fn trim_mirror(&mut self) {
-        self.trim_mirror_protect(None);
+        self.trim_mirror_protect(None, None);
     }
 
     /// Trim oldest rows, never dropping `protect` (the row a
@@ -386,8 +450,13 @@ impl TimelineProjection {
     /// row's new index. If caps still do not hold because
     /// protected/newer rows alone exceed them, the next
     /// append trims further — overshoot is bounded by one
-    /// fold's growth.
-    fn trim_mirror_protect(&mut self, protect: Option<usize>) -> usize {
+    /// fold's growth. A batch checkpoint, when present,
+    /// records the drained pre-batch rows for rollback.
+    fn trim_mirror_protect(
+        &mut self,
+        protect: Option<usize>,
+        checkpoint: Option<&mut ProjectionCheckpoint>,
+    ) -> usize {
         let mut drop = 0;
         while self.rows.len() - drop > 1
             && protect.is_none_or(|pos| drop < pos)
@@ -399,7 +468,12 @@ impl TimelineProjection {
             drop += 1;
         }
         if drop > 0 {
-            self.rows.drain(..drop);
+            match checkpoint {
+                Some(checkpoint) => checkpoint.record_drain(self.rows.drain(..drop)),
+                None => {
+                    self.rows.drain(..drop);
+                }
+            }
         }
         protect.map_or(0, |pos| pos - drop)
     }
@@ -413,7 +487,50 @@ impl TimelineProjection {
     /// concatenated, sequence kept); tool-call updates for an existing
     /// `call_id` are merged in place.
     pub fn append(&mut self, item: TimelineItem) -> &TimelineItem {
-        self.append_inner(item, None)
+        self.append_inner(item, None, None)
+    }
+
+    /// Fold a chunk of items in place, assigning sequences
+    /// exactly as repeated [`TimelineProjection::append`]
+    /// calls would, and return the folded row for each item
+    /// (the rows a JSONL batch write persists) plus a
+    /// checkpoint that rolls the whole chunk back. The
+    /// caller writes the folded rows durably and either
+    /// drops the checkpoint or rolls back on failure, so a
+    /// failed chunk never advances the mirror — without
+    /// cloning the mirror per row (or per chunk).
+    pub(crate) fn append_batch(
+        &mut self,
+        items: Vec<TimelineItem>,
+    ) -> (Vec<TimelineItem>, ProjectionCheckpoint) {
+        let mut checkpoint = ProjectionCheckpoint::new(self);
+        let folded = items
+            .into_iter()
+            .map(|item| self.append_inner(item, None, Some(&mut checkpoint)).clone())
+            .collect();
+        (folded, checkpoint)
+    }
+
+    /// Undo one [`TimelineProjection::append_batch`]: batch
+    /// rows drop, trimmed pre-batch rows return to the front,
+    /// folded pre-batch rows restore their originals, and
+    /// the counters rewind. The checkpoint must be the one
+    /// the batch returned and no other append may have run
+    /// since (the per-agent timeline lock guarantees both on
+    /// the fork copy path).
+    pub(crate) fn rollback(&mut self, checkpoint: ProjectionCheckpoint) {
+        let surviving_initial = checkpoint.initial_len.saturating_sub(checkpoint.drained);
+        let mut restored = checkpoint.drained_initial;
+        restored.extend(self.rows.drain(..surviving_initial));
+        debug_assert_eq!(restored.len(), checkpoint.initial_len);
+        for (ordinal, original) in checkpoint.mutated_initial {
+            if let Some(row) = restored.get_mut(ordinal) {
+                *row = original;
+            }
+        }
+        self.rows = restored;
+        self.next_seq = checkpoint.next_seq;
+        self.mirror_bytes = checkpoint.mirror_bytes;
     }
 
     /// Append an entry already durably stored in SQLite with source
@@ -425,10 +542,15 @@ impl TimelineProjection {
     /// least `stored_seq` in every case — otherwise the mirror's rows
     /// would drift behind the durable sequence after each folded chunk.
     pub fn append_stored(&mut self, item: TimelineItem, stored_seq: u64) -> &TimelineItem {
-        self.append_inner(item, Some(stored_seq))
+        self.append_inner(item, Some(stored_seq), None)
     }
 
-    fn append_inner(&mut self, mut item: TimelineItem, stored_seq: Option<u64>) -> &TimelineItem {
+    fn append_inner(
+        &mut self,
+        mut item: TimelineItem,
+        stored_seq: Option<u64>,
+        mut checkpoint: Option<&mut ProjectionCheckpoint>,
+    ) -> &TimelineItem {
         // A folded entry still consumes its SQLite source sequence.
         if let Some(seq) = stored_seq {
             self.next_seq = self.next_seq.max(seq);
@@ -452,19 +574,25 @@ impl TimelineProjection {
                 .rposition(|r| r.tool_call_id() == Some(call_id.as_str()))
                 .map(|pos| pos + segment_start)
             {
+                if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                    checkpoint.record_mutation(&self.rows, pos);
+                }
                 let merged = merge_tool_call_items(&self.rows[pos], &item);
                 self.mirror_bytes = self
                     .mirror_bytes
                     .saturating_sub(approx_item_bytes(&self.rows[pos]))
                     .saturating_add(approx_item_bytes(&merged));
                 self.rows[pos] = merged;
-                let pos = self.trim_mirror_protect(Some(pos));
+                let pos = self.trim_mirror_protect(Some(pos), checkpoint);
                 return &self.rows[pos];
             }
         }
         // Assistant continuation: fold into the previous row.
         if let Some(last) = self.rows.last() {
             if item.continues_assistant(last) {
+                if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                    checkpoint.record_mutation(&self.rows, self.rows.len() - 1);
+                }
                 let prev_text = last.assistant_text().unwrap_or("").to_string();
                 let new_text = item.assistant_text().unwrap_or("").to_string();
                 let before = approx_item_bytes(self.rows.last().unwrap());
@@ -492,7 +620,7 @@ impl TimelineProjection {
                     .saturating_sub(before)
                     .saturating_add(approx_item_bytes(self.rows.last().unwrap()));
                 let pos = self.rows.len() - 1;
-                let pos = self.trim_mirror_protect(Some(pos));
+                let pos = self.trim_mirror_protect(Some(pos), checkpoint);
                 return &self.rows[pos];
             }
         }
@@ -517,7 +645,7 @@ impl TimelineProjection {
         self.mirror_bytes = self.mirror_bytes.saturating_add(approx_item_bytes(&item));
         self.rows.push(item);
         let pos = self.rows.len() - 1;
-        let pos = self.trim_mirror_protect(Some(pos));
+        let pos = self.trim_mirror_protect(Some(pos), checkpoint);
         &self.rows[pos]
     }
 
@@ -558,6 +686,13 @@ pub(crate) enum TimelineWindow {
     Tail(usize),
     /// The `limit` smallest seqs greater than `seq`.
     After {
+        seq: u64,
+        limit: usize,
+    },
+    /// The `limit` smallest seqs at or after `seq` (the fork
+    /// copy's first page: `seq` 0 keeps a mirror row the
+    /// full load would have included).
+    AtOrAfter {
         seq: u64,
         limit: usize,
     },
@@ -603,22 +738,55 @@ impl TimelineStore {
     }
 
     pub fn append(&self, agent_id: &str, item: &TimelineItem) -> std::io::Result<()> {
+        self.append_batch(agent_id, std::slice::from_ref(item))
+    }
+
+    /// Append a chunk of folded rows with one torn-tail
+    /// repair, one open, and one `sync_data` (the fork copy's
+    /// JSONL path; per-row appends paid a repair scan and a
+    /// sync per row). Every seq is validated before the file
+    /// is touched, and a write/sync failure truncates the
+    /// file back to its pre-batch length, so a failed chunk
+    /// leaves no partial lines behind for the mirror rollback
+    /// to disagree with. A crash mid-batch can still leave a
+    /// torn tail, which the next append repairs and the fork
+    /// journal reconciliation discards with the unpublished
+    /// timeline.
+    pub fn append_batch(&self, agent_id: &str, items: &[TimelineItem]) -> std::io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
         // Never write a row the loader would call corrupt
         // (seq 0 is the unassigned placeholder).
-        if !is_valid_stored_seq(item.seq) {
-            return Err(corrupt_seq_error(agent_id, item.seq));
+        for item in items {
+            if !is_valid_stored_seq(item.seq) {
+                return Err(corrupt_seq_error(agent_id, item.seq));
+            }
         }
         agents_fs::ensure_private_dir(&self.root)?;
         let path = self.path_for(agent_id);
-        let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
-        line.push('\n');
         use std::io::Write as _;
         Self::repair_torn_tail(&path, crate::line_reader::MAX_STDIO_LINE_BYTES as u64)?;
         // Regular-file append: a FIFO planted at the timeline
         // path must error, not block the append forever.
         let mut file = agents_fs::regular_file::open_private_regular_file_append(&path)?;
-        file.write_all(line.as_bytes())?;
-        file.sync_data()
+        let original_len = file.metadata()?.len();
+        let write_batch = |file: &mut std::fs::File| -> std::io::Result<()> {
+            for item in items {
+                let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
+                line.push('\n');
+                file.write_all(line.as_bytes())?;
+            }
+            file.sync_data()
+        };
+        if let Err(e) = write_batch(&mut file) {
+            // Best-effort truncate back: the caller rolls the
+            // mirror back and surfaces `e` either way.
+            let _ = file.set_len(original_len);
+            let _ = file.sync_data();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Repair a torn tail (crash mid-append left no newline):
@@ -798,6 +966,7 @@ impl TimelineStore {
                 TimelineWindow::All => (true, usize::MAX, true),
                 TimelineWindow::Tail(n) => (true, n, true),
                 TimelineWindow::After { seq, limit } => (item.seq > seq, limit, false),
+                TimelineWindow::AtOrAfter { seq, limit } => (item.seq >= seq, limit, false),
                 TimelineWindow::Before { seq, limit } => (item.seq < seq, limit, true),
             };
             if !eligible || cap == 0 {
@@ -1003,6 +1172,89 @@ mod tests {
                 text: text.into(),
             },
         )
+    }
+
+    #[test]
+    fn projection_batch_fold_matches_appends_and_rolls_back() {
+        // Pre-batch mirror at the row cap, ending in a tool
+        // call and an assistant row the batch folds into, so
+        // the batch exercises every rollback leg: mutated
+        // pre-batch rows, new rows, and cap trims draining
+        // pre-batch rows from the front.
+        let tool = |status: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    input: Some(serde_json::json!({ "command": "ls" })),
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let mut p = TimelineProjection::new();
+        for i in 0..(MAX_MIRROR_ROWS - 2) {
+            p.append(assistant(&format!("m{i}"), "x", "t1"));
+        }
+        p.append(tool("running"));
+        p.append(assistant("tail", "Hel", "t1"));
+        assert_eq!(p.rows().len(), MAX_MIRROR_ROWS);
+        let before = serde_json::to_string(p.rows()).unwrap();
+        let before_next_seq = p.next_seq();
+
+        let batch = vec![
+            assistant("tail", "lo", "t1"),
+            tool("completed"),
+            assistant("new-1", "one", "t1"),
+            assistant("new-2", "two", "t1"),
+            assistant("new-3", "three", "t1"),
+        ];
+        // Batch fold equals one-by-one appends on a clone.
+        let mut oracle = p.clone();
+        let oracle_folded: Vec<TimelineItem> = batch
+            .iter()
+            .cloned()
+            .map(|item| oracle.append(item).clone())
+            .collect();
+        let (folded, checkpoint) = p.append_batch(batch);
+        assert_eq!(
+            serde_json::to_string(&folded).unwrap(),
+            serde_json::to_string(&oracle_folded).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(p.rows()).unwrap(),
+            serde_json::to_string(oracle.rows()).unwrap()
+        );
+        assert_eq!(p.next_seq(), oracle.next_seq());
+
+        // Rollback restores the exact pre-batch mirror.
+        p.rollback(checkpoint);
+        assert_eq!(serde_json::to_string(p.rows()).unwrap(), before);
+        assert_eq!(p.next_seq(), before_next_seq);
+    }
+
+    #[test]
+    fn jsonl_append_batch_validates_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        let mut good = assistant("m1", "hi", "t1");
+        good.seq = 1;
+        store
+            .append_batch("a1", std::slice::from_ref(&good))
+            .unwrap();
+        // A corrupt seq anywhere in the batch writes nothing.
+        let mut bad = assistant("m2", "bad", "t1");
+        bad.seq = 0;
+        let mut later = assistant("m3", "later", "t1");
+        later.seq = 3;
+        assert!(store.append_batch("a1", &[later, bad]).is_err());
+        let rows = store.load("a1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seq, 1);
+        // Empty batch creates no file.
+        store.append_batch("empty", &[]).unwrap();
+        assert!(!store.path_for("empty").exists());
     }
 
     #[test]

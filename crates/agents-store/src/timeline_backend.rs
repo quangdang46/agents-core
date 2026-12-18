@@ -1064,6 +1064,43 @@ impl SqliteTimelineBackend {
         Ok(out)
     }
 
+    /// One forward page of active rows: the `limit` oldest
+    /// active rows with `seq_start` past `after_seq_start`
+    /// (`None` reads from the first row, including any foreign
+    /// row at a non-positive seq), oldest-first with streamed
+    /// text folded in. The fork copy pages a whole history
+    /// through this cursor instead of loading it at once; the
+    /// caller advances the cursor to the last returned row's
+    /// `seqStart`, so unknown foreign rows in a page are
+    /// paged past exactly once even though typed readers skip
+    /// them.
+    pub fn read_rows_page_after(
+        &self,
+        scope: &TimelineScope,
+        after_seq_start: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let record = require_scope(&self.conn, scope)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT row FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 \
+             ORDER BY seq_start LIMIT ?3",
+        )?;
+        let records = stmt.query_map(
+            params![
+                record.id,
+                after_seq_start.unwrap_or(i64::MIN),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            read_row_record,
+        )?;
+        let mut out = Vec::new();
+        for r in records {
+            out.push(with_text(&self.conn, record.id, parse_row(&r?)?)?);
+        }
+        Ok(out)
+    }
+
     pub fn last_item(&self, scope: &TimelineScope) -> Result<Option<Value>> {
         let record = require_scope(&self.conn, scope)?;
         let Some(last) = last_source_range(&self.conn, record.id)? else {
