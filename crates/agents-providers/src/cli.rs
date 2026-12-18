@@ -339,6 +339,24 @@ impl AgentClient for CliProviderClient {
         crate::common::validate_cli_provider_options(self.spec.base_id, &self.spec.id, options)
     }
 
+    fn validate_set_mode(
+        &self,
+        mode_id: &str,
+        options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    ) -> Result<()> {
+        // Mirror the registered drivers: the one-shot argv
+        // carries the same mode-overriding options
+        // (Claude `permissionMode`, Codex
+        // `approval_policy`/`sandbox_mode`, OpenCode
+        // `agent`), so the same refusal applies here.
+        crate::common::validate_set_mode_overrides(
+            &self.spec.id,
+            self.spec.base_id,
+            mode_id,
+            options,
+        )
+    }
+
     fn validate_mcp_servers(
         &self,
         servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
@@ -1187,6 +1205,17 @@ impl AgentSession for CliSession {
 
     async fn set_mode(&self, mode_id: &str) -> Result<()> {
         crate::common::validate_mode(&self.spec.id, &self.spec.modes, Some(mode_id))?;
+        // One-shot argv is built per turn from the same
+        // merged options, so a mode-overriding option
+        // would undo this selection on the next turn:
+        // refuse before the stamp moves, mirroring the
+        // registered drivers.
+        crate::common::validate_set_mode_overrides(
+            &self.spec.id,
+            self.spec.base_id,
+            mode_id,
+            self.config.provider_options.as_ref(),
+        )?;
         *self.mode.lock().unwrap() = mode_id.to_string();
         Ok(())
     }
@@ -1481,6 +1510,103 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("high"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn set_mode_refuses_mode_overriding_options_per_base() {
+        // The one-shot fallback mirrors the registered
+        // drivers: its per-turn argv carries the same
+        // mode-overriding options (Claude
+        // `permissionMode`, Codex
+        // `approval_policy`/`sandbox_mode`, OpenCode
+        // `agent`), so a selection an option would undo
+        // refuses naming the key with the stamp unchanged,
+        // and an option equal to the target preset passes.
+        let session_for = |base: &str, mode: &str, options: serde_json::Value| {
+            let spec = builtin_specs()
+                .into_iter()
+                .find(|spec| spec.base_id == base)
+                .unwrap();
+            CliSession::new(
+                spec,
+                PathBuf::from("/bin/true"),
+                AgentSessionConfig {
+                    provider: base.into(),
+                    cwd: "/tmp".into(),
+                    mode_id: Some(mode.into()),
+                    provider_options: Some(serde_json::from_value(options).unwrap()),
+                    ..Default::default()
+                },
+            )
+        };
+        // Claude: permissionMode plan blocks bypass, allows plan.
+        let session = session_for(
+            "claude",
+            "default",
+            serde_json::json!({ "permissionMode": "plan" }),
+        );
+        let err = session.set_mode("bypassPermissions").await.unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("providerOptions.permissionMode"),
+            "{err:?}"
+        );
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().mode_id.as_deref(),
+            Some("default"),
+            "runtime stamp unchanged on refusal"
+        );
+        session.set_mode("plan").await.unwrap();
+        // Codex: read-only sandbox blocks full-access
+        // (approval "never" matches every mode), allows plan.
+        let session = session_for(
+            "codex",
+            "auto",
+            serde_json::json!({
+                "sandbox_mode": "read-only",
+                "approval_policy": "never"
+            }),
+        );
+        let err = session.set_mode("full-access").await.unwrap_err();
+        assert!(
+            err.to_string().contains("providerOptions.sandbox_mode")
+                && !err.to_string().contains("providerOptions.approval_policy"),
+            "{err}"
+        );
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("auto")
+        );
+        session.set_mode("plan").await.unwrap();
+        // OpenCode: build agent blocks plan, allows
+        // full-access (build agent + `--auto`); a custom
+        // agent blocks every mode.
+        let session = session_for("opencode", "build", serde_json::json!({ "agent": "build" }));
+        let err = session.set_mode("plan").await.unwrap_err();
+        assert!(err.to_string().contains("providerOptions.agent"), "{err}");
+        assert_eq!(
+            session.get_current_mode().await.unwrap().as_deref(),
+            Some("build")
+        );
+        session.set_mode("full-access").await.unwrap();
+        let session = session_for(
+            "opencode",
+            "build",
+            serde_json::json!({ "agent": "reviewer" }),
+        );
+        assert!(session.set_mode("build").await.is_err());
+        // The offline client check mirrors the session.
+        let spec = builtin_specs()
+            .into_iter()
+            .find(|spec| spec.base_id == "codex")
+            .unwrap();
+        let client = CliProviderClient::new(spec);
+        let overriding: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "sandbox_mode": "read-only" })).unwrap();
+        assert!(client
+            .validate_set_mode("full-access", Some(&overriding))
+            .is_err());
+        assert!(client.validate_set_mode("plan", Some(&overriding)).is_ok());
     }
 
     #[tokio::test]
