@@ -6,7 +6,43 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 48 (2026-12-18, stacked on main `409cfb1`, 12 units
+- Loop 49 (2026-12-18, stacked on main `2ae88b8`, 12 units
+  + docs): loop-48 backlog done — queue replace diff-syncs
+  in one transaction (retained rows keep seq/enqueued_at
+  and unowned columns, unchanged rows unwritten, light-
+  column compare heals corrupt columns) and queue
+  fingerprints are SHA-256 hex over every core-owned
+  field, not embedded prompt text. New audit: dispatch-
+  batch receipts transition all-or-none in one
+  transaction, running-agent steer fails closed when
+  its receipt transition is refused; provider.list wire
+  carries additive capabilities (capability matrix
+  drift-tested, ACP learned flags cached, catalog-only
+  specs claim nothing), synthetic pi-default/<id>-default
+  models normalize to no override and static Codex/
+  Claude catalogs report incomplete; idle sessions evict
+  when their provider config fingerprint changes on
+  registry replace, password sessions evict on external
+  password rotation/clear (epoch digest, never the raw
+  epoch); scp-like forge remotes strip credentials and
+  virtual channels refuse a host.call/host.probe second
+  hop; service-principal revoke guards fail closed on
+  auth-store lookup errors; native archive hook wired
+  best-effort after durable archive, doctor binaries
+  resolve from provider specs (ACP spec wins); visible
+  CLI flag help filled and provider/docs claims
+  corrected; RPC permission gates and CLI routing
+  classes drift-tested against docs. Tests 1625
+  passed / 0 failed / 2 ignored measured workspace
+  stack head (loop 48 baseline 1598); fmt --check CI
+  package list clean on every loop-49 branch. Real
+  4-provider dogfood NOT claimed in coordinator env
+  (key absent; mock/smoke/error paths pass) — parent
+  re-runs real gate before shipping. Owner/design/
+  external list unchanged; queue fingerprint CPU
+  cache/light descriptors and receipt retention TTL
+  (owner) remain backlog.
+- Loop 48 (2026-12-18, merged to main `2ae88b8` through PR #641, 12 units
   + docs): loop-47 backlog done — rewind resolves cuts
   with targeted indexed queries (no full timeline loads;
   JSONL streaming scan), fork copies in cursor-paged
