@@ -1084,7 +1084,7 @@ impl AcpClient {
             dynamic_modes: AtomicBool::new(dynamic_modes),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
-            server_requests: Mutex::new(HashMap::new()),
+            server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
         });
         session.refresh_catalog_cache();
@@ -1427,7 +1427,7 @@ pub struct AcpSession {
     cancel_grace: std::time::Duration,
     /// Permission request id (stringified JSON-RPC id) -> the raw id
     /// value to answer plus the options the agent offered.
-    server_requests: Mutex<HashMap<String, (Value, Vec<PermissionOption>)>>,
+    server_requests: crate::common::PendingPermissions<(Value, Vec<PermissionOption>)>,
     turn_counter: AtomicU64,
 }
 
@@ -1865,8 +1865,6 @@ impl AcpSession {
                     };
                     if admitted {
                         self.server_requests
-                            .lock()
-                            .unwrap()
                             .insert(request_id, (id, parse_permission_options(&params)));
                         let _ = events.send(AgentStreamEvent::PermissionRequested {
                             provider: self.provider.clone(),
@@ -2061,7 +2059,7 @@ impl AgentSession for AcpSession {
                     // and respawns via session/load.
                     self.transport.kill_child();
                     self.pending_permissions.lock().unwrap().clear();
-                    self.server_requests.lock().unwrap().clear();
+                    self.server_requests.clear();
                     outcome = Some(Ok(json!({ "stopReason": "cancelled" })));
                     break;
                 }
@@ -2073,7 +2071,7 @@ impl AgentSession for AcpSession {
         // cancelled detached) so they cannot veto idle
         // collection or leak into the next turn.
         self.pending_permissions.lock().unwrap().clear();
-        for (_, (id, _)) in self.server_requests.lock().unwrap().drain() {
+        for (_, (id, _)) in self.server_requests.drain() {
             self.transport
                 .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
         }
@@ -2177,9 +2175,8 @@ impl AgentSession for AcpSession {
         // window in `run`).
         let pending: Vec<Value> = self
             .server_requests
-            .lock()
-            .unwrap()
             .drain()
+            .into_iter()
             .map(|(_, (id, _))| id)
             .collect();
         self.pending_permissions.lock().unwrap().clear();
@@ -2297,7 +2294,7 @@ impl AgentSession for AcpSession {
     async fn can_stop_runtime(&self) -> Result<bool> {
         Ok(!self.is_turn_active()
             && self.pending_permissions.lock().unwrap().is_empty()
-            && self.server_requests.lock().unwrap().is_empty())
+            && self.server_requests.is_empty())
     }
 
     async fn respond_to_permission(
@@ -2310,34 +2307,44 @@ impl AgentSession for AcpSession {
         // `selectedActionId` or an undeliverable deny `message`
         // refuses with the request still answerable (the core
         // publishes nothing on this error).
-        {
-            let pending = self.server_requests.lock().unwrap();
-            let options = pending
-                .get(request_id)
-                .map(|(_, options)| options.as_slice());
-            validate_permission_response(&self.provider, options, &response)?;
-        }
-        let pending = self.server_requests.lock().unwrap().remove(request_id);
-        if let Some((id, options)) = pending {
-            // ACP outcome: `selected` + the offered optionId that
-            // matches approve/deny, or `cancelled` when none fits.
-            let (approve, selected, _) = crate::common::permission_response_fields(&response);
-            let outcome = match choose_permission_option(&options, approve, selected) {
-                Some(option_id) => {
-                    json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
-                }
-                None => json!({ "outcome": { "outcome": "cancelled" } }),
-            };
-            if let Err(error) = self.transport.respond(&id, outcome).await {
-                // Nothing was delivered: restore the pending
-                // request so it stays answerable.
-                self.server_requests
-                    .lock()
-                    .unwrap()
-                    .insert(request_id.to_string(), (id, options));
-                return Err(error);
+        // Absent entry refuses not-found before validation:
+        // a double-respond loser (or a respond after the
+        // turn-end clear) must not ack, and must not consume
+        // a successor admitted under the same id meanwhile.
+        match self.server_requests.with_entry(request_id, |pending| {
+            pending.map(|(_, options)| {
+                validate_permission_response(&self.provider, Some(options.as_slice()), &response)
+            })
+        }) {
+            None => {
+                return Err(AgentsError::PermissionRequestNotFound(
+                    request_id.to_string(),
+                ))
             }
+            Some(result) => result?,
         }
+        // Guard owns the removed entry across the send await:
+        // abort/error restores it only in the same generation
+        // (no turn-end clear, no successor). No entry means
+        // already answered/cleared: refuse instead of acking,
+        // so the core publishes no resolved event for a
+        // response never delivered (double-respond loser).
+        let mut guard = self
+            .server_requests
+            .take_for_respond(request_id)
+            .ok_or_else(|| AgentsError::PermissionRequestNotFound(request_id.to_string()))?;
+        let (id, options) = guard.entry();
+        // ACP outcome: `selected` + the offered optionId that
+        // matches approve/deny, or `cancelled` when none fits.
+        let (approve, selected, _) = crate::common::permission_response_fields(&response);
+        let outcome = match choose_permission_option(options, approve, selected) {
+            Some(option_id) => {
+                json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+            }
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        self.transport.respond(id, outcome).await?;
+        guard.disarm();
         self.pending_permissions
             .lock()
             .unwrap()
@@ -2516,7 +2523,7 @@ mod tests {
             dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
-            server_requests: Mutex::new(HashMap::new()),
+            server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
         };
         assert!(session.can_stop_runtime().await.unwrap());
@@ -2623,7 +2630,7 @@ mod tests {
             dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
-            server_requests: Mutex::new(HashMap::new()),
+            server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
         });
         let (tx, _rx) = agents_core::agent_event_channel();
@@ -2684,7 +2691,7 @@ mod tests {
             dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
-            server_requests: Mutex::new(HashMap::new()),
+            server_requests: crate::common::PendingPermissions::new(),
             turn_counter: AtomicU64::new(0),
         };
         let (tx, _rx) = agents_core::agent_event_channel();
@@ -3131,7 +3138,7 @@ done
                 detail: None,
             }]),
             cancel_grace: std::time::Duration::from_millis(300),
-            server_requests: Mutex::new(HashMap::from([(
+            server_requests: crate::common::PendingPermissions::from_map(HashMap::from([(
                 "77".to_string(),
                 (
                     json!(77),
@@ -3170,7 +3177,7 @@ done
             );
             assert_eq!(session.get_pending_permissions().len(), 1, "{needle}");
             assert!(
-                session.server_requests.lock().unwrap().contains_key("77"),
+                session.server_requests.contains_key("77"),
                 "{needle}: pending request consumed by a refusal"
             );
         }
@@ -3181,7 +3188,18 @@ done
             .await
             .unwrap();
         assert!(session.get_pending_permissions().is_empty());
-        assert!(session.server_requests.lock().unwrap().is_empty());
+        assert!(session.server_requests.is_empty());
+        // Double-respond loser: no entry left, so it refuses
+        // instead of acking — the core then publishes no
+        // resolved event for the undelivered second answer.
+        let err = session
+            .respond_to_permission("77", allow("once"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::PermissionRequestNotFound(_)),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

@@ -1739,7 +1739,7 @@ impl OpenCodeClient {
             ),
             provider_options: config.provider_options.clone(),
             system_prompt: config.system_prompt.clone(),
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
@@ -2022,7 +2022,7 @@ pub struct OpenCodeSession {
     /// Composed system prompt from creation/resume, merged
     /// into every prompt body's `system` field.
     system_prompt: Option<String>,
-    pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
+    pending_permissions: Arc<Mutex<Vec<AgentPermissionRequest>>>,
     assistant_messages: Mutex<std::collections::HashSet<String>>,
     /// Cumulative part text already emitted, by part id. The
     /// full text (not a byte count): a replaced/shrunk part
@@ -3141,12 +3141,21 @@ impl AgentSession for OpenCodeSession {
         if mode_id == "full-access" {
             // Unblock a turn already waiting on surfaced
             // permissions; a failed reply re-queues its request
-            // so it stays answerable instead of vanishing.
-            let pending: Vec<AgentPermissionRequest> =
-                self.pending_permissions.lock().unwrap().drain(..).collect();
-            for request in pending {
-                if !self.reply_permission_once(&request.id).await {
-                    self.pending_permissions.lock().unwrap().push(request);
+            // so it stays answerable instead of vanishing. The
+            // guard holds the unreplied remainder (front = the
+            // in-flight reply) so aborting this future
+            // re-queues it instead of losing every request the
+            // drain took.
+            let mut guard =
+                crate::common::PermissionRequeueGuard::drain(self.pending_permissions.clone());
+            while let Some(request) = guard.front().cloned() {
+                let replied = self.reply_permission_once(&request.id).await;
+                guard.pop_front();
+                if !replied {
+                    let mut pending = self.pending_permissions.lock().unwrap();
+                    if !pending.iter().any(|r| r.id == request.id) {
+                        pending.push(request);
+                    }
                 }
             }
         }
@@ -3303,7 +3312,7 @@ mod tests {
             mode: Mutex::new("build".into()),
             provider_options: None,
             system_prompt: None,
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
@@ -3371,7 +3380,7 @@ mod tests {
             mode: Mutex::new("build".into()),
             provider_options: None,
             system_prompt: None,
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
@@ -3449,7 +3458,7 @@ mod tests {
             mode: Mutex::new(mode.into()),
             provider_options: None,
             system_prompt: None,
-            pending_permissions: Mutex::new(Vec::new()),
+            pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
             children: Mutex::new(HashMap::new()),
@@ -3548,6 +3557,56 @@ mod tests {
         assert!(client
             .validate_set_mode("full-access", Some(&build))
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn set_mode_full_access_abort_requeues_unreplied() {
+        // Aborting set_mode while the first auto-reply hangs
+        // used to lose every drained request (the in-flight
+        // one and the rest), wedging the turn on asks nobody
+        // can answer. The requeue guard restores them all.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                });
+            }
+        });
+        let session = Arc::new(test_session(port, "build", true));
+        for id in ["perm-1", "perm-2"] {
+            session
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .push(AgentPermissionRequest {
+                    id: id.into(),
+                    provider: "opencode".into(),
+                    name: "Bash".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                });
+        }
+        let set_session = session.clone();
+        let task = tokio::spawn(async move { set_session.set_mode("full-access").await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let ids: Vec<String> = session
+            .get_pending_permissions()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, ["perm-1", "perm-2"], "unreplied requests lost");
     }
 
     #[tokio::test]
