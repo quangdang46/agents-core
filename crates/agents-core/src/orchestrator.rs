@@ -4470,10 +4470,13 @@ impl AgentsCore {
     }
 
     /// Creation preflight shared by plain and idempotent create:
-    /// the provider must be registered and the merged
+    /// the provider must be registered, the merged
     /// `providerOptions` must pass the provider client's
-    /// validation, so an unknown key is a creation error before
-    /// any record (or idempotency receipt) exists.
+    /// validation, and the composed system prompt (agent
+    /// `systemPrompt` + embedder/daemon appends) must be one
+    /// the driver can actually deliver, so an unknown key or
+    /// an undeliverable prompt is a creation error before any
+    /// record (or idempotency receipt) exists.
     async fn validate_create_options(&self, config: &AgentSessionConfig) -> Result<()> {
         // Blank model/thinking are input validation, before the
         // provider lookup: storing `model: ""` made the first
@@ -4522,6 +4525,23 @@ impl AgentsCore {
             daemon.as_ref(),
         );
         client.validate_provider_options(merged.as_ref())?;
+        // The composed prompt is what session creation will
+        // hand the driver (session_config_with_daemon), so
+        // validate that exact string: a daemon/embedder append
+        // alone rejects creation on a driver with no prompt
+        // surface, instead of persisting an agent whose first
+        // session can only fail. An append configured after
+        // creation still rejects at session creation.
+        let composed_prompt = compose_system_prompt(
+            config.system_prompt.as_deref(),
+            [
+                self.inner.config.append_system_prompt.as_deref(),
+                daemon
+                    .as_ref()
+                    .and_then(|c| c.daemon.append_system_prompt.as_deref()),
+            ],
+        );
+        client.validate_system_prompt(composed_prompt.as_deref())?;
         // cwd must exist as a directory at create time: a typo'd
         // path previously created the agent happily and only
         // failed obscurely at first turn spawn (real dogfood).
@@ -14985,13 +15005,19 @@ mod idle_collection_tests {
     impl FakeClient {
         pub(super) fn new() -> Self {
             FakeClient {
-                flags: Default::default(),
+                flags: crate::provider::AgentCapabilityFlags {
+                    supports_system_prompt: Some(true),
+                    ..Default::default()
+                },
                 behavior: Arc::new(FakeBehavior::default()),
             }
         }
         fn with_behavior(behavior: Arc<FakeBehavior>) -> Self {
             FakeClient {
-                flags: Default::default(),
+                flags: crate::provider::AgentCapabilityFlags {
+                    supports_system_prompt: Some(true),
+                    ..Default::default()
+                },
                 behavior,
             }
         }
@@ -21015,12 +21041,114 @@ mod provider_options_tests {
             core.register_provider(Arc::new(StrictClient {
                 id: id.to_string(),
                 seen: seen.clone(),
-                flags: Default::default(),
+                flags: AgentCapabilityFlags {
+                    supports_system_prompt: Some(true),
+                    ..Default::default()
+                },
             }))
             .await;
         }
         core.start().await.unwrap();
         core
+    }
+
+    #[tokio::test]
+    async fn system_prompt_rejected_at_creation_without_capability() {
+        // Unknown capability (flag absent) rejects like
+        // Some(false): the composed prompt — agent prompt, or
+        // a daemon append alone — must not persist an agent
+        // whose driver would silently drop it. A client
+        // declaring support accepts the same creation.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"version":1,"daemon":{"appendSystemPrompt":"daemon append"}}"#,
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        for (id, flags) in [
+            ("unknown-prompt", AgentCapabilityFlags::default()),
+            (
+                "no-prompt",
+                AgentCapabilityFlags {
+                    supports_system_prompt: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "yes-prompt",
+                AgentCapabilityFlags {
+                    supports_system_prompt: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            core.register_provider(Arc::new(StrictClient {
+                id: id.to_string(),
+                seen: seen.clone(),
+                flags,
+            }))
+            .await;
+        }
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        for provider in ["unknown-prompt", "no-prompt"] {
+            // Daemon append alone (no agent systemPrompt).
+            let err = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: cwd.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("systemPrompt")
+                    && err.to_string().contains(provider),
+                "{provider} daemon append: {err:?}"
+            );
+            // Agent systemPrompt alone would compose the same.
+            let err = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: cwd.clone(),
+                    system_prompt: Some("be terse".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{provider}: {err:?}"
+            );
+        }
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "rejected creations persist no record"
+        );
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "yes-prompt".into(),
+                cwd: cwd.clone(),
+                system_prompt: Some("be terse".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .system_prompt
+                .as_deref(),
+            Some("be terse\n\ndaemon append"),
+            "supported driver receives the composed prompt"
+        );
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]

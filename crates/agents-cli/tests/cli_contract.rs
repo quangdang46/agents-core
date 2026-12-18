@@ -2539,11 +2539,12 @@ fn json_output_never_prints_planted_secrets() {
 }
 
 /// `create`/`run` creation flags (workspace, background,
-/// system prompt, MCP servers, feature values folded under
-/// provider options, run title) apply on the local path, and
+/// MCP servers, feature values folded under provider
+/// options, run title) apply on the local path, and
 /// background agents/workspaces stay out of default listings
-/// until `--background`. Bad JSON / blank workspace id is
-/// exit 2 with no agent created.
+/// until `--background`. Bad JSON / blank workspace id /
+/// `--system-prompt` on mock (no prompt surface) is exit 2
+/// with no agent created.
 #[test]
 fn create_run_flags_and_background_ls_local() {
     let home = TempHome::new();
@@ -2570,8 +2571,6 @@ fn create_run_flags_and_background_ls_local() {
         "--workspace-id",
         &workspace_id,
         "--background",
-        "--system-prompt",
-        "be terse",
         "--feature-values",
         r#"{"fast":true,"theme":"feature"}"#,
         "--provider-options",
@@ -2631,8 +2630,6 @@ fn create_run_flags_and_background_ls_local() {
         "--workspace-id",
         &workspace_id,
         "--background",
-        "--system-prompt",
-        "run prompt",
         "--feature-values",
         r#"{"fast":false}"#,
         "--mcp-servers",
@@ -2703,6 +2700,29 @@ fn create_run_flags_and_background_ls_local() {
             "hi",
         ],
         vec!["--json", "run", "--workspace-id", "", "hi"],
+        // Mock has no system prompt surface: explicit
+        // rejection, not a silently dropped prompt.
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--system-prompt",
+            "be terse",
+        ],
+        vec![
+            "--json",
+            "run",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--system-prompt",
+            "be terse",
+            "hi",
+        ],
     ] {
         let (out, doc) = json(&args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {doc}");
@@ -2750,9 +2770,9 @@ fn create_run_flags_and_background_ls_local() {
 
 /// The same creation flags routed through a daemon holding
 /// the home: the daemon record carries workspace/background/
-/// title/merged options, system prompt and MCP servers land
-/// in the persisted config, and invalid flags are exit 2
-/// before routing with no agent created.
+/// title/merged options and MCP servers land in the
+/// persisted config, and invalid flags are exit 2 with no
+/// agent created.
 #[test]
 fn routed_create_run_flags_match_local() {
     let home = TempHome::new();
@@ -2785,8 +2805,6 @@ fn routed_create_run_flags_match_local() {
         "--workspace-id",
         &workspace_id,
         "--background",
-        "--system-prompt",
-        "be terse",
         "--feature-values",
         r#"{"fast":true,"theme":"feature"}"#,
         "--provider-options",
@@ -2808,8 +2826,6 @@ fn routed_create_run_flags_match_local() {
         "--workspace-id",
         &workspace_id,
         "--background",
-        "--system-prompt",
-        "run prompt",
         "hi",
     ]);
     let ran_doc: serde_json::Value =

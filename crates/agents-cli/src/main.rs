@@ -105,7 +105,7 @@ enum Commands {
         /// (daemon `autoArchive` parity).
         #[arg(long)]
         auto_archive: bool,
-        /// System prompt for the new agent.
+        /// System prompt for the new agent (Claude/OpenCode drivers only; other providers reject it).
         #[arg(long)]
         system_prompt: Option<String>,
         /// MCP server configs as a JSON object for the new agent.
@@ -168,7 +168,7 @@ enum Commands {
         /// agent instead of creating a second one.
         #[arg(long)]
         idempotency_key: Option<String>,
-        /// System prompt for the new agent.
+        /// System prompt for the new agent (Claude/OpenCode drivers only; other providers reject it).
         #[arg(long)]
         system_prompt: Option<String>,
         /// MCP server configs as a JSON object for the new agent.
@@ -1125,7 +1125,7 @@ enum ScheduleCommands {
         /// --provider-options.
         #[arg(long)]
         feature_values: Option<String>,
-        /// System prompt for each run's new agent.
+        /// System prompt for each run's new agent (Claude/OpenCode drivers only; other providers reject it at run creation).
         #[arg(long)]
         system_prompt: Option<String>,
         /// MCP server configs as a JSON object for each run's

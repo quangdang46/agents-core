@@ -363,6 +363,9 @@ fn msp_caps() -> &'static AgentCapabilityFlags {
     CAPS.get_or_init(|| AgentCapabilityFlags {
         supports_session_persistence: true,
         supports_dynamic_modes: true,
+        // No proven MSP system prompt shape is wired
+        // in-tree: reject, never silently drop.
+        supports_system_prompt: Some(false),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -380,6 +383,7 @@ impl AgentClient for MspClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -460,6 +464,7 @@ impl AgentClient for MspClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
@@ -1137,6 +1142,34 @@ impl AgentSession for MspSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn system_prompt_rejected_before_spawn() {
+        // MSP is library-only and not in the built-in
+        // registry, so the registry reject test cannot cover
+        // it: no proven prompt shape, explicit rejection.
+        let client = MspClient::with_command(PathBuf::from("/nonexistent/muse"), Vec::new());
+        let config = AgentSessionConfig {
+            provider: "muse".into(),
+            cwd: "/tmp".into(),
+            system_prompt: Some("be terse".into()),
+            ..Default::default()
+        };
+        let err = client.create_session(&config).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("systemPrompt"),
+            "{err:?}"
+        );
+        let handle = PersistenceHandle {
+            provider: "muse".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let err = client.resume_session(&handle, &config).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+    }
 
     #[test]
     fn uuid_v7_shape_and_version() {

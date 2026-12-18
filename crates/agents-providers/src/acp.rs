@@ -544,6 +544,10 @@ fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFl
         supports_fork_current: fork,
         supports_dynamic_modes: true,
         supports_mcp_servers: true,
+        // ACP session/new + session/load carry no proven
+        // system prompt field in-tree (opencode-acp included:
+        // it is not the serve driver): reject, never drop.
+        supports_system_prompt: Some(false),
         supports_reasoning_stream: true,
         supports_tool_invocations: true,
         // No ACP rewind/fork-to-message is wired (session/fork
@@ -734,6 +738,7 @@ impl AgentClient for AcpClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
@@ -788,6 +793,7 @@ impl AgentClient for AcpClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         // ACP `session/load` replays the previous session as
         // `session/update` notifications before responding; the
         // drain below discards that replay (the owned timeline

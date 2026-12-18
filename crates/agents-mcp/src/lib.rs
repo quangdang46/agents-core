@@ -2918,7 +2918,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting on local creation only (with serverId, omission does not inherit)" },
                     "autoArchive": { "type": "boolean", "description": "Archive the agent after its first terminal turn" },
                     "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
-                    "systemPrompt": { "type": "string", "description": "System prompt for the new agent" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for the new agent (Claude/OpenCode drivers only; other providers reject it)" },
                     "providerOptions": { "type": "object", "description": "Opaque provider options object (docs/custom-providers.md)" },
                     "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
                     "mcpServers": { "type": "object", "description": "MCP server configs for the new agent" },
@@ -3161,7 +3161,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "title": { "type": "string", "description": "Title for each run's new agent (defaults to the schedule name)" },
                     "providerOptions": { "type": "object", "description": "Opaque provider options for each run's new agent" },
                     "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
-                    "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent (Claude/OpenCode drivers only; other providers reject it at run creation)" },
                     "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
                     "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                     "serverId": { "type": "string", "description": "Connected host owning the schedule (from list_hosts); omission selects this daemon" }

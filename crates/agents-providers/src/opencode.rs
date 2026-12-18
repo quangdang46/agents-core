@@ -1206,6 +1206,22 @@ pub fn prompt_body_with_options(
     mode: Option<&str>,
     options: Option<&HashMap<String, Value>>,
 ) -> Value {
+    prompt_body_with_system_prompt(prompt, model, mode, options, None)
+}
+
+/// [`prompt_body_with_options`] plus the composed session
+/// system prompt: body `system` carries the composed prompt
+/// first and the `system` provider option after it
+/// (blank-line separated), so `systemPrompt` /
+/// `daemon.appendSystemPrompt` and the provider option merge
+/// instead of one replacing the other.
+pub fn prompt_body_with_system_prompt(
+    prompt: &str,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&HashMap<String, Value>>,
+    system_prompt: Option<&str>,
+) -> Value {
     use crate::common::option_value;
     let agent = option_value(options, "agent")
         .and_then(|v| v.as_str())
@@ -1217,10 +1233,16 @@ pub fn prompt_body_with_options(
     if let Some(model) = model_body(model) {
         body["model"] = model;
     }
-    for key in ["variant", "system", "tools"] {
+    for key in ["variant", "tools"] {
         if let Some(value) = option_value(options, key) {
             body[key] = value.clone();
         }
+    }
+    if let Some(system) = crate::common::merge_system_prompt(
+        system_prompt,
+        option_value(options, "system").and_then(|v| v.as_str()),
+    ) {
+        body["system"] = Value::String(system);
     }
     body
 }
@@ -1564,6 +1586,7 @@ impl OpenCodeClient {
                     .unwrap_or_else(|| "build".to_string()),
             ),
             provider_options: config.provider_options.clone(),
+            system_prompt: config.system_prompt.clone(),
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
@@ -1586,6 +1609,9 @@ fn opencode_caps() -> &'static AgentCapabilityFlags {
         supports_dynamic_modes: true,
         supports_reasoning_stream: true,
         supports_mcp_servers: false,
+        // Composed system prompt rides the prompt body
+        // `system` field, merged with the `system` option.
+        supports_system_prompt: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -1612,6 +1638,7 @@ impl AgentClient for OpenCodeClient {
             &self.id,
             config.provider_options.as_ref(),
         )?;
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let http = self.ensure_http(&config.cwd).await?;
         // `title` option names the serve session at creation.
         let mut create_body = json!({});
@@ -1646,6 +1673,7 @@ impl AgentClient for OpenCodeClient {
             &self.id,
             overrides.provider_options.as_ref(),
         )?;
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         let http = self.ensure_http(&overrides.cwd).await?;
         let (status, value, _parse_guard) = http
             .request(
@@ -1760,6 +1788,9 @@ pub struct OpenCodeSession {
     /// Merged `providerOptions` from creation/resume, mapped
     /// into every prompt body.
     provider_options: Option<HashMap<String, Value>>,
+    /// Composed system prompt from creation/resume, merged
+    /// into every prompt body's `system` field.
+    system_prompt: Option<String>,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     assistant_messages: Mutex<std::collections::HashSet<String>>,
     /// Cumulative part text already emitted, by part id. The
@@ -1902,7 +1933,13 @@ impl OpenCodeSession {
         mode: Option<&str>,
         options: Option<&HashMap<String, Value>>,
     ) -> Value {
-        let mut body = prompt_body_with_options(prompt, model, mode, options);
+        let mut body = prompt_body_with_system_prompt(
+            prompt,
+            model,
+            mode,
+            options,
+            self.system_prompt.as_deref(),
+        );
         if body.get("model").is_some() {
             return body;
         }
@@ -2974,6 +3011,7 @@ mod tests {
             model: Mutex::new(None),
             mode: Mutex::new("build".into()),
             provider_options: None,
+            system_prompt: None,
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
@@ -3040,6 +3078,7 @@ mod tests {
             model: Mutex::new(None),
             mode: Mutex::new("build".into()),
             provider_options: None,
+            system_prompt: None,
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
@@ -3116,6 +3155,7 @@ mod tests {
             model: Mutex::new(None),
             mode: Mutex::new(mode.into()),
             provider_options: None,
+            system_prompt: None,
             pending_permissions: Mutex::new(Vec::new()),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
             part_seen: Mutex::new(HashMap::new()),
@@ -3504,6 +3544,22 @@ mod tests {
         assert_eq!(body["system"], "be terse");
         assert_eq!(body["tools"]["bash"], false);
         assert!(body.get("title").is_none(), "title is session-create only");
+
+        // Composed systemPrompt merges ahead of the `system`
+        // option; either alone still rides, blank composes away.
+        let merged = prompt_body_with_system_prompt(
+            "hi",
+            None,
+            None,
+            Some(&options),
+            Some(" composed prompt "),
+        );
+        assert_eq!(merged["system"], "composed prompt\n\nbe terse");
+        let prompt_only =
+            prompt_body_with_system_prompt("hi", None, None, None, Some("only prompt"));
+        assert_eq!(prompt_only["system"], "only prompt");
+        let blank = prompt_body_with_system_prompt("hi", None, None, None, Some("  "));
+        assert!(blank.get("system").is_none(), "{blank}");
 
         let client = OpenCodeClient::for_server("127.0.0.1", 1);
         let unknown: HashMap<String, Value> =

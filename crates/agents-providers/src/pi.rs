@@ -727,6 +727,7 @@ impl PiClient {
         config: &AgentSessionConfig,
         resume: Option<PersistenceHandle>,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -797,6 +798,9 @@ fn pi_caps() -> &'static AgentCapabilityFlags {
         // trusted project); there is no per-session injection
         // surface, so paseo MCP is not offered to Pi sessions.
         supports_mcp_servers: false,
+        // No proven Pi RPC/argv system prompt shape is wired
+        // in-tree: reject, never silently drop.
+        supports_system_prompt: Some(false),
         supports_rewind_conversation: Some(true),
         supports_fork_current: Some(true),
         ..Default::default()

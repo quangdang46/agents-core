@@ -166,7 +166,10 @@ daemon-routed paths alike: `--provider`, `--cwd`, `--model`,
 `--mode`,
 `--thinking`, `--title`, `--workspace-id`, `--background`,
 `--auto-archive` (archive after the first terminal turn),
-`--system-prompt`, `--provider-options '<json object>'`,
+`--system-prompt` (Claude/OpenCode drivers only; other
+providers reject it at creation, exit `2` — see the
+capability matrix in [providers.md](providers.md)),
+`--provider-options '<json object>'`,
 `--feature-values '<json object>'` (legacy feature values,
 folded under `--provider-options`; explicit options win),
 and `--mcp-servers '<json object>'` (MCP server configs for

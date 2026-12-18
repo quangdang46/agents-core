@@ -48,21 +48,21 @@ the constructors (`capability_matrix_matches_constructors` in
 `crates/agents-providers/src/registry.rs`): change a flag and this
 table in the same commit.
 
-| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream |
-| --- | --- | --- | --- | --- | --- | --- |
-| `mock` | yes | yes | yes | yes | yes | no |
-| `claude` | no | no | yes | yes | yes | yes |
-| `codex` | yes | yes | yes | yes | yes | yes |
-| `opencode` | no | no | yes | no | yes | yes |
-| `pi` | yes | yes | no | no | yes | yes |
-| `muse` | no | no | no | no | no | no |
-| `cursor` | no | unknown | yes | yes | unknown | yes |
-| `kimi` | no | unknown | yes | yes | unknown | yes |
-| `kiro` | no | unknown | yes | yes | unknown | yes |
-| `trae` | no | unknown | yes | yes | unknown | yes |
-| `copilot` | no | unknown | yes | yes | unknown | yes |
-| `antigravity` | no | unknown | yes | yes | unknown | yes |
-| `opencode-acp` | no | unknown | yes | yes | unknown | yes |
+| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `mock` | yes | yes | yes | yes | yes | no | no |
+| `claude` | no | no | yes | yes | yes | yes | yes |
+| `codex` | yes | yes | yes | yes | yes | yes | no |
+| `opencode` | no | no | yes | no | yes | yes | yes |
+| `pi` | yes | yes | no | no | yes | yes | no |
+| `muse` | no | no | no | no | no | no | no |
+| `cursor` | no | unknown | yes | yes | unknown | yes | no |
+| `kimi` | no | unknown | yes | yes | unknown | yes | no |
+| `kiro` | no | unknown | yes | yes | unknown | yes | no |
+| `trae` | no | unknown | yes | yes | unknown | yes | no |
+| `copilot` | no | unknown | yes | yes | unknown | yes | no |
+| `antigravity` | no | unknown | yes | yes | unknown | yes | no |
+| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no |
 
 Notes:
 
@@ -81,6 +81,22 @@ Notes:
   any session spawns, the client caches the learned flags and
   `provider.list` reports them. A custom `extends: "acp"` provider
   follows the same rule.
+- System prompt (`supportsSystemPrompt`): only the Claude driver
+  (`--append-system-prompt` on every spawn/respawn) and the OpenCode
+  serve driver (prompt body `system` on every turn) deliver the
+  composed prompt — agent `systemPrompt` plus the embedder append
+  and `daemon.appendSystemPrompt`, merged ahead of the provider
+  option (`providerOptions.appendSystemPrompt` for Claude,
+  `providerOptions.system` for OpenCode). Every other driver,
+  `opencode-acp` and the one-shot CLI fallback for non-Claude
+  bases included, rejects a
+  non-blank composed prompt at agent creation and again at session
+  creation/resume; no proven prompt shape is wired for them, and a
+  silent drop is the bug this replaces. Custom providers inherit
+  their base driver's answer through `extends`. A schedule
+  `new-agent` target is not provider-checked at schedule creation
+  (the provider may register later), so an unsupported target fails
+  each run's agent creation with the same error.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

@@ -68,7 +68,9 @@ pub struct CoreConfig {
     #[deprecated(note = "no-op: nothing reads CoreConfig::terminals_enabled")]
     #[serde(default = "default_true")]
     pub terminals_enabled: bool,
-    /// Text appended to supported provider system/developer prompts.
+    /// Text composed into every session system prompt.
+    /// Drivers without `supports_system_prompt` reject
+    /// agent/session creation while it is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
 }

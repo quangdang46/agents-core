@@ -146,6 +146,10 @@ impl Default for MockClient {
 fn mock_capabilities() -> AgentCapabilityFlags {
     AgentCapabilityFlags {
         supports_dynamic_modes: true,
+        // The mock delivers no prompt anywhere: reject like
+        // any driver without a prompt surface, so tests and
+        // demos cannot pass on a silently dropped prompt.
+        supports_system_prompt: Some(false),
         // The mock holds no provider history, so a rewind
         // is trivially applied (recorded for assertions).
         supports_rewind_conversation: Some(true),
@@ -215,6 +219,7 @@ impl AgentClient for MockClient {
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.recorder
             .created_configs
             .lock()
@@ -244,6 +249,7 @@ impl AgentClient for MockClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         let mut config = overrides.clone();
         config.cwd = handle
             .metadata

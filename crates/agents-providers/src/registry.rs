@@ -811,7 +811,7 @@ mod tests {
                 .split('|')
                 .map(|cell| cell.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 7, "matrix row: {line}");
+            assert_eq!(cells.len(), 8, "matrix row: {line}");
             rows.insert(cells[0].clone(), cells[1..].to_vec());
         }
         let registry = builtin_registry();
@@ -853,6 +853,11 @@ mod tests {
                 flag(&row[5]),
                 "{id} reasoning"
             );
+            assert_eq!(
+                caps.supports_system_prompt,
+                opt(&row[6]),
+                "{id} system prompt"
+            );
         }
         // Acceptance spot-checks, spelled out.
         for id in ["pi", "codex"] {
@@ -872,6 +877,135 @@ mod tests {
                 .capabilities_snapshot()
                 .supports_dynamic_modes
         );
+    }
+
+    #[test]
+    fn custom_extends_inherits_system_prompt_capability() {
+        // `extends` inherits the base driver's prompt surface:
+        // claude/opencode profiles accept a system prompt,
+        // every other base (codex/pi/acp/mock/muse and the ACP
+        // built-ins, opencode-acp included) rejects it.
+        let mut overrides = HashMap::new();
+        for (id, extends) in [
+            ("my-claude", "claude"),
+            ("my-opencode", "opencode"),
+            ("my-codex", "codex"),
+            ("my-pi", "pi"),
+            ("my-mock", "mock"),
+            ("my-muse", "muse"),
+            ("my-cursor", "cursor"),
+            ("my-opencode-acp", "opencode-acp"),
+        ] {
+            overrides.insert(
+                id.to_string(),
+                ProviderOverride {
+                    extends: Some(extends.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        overrides.insert(
+            "my-acp".to_string(),
+            ProviderOverride {
+                extends: Some("acp".to_string()),
+                command: Some(agents_core::ProviderCommand::Argv(vec![
+                    "my-agent".into(),
+                    "acp".into(),
+                ])),
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        for (id, expected) in [
+            ("my-claude", Some(true)),
+            ("my-opencode", Some(true)),
+            ("my-codex", Some(false)),
+            ("my-pi", Some(false)),
+            ("my-mock", Some(false)),
+            ("my-muse", Some(false)),
+            ("my-cursor", Some(false)),
+            ("my-opencode-acp", Some(false)),
+            ("my-acp", Some(false)),
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert_eq!(
+                client.capabilities_snapshot().supports_system_prompt,
+                expected,
+                "{id}"
+            );
+            // The trait validation follows the same flag.
+            assert_eq!(
+                client.validate_system_prompt(Some("be terse")).is_ok(),
+                expected == Some(true),
+                "{id} validate"
+            );
+            assert!(
+                client.validate_system_prompt(Some("  ")).is_ok(),
+                "{id} blank"
+            );
+            assert!(client.validate_system_prompt(None).is_ok(), "{id} absent");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_builtins_reject_system_prompt_at_session_creation() {
+        // Capability honesty: a non-blank composed prompt on a
+        // driver with no proven prompt surface is an explicit
+        // InvalidConfig at create AND resume (before any
+        // spawn), never a silently dropped prompt. Claude and
+        // OpenCode serve are the supporting drivers (argv/body
+        // merge tests in their modules).
+        let registry = builtin_registry();
+        for id in [
+            "mock",
+            "codex",
+            "pi",
+            "muse",
+            "cursor",
+            "kimi",
+            "kiro",
+            "trae",
+            "copilot",
+            "antigravity",
+            "opencode-acp",
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            let config = agents_core::AgentSessionConfig {
+                provider: id.to_string(),
+                cwd: "/tmp".into(),
+                system_prompt: Some("be terse".into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_)),
+                "{id} create: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("systemPrompt")
+                    && err.to_string().contains(&format!("'{id}'")),
+                "{id} create: {err}"
+            );
+            let handle = agents_core::PersistenceHandle {
+                provider: id.to_string(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_)),
+                "{id} resume: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("systemPrompt"),
+                "{id} resume: {err}"
+            );
+        }
     }
 
     #[tokio::test]

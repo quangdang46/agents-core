@@ -149,7 +149,7 @@ orphaned rows, never a record whose history was deleted under it.
 | `thinkingOptionId` | `string?`                  | Thinking/reasoning level     |
 | `featureValues`    | `Record<string, unknown>?` | Feature preference overrides |
 | `extra`            | `Record<string, any>?`     | Provider-specific config     |
-| `systemPrompt`     | `string?`                  | Custom system prompt         |
+| `systemPrompt`     | `string?`                  | Custom system prompt; delivered only by drivers with `supportsSystemPrompt` (Claude, OpenCode serve), rejected at creation otherwise — see [providers.md](providers.md) |
 | `mcpServers`       | `Record<string, any>?`     | MCP server configurations    |
 
 ### Nested: RuntimeInfo
@@ -371,7 +371,7 @@ patch, so a selection save writes only that field.
     tools: { enabled: boolean, groups: { orchestration, schedules, changeRequests, browser: boolean } },
     mcp: { enabled: boolean, injectIntoAgents: boolean }, // `enabled: false` always disables injection; `injectIntoAgents` is legacy, read only when `tools` is absent
     git: { maxProcessesPerSecond: number, maxProcessConcurrency: number },
-    appendSystemPrompt: string,    // appended to supported provider system/developer prompts
+    appendSystemPrompt: string,    // composed into the session system prompt; drivers without supportsSystemPrompt reject agent/session creation while it is set (providers.md)
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
     agentProfiles: AgentProfile[],        // named agent launch bundles; omitted means none
     cors: { allowedOrigins: string[] },

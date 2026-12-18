@@ -245,6 +245,12 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
         supports_session_persistence: matches!(spec.base_id, "claude" | "codex" | "opencode"),
         supports_dynamic_modes: spec.one_shot_args.is_some() && !spec.modes.is_empty(),
         supports_reasoning_stream: spec.base_id == "claude",
+        // Only the Claude one-shot argv has a proven prompt
+        // surface (--append-system-prompt). Codex exec and
+        // OpenCode run have none wired in-tree (OpenCode
+        // support is the serve driver's prompt body, not
+        // this fallback): reject instead of dropping.
+        supports_system_prompt: Some(spec.base_id == "claude"),
         // One-shot CLIs (Claude included) have no wired
         // conversation rewind.
         supports_rewind_conversation: Some(false),
@@ -294,6 +300,7 @@ impl AgentClient for CliProviderClient {
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let binary = self.binary_path.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -313,6 +320,7 @@ impl AgentClient for CliProviderClient {
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
         self.validate_provider_options(overrides.provider_options.as_ref())?;
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         // One-shot CLIs have no interactive resume in v1; a resume degrades
         // to a fresh session carrying the same config (the durable provider
         // history stays in the provider's own session files). Exception:
@@ -627,11 +635,12 @@ impl CliSession {
             turn_id: Some(turn_id.clone()),
         });
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = crate::claude::print_args_with_options(
+        let mut argv = crate::claude::print_args_with_system_prompt(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
             self.config.provider_options.as_ref(),
+            self.config.system_prompt.as_deref(),
         );
         argv.extend(self.spec.extra_args.iter().cloned());
         let mut mcp_config_file = None;
@@ -1090,6 +1099,53 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn one_shot_fallback_system_prompt_only_for_claude_base() {
+        // The fallback is not the registered driver for
+        // codex/opencode: only Claude's argv can carry the
+        // prompt, so the other bases reject it here even
+        // though OpenCode serve supports it.
+        for (base, supported) in [
+            ("claude", true),
+            ("codex", false),
+            ("opencode", false),
+            ("muse", false),
+        ] {
+            let mut spec = builtin_specs()
+                .into_iter()
+                .find(|spec| spec.base_id == base)
+                .unwrap();
+            spec.binary = std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz");
+            let client = CliProviderClient::new(spec);
+            assert_eq!(
+                client.capabilities().supports_system_prompt,
+                Some(supported),
+                "{base}"
+            );
+            let config = AgentSessionConfig {
+                provider: base.into(),
+                cwd: "/tmp".into(),
+                system_prompt: Some("be terse".into()),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            if supported {
+                // Past prompt validation; only the missing
+                // binary refuses.
+                assert!(
+                    matches!(err, AgentsError::ProviderUnavailable(_)),
+                    "{base}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_))
+                        && err.to_string().contains("systemPrompt"),
+                    "{base}: {err:?}"
+                );
+            }
+        }
     }
 
     #[test]
