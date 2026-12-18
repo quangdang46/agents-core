@@ -648,6 +648,15 @@ pub struct SessionState {
     /// object — must not let the old admission's work run
     /// under new authority.
     pub admission_generation: u64,
+    /// Shared mirror of `admission_generation` for commit-time
+    /// checks on blocking threads (auth mutations under the
+    /// store flock), where locking the session would risk
+    /// deadlock against eviction. Bumped wherever
+    /// `admission_generation` is: admission, attenuation,
+    /// eviction. A mutation captures (epoch, value) at its
+    /// gate; a moved value at commit refuses the write (see
+    /// `crate::auth::CommitAuthority`).
+    pub authority_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Abort handles of spawned long RPCs for this session.
     /// Eviction aborts them: a long RPC that already passed
     /// its permission gate and is awaiting (op lock, provider,
@@ -686,6 +695,7 @@ impl std::fmt::Debug for SessionState {
             .field("long_rpc_slots", &self.long_rpc_slots)
             .field("forge_slots", &self.forge_slots)
             .field("admission_generation", &self.admission_generation)
+            .field("authority_epoch", &self.authority_epoch)
             .field("long_rpc_tasks", &self.long_rpc_tasks)
             .finish()
     }
@@ -757,6 +767,8 @@ impl SessionState {
         self.pending_bearer = None;
         self.closed = false;
         self.admission_generation = self.admission_generation.wrapping_add(1);
+        self.authority_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Re-hello attenuation: intersect the live grants with
@@ -778,6 +790,8 @@ impl SessionState {
     async fn attenuate(&mut self, requested: &[String]) -> Vec<(String, VirtualChannel)> {
         self.permissions.retain(|p| requested.contains(p));
         self.admission_generation = self.admission_generation.wrapping_add(1);
+        self.authority_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         for task in self.long_rpc_tasks.drain(..) {
             task.abort();
         }
@@ -836,6 +850,8 @@ impl SessionState {
             std::mem::take(&mut self.channels).into_values().collect();
         self.pending_bearer = None;
         self.admission_generation = self.admission_generation.wrapping_add(1);
+        self.authority_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Abort in-flight long RPCs: they passed their gate
         // under the old admission and must not complete a
         // mutation now that authority is gone. Aborting drops
@@ -1321,25 +1337,42 @@ async fn require_all(
     allowed
 }
 
-/// Commit-point authority recheck for auth mutations whose
+/// Commit-point authority capture for auth mutations whose
 /// commit runs on a blocking thread (abort cannot recall a
 /// started `spawn_blocking` closure): the session must still
 /// be admitted, still hold every required grant, and still
-/// be the same principal that passed the gate. Sends
-/// `permission_denied` and returns false otherwise.
-async fn recheck_authority(
+/// be the same principal that passed the gate.
+///
+/// The async check alone does not close the window: the
+/// blocking commit can still wait on the auth-store flock
+/// (up to 10s) after it passes, and a revocation landing in
+/// that wait would be overrun. Mutation sites therefore
+/// pass the returned snapshot into the guarded store call,
+/// which rechecks it under the flock immediately before
+/// writing. Sends `permission_denied` and returns `None`
+/// when the session no longer holds the authority.
+async fn capture_commit_authority(
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
     request_id: Option<&str>,
     principal_id: &Option<String>,
     all_of: &[&str],
-) -> bool {
+) -> Option<crate::auth::CommitAuthority> {
     let s = session.lock().await;
     let allowed = s.authenticated
         && &s.principal_id == principal_id
         && all_of.iter().all(|p| s.has_permission(p));
+    let authority = allowed.then(|| {
+        crate::auth::CommitAuthority::new(
+            s.principal_id.clone(),
+            s.credential_id.clone(),
+            all_of.iter().map(|p| p.to_string()).collect(),
+            s.authority_epoch.clone(),
+            s.authority_epoch.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
     drop(s);
-    if !allowed {
+    if authority.is_none() {
         err(
             out,
             request_id,
@@ -1347,7 +1380,7 @@ async fn recheck_authority(
             "session authority changed before the mutation committed",
         );
     }
-    allowed
+    authority
 }
 
 /// Close every live session matching `pred` (except `exclude`), clearing
@@ -3033,7 +3066,7 @@ async fn handle_pairing_create(
             s.principal_id.clone(),
         )
     };
-    if !recheck_authority(
+    let Some(authority) = capture_commit_authority(
         session,
         out,
         request_id,
@@ -3041,11 +3074,11 @@ async fn handle_pairing_create(
         &[PERM_ACCESS_MANAGE],
     )
     .await
-    {
+    else {
         return;
-    }
+    };
     match auth_store_blocking(ctx, move |auth| {
-        auth.create_invitation_from_issuer(
+        auth.create_invitation_from_issuer_guarded(
             issuer_principal,
             &issuer,
             requested,
@@ -3053,6 +3086,7 @@ async fn handle_pairing_create(
             label,
             principal_kind,
             external_subject,
+            Some(&authority),
         )
     })
     .await
@@ -3126,12 +3160,14 @@ async fn handle_credential_revoke(
         return;
     }
     let required: &[&str] = if is_self { &[] } else { &[PERM_ACCESS_MANAGE] };
-    if !recheck_authority(session, out, request_id, &caller_principal, required).await {
+    let Some(authority) =
+        capture_commit_authority(session, out, request_id, &caller_principal, required).await
+    else {
         return;
-    }
+    };
     match auth_store_blocking(ctx, {
         let credential_id = credential_id.clone();
-        move |auth| auth.revoke_credential(&credential_id)
+        move |auth| auth.revoke_credential_guarded(&credential_id, Some(&authority))
     })
     .await
     {
@@ -3201,7 +3237,7 @@ async fn handle_principal_revoke(
         }
     }
     let caller_principal = session.lock().await.principal_id.clone();
-    if !recheck_authority(
+    let Some(authority) = capture_commit_authority(
         session,
         out,
         request_id,
@@ -3209,12 +3245,12 @@ async fn handle_principal_revoke(
         &[PERM_ACCESS_MANAGE],
     )
     .await
-    {
+    else {
         return;
-    }
+    };
     match auth_store_blocking(ctx, {
         let principal_id = principal_id.clone();
-        move |auth| auth.revoke_principal(&principal_id)
+        move |auth| auth.revoke_principal_guarded(&principal_id, Some(&authority))
     })
     .await
     {
@@ -3383,7 +3419,7 @@ async fn handle_password_set(
         }
         None => None,
     };
-    if !recheck_authority(
+    let Some(authority) = capture_commit_authority(
         session,
         out,
         request_id,
@@ -3391,11 +3427,11 @@ async fn handle_password_set(
         &[PERM_DAEMON_MANAGE, PERM_ACCESS_MANAGE],
     )
     .await
-    {
+    else {
         return;
-    }
+    };
     if let Err(e) = auth_store_blocking(ctx, move |auth| {
-        auth.set_password_hash_cas(&password_epoch, hash)
+        auth.set_password_hash_cas_guarded(&password_epoch, hash, Some(&authority))
     })
     .await
     {
@@ -3500,7 +3536,7 @@ async fn forge_rpc<F>(
         + Send
         + 'static,
 {
-    let Some(_slots) = forge_slots(session).await else {
+    let Some(slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -3509,7 +3545,19 @@ async fn forge_rpc<F>(
         );
         return;
     };
+    // The permits move INTO the blocking closure: aborting
+    // this async task (disconnect/evict) cannot recall a
+    // started `spawn_blocking`, so permits held here would
+    // release while the forge CLI (60s, checkout 300s) is
+    // still running — cap bypass by disconnect churn. Held
+    // in the closure they release only at CLI exit. The CLI
+    // itself is not cancelled on evict (no cancellation
+    // token threads through the forge clients yet), so a
+    // mutation already running may still land after revoke;
+    // it stays bounded by the CLI timeout and counted
+    // against the caps for its whole run.
     match tokio::task::spawn_blocking(move || {
+        let _slots = slots;
         let client = match &host {
             // Pin with the normalized host, never the raw
             // caller string (validated at the forge gate).
@@ -3544,7 +3592,7 @@ async fn gitlab_rpc<F>(
         + Send
         + 'static,
 {
-    let Some(_slots) = forge_slots(session).await else {
+    let Some(slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -3553,7 +3601,11 @@ async fn gitlab_rpc<F>(
         );
         return;
     };
+    // Permits move into the blocking closure (see
+    // `forge_rpc`): they must outlive an abort of this
+    // async task and release only when the CLI exits.
     match tokio::task::spawn_blocking(move || {
+        let _slots = slots;
         operation(&agents_core::forge_gitlab::GitLabClient::new())
     })
     .await
@@ -3580,7 +3632,7 @@ async fn gitea_rpc<F>(
         + Send
         + 'static,
 {
-    let Some(_slots) = forge_slots(session).await else {
+    let Some(slots) = forge_slots(session).await else {
         err(
             out,
             request_id,
@@ -3589,7 +3641,11 @@ async fn gitea_rpc<F>(
         );
         return;
     };
+    // Permits move into the blocking closure (see
+    // `forge_rpc`): they must outlive an abort of this
+    // async task and release only when the CLI exits.
     match tokio::task::spawn_blocking(move || {
+        let _slots = slots;
         operation(&agents_core::forge_gitea::GiteaClient::new())
     })
     .await
@@ -8887,7 +8943,7 @@ mod bounds_tests {
     }
 
     #[tokio::test]
-    async fn recheck_authority_refuses_after_evict_or_attenuate() {
+    async fn capture_commit_authority_refuses_after_evict_or_attenuate() {
         let session = Arc::new(Mutex::new(SessionState {
             authenticated: true,
             principal_id: Some("principal-1".into()),
@@ -8896,18 +8952,41 @@ mod bounds_tests {
         }));
         let out = Out::channel(1 << 20).out;
         let principal = Some("principal-1".to_string());
-        assert!(
-            recheck_authority(&session, &out, Some("r"), &principal, &[PERM_ACCESS_MANAGE]).await
-        );
+        assert!(capture_commit_authority(
+            &session,
+            &out,
+            Some("r"),
+            &principal,
+            &[PERM_ACCESS_MANAGE]
+        )
+        .await
+        .is_some());
         // Attenuation dropping the grant refuses the commit.
         session.lock().await.permissions.clear();
-        assert!(
-            !recheck_authority(&session, &out, Some("r"), &principal, &[PERM_ACCESS_MANAGE]).await
-        );
+        assert!(capture_commit_authority(
+            &session,
+            &out,
+            Some("r"),
+            &principal,
+            &[PERM_ACCESS_MANAGE]
+        )
+        .await
+        .is_none());
         // Eviction (identity cleared) refuses even with no
-        // specific grant required (self-revoke shape).
+        // specific grant required (self-revoke shape), and
+        // bumps the epoch a snapshot captured before it
+        // would be checked against at commit.
+        let epoch_before = session.lock().await.authority_epoch.load(Ordering::SeqCst);
         evict_session_state(&session).await;
-        assert!(!recheck_authority(&session, &out, Some("r"), &principal, &[]).await);
+        assert!(
+            capture_commit_authority(&session, &out, Some("r"), &principal, &[])
+                .await
+                .is_none()
+        );
+        assert_ne!(
+            session.lock().await.authority_epoch.load(Ordering::SeqCst),
+            epoch_before
+        );
     }
 
     #[test]
@@ -9027,6 +9106,122 @@ mod bounds_tests {
             forge_slots(&other).await.is_some(),
             "another session keeps its own forge slots"
         );
+    }
+
+    #[tokio::test]
+    async fn forge_permits_held_by_blocking_closure_across_abort() {
+        // Disconnect/evict aborts the async forge task, but
+        // abort cannot recall the started `spawn_blocking`
+        // closure running the forge CLI. The permits live in
+        // that closure, so the per-session cap stays spent
+        // until the CLI exits — disconnect churn cannot
+        // bypass the cap while CLIs pile up. All three forge
+        // helpers share the shape; exercise each.
+        macro_rules! check_forge {
+            ($rpc:ident, $extra:expr) => {{
+                let session = Arc::new(Mutex::new(SessionState::default()));
+                let out = Out::channel(1 << 20).out;
+                // Tokio channel: awaiting it yields the
+                // current-thread test runtime so the spawned
+                // forge tasks can run to their blocking
+                // closures (a blocking recv would starve them).
+                let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+                let mut release_txs = Vec::new();
+                let mut tasks = Vec::new();
+                for _ in 0..MAX_FORGE_PER_SESSION {
+                    let session = session.clone();
+                    let out = out.clone();
+                    let started_tx = started_tx.clone();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                    release_txs.push(release_tx);
+                    tasks.push(tokio::spawn(async move {
+                        $rpc(
+                            &session,
+                            &out,
+                            Some("r"),
+                            "forge.test",
+                            $extra,
+                            move |_client| {
+                                let _ = started_tx.send(());
+                                // Stand in for the running CLI:
+                                // block until the test releases.
+                                let _ = release_rx.recv();
+                                Ok(json!({}))
+                            },
+                        )
+                        .await;
+                    }));
+                }
+                // Both operations are inside the blocking
+                // closure (permits acquired, CLI "running").
+                for _ in 0..MAX_FORGE_PER_SESSION {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx.recv())
+                        .await
+                        .expect("forge operation started in time")
+                        .expect("forge operation started");
+                }
+                for task in &tasks {
+                    task.abort();
+                }
+                for task in tasks {
+                    assert!(task.await.unwrap_err().is_cancelled());
+                }
+                assert!(
+                    forge_slots(&session).await.is_none(),
+                    "aborted forge tasks must not release slots while the CLI still runs"
+                );
+                for release_tx in release_txs {
+                    let _ = release_tx.send(());
+                }
+                // Slots return once the closures exit.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if let Some(permits) = forge_slots(&session).await {
+                        drop(permits);
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "forge slots never released after CLI exit"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }};
+        }
+        check_forge!(forge_rpc, None);
+        // gitlab/gitea helpers take no host argument; the
+        // macro's extra slot is unused there, so call them
+        // through a shim with the same shape.
+        async fn gitlab_shim<F>(
+            session: &Arc<Mutex<SessionState>>,
+            out: &Out,
+            request_id: Option<&str>,
+            rpc_name: &str,
+            _host: Option<String>,
+            operation: F,
+        ) where
+            F: FnOnce(&agents_core::forge_gitlab::GitLabClient) -> agents_core::Result<Value>
+                + Send
+                + 'static,
+        {
+            gitlab_rpc(session, out, request_id, rpc_name, operation).await
+        }
+        async fn gitea_shim<F>(
+            session: &Arc<Mutex<SessionState>>,
+            out: &Out,
+            request_id: Option<&str>,
+            rpc_name: &str,
+            _host: Option<String>,
+            operation: F,
+        ) where
+            F: FnOnce(&agents_core::forge_gitea::GiteaClient) -> agents_core::Result<Value>
+                + Send
+                + 'static,
+        {
+            gitea_rpc(session, out, request_id, rpc_name, operation).await
+        }
+        check_forge!(gitlab_shim, None);
+        check_forge!(gitea_shim, None);
     }
 
     #[tokio::test]
