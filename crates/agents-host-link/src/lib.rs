@@ -1019,8 +1019,8 @@ impl Drop for TransportGuard {
 }
 
 /// Test-only gate that parks `link_for` between a completed
-/// connect (hello done, link tasks spawned) and the registry
-/// re-read / map insert, so a test can abort the caller in
+/// connect (hello done, link tasks spawned) and the
+/// recheck-and-insert publish, so a test can abort the caller in
 /// exactly that window.
 #[cfg(test)]
 struct ConnectRegistrationGate {
@@ -1083,7 +1083,7 @@ impl HostLinkManager {
     }
 
     /// Park at the test gate, if one is installed. Called by
-    /// `link_for` after connect, before the registry re-read.
+    /// `link_for` after connect, before the publish recheck.
     #[cfg(test)]
     async fn await_connect_registration_gate(&self) {
         let gate = self
@@ -1791,6 +1791,48 @@ impl HostLinkManager {
         }
     }
 
+    /// Publish a freshly connected link only if it is still
+    /// current at insert time, checked under the links lock:
+    /// the disconnect epoch still equals the one captured when
+    /// the connect started, and the saved registration still
+    /// exists, is enabled, and still points at the link's
+    /// target. Checking either fact before taking the lock
+    /// left a window where `disconnect_all` bumped the epoch
+    /// and drained an empty map — or a registry commit +
+    /// `invalidate` drained past — and the insert that
+    /// followed resurrected a live link shutdown/revocation
+    /// could no longer reach. `disconnect_all` bumps before
+    /// it drains under this same lock, and `invalidate`
+    /// removes under it after its registry commit, so holding
+    /// the lock across the recheck + insert makes the publish
+    /// atomic against both: either the recheck sees the bump/
+    /// commit and refuses, or the insert lands first and the
+    /// drain/remove that follows takes this link too. The
+    /// registry re-read is the sync load (one capped file
+    /// read, no flock wait) precisely so it can run under the
+    /// std lock with no await point. Returns whether the
+    /// link was published; the caller closes it on `false`.
+    fn insert_link_if_current(&self, registration_id: &str, link: &Arc<Link>, epoch: u64) -> bool {
+        let mut links = self
+            .links
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .disconnect_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != epoch
+        {
+            return false;
+        }
+        match self.registry.get_internal(registration_id) {
+            Ok(Some(registration))
+                if registration.enabled && registration.target == link.target => {}
+            _ => return false,
+        }
+        links.insert(registration_id.to_string(), link.clone());
+        true
+    }
+
     async fn link_for(&self, registration_id: &str) -> Result<Arc<Link>, String> {
         let epoch = self
             .disconnect_epoch
@@ -1873,53 +1915,34 @@ impl HostLinkManager {
                 Ok(link) => {
                     // The link's writer/keepalive/reader tasks
                     // are already running, but the map does not
-                    // own it yet: a caller aborted across the
-                    // registry re-read (or the map lock) below
-                    // would leak a link `invalidate` /
-                    // `disconnect_all` cannot reach. The guard
-                    // closes it synchronously on drop and is
-                    // disarmed only after the insert. The
-                    // disconnect-epoch check below is unchanged:
-                    // a disconnect across the connect still
-                    // refuses the insert and closes the link.
+                    // own it yet: a caller aborted before the
+                    // insert below would leak a link
+                    // `invalidate` / `disconnect_all` cannot
+                    // reach. The guard closes it synchronously
+                    // on drop and is disarmed only after the
+                    // insert.
                     let mut connect_guard = ConnectGuard::new(link.clone());
                     #[cfg(test)]
                     self.await_connect_registration_gate().await;
-                    // Removed/disabled/retargeted mid-connect: do
-                    // not cache a link for a registration that no
-                    // longer matches it.
-                    match self
-                        .registry
-                        .get_internal_async(registration_id.to_string())
-                        .await
-                    {
-                        Ok(Some(current))
-                            if current.enabled
-                                && current.target == link.target
-                                && self
-                                    .disconnect_epoch
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                    == epoch =>
-                        {
-                            self.links
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .insert(registration_id.to_string(), link.clone());
-                            connect_guard.disarm();
-                            return Ok(link);
-                        }
-                        _ => {
-                            Self::close_link(
-                                &link,
-                                "host registration changed during connect (outcome unknown)",
-                            )
-                            .await;
-                            connect_guard.disarm();
-                            return Err(format!(
-                                "host registration '{registration_id}' changed during connect"
-                            ));
-                        }
+                    // Removed/disabled/retargeted mid-connect,
+                    // or a disconnect across the connect: do
+                    // not cache a link that no longer matches
+                    // its registration / epoch. The recheck
+                    // runs under the links lock, atomic with
+                    // the insert (see `insert_link_if_current`).
+                    if self.insert_link_if_current(registration_id, &link, epoch) {
+                        connect_guard.disarm();
+                        return Ok(link);
                     }
+                    Self::close_link(
+                        &link,
+                        "host registration changed during connect (outcome unknown)",
+                    )
+                    .await;
+                    connect_guard.disarm();
+                    return Err(format!(
+                        "host registration '{registration_id}' changed during connect"
+                    ));
                 }
                 Err(ConnectError::Retryable(message)) if attempt < max_attempts => {
                     tokio::time::sleep(self.policy.backoff_for_retry(attempt - 1)).await;
@@ -2397,6 +2420,65 @@ mod tests {
         assert!(link.lock_state().pending.is_empty());
         // Idempotent: a second close drains nothing, panics nowhere.
         HostLinkManager::close_link(&link, "host link lost (outcome unknown)").await;
+    }
+
+    #[tokio::test]
+    async fn insert_link_if_current_rechecks_epoch_and_target_under_lock() {
+        // Planted assembled fake for the publish window: the
+        // connect finished and its pre-insert checks passed,
+        // then disconnect/registry-change drained past before
+        // the insert. Publishing must recheck epoch + target
+        // under the links lock and refuse, not resurrect a
+        // link shutdown/revocation can no longer reach.
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let target = |url: &str| HostTarget {
+            kind: "direct".into(),
+            url: url.into(),
+            credential: None,
+            auth_kind: None,
+            extra: Default::default(),
+        };
+        let view = registry
+            .add("producer", "dest", None, target("ws://127.0.0.1:9"), false)
+            .unwrap();
+        let links = HostLinkManager::new(registry.clone(), "self-server".to_string());
+        let link = test_link();
+        // Current epoch + matching target publishes.
+        assert!(links.insert_link_if_current(&view.registration_id, &link, 0));
+        assert!(links
+            .links
+            .lock()
+            .unwrap()
+            .contains_key(&view.registration_id));
+        // Disconnect bumps the epoch and drains; a publish
+        // still carrying the pre-disconnect epoch refuses.
+        links.disconnect_all().await;
+        assert!(links.links.lock().unwrap().is_empty());
+        assert!(!links.insert_link_if_current(&view.registration_id, &link, 0));
+        assert!(links.links.lock().unwrap().is_empty());
+        let epoch = links
+            .disconnect_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // Disabled mid-connect refuses at the current epoch.
+        registry
+            .update(&view.registration_id, None, Some(false), false)
+            .unwrap();
+        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        registry
+            .update(&view.registration_id, None, Some(true), false)
+            .unwrap();
+        // Retargeted mid-connect refuses: the link points at
+        // the old target.
+        registry
+            .add("producer", "dest", None, target("ws://127.0.0.1:10"), true)
+            .unwrap();
+        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        assert!(links.links.lock().unwrap().is_empty());
+        // Removed mid-connect refuses.
+        registry.remove(&view.registration_id).unwrap();
+        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        assert!(links.links.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
