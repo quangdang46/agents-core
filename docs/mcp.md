@@ -75,7 +75,20 @@ before a line is read, so the line being read counts against the
 bound instead of buffering unboundedly behind it. Dispatched
 request lines also share a 128 MiB byte budget (whole-MiB
 weights), so 32 near-cap lines cannot pin gigabytes; the reader
-backpressures until in-flight requests settle.
+backpressures until in-flight requests settle. Each request
+also charges the shared parse budget (the same account as the
+daemon, host-link, plugin, and provider readers) for its
+estimated parse expansion before parsing, held for the whole
+handler including the tool call: a number-dense line expands
+many times past its raw size, so raw-byte budgets alone do not
+bound the parsed trees. Past the budget the request is refused
+pre-parse with `-32603` and a `resource_limit:` message (null
+id — recovering the id would pay the parse being bounded) and
+the executor never runs. Responses are written in 64 KiB
+chunks under a 30 s no-progress deadline per chunk; a client
+that stops reading stdout trips it, in-flight tasks are
+aborted, and the server exits instead of hanging on the dead
+pipe after stdin closes.
 
 Errors follow JSON-RPC: `-32700` parse error, `-32600` invalid
 request envelope (batch/non-object, wrong `jsonrpc`, non-string
@@ -88,7 +101,7 @@ so the schemas carry no `maxLength`), a non-UTC schedule
 `timezone`, and `create_agent` with both `idempotencyKey`
 and `prompt` are refused before the executor runs),
 `-32603` internal
-error. A tool that runs and fails is not a JSON-RPC error: it
+error (including the pre-parse `resource_limit` refusal above). A tool that runs and fails is not a JSON-RPC error: it
 answers a normal result with `isError: true` and the message as
 text content. Core domain failures prefix that text with the
 canonical wire code (`agent_not_found: ...`,

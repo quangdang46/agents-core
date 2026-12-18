@@ -1,11 +1,13 @@
 //! Shared JSON parse-expansion budget.
 //!
 //! A raw frame cap (100 MiB on the daemon socket, host links,
-//! plugin stdio lines, and provider stdio lines) does not bound
+//! plugin stdio lines, provider stdio lines, and MCP stdio
+//! request lines) does not bound
 //! parsed memory: a number-dense frame (`[0,0,0,…]`, two raw
 //! bytes per element) expands into a `serde_json::Value` tree
 //! many times its raw size, and per-connection caps multiply
-//! that by connection / link / plugin / provider-child count.
+//! that by connection / link / plugin / provider-child /
+//! in-flight MCP request count.
 //! Charging raw length against a global budget therefore
 //! admitted parallel parses whose retained trees dwarfed the
 //! budget.
@@ -24,15 +26,18 @@
 //!
 //! One process-wide account ([`shared_parse_budget`]) is shared
 //! by the daemon inbound path, host-link readers, plugin
-//! stdout readers, and provider stdio readers (JSON-RPC and
-//! Pi), so expansion is bounded in total rather than per
-//! surface. Try-acquire only: past the cap the caller refuses
-//! (daemon close 1013 / `resource_limit`, host link dropped
-//! outcome-unknown, plugin / provider child killed like an
-//! oversize line) instead of queueing raw frames behind the
-//! budget. Where the parsed tree outlives the reader (a queued
-//! incoming message, a response oneshot), the guard travels
-//! with the item and releases when the consumer drops it.
+//! stdout readers, provider stdio readers (JSON-RPC and Pi),
+//! and the MCP stdio server, so expansion is bounded in total
+//! rather than per surface. Try-acquire only: past the cap the
+//! caller refuses (daemon close 1013 / `resource_limit`, host
+//! link dropped outcome-unknown, plugin / provider child
+//! killed like an oversize line, MCP request answered
+//! `-32603` `resource_limit` with a null id) instead of
+//! queueing raw frames behind the budget. Where the parsed
+//! tree outlives the reader (a queued incoming message, a
+//! response oneshot), the guard travels with the item and
+//! releases when the consumer drops it; the MCP handler holds
+//! its guard for the whole request, executor call included.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -198,8 +203,9 @@ impl Drop for ParseGuard {
 }
 
 /// The one process-wide parse account shared by the daemon
-/// inbound path, host-link readers, plugin stdout readers, and
-/// provider stdio readers (JSON-RPC and Pi).
+/// inbound path, host-link readers, plugin stdout readers,
+/// provider stdio readers (JSON-RPC and Pi), and the MCP
+/// stdio server.
 pub fn shared_parse_budget() -> Arc<ParseBudget> {
     static SHARED: OnceLock<Arc<ParseBudget>> = OnceLock::new();
     SHARED
