@@ -6,6 +6,30 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 47 (2026-12-18, stacked on main `3295538`, 10 units
+  + docs): loop-46 backlog done — forge cancellation token
+  into BoundedCommand (evict/abort kills local CLI group;
+  forge-side request may still land), MCP + provider stdio
+  parse-expansion charge on shared budget (JSON-RPC/Pi/
+  Claude/one-shot/OpenCode, guard travels with item).
+  New audit: agent.create+prompt and MCP create_agent
+  detached turns under long-RPC/in-flight caps; finish
+  notice generation/parent guards, no ghost queue; hello
+  limiter wait bounded by hello deadline; fanout
+  background cache, external-removal residue prune;
+  startup exit parity + local auth machine codes;
+  provider stdin WriteGuard poison-on-abort, Claude
+  reader-death kill/respawn; startup queue restore O(n)
+  + batched receipts, schedule fingerprint skip; fork
+  journal reconcile orphans at primary startup. Tests
+  1543 passed / 0 failed / 2 ignored measured workspace
+  stack head (loop 46 baseline 1487); fmt --check CI
+  package list clean on every loop-47 branch. Real
+  4-provider dogfood NOT claimed in coordinator env
+  (key absent; mock/smoke/error paths pass) — parent
+  re-runs real gate before shipping. Owner/design/
+  external list unchanged; rewind load-all perf and
+  receipt retention TTL remain backlog.
 - Loop 46 (2026-12-17, stacked on main `fa5c2ce`, 11 units
   + docs): loop-45 backlog done — JSONL migration streams
   through TEMP staging (later-duplicate-wins, validate
@@ -704,8 +728,8 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1300 passed / 0 failed / 2 ignored** measured loop 35
-  (`cargo test --workspace` on the stacked loop-31 units). Kernel
+- Tests: **1543 passed / 0 failed / 2 ignored** measured loop 47
+  (`cargo test --workspace` on the stacked loop-47 units). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
