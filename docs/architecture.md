@@ -45,8 +45,10 @@ owns business logic.
 Dependency direction is one way: surfaces depend on `agents-core`,
 `agents-providers` implements the core's provider traits, and
 `agents-store` adapts the domain crates for the core. Domain leaf crates
-depend only on sibling leaves. Nothing depends on the CLI, daemon, or
-MCP crates.
+depend only on sibling leaves. Nothing depends on the CLI or MCP
+crates; the CLI additionally depends on `agents-daemon` (daemon
+discovery/auth, host-link manager, WebSocket config for routed
+calls).
 
 Embedders configure the core through `CoreConfig`, of which only `home`
 and `append_system_prompt` take effect. Its `listen`, `providers`, and

@@ -6,7 +6,44 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 50 (2026-12-18, stacked on main `d55a84f`, 11 units
+- Loop 51 (2026-12-18, stacked on main `b28cd1e`, 12 units
+  + docs): provider honesty audit — providerOptions rejected
+  key-specifically on drivers that consume none
+  (supportsProviderOptions, Claude/Codex/OpenCode serve
+  only); modeId validated against each driver spec at
+  create/resume/set_mode, ACP pre-spawn catalog modes
+  unknown (modes: [], incomplete) instead of a synthetic
+  default; ACP model/mode config options verified against
+  advertisement and the agent's reported current value,
+  set_model(None) clear semantics defined per driver
+  (unknown/unsendable default refuses, stamp untouched);
+  unresolvable/malformed OpenCode models fail explicitly,
+  Pi bare-model rule unified (create/resume accept, live
+  switch to a different bare id refuses with guidance);
+  stored MCP/MSP/provider-override config with no consumer
+  fails instead of reporting applied. New audit: schedule
+  target/config keys strict, nested attachments refused
+  with path; plugin initialize/shutdown_all abort guards
+  (cancel group-kills, settles failed, no wedged manager);
+  provider close wins respawn races, spawn-readiness abort
+  group-kills; finish-resume cap with durable FIFO excess,
+  RAII host-link budget, detached config reload behind a
+  commit gate; file watcher setup streams under the watch
+  cap, stale attempts cannot install; CLI host add/remove
+  route via daemon (link invalidation), labels/schedules
+  refresh on list; CLI plugin/schedule/forge parity
+  (plugins_disabled shapes, real schedule status, empty
+  update refused, forge poll target cap) and
+  --notify-on-finish/--no-notify-on-finish flags. Tests
+  1727 passed / 0 failed / 2 ignored measured workspace
+  stack head (loop 50 baseline 1678); fmt --check CI
+  package list clean on every loop-51 branch. Real
+  4-provider dogfood NOT claimed in coordinator env (key
+  absent; auth fail-closed and error paths pass) — parent
+  re-runs real gate before shipping. Owner/design/external
+  list unchanged; receipt retention TTL (owner) remains
+  backlog.
+- Loop 50 (2026-12-18, merged to main `b28cd1e` through PR #666, 11 units
   + docs): loop-49 backlog done — queue entry descriptors
   cache serialized bytes/text digest/store fingerprint at
   admit (Arc text, persist fingerprint O(rows), unchanged
