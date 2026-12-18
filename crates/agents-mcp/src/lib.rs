@@ -2950,6 +2950,47 @@ const MAX_STDIO_IN_FLIGHT: usize = 32;
 /// lines in flight, however they are split across requests.
 /// One maximum-size (100 MiB) line still fits alone.
 const MAX_STDIO_IN_FLIGHT_BYTE_UNITS: u32 = 128;
+/// No-progress deadline for one chunk of a stdio response
+/// write. A client that stops reading stdout otherwise parks
+/// the writer forever on a full pipe: responses queue behind
+/// it, dispatched tasks block sending, and `serve_stdio`
+/// never exits even after stdin closes. The deadline is per
+/// 64 KiB chunk, not per response, so a large response to a
+/// client that keeps reading makes progress and never trips
+/// it. On expiry the writer signals close and in-flight
+/// tasks are aborted instead of settling into a dead pipe.
+const STDIO_WRITER_PROGRESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Write one response line in chunks, each bounded by the
+/// no-progress deadline (see
+/// [`STDIO_WRITER_PROGRESS_DEADLINE`]).
+async fn write_response_with_progress_deadline<W>(
+    stdout: &mut W,
+    response: &str,
+    chunk_deadline: std::time::Duration,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+    let stalled = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "MCP stdio write stalled (client not reading)",
+        )
+    };
+    for chunk in response.as_bytes().chunks(64 * 1024) {
+        tokio::time::timeout(chunk_deadline, stdout.write_all(chunk))
+            .await
+            .map_err(|_| stalled())??;
+    }
+    tokio::time::timeout(chunk_deadline, stdout.write_all(b"\n"))
+        .await
+        .map_err(|_| stalled())??;
+    tokio::time::timeout(chunk_deadline, stdout.flush())
+        .await
+        .map_err(|_| stalled())?
+}
 
 /// Weight of one request line against the byte budget:
 /// whole MiB, rounded up, at least 1, never more than the
@@ -3008,7 +3049,38 @@ impl McpServer {
     /// Handle one JSON-RPC request line. Returns the response line, or
     /// `None` for notifications (no `id`) which get no reply.
     pub async fn handle_request(&self, line: &str) -> Option<String> {
-        let req: Value = match serde_json::from_str(line) {
+        self.handle_request_with_budget(line, &agents_core::parse_budget::shared_parse_budget())
+            .await
+    }
+
+    /// [`Self::handle_request`] against an explicit parse
+    /// budget: `serve_stdio_bounded` injects one so tests can
+    /// use a small account; production charges the shared
+    /// account (see `agents_core::parse_budget`).
+    async fn handle_request_with_budget(
+        &self,
+        line: &str,
+        parse_budget: &Arc<agents_core::parse_budget::ParseBudget>,
+    ) -> Option<String> {
+        // Charge the estimated parse expansion before parsing:
+        // the 100 MiB line cap and the 128 MiB dispatched-byte
+        // budget bound raw lines, but a number-dense line
+        // expands into a `Value` tree many times its raw size,
+        // and 32 in flight multiply that. The guard is held
+        // for the whole handler — raw line, parsed tree, and
+        // the arguments moved into the executor are retained
+        // until the response is built — and releases on every
+        // return path. Refusal answers `-32603` with a null id:
+        // recovering the id would mean paying the parse this
+        // budget exists to bound.
+        let Some(_parse_guard) = parse_budget.try_acquire_json(line.as_bytes()) else {
+            return Some(error_response(
+                None,
+                -32603,
+                "resource_limit: request parse expansion exceeds the shared parse budget; retry",
+            ));
+        };
+        let mut req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
                 return Some(error_response(
@@ -3026,28 +3098,41 @@ impl McpServer {
         // shapes fell through to method-not-found/defaults.
         let valid_id =
             |v: &Value| v.as_str().is_some() || v.as_i64().is_some() || v.as_u64().is_some();
-        let id = req.get("id").cloned();
-        let echo_id = id.clone().filter(|v| valid_id(v));
         let envelope_ok = req.is_object()
             && req.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
             && req
                 .get("method")
                 .and_then(|m| m.as_str())
                 .is_some_and(|m| !m.is_empty())
-            && id.as_ref().is_none_or(valid_id)
+            && req.get("id").is_none_or(valid_id)
             && req.get("params").is_none_or(|p| p.is_object());
+        // Move id/method/params out of the parsed object by
+        // value instead of cloning them: params (and the tool
+        // arguments inside it) can be frame-sized, and a clone
+        // would double the retained tree the parse guard just
+        // charged for. A non-object request has no fields to
+        // move and falls into the envelope refusal below.
+        let (id, method, params) = match &mut req {
+            Value::Object(map) => (
+                map.remove("id"),
+                match map.remove("method") {
+                    Some(Value::String(method)) => method,
+                    _ => String::new(),
+                },
+                map.remove("params").unwrap_or(Value::Null),
+            ),
+            _ => (None, String::new(), Value::Null),
+        };
         if !envelope_ok {
             return Some(error_response(
-                echo_id,
+                id.filter(|v| valid_id(v)),
                 -32600,
                 "Invalid Request: expected a JSON-RPC 2.0 object with a string method, string/integer id, and object params",
             ));
         }
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         // Notifications (no id) never get a response.
         id.as_ref()?;
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
-        let result: Result<Value, String> = match method {
+        let result: Result<Value, String> = match method.as_str() {
             "initialize" => {
                 let client_version = params
                     .get("protocolVersion")
@@ -3083,7 +3168,14 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                // Arguments move out of params by value (see
+                // the envelope move above); absent arguments
+                // keep the historical empty-object default,
+                // an explicit null stays null for validation.
+                let args = match params {
+                    Value::Object(mut map) => map.remove("arguments").unwrap_or(json!({})),
+                    _ => json!({}),
+                };
                 let catalog = match self.executor.refresh_catalog().await {
                     Ok(catalog) => catalog,
                     Err(e) => {
@@ -3155,22 +3247,29 @@ impl McpServer {
             stdout,
             MAX_STDIO_IN_FLIGHT,
             MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+            agents_core::parse_budget::shared_parse_budget(),
+            STDIO_WRITER_PROGRESS_DEADLINE,
         )
         .await
     }
 
+    /// `serve_stdio_inner` with explicit bounds: tests inject
+    /// a small parse budget and a short writer deadline;
+    /// production passes the shared budget and
+    /// [`STDIO_WRITER_PROGRESS_DEADLINE`].
     async fn serve_stdio_bounded<R, W>(
         &self,
         mut reader: R,
         mut stdout: W,
         max_in_flight: usize,
         byte_budget_units: u32,
+        parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
+        writer_deadline: std::time::Duration,
     ) -> std::io::Result<()>
     where
         R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        use tokio::io::AsyncWriteExt;
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
@@ -3184,16 +3283,19 @@ impl McpServer {
             executor: self.executor.clone(),
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-        // Broken-pipe close signal: if the client closed stdout
-        // (EPIPE on write) the reader must stop too — otherwise
-        // serve hangs until stdin EOF while every response is
-        // discarded, and the process never exits.
+        // Close signal: if the client closed stdout (EPIPE on
+        // write) or stopped reading it (writer progress
+        // deadline) the reader must stop too — otherwise serve
+        // hangs until stdin EOF (or, after EOF, on tasks
+        // blocked sending into the stalled writer's channel)
+        // while every response is discarded, and the process
+        // never exits.
         let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
         let writer = tokio::spawn(async move {
             while let Some(response) = rx.recv().await {
-                if stdout.write_all(response.as_bytes()).await.is_err()
-                    || stdout.write_all(b"\n").await.is_err()
-                    || stdout.flush().await.is_err()
+                if write_response_with_progress_deadline(&mut stdout, &response, writer_deadline)
+                    .await
+                    .is_err()
                 {
                     let _ = close_tx.send(true);
                     break;
@@ -3253,9 +3355,18 @@ impl McpServer {
                         }
                         result = agents_core::line_reader::discard_until_newline(&mut reader) => result?,
                     }
-                    let _ = tx
-                        .send(error_response(None, -32700, "line exceeds 100 MiB cap"))
-                        .await;
+                    // Select on close: a stalled writer fills
+                    // the response channel, and this send must
+                    // not park the reader past the writer's
+                    // progress deadline.
+                    tokio::select! {
+                        biased;
+                        _ = close_rx.changed() => {
+                            client_closed = true;
+                            break;
+                        }
+                        _ = tx.send(error_response(None, -32700, "line exceeds 100 MiB cap")) => {}
+                    }
                     continue;
                 }
                 agents_core::line_reader::BoundedLine::Eof => break,
@@ -3284,21 +3395,43 @@ impl McpServer {
             };
             let server = server.clone();
             let tx = tx.clone();
+            let parse_budget = parse_budget.clone();
             tasks.spawn(async move {
                 let _permit = permit;
                 let _byte_permit = byte_permit;
-                if let Some(response) = server.handle_request(&trimmed).await {
+                if let Some(response) = server
+                    .handle_request_with_budget(&trimmed, &parse_budget)
+                    .await
+                {
                     let _ = tx.send(response).await;
                 }
             });
             while tasks.try_join_next().is_some() {}
+        }
+        if *close_rx.borrow() {
+            client_closed = true;
         }
         if client_closed {
             // Nobody is reading responses; do not wait for
             // in-flight calls to settle into a dead pipe.
             tasks.abort_all();
         }
-        while tasks.join_next().await.is_some() {}
+        // Drain, but keep watching the close signal: stdin
+        // EOF does not mean the client is still reading. If
+        // the writer stalls (progress deadline) or EPIPEs
+        // while tasks are blocked sending responses or still
+        // executing, abort them instead of waiting forever —
+        // serve must exit bounded after stdin closes.
+        while !tasks.is_empty() {
+            tokio::select! {
+                biased;
+                _ = close_rx.changed(), if !client_closed => {
+                    client_closed = true;
+                    tasks.abort_all();
+                }
+                _ = tasks.join_next() => {}
+            }
+        }
         drop(tx);
         let _ = writer.await;
         Ok(())
@@ -3536,7 +3669,14 @@ mod tests {
         // far under the 32 count bound.
         let serve = tokio::spawn(async move {
             server
-                .serve_stdio_bounded(BufReader::new(server_in), server_out, 32, 4)
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    32,
+                    4,
+                    agents_core::parse_budget::shared_parse_budget(),
+                    STDIO_WRITER_PROGRESS_DEADLINE,
+                )
                 .await
         });
         let pad = "x".repeat(3 * 1024 * 1024 / 2);
@@ -3577,6 +3717,315 @@ mod tests {
         }
         assert_eq!(responses, 6);
         serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_parse_budget_refuses_dense_admits_string_heavy_and_releases() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct CountingExecutor {
+            entered: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ToolExecutor for CountingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let server = McpServer::new(Arc::new(CountingExecutor {
+            entered: entered.clone(),
+        }));
+        // One string-heavy line below charges ~132 KiB (raw +
+        // string content); the budget fits exactly one. The
+        // number-dense line of the same raw size charges
+        // >2 MiB (32k nodes) and must be refused pre-parse.
+        let budget = agents_core::parse_budget::ParseBudget::new(200_000);
+        let (mut client_in, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve_budget = budget.clone();
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    MAX_STDIO_IN_FLIGHT,
+                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+                    serve_budget,
+                    STDIO_WRITER_PROGRESS_DEADLINE,
+                )
+                .await
+        });
+        let mut responses = BufReader::new(client_out).lines();
+        let dense = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"list_agents\",\"arguments\":{{}},\"dense\":[{}0]}}}}",
+            "0,".repeat(32 * 1024)
+        );
+        client_in
+            .write_all(format!("{dense}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp: Value =
+            serde_json::from_str(&responses.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp["error"]["code"], -32603, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("resource_limit:")),
+            "{resp}"
+        );
+        assert!(resp["id"].is_null(), "refusal is pre-parse: {resp}");
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            0,
+            "dense request reached the executor"
+        );
+        // String-heavy line of the same raw size passes, twice
+        // in sequence: the second only fits if the first
+        // request's guard was released when it finished.
+        let text = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"list_agents\",\"arguments\":{{}},\"pad\":\"{}\"}}}}",
+            "x".repeat(64 * 1024)
+        );
+        for _ in 0..2 {
+            client_in
+                .write_all(format!("{text}\n").as_bytes())
+                .await
+                .unwrap();
+            let resp: Value =
+                serde_json::from_str(&responses.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(resp.get("result").is_some(), "{resp}");
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        client_in.shutdown().await.unwrap();
+        serve.await.unwrap().unwrap();
+        assert_eq!(budget.used_bytes(), 0, "parse guard leaked");
+    }
+
+    #[tokio::test]
+    async fn stdio_parse_budget_refuses_second_concurrent_dense_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            release: release_rx,
+        }));
+        // One dense line charges ~540 KiB; the budget fits one
+        // in flight, not two. The first holds its guard for
+        // the whole handler, including the executor call.
+        let budget = agents_core::parse_budget::ParseBudget::new(800_000);
+        let (mut client_in, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve_budget = budget.clone();
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    MAX_STDIO_IN_FLIGHT,
+                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+                    serve_budget,
+                    STDIO_WRITER_PROGRESS_DEADLINE,
+                )
+                .await
+        });
+        let dense = |id: u64| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"list_agents\",\"arguments\":{{}},\"dense\":[{}0]}}}}",
+                "0,".repeat(8 * 1024)
+            )
+        };
+        client_in
+            .write_all(format!("{}\n", dense(1)).as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert!(budget.used_bytes() > 0, "guard held during executor call");
+        client_in
+            .write_all(format!("{}\n", dense(2)).as_bytes())
+            .await
+            .unwrap();
+        let mut responses = BufReader::new(client_out).lines();
+        // The first response back is the second request's
+        // refusal; the first is still blocked in the executor.
+        let resp: Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), responses.next_line())
+                .await
+                .expect("second dense request must be refused, not queued")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32603, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("resource_limit:")),
+            "{resp}"
+        );
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            1,
+            "second dense request reached the executor"
+        );
+        release_tx.send(true).unwrap();
+        client_in.shutdown().await.unwrap();
+        let resp: Value =
+            serde_json::from_str(&responses.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp["id"], 1, "{resp}");
+        assert!(resp.get("result").is_some(), "{resp}");
+        serve.await.unwrap().unwrap();
+        assert_eq!(budget.used_bytes(), 0, "parse guard leaked");
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_writer_stall_exits_bounded_after_stdin_close() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        // Writer that never accepts a byte: the client stopped
+        // reading stdout. Responses fill the writer channel,
+        // dispatched tasks block sending, and stdin then
+        // closes — serve must still exit once the writer
+        // progress deadline trips and aborts the tasks,
+        // instead of hanging on the dead pipe forever.
+        struct StalledWriter;
+        impl tokio::io::AsyncWrite for StalledWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let server = mock_server();
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    StalledWriter,
+                    MAX_STDIO_IN_FLIGHT,
+                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+                    agents_core::parse_budget::shared_parse_budget(),
+                    std::time::Duration::from_millis(100),
+                )
+                .await
+        });
+        // More pings than the response channel + in-flight
+        // bound can absorb, so tasks end up blocked sending.
+        for id in 0..200 {
+            client_in
+                .write_all(
+                    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        client_in.shutdown().await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must exit bounded when the client stops reading")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn stdio_writer_progress_deadline_is_per_chunk_not_per_response() {
+        // Accepts one 64 KiB chunk every 60 ms: a 256 KiB
+        // response takes ~240 ms total, past the 100 ms
+        // deadline, but each chunk makes progress inside it.
+        struct SlowWriter {
+            next_ready: Option<std::time::Instant>,
+            written: usize,
+        }
+        impl tokio::io::AsyncWrite for SlowWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if let Some(ready) = self.next_ready {
+                    let now = std::time::Instant::now();
+                    if now < ready {
+                        let waker = cx.waker().clone();
+                        let wait = ready - now;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(wait).await;
+                            waker.wake();
+                        });
+                        return std::task::Poll::Pending;
+                    }
+                }
+                let n = buf.len().min(64 * 1024);
+                self.written += n;
+                self.next_ready =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(60));
+                std::task::Poll::Ready(Ok(n))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut writer = SlowWriter {
+            next_ready: None,
+            written: 0,
+        };
+        let response = "x".repeat(256 * 1024);
+        write_response_with_progress_deadline(
+            &mut writer,
+            &response,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .expect("progressing writer must not trip the per-chunk deadline");
+        assert_eq!(writer.written, response.len() + 1);
     }
 
     #[test]
