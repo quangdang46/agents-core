@@ -629,28 +629,139 @@ impl AcpTransport {
     }
 }
 
+/// The ACP major protocol version this client speaks: the
+/// `initialize` request sends it, and the response must
+/// report exactly it (ACP initialization: the agent echoes
+/// the requested version when it supports it, otherwise
+/// answers its latest, and the client closes on mismatch).
+const ACP_PROTOCOL_VERSION: u64 = 1;
+
+/// `initialize` result `protocolVersion`: required, and
+/// exactly the integer [`ACP_PROTOCOL_VERSION`] — the same
+/// strict check the plugin runtime applies to its
+/// `initialize` result. Missing and wrong-typed (string,
+/// float, null, negative, bool) are distinguished from an
+/// integer this client does not speak, so an agent author
+/// can tell a malformed result from a version skew. The
+/// wrong-typed value itself is never echoed (it can be an
+/// arbitrarily large string/object); its JSON type is.
+fn validate_acp_protocol_version(provider: &str, initialized: &Value) -> Result<()> {
+    match initialized.get("protocolVersion") {
+        None => Err(AgentsError::provider(
+            provider,
+            format!(
+                "ACP initialize result is missing required 'protocolVersion' \
+                 (integer {ACP_PROTOCOL_VERSION})"
+            ),
+        )),
+        Some(raw) => match raw.as_u64() {
+            Some(version) if version == ACP_PROTOCOL_VERSION => Ok(()),
+            Some(version) => Err(AgentsError::provider(
+                provider,
+                format!(
+                    "ACP protocolVersion {version} unsupported \
+                     (this client speaks {ACP_PROTOCOL_VERSION})"
+                ),
+            )),
+            None => Err(AgentsError::provider(
+                provider,
+                format!(
+                    "ACP protocolVersion must be the integer \
+                     {ACP_PROTOCOL_VERSION}, got {}",
+                    match raw {
+                        Value::Null => "null",
+                        Value::Bool(_) => "a boolean",
+                        Value::Number(_) => "a non-integer number",
+                        Value::String(_) => "a string",
+                        Value::Array(_) => "an array",
+                        Value::Object(_) => "an object",
+                    }
+                ),
+            )),
+        },
+    }
+}
+
+/// Whether the advertised `configOptions` carry a mode
+/// select: the only proven dynamic-mode surface
+/// (`session/set_config_option` on that select).
+fn advertises_mode_select(options: &[AcpConfigOption]) -> bool {
+    find_option(options, "mode").is_some()
+}
+
+/// Reject `http`/`sse` MCP servers the agent did not
+/// advertise in `agentCapabilities.mcpCapabilities`
+/// (omitted means unsupported, per ACP capability rules;
+/// stdio is the baseline and always passes). Key-specific
+/// and sorted like the format validation, so the reported
+/// server is deterministic; urls and header values
+/// (credentials) never appear in the error.
+fn validate_mcp_transports(
+    provider: &str,
+    servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
+    mcp_http: bool,
+    mcp_sse: bool,
+) -> Result<()> {
+    use agents_core::provider::McpServerConfig;
+    let Some(servers) = servers.filter(|servers| !servers.is_empty()) else {
+        return Ok(());
+    };
+    let mut names: Vec<&String> = servers.keys().collect();
+    names.sort();
+    for name in names {
+        let (transport, advertised) = match &servers[name] {
+            McpServerConfig::Http { .. } => ("http", mcp_http),
+            McpServerConfig::Sse { .. } => ("sse", mcp_sse),
+            McpServerConfig::Stdio { .. } => continue,
+        };
+        if !advertised {
+            return Err(AgentsError::InvalidConfig(format!(
+                "mcpServers[{name:?}].type: '{transport}' MCP servers are not \
+                 supported by provider '{provider}' (the ACP agent did not \
+                 advertise agentCapabilities.mcpCapabilities.{transport} in \
+                 initialize, so the server would not be connected): use type \
+                 'stdio', or choose a provider that advertises {transport} MCP \
+                 (docs/providers.md capability matrix)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Single capability constructor for client and session.
-/// `load_session`/`fork` are learned from `initialize`
-/// (`agentCapabilities.loadSession` / `sessionCapabilities.fork`);
-/// the client advertises the conservative pre-initialize
-/// view (`load_session: false` until learned — the bool
-/// has no unknown spelling, so it must not claim resume it
-/// has not proven — fork unknown/`None`) and each
-/// session the learned truth, so a no-load agent never
-/// claims persistence it cannot resume. The client caches
-/// the learned flags after the first spawn
+/// `load_session`/`fork`/`http_mcp` are learned from
+/// `initialize` (`agentCapabilities.loadSession` /
+/// `sessionCapabilities.fork` /
+/// `agentCapabilities.mcpCapabilities.http`) and
+/// `dynamic_modes` from the session's advertised mode
+/// select; the client advertises the conservative
+/// pre-initialize view (`load_session`/`dynamic_modes`
+/// false until learned — the bools have no unknown
+/// spelling, so they must not claim resume or mode
+/// switching not yet proven — fork/http unknown/`None`)
+/// and each session the learned truth, so a no-load agent
+/// never claims persistence it cannot resume and an agent
+/// with no mode select never claims dynamic modes. The
+/// client caches the learned flags after the first spawn
 /// (`learned_capabilities`) and serves them through
 /// `capabilities_snapshot`, so `provider.list` stops
-/// reporting unknown fork / unproven persistence once any
-/// session has initialized; before that, fork absent means
-/// unknown, not unsupported (docs/providers.md).
-fn acp_capabilities(load_session: bool, fork: Option<bool>) -> AgentCapabilityFlags {
+/// reporting unknown fork/http and unproven
+/// persistence/dynamic modes once a session has spawned;
+/// before that, an absent optional flag means unknown, not
+/// unsupported (docs/providers.md).
+fn acp_capabilities(
+    load_session: bool,
+    fork: Option<bool>,
+    http_mcp: Option<bool>,
+    dynamic_modes: bool,
+) -> AgentCapabilityFlags {
     AgentCapabilityFlags {
         supports_streaming: true,
         supports_session_persistence: load_session,
         supports_fork_current: fork,
-        supports_dynamic_modes: true,
+        supports_dynamic_modes: dynamic_modes,
         supports_mcp_servers: true,
+        supports_http_mcp_servers: http_mcp,
         // ACP session/new + session/load carry no proven
         // system prompt field in-tree (opencode-acp included:
         // it is not the serve driver): reject, never drop.
@@ -685,6 +796,12 @@ pub struct AcpClient {
     /// Capabilities learned from the last `initialize`;
     /// `capabilities_snapshot` serves these once known.
     learned_capabilities: Arc<Mutex<Option<AgentCapabilityFlags>>>,
+    /// `(http, sse)` from the last `initialize`'s
+    /// `agentCapabilities.mcpCapabilities`, for pre-spawn
+    /// `validate_mcp_servers` once known (`None` = unknown,
+    /// pass through; the fresh spawn re-checks). The flags
+    /// cache cannot carry `sse` (no such capability flag).
+    learned_mcp_transports: Arc<Mutex<Option<(bool, bool)>>>,
     /// Agent's own default model: the model select's current
     /// value on a fresh `session/new`, before any selection
     /// applies. Cached so a later resume (whose `session/load`
@@ -703,23 +820,28 @@ impl AcpClient {
         let binary_path = crate::process::find_binary(&spec.binary);
         AcpClient {
             spec,
-            capabilities: acp_capabilities(false, None),
+            capabilities: acp_capabilities(false, None, None, false),
             binary_path,
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
+            learned_mcp_transports: Arc::new(Mutex::new(None)),
             default_model_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 /// Capabilities learned from `initialize`:
-/// `sessionCapabilities.close` / `.fork` and top-level
-/// `agentCapabilities.loadSession`.
+/// `sessionCapabilities.close` / `.fork`, top-level
+/// `agentCapabilities.loadSession`, and
+/// `agentCapabilities.mcpCapabilities.http` / `.sse`
+/// (omitted or non-`true` means unsupported).
 #[derive(Clone, Copy)]
 struct AcpLearnedCaps {
     close: bool,
     fork: bool,
     load_session: bool,
+    mcp_http: bool,
+    mcp_sse: bool,
 }
 
 impl AcpClient {
@@ -754,7 +876,7 @@ impl AcpClient {
             transport.request_timeout(
                 "initialize",
                 json!({
-                    "protocolVersion": 1,
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
                     "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
                     "clientInfo": { "name": "agents-core", "version": "0.1.0" },
                 }),
@@ -769,6 +891,17 @@ impl AcpClient {
                 return Err(e);
             }
         };
+        // Strict version check before anything is learned
+        // or sent: a missing/wrong-typed/unsupported
+        // `protocolVersion` refuses (and kills the child)
+        // instead of speaking v1 shapes at an agent that
+        // never agreed to them. A provider error, not a
+        // stale handle: resume must not mask it with a
+        // fresh session.
+        if let Err(e) = validate_acp_protocol_version(&self.spec.id, &initialized) {
+            transport.kill_child();
+            return Err(e);
+        }
         let agent_caps = initialized
             .get("agentCapabilities")
             .or_else(|| initialized.get("capabilities"));
@@ -784,16 +917,44 @@ impl AcpClient {
         let load_session = agent_caps
             .and_then(|caps| caps.get("loadSession"))
             .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
+        // `mcpCapabilities.http` / `.sse` are booleans
+        // defaulting false: only an explicit `true`
+        // advertises the transport (stdio is baseline).
+        let mcp_caps = agent_caps.and_then(|caps| caps.get("mcpCapabilities"));
+        let mcp_transport = |name: &str| {
+            mcp_caps
+                .and_then(|caps| caps.get(name))
+                .is_some_and(|v| v.as_bool() == Some(true))
+        };
         let learned = AcpLearnedCaps {
             close: advertised("close"),
             fork: advertised("fork"),
             load_session,
+            mcp_http: mcp_transport("http"),
+            mcp_sse: mcp_transport("sse"),
         };
-        // Cache for provider.list / capabilities_snapshot:
-        // after the first spawn the wire reports the learned
-        // truth instead of unknown fork + unproven load.
-        *self.learned_capabilities.lock().unwrap() =
-            Some(acp_capabilities(learned.load_session, Some(learned.fork)));
+        // Cache for provider.list / capabilities_snapshot
+        // and pre-spawn MCP validation: after the first
+        // spawn the wire reports the learned truth instead
+        // of unknown fork/http + unproven load. Dynamic
+        // modes are per-session (the mode select rides
+        // `session/new`/`session/load`, not `initialize`),
+        // so preserve the last session's answer here;
+        // `build_session` overwrites it with the new
+        // session's truth.
+        let dynamic_modes = self
+            .learned_capabilities
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|caps| caps.supports_dynamic_modes);
+        *self.learned_capabilities.lock().unwrap() = Some(acp_capabilities(
+            learned.load_session,
+            Some(learned.fork),
+            Some(learned.mcp_http),
+            dynamic_modes,
+        ));
+        *self.learned_mcp_transports.lock().unwrap() = Some((learned.mcp_http, learned.mcp_sse));
         Ok((transport, incoming, learned))
     }
 
@@ -801,10 +962,11 @@ impl AcpClient {
     pub fn with_binary(spec: AcpSpec, binary_path: PathBuf) -> Self {
         AcpClient {
             spec,
-            capabilities: acp_capabilities(false, None),
+            capabilities: acp_capabilities(false, None, None, false),
             binary_path: Some(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
+            learned_mcp_transports: Arc::new(Mutex::new(None)),
             default_model_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -852,6 +1014,17 @@ impl AcpClient {
         }
         let default_model = crate::common::default_model(&self.spec.models)
             .or_else(|| self.default_model_cache.lock().unwrap().clone());
+        let dynamic_modes = advertises_mode_select(&config_options);
+        // The session's advertised mode select is the
+        // dynamic-modes truth; cache it for
+        // `capabilities_snapshot` alongside the
+        // initialize-learned flags.
+        *self.learned_capabilities.lock().unwrap() = Some(acp_capabilities(
+            learned.load_session,
+            Some(learned.fork),
+            Some(learned.mcp_http),
+            dynamic_modes,
+        ));
         let session = Arc::new(AcpSession {
             provider: self.spec.id.to_string(),
             session_id,
@@ -864,13 +1037,26 @@ impl AcpClient {
             supports_fork: learned.fork,
             config_options: Mutex::new(config_options),
             catalog_cache: self.catalog_cache.clone(),
+            learned_capabilities: self.learned_capabilities.clone(),
             synthetic_model: self
                 .spec
                 .models
                 .is_empty()
                 .then(|| acp_synthetic_model(&self.spec.id)),
             default_model,
-            capabilities: acp_capabilities(learned.load_session, Some(learned.fork)),
+            capabilities: acp_capabilities(
+                learned.load_session,
+                Some(learned.fork),
+                Some(learned.mcp_http),
+                false,
+            ),
+            capabilities_dynamic_modes: acp_capabilities(
+                learned.load_session,
+                Some(learned.fork),
+                Some(learned.mcp_http),
+                true,
+            ),
+            dynamic_modes: AtomicBool::new(dynamic_modes),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: Mutex::new(HashMap::new()),
@@ -909,7 +1095,18 @@ impl AgentClient for AcpClient {
             &self.spec.id,
             agents_core::provider::McpServerFormat::Acp,
             servers,
-        )
+        )?;
+        // http/sse additionally need the agent's
+        // `mcpCapabilities` advertisement, learned at
+        // `initialize`: unknown pre-spawn passes through
+        // (create/resume re-check against the fresh spawn
+        // before `session/new`/`session/load`), a learned
+        // unadvertised transport rejects here, before any
+        // record is persisted or process spawned.
+        if let Some((mcp_http, mcp_sse)) = *self.learned_mcp_transports.lock().unwrap() {
+            validate_mcp_transports(&self.spec.id, servers, mcp_http, mcp_sse)?;
+        }
+        Ok(())
     }
 
     async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
@@ -923,6 +1120,19 @@ impl AgentClient for AcpClient {
         )?;
         self.validate_cached_mode(config.mode_id.as_deref())?;
         let (transport, mut incoming, learned) = self.spawn_initialized(config).await?;
+        // Authoritative transport check against this
+        // spawn's `mcpCapabilities`, before the servers
+        // ride `session/new` to an agent that never
+        // advertised connecting to them.
+        if let Err(e) = validate_mcp_transports(
+            &self.spec.id,
+            config.mcp_servers.as_ref(),
+            learned.mcp_http,
+            learned.mcp_sse,
+        ) {
+            transport.kill_child();
+            return Err(e);
+        }
         let new_session = crate::jsonrpc::drain_while(
             &mut incoming,
             transport.request_timeout(
@@ -1007,6 +1217,20 @@ impl AgentClient for AcpClient {
             ));
         }
         let (transport, mut incoming, learned) = self.spawn_initialized(overrides).await?;
+        // Transport check before the stale-handle check:
+        // an unadvertised http/sse server is an invalid
+        // config that must propagate, not a stale handle
+        // the core would mask with a fresh session (which
+        // would then fail the same check anyway).
+        if let Err(e) = validate_mcp_transports(
+            &self.spec.id,
+            overrides.mcp_servers.as_ref(),
+            learned.mcp_http,
+            learned.mcp_sse,
+        ) {
+            transport.kill_child();
+            return Err(e);
+        }
         if !learned.load_session {
             transport.kill_child();
             return Err(AgentsError::stale_session_handle(
@@ -1140,6 +1364,10 @@ pub struct AcpSession {
     supports_fork: bool,
     config_options: Mutex<Vec<AcpConfigOption>>,
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
+    /// Client's learned-flags cache, so a mid-session
+    /// mode-select change keeps `capabilities_snapshot`
+    /// (provider.list) in step with this session.
+    learned_capabilities: Arc<Mutex<Option<AgentCapabilityFlags>>>,
     /// Synthetic catalog model id to normalize away, when
     /// no models are configured (see `acp_synthetic_model`).
     synthetic_model: Option<String>,
@@ -1152,7 +1380,16 @@ pub struct AcpSession {
     /// clear then refuses instead of stamping `None` while
     /// the agent keeps its current model.
     default_model: Option<String>,
+    /// Capability flags with `supports_dynamic_modes:
+    /// false`; `capabilities_dynamic_modes` is the same
+    /// flags with it `true`. `capabilities()` returns
+    /// whichever `dynamic_modes` selects, so a
+    /// `config_option_update` that adds/removes the mode
+    /// select is reflected without interior mutation of a
+    /// borrowed flags value.
     capabilities: AgentCapabilityFlags,
+    capabilities_dynamic_modes: AgentCapabilityFlags,
+    dynamic_modes: AtomicBool,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     /// Grace for `session/cancel` to resolve the prompt before
     /// the child is killed (never reused with a live turn).
@@ -1164,6 +1401,21 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
+    /// Adopt a newly advertised `configOptions` list
+    /// (`session/set_config_option` response or
+    /// `config_option_update`): the mode select's presence
+    /// is the dynamic-modes truth, and the catalog cache
+    /// follows the same list.
+    fn adopt_config_options(&self, options: Vec<AcpConfigOption>) {
+        let dynamic_modes = advertises_mode_select(&options);
+        self.dynamic_modes.store(dynamic_modes, Ordering::SeqCst);
+        if let Some(caps) = self.learned_capabilities.lock().unwrap().as_mut() {
+            caps.supports_dynamic_modes = dynamic_modes;
+        }
+        *self.config_options.lock().unwrap() = options;
+        self.refresh_catalog_cache();
+    }
+
     fn refresh_catalog_cache(&self) {
         if let Some(mut catalog) =
             catalog_from_options(&self.provider, &self.config_options.lock().unwrap())
@@ -1333,8 +1585,7 @@ impl AcpSession {
             // even when it did not apply the request: adopt
             // it so runtime info stamps the actual current
             // value, then fail below.
-            *self.config_options.lock().unwrap() = options;
-            self.refresh_catalog_cache();
+            self.adopt_config_options(options);
         }
         if reported.as_deref() != Some(value) {
             return Err(AgentsError::provider(
@@ -1517,8 +1768,7 @@ impl AcpSession {
                         {
                             let options = parse_config_options(update);
                             if !options.is_empty() {
-                                *self.config_options.lock().unwrap() = options;
-                                self.refresh_catalog_cache();
+                                self.adopt_config_options(options);
                             }
                         }
                         // Accumulate assistant text for the run result.
@@ -1702,7 +1952,11 @@ impl AgentSession for AcpSession {
     }
 
     fn capabilities(&self) -> &AgentCapabilityFlags {
-        &self.capabilities
+        if self.dynamic_modes.load(Ordering::SeqCst) {
+            &self.capabilities_dynamic_modes
+        } else {
+            &self.capabilities
+        }
     }
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult> {
@@ -2159,9 +2413,12 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
             synthetic_model: None,
             default_model: None,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(true, None, None, false),
+            capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
+            dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: Mutex::new(HashMap::new()),
@@ -2262,9 +2519,12 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
             synthetic_model: None,
             default_model: None,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(true, None, None, false),
+            capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
+            dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_millis(300),
             server_requests: Mutex::new(HashMap::new()),
@@ -2320,9 +2580,12 @@ mod tests {
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
             synthetic_model: None,
             default_model: None,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(true, None, None, false),
+            capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
+            dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(Vec::new()),
             cancel_grace: std::time::Duration::from_secs(5),
             server_requests: Mutex::new(HashMap::new()),
@@ -2557,6 +2820,14 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
+        // Advertised mode select -> dynamic modes; no
+        // mcpCapabilities -> http MCP learned unsupported.
+        assert!(session.capabilities().supports_dynamic_modes);
+        assert_eq!(
+            session.capabilities().supports_http_mcp_servers,
+            Some(false)
+        );
+        assert!(client.capabilities_snapshot().supports_dynamic_modes);
         // config.model/mode applied via set_config_option.
         let runtime = session.get_runtime_info().await.unwrap();
         assert_eq!(runtime.model.as_deref(), Some("ultra/yyy"));
@@ -2745,9 +3016,12 @@ done
             supports_fork: false,
             config_options: Mutex::new(Vec::new()),
             catalog_cache: Arc::new(Mutex::new(None)),
+            learned_capabilities: Arc::new(Mutex::new(None)),
             synthetic_model: None,
             default_model: None,
-            capabilities: acp_capabilities(true, None),
+            capabilities: acp_capabilities(true, None, None, false),
+            capabilities_dynamic_modes: acp_capabilities(true, None, None, true),
+            dynamic_modes: AtomicBool::new(false),
             pending_permissions: Mutex::new(vec![AgentPermissionRequest {
                 id: "77".into(),
                 provider: "cursor".into(),
@@ -3680,16 +3954,30 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        // Pre-spawn snapshot: fork unknown, not unsupported;
-        // persistence unproven, not claimed.
+        // Pre-spawn snapshot: fork/http unknown, not
+        // unsupported; persistence/dynamic modes unproven,
+        // not claimed.
         assert_eq!(client.capabilities_snapshot().supports_fork_current, None);
+        assert_eq!(
+            client.capabilities_snapshot().supports_http_mcp_servers,
+            None
+        );
         assert!(!client.capabilities_snapshot().supports_session_persistence);
+        assert!(!client.capabilities_snapshot().supports_dynamic_modes);
         let session = client.create_session(&config).await.unwrap();
         assert!(!session.capabilities().supports_session_persistence);
         assert_eq!(session.capabilities().supports_fork_current, Some(false));
+        // No mode select advertised: no dynamic modes.
+        assert!(!session.capabilities().supports_dynamic_modes);
+        assert_eq!(
+            session.capabilities().supports_http_mcp_servers,
+            Some(false)
+        );
         // Learned cache: provider.list now reports the truth.
         let snapshot = client.capabilities_snapshot();
         assert!(!snapshot.supports_session_persistence);
+        assert!(!snapshot.supports_dynamic_modes);
+        assert_eq!(snapshot.supports_http_mcp_servers, Some(false));
         assert_eq!(snapshot.supports_fork_current, Some(false));
         assert_eq!(snapshot.supports_rewind_conversation, Some(false));
         let handle = PersistenceHandle {
@@ -3701,6 +3989,336 @@ done
         let err = client.resume_session(&handle, &config).await.err().unwrap();
         assert!(err.is_stale_session_handle(), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_protocol_version_missing_invalid_unsupported_distinguished() {
+        // Same strict shape as the plugin runtime check:
+        // exactly integer 1; missing vs wrong-typed vs
+        // unsupported integer are different errors, and a
+        // wrong-typed value is described by type, never
+        // echoed (it can be arbitrarily large).
+        assert!(validate_acp_protocol_version("p", &json!({"protocolVersion": 1})).is_ok());
+        let missing = validate_acp_protocol_version("p", &json!({})).unwrap_err();
+        assert!(
+            missing.to_string().contains("missing required"),
+            "{missing}"
+        );
+        for bad in [
+            json!("1"),
+            json!(1.0),
+            json!(null),
+            json!(-1),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let err =
+                validate_acp_protocol_version("p", &json!({"protocolVersion": bad})).unwrap_err();
+            assert!(err.to_string().contains("must be the integer 1"), "{err}");
+        }
+        let huge = "x".repeat(100_000);
+        let err =
+            validate_acp_protocol_version("p", &json!({"protocolVersion": huge})).unwrap_err();
+        assert!(!err.to_string().contains(&huge), "value echoed: {err}");
+        for version in [0, 2] {
+            let err = validate_acp_protocol_version("p", &json!({"protocolVersion": version}))
+                .unwrap_err();
+            assert!(err.to_string().contains("unsupported"), "{err}");
+            assert!(!err.is_stale_session_handle(), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_initialize_protocol_version_refused_before_session_new() {
+        // A missing/wrong-typed/unsupported protocolVersion
+        // refuses create (and resume, never as a stale
+        // handle the core would mask with a fresh session)
+        // before session/new or session/load is sent.
+        const MOCK_SCRIPT: &str = r#"#!/usr/bin/env python3
+import sys, json, os
+for line in sys.stdin:
+    msg = json.loads(line)
+    with open(os.environ["MOCK_LOG"], "a") as log:
+        log.write(msg.get("method", "") + "\n")
+    if msg.get("method") == "initialize":
+        print('{"jsonrpc":"2.0","id":%d,"result":{%s"agentCapabilities":{"loadSession":true}}}' % (msg["id"], os.environ.get("MOCK_PV", "")), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "acp-sess-1"}}), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "mock-acp.py", MOCK_SCRIPT);
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        for (fragment, expected) in [
+            ("", "missing required"),
+            (r#""protocolVersion":"1","#, "must be the integer 1"),
+            (r#""protocolVersion":1.0,"#, "must be the integer 1"),
+            (r#""protocolVersion":0,"#, "unsupported"),
+            (r#""protocolVersion":2,"#, "unsupported"),
+        ] {
+            let log = dir.path().join("mock.log");
+            let _ = std::fs::remove_file(&log);
+            let spec = AcpSpec {
+                id: std::borrow::Cow::Borrowed("mock-acp"),
+                label: std::borrow::Cow::Borrowed("Mock ACP"),
+                binary: std::borrow::Cow::Borrowed("mock-acp"),
+                args: vec![],
+                env: HashMap::from([
+                    ("MOCK_LOG".to_string(), log.to_string_lossy().into_owned()),
+                    ("MOCK_PV".to_string(), fragment.to_string()),
+                ]),
+                extra_args: Vec::new(),
+                models: Vec::new(),
+            };
+            let client = AcpClient::with_binary(spec, script.clone());
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                err.to_string().contains(expected) && !err.is_stale_session_handle(),
+                "{fragment}: {err:?}"
+            );
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(logged.contains("initialize"), "{logged}");
+            assert!(!logged.contains("session/new"), "{logged}");
+            // Resume refuses the same way, not stale.
+            let handle = PersistenceHandle {
+                provider: "mock-acp".into(),
+                session_id: "acp-sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(
+                err.to_string().contains(expected) && !err.is_stale_session_handle(),
+                "resume {fragment}: {err:?}"
+            );
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(!logged.contains("session/load"), "{logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_mcp_capabilities_gate_transports_and_dynamic_modes() {
+        // mcpCapabilities.http/.sse learned at initialize:
+        // unadvertised http/sse reject at create/resume
+        // before session/new/session/load (pre-spawn
+        // unknown passes validate, learned rejects there
+        // too), stdio always passes, supportsHttpMcpServers
+        // is None pre-spawn and the learned bool after, and
+        // supportsDynamicModes is false pre-spawn and on a
+        // session with no mode select, true only when the
+        // session advertises one (including a mid-session
+        // config_option_update adding/removing it).
+        use agents_core::provider::McpServerConfig;
+        const MOCK_SCRIPT: &str = r#"#!/usr/bin/env python3
+import sys, json, os
+caps = json.loads(os.environ.get("MOCK_CAPS", "{}"))
+mode = os.environ.get("MOCK_MODE") == "1"
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    with open(os.environ["MOCK_LOG"], "a") as log:
+        log.write(method + "\n")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": caps}
+    elif method in ("session/new", "session/load"):
+        result = {"sessionId": "acp-sess-1"}
+        if mode:
+            result["configOptions"] = [{"id": "mode", "category": "mode", "type": "select", "currentValue": "build", "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}]
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if "add-mode" in text:
+            options = [{"id": "mode", "category": "mode", "type": "select", "currentValue": "build", "options": [{"value": "build", "name": "Build"}]}]
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-sess-1", "update": {"sessionUpdate": "config_option_update", "configOptions": options}}}), flush=True)
+        if "remove-mode" in text:
+            options = [{"id": "model", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m1", "name": "M1"}]}]
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-sess-1", "update": {"sessionUpdate": "config_option_update", "configOptions": options}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "mock-acp.py", MOCK_SCRIPT);
+        let servers = |kind: &str| {
+            HashMap::from([(
+                "docs".to_string(),
+                match kind {
+                    "http" => McpServerConfig::Http {
+                        url: "https://example.invalid/mcp?token=secret-url".into(),
+                        headers: Some(HashMap::from([(
+                            "Authorization".to_string(),
+                            "Bearer secret-header".to_string(),
+                        )])),
+                        always_load: None,
+                    },
+                    "sse" => McpServerConfig::Sse {
+                        url: "https://example.invalid/sse".into(),
+                        headers: None,
+                        always_load: None,
+                    },
+                    _ => McpServerConfig::Stdio {
+                        command: "docs-mcp".into(),
+                        args: None,
+                        env: None,
+                        always_load: None,
+                    },
+                },
+            )])
+        };
+        let config = |kind: &str| AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            mcp_servers: Some(servers(kind)),
+            ..Default::default()
+        };
+        let handle = PersistenceHandle {
+            provider: "mock-acp".into(),
+            session_id: "acp-sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        let make_client = |caps: &str, mode: bool, log: &std::path::Path| {
+            let spec = AcpSpec {
+                id: std::borrow::Cow::Borrowed("mock-acp"),
+                label: std::borrow::Cow::Borrowed("Mock ACP"),
+                binary: std::borrow::Cow::Borrowed("mock-acp"),
+                args: vec![],
+                env: HashMap::from([
+                    ("MOCK_LOG".to_string(), log.to_string_lossy().into_owned()),
+                    ("MOCK_CAPS".to_string(), caps.to_string()),
+                    (
+                        "MOCK_MODE".to_string(),
+                        if mode { "1" } else { "0" }.to_string(),
+                    ),
+                ]),
+                extra_args: Vec::new(),
+                models: Vec::new(),
+            };
+            AcpClient::with_binary(spec, script.clone())
+        };
+
+        // No mcpCapabilities, no mode select.
+        let log = dir.path().join("none.log");
+        let client = make_client(r#"{"loadSession":true}"#, false, &log);
+        let snapshot = client.capabilities_snapshot();
+        assert_eq!(snapshot.supports_http_mcp_servers, None);
+        assert!(!snapshot.supports_dynamic_modes, "pre-spawn unproven");
+        // Pre-spawn unknown: validate passes http/sse.
+        assert!(client.validate_mcp_servers(Some(&servers("http"))).is_ok());
+        assert!(client.validate_mcp_servers(Some(&servers("sse"))).is_ok());
+        let err = client.create_session(&config("http")).await.err().unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains(r#"mcpServers["docs"].type"#)
+                && err.to_string().contains("mcpCapabilities.http")
+                && !err.to_string().contains("secret"),
+            "{err:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("initialize"), "{logged}");
+        assert!(!logged.contains("session/new"), "{logged}");
+        // Learned: snapshot + pre-spawn validate now reject.
+        let snapshot = client.capabilities_snapshot();
+        assert_eq!(snapshot.supports_http_mcp_servers, Some(false));
+        assert!(!snapshot.supports_dynamic_modes);
+        for kind in ["http", "sse"] {
+            let err = client
+                .validate_mcp_servers(Some(&servers(kind)))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("mcpCapabilities.{kind}")),
+                "{kind}: {err}"
+            );
+        }
+        assert!(client.validate_mcp_servers(Some(&servers("stdio"))).is_ok());
+        // Stdio creates; no mode select -> no dynamic modes.
+        let session = client.create_session(&config("stdio")).await.unwrap();
+        assert_eq!(
+            session.capabilities().supports_http_mcp_servers,
+            Some(false)
+        );
+        assert!(!session.capabilities().supports_dynamic_modes);
+        assert!(!client.capabilities_snapshot().supports_dynamic_modes);
+        // Resume with sse rejects before session/load.
+        let err = client
+            .resume_session(&handle, &config("sse"))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("mcpCapabilities.sse")
+                && !err.is_stale_session_handle(),
+            "{err:?}"
+        );
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains("session/load"), "{logged}");
+        // Mid-session config_option_update adds, then
+        // removes, the mode select: session + snapshot
+        // dynamic modes follow the advertised truth.
+        let (tx, _rx) = agents_core::agent_event_channel();
+        session.run("add-mode please", &tx).await.unwrap();
+        assert!(session.capabilities().supports_dynamic_modes);
+        assert!(client.capabilities_snapshot().supports_dynamic_modes);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        session.run("remove-mode please", &tx).await.unwrap();
+        assert!(!session.capabilities().supports_dynamic_modes);
+        assert!(!client.capabilities_snapshot().supports_dynamic_modes);
+        session.close().await.unwrap();
+        let resumed = client
+            .resume_session(&handle, &config("stdio"))
+            .await
+            .unwrap();
+        assert!(!resumed.capabilities().supports_dynamic_modes);
+        resumed.close().await.unwrap();
+
+        // http advertised, sse not; mode select advertised.
+        let log = dir.path().join("http.log");
+        let client = make_client(
+            r#"{"loadSession":true,"mcpCapabilities":{"http":true,"sse":false}}"#,
+            true,
+            &log,
+        );
+        let session = client.create_session(&config("http")).await.unwrap();
+        assert_eq!(session.capabilities().supports_http_mcp_servers, Some(true));
+        assert!(session.capabilities().supports_dynamic_modes);
+        let snapshot = client.capabilities_snapshot();
+        assert_eq!(snapshot.supports_http_mcp_servers, Some(true));
+        assert!(snapshot.supports_dynamic_modes);
+        session.close().await.unwrap();
+        let err = client.create_session(&config("sse")).await.err().unwrap();
+        assert!(err.to_string().contains("mcpCapabilities.sse"), "{err}");
+        let resumed = client
+            .resume_session(&handle, &config("http"))
+            .await
+            .unwrap();
+        assert!(resumed.capabilities().supports_dynamic_modes);
+        resumed.close().await.unwrap();
+
+        // sse-only: transports are independent, and the
+        // http flag reports the http answer, not sse's.
+        let log = dir.path().join("sse.log");
+        let client = make_client(
+            r#"{"loadSession":true,"mcpCapabilities":{"sse":true}}"#,
+            false,
+            &log,
+        );
+        let session = client.create_session(&config("sse")).await.unwrap();
+        assert_eq!(
+            session.capabilities().supports_http_mcp_servers,
+            Some(false)
+        );
+        session.close().await.unwrap();
+        let err = client
+            .resume_session(&handle, &config("http"))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("mcpCapabilities.http"), "{err}");
     }
 
     #[tokio::test]
