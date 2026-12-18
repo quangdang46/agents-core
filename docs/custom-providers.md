@@ -100,8 +100,19 @@ environment values above it are clamped to it.
 Set provider defaults in `agents.providers.<id>.options`. At agent creation, use
 `providerOptions` on the wire. It is an opaque JSON object: the provider
 owns validation and application.
-Claude, Codex, and OpenCode reject unknown keys with a key-specific creation error.
-Providers without option handling ignore the record.
+Claude, Codex, and OpenCode are the only drivers that consume it
+(capability `supportsProviderOptions`, see
+[providers.md](providers.md)); they reject unknown keys and ill-typed
+values with a key-specific creation error. Every other provider (Pi,
+ACP including `opencode-acp`, mock, Muse, and profiles extending any
+of them) rejects any non-`null` value key-specific at agent creation
+and again at session creation/resume, instead of silently ignoring
+the record. Legacy `featureValues` fold under `providerOptions`
+(explicit options win) and are validated as part of the same merged
+record, so they reject the same way. Absent and empty records pass
+everywhere, and `null`-only records pass non-consuming providers
+(and consuming providers for their known keys): `null` means
+"unset" (below).
 
 The daemon deep-merges the agent's options over the provider defaults at each
 session launch or resume. Plain objects merge recursively; arrays, scalars, and
@@ -122,23 +133,29 @@ base provider's options unless it sets its own options record.
 ```
 
 A `null` value means "unset" for every key, so an agent can clear a
-provider default with `null`. The core-owned keys
+provider default with `null` (an unknown key still rejects even with
+a `null` value on Claude/Codex/OpenCode: `null` clears a known
+default, it does not make a typo'd key known). The core-owned keys
 `supportsMcpServers`, `rpcTimeoutMs`, and `clientCapabilities` in
 `agents.providers.<id>.options` are consumed by the core and never
-reach the provider. Validation runs on the merged record at agent
+reach the provider, so e.g. a Pi profile may still set
+`options.rpcTimeoutMs`. Validation runs on the merged record at agent
 creation, before the agent record exists, so a bad key in provider
-defaults is also a creation error naming the key
+defaults — including any non-`null` default on a provider that
+consumes no options — is also a creation error naming the key
 (`providerOptions.<key>: ...`). Schedule `new-agent` targets carry
-the same `providerOptions` object and pass it to each run's agent
-creation.
+the same `providerOptions`/`featureValues` objects and pass them to
+each run's agent creation; schedule creation itself does not
+provider-check them (the provider may register later), so an
+unsupported target records a failed run at tick time.
 
-Known keys per provider (anything else is rejected for these three):
+Known keys per provider (anything else is rejected for these three; every other provider rejects all non-`null` keys):
 
 | Provider | Keys | Applied as |
 | --- | --- | --- |
 | Codex | `sandbox_mode` (`read-only`/`workspace-write`/`danger-full-access`), `approval_policy` (`untrusted`/`on-failure`/`on-request`/`never` or a granular object), `service_tier`, `fast_mode` (legacy boolean, converts to `service_tier` `fast`/`default`; explicit `service_tier` wins), `plan_mode` (boolean), `model_reasoning_effort`, `model_verbosity` (`low`/`medium`/`high`), `personality` (`none`/`friendly`/`pragmatic`), `web_search` (`disabled`/`cached`/`live` or boolean), `sandbox_workspace_write`, `features`, `shell_environment_policy` (objects) | AppServer thread `config` on `thread/start`, `thread/resume`, and `thread/fork`, merged with the session MCP servers (`config.mcp_servers`); `sandbox_mode`/`approval_policy` also override the mode preset's `sandbox`/`approvalPolicy`, `service_tier` sets the turn `serviceTier`, `plan_mode` folds into `features.plan_mode`; explicit `model_reasoning_effort` wins over `thinkingOptionId`, which fills it when unset |
 | Claude | `ultracode` (boolean), `effort` (`low`/`medium`/`high`/`xhigh`/`max`), `permissionMode`, `allowedTools`, `disallowedTools` (string arrays), `maxTurns` (positive integer), `appendSystemPrompt`, `settings` (object or string) | Launch argv: `--effort` (explicit `effort` wins over `thinkingOptionId`, which wins over `ultracode: true` raising effort to `xhigh`), `--permission-mode` (overrides the mode preset), `--allowedTools`/`--disallowedTools`, `--max-turns`, `--append-system-prompt` (merged after the composed `systemPrompt`/`daemon.appendSystemPrompt`), `--settings` |
-| OpenCode | `agent`, `variant`, `system`, `tools` (object of booleans), `title` | Serve prompt body fields (`agent` overrides the mode's agent; `variant` is not the `thinkingOptionId` selection, which OpenCode serve rejects — providers.md; `system` merged after the composed `systemPrompt`/`daemon.appendSystemPrompt`); `title` names the session at creation |
+| OpenCode | `agent`, `variant`, `system`, `tools` (object of booleans), `title` | Serve prompt body fields (`agent` overrides the mode's agent; `variant` is not the `thinkingOptionId` selection, which OpenCode serve rejects — providers.md; `system` merged after the composed `systemPrompt`/`daemon.appendSystemPrompt`); `title` names the session at creation. The one-shot `opencode run` fallback carries only `agent`/`variant`/`title` as argv, so non-`null` `system`/`tools` reject key-specific there |
 
 See [providers.md](providers.md) for the adapter contract.
 
@@ -850,7 +867,7 @@ Every entry under `agents.providers` accepts these fields:
 | `options`          | `Record<string, unknown>` | No                | Provider-specific options such as `supportsMcpServers: false`      |
 | `models`           | `ProviderProfileModel[]`  | No                | Static model list (overrides runtime discovery)                    |
 | `additionalModels` | `ProviderProfileModel[]`  | No                | Static model additions (merged with runtime discovery or `models`) |
-| `disallowedTools`  | `string[]`                | No                | Claude-only: tool names to disable (e.g. `["WebSearch"]`), folded into `options.disallowedTools` (an explicit `options.disallowedTools` wins). A Codex/OpenCode profile carrying it fails provider-option validation as an unknown key; other providers ignore it |
+| `disallowedTools`  | `string[]`                | No                | Claude-only: tool names to disable (e.g. `["WebSearch"]`), folded into `options.disallowedTools` (an explicit `options.disallowedTools` wins). A Codex/OpenCode profile carrying it fails provider-option validation as an unknown key, and a profile on a driver that consumes no options (Pi/ACP/mock/Muse) fails it as an unsupported key |
 | `enabled`          | `boolean`                 | No                | Set to `false` to hide the provider (default: `true`)              |
 | `order`            | `number`                  | No                | Sort order in the provider list                                    |
 

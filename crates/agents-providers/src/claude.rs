@@ -1156,6 +1156,9 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
         // Thinking selection rides `--effort` on every
         // (re)spawn; a live change respawns with --resume.
         supports_thinking_option: Some(true),
+        // Known option set rides launch argv (claude_option_args);
+        // unknown/ill-typed keys reject key-specific.
+        supports_provider_options: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()

@@ -2512,15 +2512,23 @@ fn json_output_never_prints_planted_secrets() {
     assert!(hosts.contains("peer"), "{hosts}");
 
     // Agent record carries providerOptions; create + ls redact.
+    // Claude is the consuming driver here (mock rejects
+    // providerOptions it cannot deliver); the secret rides in
+    // the known `settings` object.
+    // Assembled fake secret (never a real credential shape).
+    let agent_options = format!(
+        r#"{{"settings":{{"apiKey":"{}-AGENT-OPTION","theme":"dark"}}}}"#,
+        "PLANTED"
+    );
     let created = assert_clean(&[
         "--json",
         "create",
         "--provider",
-        "mock",
+        "claude",
         "--cwd",
         home.path().to_str().unwrap(),
         "--provider-options",
-        r#"{"apiKey":"PLANTED-AGENT-OPTION","theme":"dark"}"#,
+        agent_options.as_str(),
     ]);
     assert!(created.contains("dark"), "{created}");
     assert_clean(&["--json", "ls"]);
@@ -2543,8 +2551,11 @@ fn json_output_never_prints_planted_secrets() {
 /// options, run title) apply on the local path, and
 /// background agents/workspaces stay out of default listings
 /// until `--background`. Bad JSON / blank workspace id /
-/// `--system-prompt` on mock (no prompt surface) is exit 2
-/// with no agent created.
+/// `--system-prompt` or non-null provider options on mock
+/// (no prompt/options surface) is exit 2 with no agent
+/// created; the folded-options create runs on Claude, the
+/// consuming driver, and the mock `run` carries null-only
+/// feature values (unset, always accepted).
 #[test]
 fn create_run_flags_and_background_ls_local() {
     let home = TempHome::new();
@@ -2563,7 +2574,7 @@ fn create_run_flags_and_background_ls_local() {
         "--json",
         "create",
         "--provider",
-        "mock",
+        "claude",
         "--cwd",
         &cwd,
         "--title",
@@ -2572,9 +2583,9 @@ fn create_run_flags_and_background_ls_local() {
         &workspace_id,
         "--background",
         "--feature-values",
-        r#"{"fast":true,"theme":"feature"}"#,
+        r#"{"effort":"low","maxTurns":3}"#,
         "--provider-options",
-        r#"{"theme":"explicit"}"#,
+        r#"{"effort":"high"}"#,
         "--mcp-servers",
         r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
     ]);
@@ -2592,8 +2603,8 @@ fn create_run_flags_and_background_ls_local() {
     // providerOptions carries the folded feature values and
     // there is no `config` object.
     assert!(created.get("config").is_none(), "{created}");
-    assert_eq!(created["providerOptions"]["fast"], true, "{created}");
-    assert_eq!(created["providerOptions"]["theme"], "explicit", "{created}");
+    assert_eq!(created["providerOptions"]["maxTurns"], 3, "{created}");
+    assert_eq!(created["providerOptions"]["effort"], "high", "{created}");
 
     // Default ls and --all (archived only) hide it; --background shows it.
     for args in [vec!["--json", "ls"], vec!["--json", "ls", "--all"]] {
@@ -2631,7 +2642,7 @@ fn create_run_flags_and_background_ls_local() {
         &workspace_id,
         "--background",
         "--feature-values",
-        r#"{"fast":false}"#,
+        r#"{"fast":null}"#,
         "--mcp-servers",
         r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
         "hi",
@@ -2653,7 +2664,7 @@ fn create_run_flags_and_background_ls_local() {
     assert_eq!(run_row["workspaceId"], workspace_id, "{run_row}");
     assert_eq!(run_row["background"], true, "{run_row}");
     assert!(run_row.get("config").is_none(), "{run_row}");
-    assert_eq!(run_row["providerOptions"]["fast"], false, "{run_row}");
+    assert!(run_row["providerOptions"]["fast"].is_null(), "{run_row}");
 
     // Invalid creation flags: exit 2, no agent created.
     let before = rows.as_array().unwrap().len();
@@ -2721,6 +2732,29 @@ fn create_run_flags_and_background_ls_local() {
             &cwd,
             "--system-prompt",
             "be terse",
+            "hi",
+        ],
+        // Mock consumes no providerOptions: non-null values
+        // (either flag) reject instead of being dropped.
+        vec![
+            "--json",
+            "create",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--provider-options",
+            r#"{"fast":true}"#,
+        ],
+        vec![
+            "--json",
+            "run",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--feature-values",
+            r#"{"fast":true}"#,
             "hi",
         ],
     ] {
@@ -2793,11 +2827,13 @@ fn routed_create_run_flags_match_local() {
             .output()
             .unwrap()
     };
+    // Claude consumes the folded options (mock would reject
+    // them); the routed run below stays on mock.
     let created = routed(&[
         "--json",
         "create",
         "--provider",
-        "mock",
+        "claude",
         "--cwd",
         &cwd,
         "--title",
@@ -2806,9 +2842,9 @@ fn routed_create_run_flags_match_local() {
         &workspace_id,
         "--background",
         "--feature-values",
-        r#"{"fast":true,"theme":"feature"}"#,
+        r#"{"effort":"low","maxTurns":3}"#,
         "--provider-options",
-        r#"{"theme":"explicit"}"#,
+        r#"{"effort":"high"}"#,
         "--mcp-servers",
         r#"{"docs":{"type":"stdio","command":"docs-mcp"}}"#,
     ]);
@@ -2854,11 +2890,11 @@ fn routed_create_run_flags_match_local() {
     assert_eq!(created_doc["background"], true, "{created_doc}");
     assert_eq!(created_doc["title"], "Routed bg", "{created_doc}");
     assert_eq!(
-        created_doc["providerOptions"]["fast"], true,
+        created_doc["providerOptions"]["maxTurns"], 3,
         "{created_doc}"
     );
     assert_eq!(
-        created_doc["providerOptions"]["theme"], "explicit",
+        created_doc["providerOptions"]["effort"], "high",
         "{created_doc}"
     );
     assert!(
@@ -2884,7 +2920,7 @@ fn routed_create_run_flags_match_local() {
         .find(|row| row["id"] == created_doc["id"])
         .unwrap();
     assert_eq!(
-        created_row["providerOptions"]["fast"], true,
+        created_row["providerOptions"]["maxTurns"], 3,
         "{created_row}"
     );
     assert!(created_row.get("config").is_none(), "{created_row}");

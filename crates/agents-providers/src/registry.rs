@@ -884,7 +884,7 @@ mod tests {
                 .split('|')
                 .map(|cell| cell.trim().trim_matches('`').to_string())
                 .collect();
-            assert_eq!(cells.len(), 9, "matrix row: {line}");
+            assert_eq!(cells.len(), 10, "matrix row: {line}");
             rows.insert(cells[0].clone(), cells[1..].to_vec());
         }
         let registry = builtin_registry();
@@ -935,6 +935,11 @@ mod tests {
                 caps.supports_thinking_option,
                 opt(&row[7]),
                 "{id} thinking option"
+            );
+            assert_eq!(
+                caps.supports_provider_options,
+                opt(&row[8]),
+                "{id} provider options"
             );
         }
         // Acceptance spot-checks, spelled out.
@@ -1190,6 +1195,164 @@ mod tests {
             assert!(
                 matches!(err, agents_core::AgentsError::InvalidConfig(_))
                     && err.to_string().contains("thinkingOptionId"),
+                "{id} resume: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_extends_inherits_provider_options_capability() {
+        // `extends` inherits the base driver's options surface:
+        // claude/codex/opencode profiles accept their known set,
+        // every other base (pi/acp/mock/muse and the ACP
+        // built-ins, opencode-acp included) rejects any
+        // non-null value key-specific; null-only passes all.
+        let mut overrides = HashMap::new();
+        for (id, extends) in [
+            ("my-claude", "claude"),
+            ("my-codex", "codex"),
+            ("my-opencode", "opencode"),
+            ("my-pi", "pi"),
+            ("my-mock", "mock"),
+            ("my-muse", "muse"),
+            ("my-cursor", "cursor"),
+            ("my-opencode-acp", "opencode-acp"),
+        ] {
+            overrides.insert(
+                id.to_string(),
+                ProviderOverride {
+                    extends: Some(extends.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        overrides.insert(
+            "my-acp".to_string(),
+            ProviderOverride {
+                extends: Some("acp".to_string()),
+                command: Some(agents_core::ProviderCommand::Argv(vec![
+                    "my-agent".into(),
+                    "acp".into(),
+                ])),
+                ..Default::default()
+            },
+        );
+        let registry = registry_with_overrides(&overrides);
+        let known: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::from([
+            (
+                "my-claude".to_string(),
+                HashMap::from([("effort".to_string(), serde_json::json!("high"))]),
+            ),
+            (
+                "my-codex".to_string(),
+                HashMap::from([("plan_mode".to_string(), serde_json::json!(true))]),
+            ),
+            (
+                "my-opencode".to_string(),
+                HashMap::from([("variant".to_string(), serde_json::json!("high"))]),
+            ),
+        ]);
+        for (id, expected) in [
+            ("my-claude", Some(true)),
+            ("my-codex", Some(true)),
+            ("my-opencode", Some(true)),
+            ("my-pi", Some(false)),
+            ("my-mock", Some(false)),
+            ("my-muse", Some(false)),
+            ("my-cursor", Some(false)),
+            ("my-opencode-acp", Some(false)),
+            ("my-acp", Some(false)),
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert_eq!(
+                client.capabilities_snapshot().supports_provider_options,
+                expected,
+                "{id}"
+            );
+            let options = known
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| HashMap::from([("fast".to_string(), serde_json::json!(true))]));
+            let result = client.validate_provider_options(Some(&options));
+            assert_eq!(result.is_ok(), expected == Some(true), "{id}: {result:?}");
+            if expected != Some(true) {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("providerOptions.fast")
+                        && err.to_string().contains(&format!("'{id}'")),
+                    "{id}: {err}"
+                );
+            }
+            // Null-only passes: a known key for consuming
+            // drivers (unknown keys reject even when null), any
+            // key for non-consuming drivers.
+            let null_key = known
+                .get(id)
+                .and_then(|options| options.keys().next().cloned())
+                .unwrap_or_else(|| "fast".to_string());
+            let null_only = HashMap::from([(null_key, serde_json::Value::Null)]);
+            assert!(
+                client.validate_provider_options(Some(&null_only)).is_ok(),
+                "{id} null-only"
+            );
+            assert!(
+                client.validate_provider_options(None).is_ok(),
+                "{id} absent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_builtins_reject_provider_options_at_session_creation() {
+        // Pi/ACP/mock/muse consume no providerOptions: explicit
+        // InvalidConfig at create AND resume, before any spawn,
+        // never a silently dropped record. Claude/Codex/OpenCode
+        // are the consuming drivers (known-set tests in their
+        // modules).
+        let registry = builtin_registry();
+        for id in [
+            "mock",
+            "pi",
+            "muse",
+            "cursor",
+            "kimi",
+            "kiro",
+            "trae",
+            "copilot",
+            "antigravity",
+            "opencode-acp",
+        ] {
+            let client = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            let config = agents_core::AgentSessionConfig {
+                provider: id.to_string(),
+                cwd: "/tmp".into(),
+                provider_options: Some(HashMap::from([(
+                    "fast".to_string(),
+                    serde_json::json!(true),
+                )])),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("providerOptions.fast")
+                    && err.to_string().contains(&format!("'{id}'")),
+                "{id} create: {err:?}"
+            );
+            let handle = agents_core::PersistenceHandle {
+                provider: id.to_string(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(
+                matches!(err, agents_core::AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("providerOptions.fast"),
                 "{id} resume: {err:?}"
             );
         }

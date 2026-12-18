@@ -267,6 +267,13 @@ fn cli_capabilities(spec: &ProviderSpec) -> AgentCapabilityFlags {
         // thinkingOptionId mapping (serve driver rejects
         // likewise), and other bases have no shape wired.
         supports_thinking_option: Some(matches!(spec.base_id, "claude" | "codex")),
+        // One-shot providerOptions: Claude/Codex argv carries
+        // their full known set; OpenCode `run` argv carries
+        // only agent/variant/title, so `system`/`tools` reject
+        // key-specific in validate_cli_provider_options (they
+        // apply only on the serve driver). Other bases consume
+        // nothing and reject any non-null value.
+        supports_provider_options: Some(matches!(spec.base_id, "claude" | "codex" | "opencode")),
         // One-shot CLIs (Claude included) have no wired
         // conversation rewind.
         supports_rewind_conversation: Some(false),
@@ -309,9 +316,10 @@ impl AgentClient for CliProviderClient {
         &self,
         options: Option<&std::collections::HashMap<String, serde_json::Value>>,
     ) -> Result<()> {
-        // The one-shot fallback owns the same option contract as
-        // the registered interactive driver for its base provider.
-        crate::common::validate_provider_options(self.spec.base_id, &self.spec.id, options)
+        // The one-shot fallback owns its base provider's option
+        // contract minus what its argv cannot carry (OpenCode
+        // `system`/`tools` are serve-only and reject here).
+        crate::common::validate_cli_provider_options(self.spec.base_id, &self.spec.id, options)
     }
 
     fn validate_mcp_servers(
@@ -452,8 +460,9 @@ pub fn one_shot_extra_args(
 /// converts to `service_tier`, `plan_mode` to
 /// `features.plan_mode`); OpenCode `agent` overrides the mode
 /// `--agent`, `variant`/`title` map to `--variant`/`--title`
-/// (`system`/`tools` have no one-shot argv and only apply on the
-/// registered serve driver). Claude options ride in
+/// (`system`/`tools` have no one-shot argv, apply only on the
+/// registered serve driver, and reject at session creation in
+/// this fallback). Claude options ride in
 /// `claude::print_args_with_options` instead.
 pub fn one_shot_extra_args_with_options(
     provider: &str,
@@ -1341,6 +1350,133 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("high"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn one_shot_fallback_provider_options_per_base() {
+        // Claude/Codex argv carries their full known set;
+        // OpenCode `run` argv carries agent/variant/title only,
+        // so serve-only `system`/`tools` reject key-specific in
+        // the fallback; other bases consume nothing. Null-only
+        // passes (past validation, missing binary).
+        let opts = |value: serde_json::Value| -> HashMap<String, serde_json::Value> {
+            serde_json::from_value(value).unwrap()
+        };
+        for (base, supported, options) in [
+            ("claude", true, opts(serde_json::json!({"effort": "high"}))),
+            ("codex", true, opts(serde_json::json!({"plan_mode": true}))),
+            (
+                "opencode",
+                true,
+                opts(serde_json::json!({"variant": "high", "title": "T"})),
+            ),
+            ("pi", false, opts(serde_json::json!({"fast": true}))),
+            ("muse", false, opts(serde_json::json!({"fast": true}))),
+            ("copilot", false, opts(serde_json::json!({"fast": true}))),
+        ] {
+            let mut spec = builtin_specs()
+                .into_iter()
+                .find(|spec| spec.base_id == base)
+                .unwrap();
+            spec.binary = std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz");
+            let client = CliProviderClient::new(spec);
+            assert_eq!(
+                client.capabilities().supports_provider_options,
+                Some(supported),
+                "{base}"
+            );
+            let config = AgentSessionConfig {
+                provider: base.into(),
+                cwd: "/tmp".into(),
+                provider_options: Some(options),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            if supported {
+                assert!(
+                    matches!(err, AgentsError::ProviderUnavailable(_)),
+                    "{base}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_))
+                        && err.to_string().contains("providerOptions.fast"),
+                    "{base}: {err:?}"
+                );
+            }
+            // Null-only passes (known key for consuming bases:
+            // unknown keys reject even when null).
+            let null_key = match base {
+                "claude" => "effort",
+                "codex" => "plan_mode",
+                "opencode" => "variant",
+                _ => "fast",
+            };
+            let null_config = AgentSessionConfig {
+                provider_options: Some(HashMap::from([(
+                    null_key.to_string(),
+                    serde_json::Value::Null,
+                )])),
+                ..config
+            };
+            let err = client.create_session(&null_config).await.err().unwrap();
+            assert!(
+                matches!(err, AgentsError::ProviderUnavailable(_)),
+                "{base} null-only: {err:?}"
+            );
+        }
+        // OpenCode serve-only keys reject in the fallback, at
+        // create and resume, naming the exact key.
+        let mut spec = builtin_specs()
+            .into_iter()
+            .find(|spec| spec.base_id == "opencode")
+            .unwrap();
+        spec.binary = std::borrow::Cow::Borrowed("definitely-not-a-real-binary-xyz");
+        let client = CliProviderClient::new(spec);
+        for key in ["system", "tools"] {
+            let value = if key == "system" {
+                serde_json::json!("be terse")
+            } else {
+                serde_json::json!({"bash": false})
+            };
+            let options = HashMap::from([(key.to_string(), value)]);
+            let err = client
+                .validate_provider_options(Some(&options))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("providerOptions.{key}"))
+                    && err.to_string().contains("one-shot"),
+                "{key}: {err}"
+            );
+            let config = AgentSessionConfig {
+                provider: "opencode".into(),
+                cwd: "/tmp".into(),
+                provider_options: Some(options),
+                ..Default::default()
+            };
+            let err = client.create_session(&config).await.err().unwrap();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{key}: {err:?}"
+            );
+            let handle = PersistenceHandle {
+                provider: "opencode".into(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            };
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{key}: {err:?}"
+            );
+        }
+        // Null system/tools are unset and pass.
+        assert!(client
+            .validate_provider_options(Some(&opts(
+                serde_json::json!({"system": null, "tools": null})
+            )))
+            .is_ok());
     }
 
     #[test]

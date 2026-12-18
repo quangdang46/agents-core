@@ -48,21 +48,21 @@ the constructors (`capability_matrix_matches_constructors` in
 `crates/agents-providers/src/registry.rs`): change a flag and this
 table in the same commit.
 
-| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt | Thinking option |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `mock` | yes | yes | yes | yes | yes | no | no | yes |
-| `claude` | no | no | yes | yes | yes | yes | yes | yes |
-| `codex` | yes | yes | yes | yes | yes | yes | no | yes |
-| `opencode` | no | no | yes | no | yes | yes | yes | no |
-| `pi` | yes | yes | no | no | yes | yes | no | yes |
-| `muse` | no | no | no | no | no | no | no | no |
-| `cursor` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `kimi` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `kiro` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `trae` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `copilot` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `antigravity` | no | unknown | yes | yes | unknown | yes | no | yes |
-| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no | yes |
+| Provider | Rewind | Fork | Dynamic modes | MCP servers | Persistence | Reasoning stream | System prompt | Thinking option | Provider options |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `mock` | yes | yes | yes | yes | yes | no | no | yes | no |
+| `claude` | no | no | yes | yes | yes | yes | yes | yes | yes |
+| `codex` | yes | yes | yes | yes | yes | yes | no | yes | yes |
+| `opencode` | no | no | yes | no | yes | yes | yes | no | yes |
+| `pi` | yes | yes | no | no | yes | yes | no | yes | no |
+| `muse` | no | no | no | no | no | no | no | no | no |
+| `cursor` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `kimi` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `kiro` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `trae` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `copilot` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `antigravity` | no | unknown | yes | yes | unknown | yes | no | yes | no |
+| `opencode-acp` | no | unknown | yes | yes | unknown | yes | no | yes | no |
 
 Notes:
 
@@ -159,6 +159,27 @@ Notes:
   `alwaysLoad`, so injection is unaffected; the operator
   `options.supportsMcpServers: false` opt-out still governs only
   that injection, not operator-configured servers.
+- Provider options (`supportsProviderOptions`): only Claude
+  (launch argv), Codex (AppServer thread config), and OpenCode
+  serve (prompt body / session title) consume the merged
+  `providerOptions` record — legacy `featureValues` fold under
+  it, provider defaults deep-merge below both — and each
+  rejects unknown keys and ill-typed values key-specific
+  (`providerOptions.<key>`; the known sets are in
+  [custom-providers.md](custom-providers.md)). Every other
+  driver (Pi, ACP including `opencode-acp`, mock, Muse/MSP)
+  rejects any non-`null` value key-specific at agent creation
+  and again at session creation/resume instead of silently
+  ignoring the record; absent and empty records pass
+  everywhere, and `null`-only records pass non-consuming
+  drivers (and consuming drivers for their known keys):
+  `null` means "unset" and clears a provider default. The one-shot CLI fallback consumes the Claude/Codex
+  sets in full and OpenCode `agent`/`variant`/`title` only:
+  serve-only `system`/`tools` reject there. Custom providers
+  inherit their base driver's answer through `extends`. A
+  schedule `new-agent` target is not provider-checked at
+  schedule creation, so an unsupported target fails each run's
+  agent creation with the same error.
 - `muse` is catalog-only (`runnable: false`) until its live proof
   unblocks, so it claims no run capabilities. Custom providers
   inherit their base adapter's flags.

@@ -1619,6 +1619,9 @@ fn opencode_caps() -> &'static AgentCapabilityFlags {
         // thinkingOptionIds, so the selection rejects
         // explicitly (use providerOptions.variant directly).
         supports_thinking_option: Some(false),
+        // Known option set rides the serve prompt body /
+        // session-create title; unknown/ill-typed keys reject.
+        supports_provider_options: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()

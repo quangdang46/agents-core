@@ -68,6 +68,21 @@ pub struct AgentCapabilityFlags {
     /// though the driver declares the flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_thinking_option: Option<bool>,
+    /// The driver consumes `AgentSessionConfig.provider_options`
+    /// (the merged `providerOptions`/`featureValues` record)
+    /// through a proven surface (Claude launch argv, Codex
+    /// thread config / one-shot `-c` overrides, OpenCode serve
+    /// prompt body; the one-shot OpenCode fallback consumes a
+    /// subset and rejects the rest key-specific). `Some(true)`
+    /// is the only value that accepts a non-`null` option:
+    /// `Some(false)` and absent/`None` (unknown, e.g. an
+    /// embedder client that never declared it) both reject at
+    /// agent/session creation instead of silently dropping the
+    /// record (docs/providers.md). A driver declaring
+    /// `Some(true)` owns key validation in
+    /// [`AgentClient::validate_provider_options`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_provider_options: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
     // Wire key stays `supportsNativePaseoTools` until the alias unit.
@@ -101,6 +116,7 @@ impl Default for AgentCapabilityFlags {
             supports_mcp_servers: true,
             supports_system_prompt: None,
             supports_thinking_option: None,
+            supports_provider_options: None,
             supports_http_mcp_servers: None,
             supports_native_agents_tools: None,
             supports_reasoning_stream: false,
@@ -583,6 +599,15 @@ pub struct AgentSessionConfig {
     pub thinking_option_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Merged provider options (`providerOptions` with legacy
+    /// `featureValues` folded under it, provider defaults
+    /// deep-merged below both). Only a driver declaring
+    /// `supports_provider_options: Some(true)` may receive a
+    /// non-`null` value; every other client rejects it
+    /// key-specific at creation (see
+    /// [`AgentClient::validate_provider_options`]). A `null`
+    /// value means "unset": it passes non-consuming drivers,
+    /// and consuming drivers for their known keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<HashMap<String, Value>>,
     /// Per-session MCP servers. Only fields the driver's wire
@@ -1401,6 +1426,47 @@ pub fn validate_thinking_option_catalog(
     )))
 }
 
+/// Reject non-`null` `providerOptions` values for a provider
+/// whose driver consumes none of the record
+/// (`supports_provider_options` is not `Some(true)`).
+/// Absent/empty and `null`-only records always pass: `null`
+/// means "unset" (an agent clearing a provider default), so
+/// it delivers nothing to drop. Keys are checked in sorted
+/// order so the reported key is deterministic; values (which
+/// may carry credentials) never appear in the error.
+pub fn validate_provider_options(
+    provider: &str,
+    capabilities: &AgentCapabilityFlags,
+    options: Option<&HashMap<String, Value>>,
+) -> Result<()> {
+    if capabilities.supports_provider_options == Some(true) {
+        return Ok(());
+    }
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let mut keys: Vec<&String> = options
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, _)| key)
+        .collect();
+    keys.sort();
+    let Some(key) = keys.first() else {
+        return Ok(());
+    };
+    Err(provider_option_error(
+        key,
+        &format!(
+            "not supported by provider '{provider}' (capability \
+             supportsProviderOptions is not true; no providerOptions \
+             surface is wired for this driver): remove providerOptions/\
+             featureValues (or set the key to null to clear a provider \
+             default), or choose a provider that supports them \
+             (docs/providers.md capability matrix)"
+        ),
+    ))
+}
+
 /// Key-specific `providerOptions` validation error. The message
 /// names the offending key (`providerOptions.<key>`) so a client
 /// can point at the exact field instead of a generic rejection.
@@ -1412,6 +1478,8 @@ pub fn provider_option_error(key: &str, message: &str) -> AgentsError {
 /// that owns option validation (Claude/Codex/OpenCode,
 /// docs/custom-providers.md). Keys are checked in sorted order so
 /// the reported key is deterministic when several are unknown.
+/// An unknown key rejects even with a `null` value: `null`
+/// clears a known default, it does not make a typo'd key known.
 pub fn validate_known_provider_options(
     provider: &str,
     options: Option<&HashMap<String, Value>>,
@@ -1525,12 +1593,22 @@ pub trait AgentClient: Send + Sync {
     /// `agents.providers.<id>.options` deep-merged under the
     /// agent's own options, core-owned keys already excluded) at
     /// agent creation, before any record is persisted
-    /// (docs/custom-providers.md). The default accepts everything:
-    /// providers without option handling ignore the record.
+    /// (docs/custom-providers.md). The default derives from the
+    /// capability flag alone ([`validate_provider_options`]):
+    /// only `supports_provider_options: Some(true)` accepts a
+    /// non-`null` value, so a driver without option handling
+    /// rejects the record key-specific instead of silently
+    /// ignoring it (`null`-only passes: it means "unset").
     /// Claude/Codex/OpenCode override this to reject unknown keys
-    /// (and ill-typed values) with a key-specific error.
-    fn validate_provider_options(&self, _options: Option<&HashMap<String, Value>>) -> Result<()> {
-        Ok(())
+    /// (and ill-typed values) with a key-specific error, as does
+    /// the one-shot CLI fallback for the keys its argv cannot
+    /// carry. Each adapter also calls this at the top of
+    /// `create_session`/`resume_session` so direct session
+    /// callers, legacy records, provider switches, and defaults
+    /// edited after creation reject explicitly. An adapter must
+    /// not override this to accept more than it delivers.
+    fn validate_provider_options(&self, options: Option<&HashMap<String, Value>>) -> Result<()> {
+        validate_provider_options(self.provider(), &self.capabilities_snapshot(), options)
     }
 
     /// Validate the composed system prompt for this client.
@@ -1814,6 +1892,66 @@ mod tests {
         assert!(check(Some("nope"), "turbo").is_ok());
         assert!(check(Some("m2"), "turbo").is_ok());
         assert!(check(Some("m3"), "turbo").is_ok());
+    }
+
+    #[test]
+    fn provider_options_capability_validation() {
+        // Capability: only Some(true) accepts a non-null value;
+        // absent/empty/null-only always passes (null = unset).
+        let opts = |value: serde_json::Value| -> HashMap<String, Value> {
+            serde_json::from_value(value).unwrap()
+        };
+        for (flag, ok) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let caps = AgentCapabilityFlags {
+                supports_provider_options: flag,
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_provider_options("p", &caps, Some(&opts(serde_json::json!({"a": 1}))))
+                    .is_ok(),
+                ok,
+                "{flag:?}"
+            );
+            for passing in [
+                None,
+                Some(opts(serde_json::json!({}))),
+                Some(opts(serde_json::json!({"a": null, "b": null}))),
+            ] {
+                assert!(
+                    validate_provider_options("p", &caps, passing.as_ref()).is_ok(),
+                    "{flag:?} {passing:?}"
+                );
+            }
+        }
+        // Key-specific, sorted-first non-null key, value never
+        // echoed; a nested object is a value, not null-only.
+        let err = validate_provider_options(
+            "pi",
+            &Default::default(),
+            Some(&opts(serde_json::json!({
+                "zeta": "do-not-echo",
+                "alpha": {"nested": null},
+                "cleared": null
+            }))),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("providerOptions.alpha"), "{err}");
+        assert!(err.to_string().contains("supportsProviderOptions"), "{err}");
+        assert!(err.to_string().contains("'pi'"), "{err}");
+        assert!(!err.to_string().contains("do-not-echo"), "{err}");
+        // Wire shape: camelCase, absent when unknown.
+        let caps = AgentCapabilityFlags {
+            supports_provider_options: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&caps).unwrap()["supportsProviderOptions"],
+            false
+        );
+        assert!(serde_json::to_value(AgentCapabilityFlags::default())
+            .unwrap()
+            .get("supportsProviderOptions")
+            .is_none());
     }
 
     #[test]
