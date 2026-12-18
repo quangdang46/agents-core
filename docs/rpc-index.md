@@ -342,9 +342,13 @@ and auth failures use `invalid_hello`, `invalid_credential`,
 `host_not_found`, `plugin_not_found`, `plugins_disabled`
 (named plugin while `pluginsEnabled: false`), `project_not_found`,
 `workspace_label_not_found`, `message_not_found`,
-`permission_request_not_found`, `queue_message_not_found` —
+`permission_request_not_found`, `queue_message_not_found`,
+`unknown_branch` (native worktree creation naming a
+base/existing branch the repository does not have) —
 typed not-found codes are never flattened into a per-operation
-failure code — `provider_unavailable`, `provider_error`,
+failure code — `branch_already_checked_out` (native worktree
+creation checking out a branch another worktree holds),
+`provider_unavailable`, `provider_error`,
 `forge_error`, `host_error`, `plugin_error`, `schedule_error`,
 `skills_error`, `invalid_transition`, `invalid_config`
 (CLI alias spelling; the wire code is `invalid_request`),

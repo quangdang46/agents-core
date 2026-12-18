@@ -4211,6 +4211,19 @@ mod tests {
         assert_eq!(err.0, "agent_not_found: agent not found: a");
         let err = ToolCallError::from(agents_core::AgentsError::InvalidConfig("x".into()));
         assert!(err.0.starts_with("invalid_request: "), "{}", err.0);
+        // Native-worktree branch failures carry their typed
+        // codes as the prefix, same as daemon RPC / CLI.
+        let err = ToolCallError::from(agents_core::AgentsError::UnknownBranch("feat".into()));
+        assert_eq!(err.0, "unknown_branch: unknown branch 'feat'");
+        let err = ToolCallError::from(agents_core::AgentsError::BranchAlreadyCheckedOut {
+            branch: "main".into(),
+            message: "already checked out".into(),
+        });
+        assert!(
+            err.0.starts_with("branch_already_checked_out: "),
+            "{}",
+            err.0
+        );
     }
 
     fn mock_server() -> McpServer {

@@ -467,16 +467,21 @@ The matrix in detail:
   `workspace_not_found`, `project_not_found`,
   `schedule_not_found`, `host_not_found`, `plugin_not_found`,
   `workspace_label_not_found`, `queue_message_not_found`,
-  `message_not_found`, `permission_request_not_found`): agent
+  `message_not_found`, `permission_request_not_found`,
+  `unknown_branch`): agent
   archive/delete, `permission respond`, and every other
   agent command, workspace archive/restore/inspect, schedule
   pause/resume/delete/update, host probe/update/remove,
   plugin commands naming an unknown plugin, daemon revoke of
   an unknown/already-revoked principal/credential, workspace
-  label, queued message, and rewind target message — local
-  and routed alike (the daemon keeps the typed wire code
+  label, queued message, rewind target message, and native
+  worktree creation naming an unknown base/existing branch —
+  local and routed alike (the daemon keeps the typed wire code
   instead of a per-operation `*_failed` code, and the routed
-  prefix maps back to `3`).
+  prefix maps back to `3`). Native worktree creation checking
+  out a branch another worktree already holds is the conflict
+  `branch_already_checked_out`, exit `1` local and routed
+  alike, like `agent_already_exists`.
 - CLI validation is `2`: clap usage errors (`code: "usage"`
   under `--json`), an invalid explicit
   `--daemon-url`/`$AGENTS_DAEMON_URL` (blank, non-`ws://`,
