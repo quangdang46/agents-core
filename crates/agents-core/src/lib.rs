@@ -99,8 +99,8 @@ pub use plugins::{
 pub use provider::{
     agent_event_channel, agent_event_channel_with_limits, bound_permission_field,
     bound_permission_request, bounded_final_text, parse_permission_response,
-    push_bounded_final_text, serialized_len_capped, AgentCapabilityFlags, AgentClient,
-    AgentEventReceiver, AgentEventSendError, AgentEventSink, AgentModelDefinition,
+    push_bounded_final_text, serialized_len_capped, validate_system_prompt, AgentCapabilityFlags,
+    AgentClient, AgentEventReceiver, AgentEventSendError, AgentEventSink, AgentModelDefinition,
     AgentPermissionRequest, AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession,
     AgentSessionConfig, AgentStreamEvent, AgentUsage, McpServerConfig, ProviderCatalog,
     RewindTarget, FINAL_TEXT_TRUNCATION_MARKER, MAX_FINAL_TEXT_BYTES, MAX_PENDING_PERMISSIONS,

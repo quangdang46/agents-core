@@ -574,6 +574,7 @@ impl CodexClient {
             &self.id,
             config.provider_options.as_ref(),
         )?;
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let (transport, mut incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
@@ -620,6 +621,9 @@ fn codex_caps() -> &'static AgentCapabilityFlags {
         supports_session_persistence: true,
         supports_dynamic_modes: true,
         supports_reasoning_stream: true,
+        // No proven AppServer system/developer prompt shape
+        // is wired in-tree: reject, never silently drop.
+        supports_system_prompt: Some(false),
         // Rewind via `thread/fork { beforeTurnId }`, proven
         // against codex-cli 0.164 on 2026-12-13 (alpha kept,
         // beta cut; first-turn cut forks an empty thread).
@@ -660,6 +664,7 @@ impl AgentClient for CodexClient {
             &self.id,
             overrides.provider_options.as_ref(),
         )?;
+        self.validate_system_prompt(overrides.system_prompt.as_deref())?;
         let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
         let resume_params = thread_resume_params(
             &handle.session_id,

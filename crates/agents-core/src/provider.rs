@@ -43,6 +43,15 @@ pub struct AgentCapabilityFlags {
     pub supports_session_listing: Option<bool>,
     pub supports_dynamic_modes: bool,
     pub supports_mcp_servers: bool,
+    /// The driver delivers `AgentSessionConfig.system_prompt`
+    /// to the provider through a proven system/developer prompt
+    /// surface. `Some(true)` is the only value that accepts a
+    /// non-blank prompt: `Some(false)` and absent/`None`
+    /// (unknown, e.g. an embedder client that never declared
+    /// it) both reject at agent/session creation instead of
+    /// silently dropping the prompt (docs/providers.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_system_prompt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
     // Wire key stays `supportsNativePaseoTools` until the alias unit.
@@ -74,6 +83,7 @@ impl Default for AgentCapabilityFlags {
             supports_session_listing: None,
             supports_dynamic_modes: false,
             supports_mcp_servers: true,
+            supports_system_prompt: None,
             supports_http_mcp_servers: None,
             supports_native_agents_tools: None,
             supports_reasoning_stream: false,
@@ -408,6 +418,12 @@ pub fn mcp_servers_claude_json(servers: &HashMap<String, McpServerConfig>) -> St
 pub struct AgentSessionConfig {
     pub provider: AgentProvider,
     pub cwd: String,
+    /// Composed system prompt (agent `systemPrompt` plus the
+    /// embedder/daemon appends, orchestrator-composed). Only a
+    /// driver declaring `supports_system_prompt: Some(true)`
+    /// may receive a non-blank value; every other client
+    /// rejects it at creation (see
+    /// [`AgentClient::validate_system_prompt`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1096,6 +1112,34 @@ pub struct ProviderCatalog {
     pub incomplete: Option<bool>,
 }
 
+/// Reject a non-blank system prompt for a provider whose
+/// driver has no proven system/developer prompt surface wired
+/// (`supports_system_prompt` is not `Some(true)`). Blank/absent
+/// is always accepted: it composes to nothing. The error names
+/// every source that can produce the composed prompt, since by
+/// session creation the agent's own `systemPrompt`, the
+/// embedder append, and `daemon.appendSystemPrompt` are one
+/// string.
+pub fn validate_system_prompt(
+    provider: &str,
+    capabilities: &AgentCapabilityFlags,
+    system_prompt: Option<&str>,
+) -> Result<()> {
+    if system_prompt.is_none_or(|prompt| prompt.trim().is_empty())
+        || capabilities.supports_system_prompt == Some(true)
+    {
+        return Ok(());
+    }
+    Err(AgentsError::InvalidConfig(format!(
+        "systemPrompt is not supported by provider '{provider}' \
+         (capability supportsSystemPrompt is not true; no proven \
+         system/developer prompt surface is wired for this driver): \
+         remove systemPrompt and any daemon.appendSystemPrompt / \
+         embedder append, or choose a provider that supports it \
+         (docs/providers.md capability matrix)"
+    )))
+}
+
 /// Key-specific `providerOptions` validation error. The message
 /// names the offending key (`providerOptions.<key>`) so a client
 /// can point at the exact field instead of a generic rejection.
@@ -1226,6 +1270,27 @@ pub trait AgentClient: Send + Sync {
     /// (and ill-typed values) with a key-specific error.
     fn validate_provider_options(&self, _options: Option<&HashMap<String, Value>>) -> Result<()> {
         Ok(())
+    }
+
+    /// Validate the composed system prompt for this client.
+    /// The default derives from the capability flag alone
+    /// ([`validate_system_prompt`]): only
+    /// `supports_system_prompt: Some(true)` accepts a
+    /// non-blank prompt. The core calls this at agent creation
+    /// with the composed prompt (agent + embedder/daemon
+    /// appends) before any record exists; each adapter also
+    /// calls it at the top of `create_session`/`resume_session`
+    /// so direct session callers, legacy records, provider
+    /// switches, and appends configured after creation reject
+    /// explicitly instead of the prompt being silently dropped.
+    /// An adapter that wires a real prompt surface declares
+    /// the flag; it does not override this to accept more.
+    fn validate_system_prompt(&self, system_prompt: Option<&str>) -> Result<()> {
+        validate_system_prompt(
+            self.provider(),
+            &self.capabilities_snapshot(),
+            system_prompt,
+        )
     }
 
     /// Best-effort native archive hook: `archive_agent` calls

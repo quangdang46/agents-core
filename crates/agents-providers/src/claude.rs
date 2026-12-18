@@ -302,6 +302,19 @@ pub fn print_args(
 pub fn claude_option_args(
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
 ) -> Vec<String> {
+    claude_option_args_with_system_prompt(options, None)
+}
+
+/// [`claude_option_args`] plus the composed session system
+/// prompt: one `--append-system-prompt` carrying the composed
+/// prompt first and the `appendSystemPrompt` option after it
+/// (blank-line separated), so `systemPrompt` /
+/// `daemon.appendSystemPrompt` and the provider option merge
+/// instead of one replacing the other.
+pub fn claude_option_args_with_system_prompt(
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
+) -> Vec<String> {
     use crate::common::option_value;
     let mut args = Vec::new();
     let effort = option_value(options, "effort")
@@ -332,8 +345,11 @@ pub fn claude_option_args(
     if let Some(max_turns) = option_value(options, "maxTurns").and_then(|v| v.as_u64()) {
         args.extend(["--max-turns".to_string(), max_turns.to_string()]);
     }
-    if let Some(prompt) = option_value(options, "appendSystemPrompt").and_then(|v| v.as_str()) {
-        args.extend(["--append-system-prompt".to_string(), prompt.to_string()]);
+    if let Some(prompt) = crate::common::merge_system_prompt(
+        system_prompt,
+        option_value(options, "appendSystemPrompt").and_then(|v| v.as_str()),
+    ) {
+        args.extend(["--append-system-prompt".to_string(), prompt]);
     }
     if let Some(settings) = option_value(options, "settings") {
         let text = match settings {
@@ -350,6 +366,19 @@ pub fn print_args_with_options(
     model: Option<&str>,
     mode: Option<&str>,
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<String> {
+    print_args_with_system_prompt(resume_session_id, model, mode, options, None)
+}
+
+/// [`print_args_with_options`] carrying the composed session
+/// system prompt into `--append-system-prompt` (merged with
+/// the `appendSystemPrompt` option).
+pub fn print_args_with_system_prompt(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
@@ -372,7 +401,10 @@ pub fn print_args_with_options(
     if let Some(permission_mode) = permission_mode {
         args.extend(["--permission-mode".into(), permission_mode]);
     }
-    args.extend(claude_option_args(options));
+    args.extend(claude_option_args_with_system_prompt(
+        options,
+        system_prompt,
+    ));
     if let Some(id) = resume_session_id {
         args.push("--resume".to_string());
         args.push(id.to_string());
@@ -993,7 +1025,21 @@ pub fn interactive_args_with_options(
     mode: Option<&str>,
     options: Option<&std::collections::HashMap<String, serde_json::Value>>,
 ) -> Vec<String> {
-    let mut args = print_args_with_options(resume_session_id, model, mode, options);
+    interactive_args_with_system_prompt(resume_session_id, model, mode, options, None)
+}
+
+/// [`interactive_args_with_options`] carrying the composed
+/// session system prompt (see
+/// [`print_args_with_system_prompt`]).
+pub fn interactive_args_with_system_prompt(
+    resume_session_id: Option<&str>,
+    model: Option<&str>,
+    mode: Option<&str>,
+    options: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    system_prompt: Option<&str>,
+) -> Vec<String> {
+    let mut args =
+        print_args_with_system_prompt(resume_session_id, model, mode, options, system_prompt);
     args.extend(["--input-format".to_string(), "stream-json".to_string()]);
     args
 }
@@ -1021,6 +1067,9 @@ fn claude_caps() -> &'static AgentCapabilityFlags {
         // the next turn (ClaudeSession::set_mode).
         supports_dynamic_modes: true,
         supports_reasoning_stream: true,
+        // Composed system prompt rides --append-system-prompt
+        // on every (re)spawn, merged with appendSystemPrompt.
+        supports_system_prompt: Some(true),
         supports_rewind_conversation: Some(false),
         supports_fork_current: Some(false),
         ..Default::default()
@@ -1146,6 +1195,7 @@ impl ClaudeClient {
             &self.id,
             config.provider_options.as_ref(),
         )?;
+        self.validate_system_prompt(config.system_prompt.as_deref())?;
         let binary = self.binary.clone().ok_or_else(|| {
             AgentsError::ProviderUnavailable(format!(
                 "provider '{}' CLI binary '{}' not found on PATH",
@@ -1165,6 +1215,7 @@ impl ClaudeClient {
             cwd: config.cwd.clone(),
             mcp_servers: config.mcp_servers.clone(),
             provider_options: config.provider_options.clone(),
+            system_prompt: config.system_prompt.clone(),
             stdin: tokio::sync::Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
             lines: Mutex::new(None),
@@ -1286,6 +1337,9 @@ pub struct ClaudeSession {
     /// Merged `providerOptions` from creation/resume, mapped to
     /// launch argv on every (re)spawn.
     provider_options: Option<HashMap<String, serde_json::Value>>,
+    /// Composed system prompt from creation/resume, merged
+    /// into `--append-system-prompt` on every (re)spawn.
+    system_prompt: Option<String>,
     /// Stdin tagged with its spawn generation: a writer (or
     /// reader) from a superseded generation must never
     /// poison/kill the successor a respawn published while it
@@ -1399,11 +1453,12 @@ impl ClaudeSession {
         // whatever the new process still knows about.
         *self.task_state.lock().unwrap() = ClaudeTaskState::default();
         let resume = self.session_id.lock().unwrap().clone();
-        let mut argv = interactive_args_with_options(
+        let mut argv = interactive_args_with_system_prompt(
             resume.as_deref(),
             self.model.lock().unwrap().as_deref(),
             Some(&self.mode.lock().unwrap().clone()),
             self.provider_options.as_ref(),
+            self.system_prompt.as_deref(),
         );
         argv.extend(self.extra_args.iter().cloned());
         if let Some(servers) = &self.mcp_servers {
@@ -2296,6 +2351,39 @@ mod tests {
         assert!(claude_option_args(Some(&explicit))
             .join(" ")
             .contains("--effort low"));
+
+        // Composed systemPrompt merges ahead of the option in
+        // one --append-system-prompt; either alone still rides.
+        let merged = print_args_with_system_prompt(
+            None,
+            None,
+            None,
+            Some(&options),
+            Some(" composed prompt "),
+        );
+        let flag_at = merged
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .expect("append flag present");
+        assert_eq!(merged[flag_at + 1], "composed prompt\n\nbe terse");
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|arg| *arg == "--append-system-prompt")
+                .count(),
+            1,
+            "one merged flag, not two: {merged:?}"
+        );
+        let prompt_only =
+            interactive_args_with_system_prompt(None, None, None, None, Some("only prompt"));
+        assert!(
+            prompt_only
+                .windows(2)
+                .any(|pair| pair == ["--append-system-prompt", "only prompt"]),
+            "{prompt_only:?}"
+        );
+        let blank = print_args_with_system_prompt(None, None, None, None, Some("  "));
+        assert!(!blank.iter().any(|arg| arg == "--append-system-prompt"));
 
         let client = ClaudeClient::with_command(PathBuf::from("/bin/true"), vec![]);
         let unknown: HashMap<String, serde_json::Value> =

@@ -159,6 +159,29 @@ pub(crate) const CLAUDE_OPTION_KEYS: &[&str] = &[
 /// `variant`, `system`, `tools`) and session-create `title`.
 pub(crate) const OPENCODE_OPTION_KEYS: &[&str] = &["agent", "system", "title", "tools", "variant"];
 
+/// Merge the composed session system prompt with a
+/// provider-option prompt (Claude `appendSystemPrompt`,
+/// OpenCode `system`): non-blank parts trimmed and joined
+/// blank-line separated, composed prompt first and the
+/// provider option after it, so neither silently replaces
+/// the other. `None` when both are absent/blank.
+pub(crate) fn merge_system_prompt(
+    system_prompt: Option<&str>,
+    option_prompt: Option<&str>,
+) -> Option<String> {
+    let parts: Vec<&str> = [system_prompt, option_prompt]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 /// The option value for `key`, treating `null` as unset.
 pub(crate) fn option_value<'a>(
     options: Option<&'a ProviderOptions>,
