@@ -29,7 +29,7 @@
 //! order for `collapsed` kinds is first-occurrence insertion order.
 
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type JsonObject = Map<String, Value>;
 
@@ -942,18 +942,20 @@ struct SourceRange {
 /// Stateful owner of projected state; source events are consumed, never
 /// retained. Rows and entries stay opaque JSON values (see module docs).
 ///
-/// `identities` is insertion-ordered like the TS `Map`: `resetProviderSegment`
-/// deletes tool-call entries while iterating, and `retire` deletes the
-/// suffix entries — both order-independent, but the Vec keeps the structure
-/// explicit.
+/// `identities` mirrors the TS `Map` (first insertion wins; entries are
+/// deleted by `resetProviderSegment`/`retire`, never replaced) as a
+/// `HashMap`, and the retired keys are `HashSet`s: identity lookup and
+/// `is_retired` were linear scans over every live/retired identity on
+/// each append, quadratic over a long timeline. Both deletions are
+/// order-independent, so no insertion order needs preserving.
 pub struct TimelineProjection {
     rows: Vec<Value>,
-    identities: Vec<(String, usize)>,
+    identities: HashMap<String, usize>,
     spans: Vec<ProjectionSpan>,
     source_ranges: Vec<SourceRange>,
     retirements: Vec<Value>,
-    retired_identities: Vec<String>,
-    retired_turn_ids: Vec<String>,
+    retired_identities: HashSet<String>,
+    retired_turn_ids: HashSet<String>,
     active_segment_start_seq: i64,
 }
 
@@ -961,12 +963,12 @@ impl TimelineProjection {
     fn empty() -> Self {
         Self {
             rows: Vec::new(),
-            identities: Vec::new(),
+            identities: HashMap::new(),
             spans: Vec::new(),
             source_ranges: Vec::new(),
             retirements: Vec::new(),
-            retired_identities: Vec::new(),
-            retired_turn_ids: Vec::new(),
+            retired_identities: HashSet::new(),
+            retired_turn_ids: HashSet::new(),
             active_segment_start_seq: 0,
         }
     }
@@ -1124,7 +1126,10 @@ impl TimelineProjection {
             self.reset_provider_segment(marker_seq);
         }
         if let Some(identity) = identity {
-            self.identities.push((identity, self.rows.len()));
+            // First insertion wins (TS `Map` set only on the push
+            // path, lookup finds the earliest row): a duplicate
+            // identity that did not fold must not shadow it.
+            self.identities.entry(identity).or_insert(self.rows.len());
         }
         let entry_start = seq_i64(&entry, "seqStart").unwrap_or(0);
         let entry_end = seq_i64(&entry, "seqEnd").unwrap_or(0);
@@ -1145,10 +1150,7 @@ impl TimelineProjection {
     /// TS `identities` Map lookup (first insertion wins; entries are deleted
     /// rather than replaced, matching the two TS mutation sites).
     fn identity_row_index(&self, identity: &str) -> Option<usize> {
-        self.identities
-            .iter()
-            .find(|(key, _)| key == identity)
-            .map(|(_, index)| *index)
+        self.identities.get(identity).copied()
     }
 
     /// Binary search over span starts: the last span starting at or before
@@ -1202,12 +1204,8 @@ impl TimelineProjection {
     /// or any row of a retired turn with no active rows left. Active items
     /// and plugins (whose ids are reusable) never read as retired.
     pub fn is_retired(&self, row: &Value) -> bool {
-        if let Some(turn_id) = row.get("turnId") {
-            if self
-                .retired_turn_ids
-                .iter()
-                .any(|id| Value::String(id.clone()) == *turn_id)
-            {
+        if let Some(turn_id) = row.get("turnId").and_then(Value::as_str) {
+            if self.retired_turn_ids.contains(turn_id) {
                 return true;
             }
         }
@@ -1227,7 +1225,7 @@ impl TimelineProjection {
         self.active_segment_start_seq = marker_seq;
         let rows = &self.rows;
         self.identities
-            .retain(|(_, row_index)| item_type(&rows[*row_index]) != Some("tool_call"));
+            .retain(|_, row_index| item_type(&rows[*row_index]) != Some("tool_call"));
         self.retired_identities.clear();
         self.retired_turn_ids.clear();
     }
@@ -1251,32 +1249,32 @@ impl TimelineProjection {
         let cut = self.first_row_anchored_at_or_after(retire_from);
         let retired: Vec<Value> = self.rows.drain(cut..).collect();
 
-        let active_turn_ids: Vec<Value> = self
+        // Serialized turnId keys: exact `Value` equality for the
+        // string ids timelines carry, without a linear scan per
+        // retired row.
+        let active_turn_ids: HashSet<String> = self
             .rows
             .iter()
             .filter(|row| seq_i64(row, "seqStart").unwrap_or(0) > self.active_segment_start_seq)
-            .filter_map(|row| row.get("turnId").cloned())
+            .filter_map(|row| row.get("turnId"))
+            .map(|turn_id| turn_id.to_string())
             .collect();
         for row in &retired {
             if item_type(row) == Some("tool_call") {
                 if let Some(identity) =
                     crate::timeline_identity::timeline_item_identity(&row["item"])
                 {
-                    if !self.retired_identities.contains(&identity) {
-                        self.retired_identities.push(identity);
-                    }
+                    self.retired_identities.insert(identity);
                 }
             }
             if let Some(turn_id) = row.get("turnId") {
-                if !active_turn_ids.contains(turn_id) {
+                if !active_turn_ids.contains(&turn_id.to_string()) {
                     let key = turn_id.as_str().unwrap_or_default().to_string();
-                    if !self.retired_turn_ids.contains(&key) {
-                        self.retired_turn_ids.push(key);
-                    }
+                    self.retired_turn_ids.insert(key);
                 }
             }
         }
-        self.identities.retain(|(_, index)| *index < cut);
+        self.identities.retain(|_, index| *index < cut);
         while self.spans.last().is_some_and(|span| span.start >= cut) {
             self.spans.pop();
         }
@@ -1864,5 +1862,69 @@ mod owned_seed_tests {
         );
         assert_eq!(owned.get_rows(), borrowed.get_rows());
         assert_eq!(owned.into_rows(), borrowed.get_rows());
+    }
+
+    #[test]
+    fn identity_map_first_insertion_wins_and_retire_reset_retain() {
+        // A duplicate identity landing as a fresh row (no fold)
+        // must not shadow the first row, matching the old Vec
+        // find-first lookup.
+        let mut projection = TimelineProjection::empty();
+        let entry = |seq: i64| {
+            json!({"seqStart": seq, "seqEnd": seq, "timestamp": "t",
+                   "item": {"type": "tool_call", "callId": "c1", "name": "shell", "status": "running"}})
+        };
+        assert_eq!(
+            projection.land_folded(Some("c1".into()), None, "", entry(1)),
+            0
+        );
+        assert_eq!(
+            projection.land_folded(Some("c1".into()), None, "", entry(2)),
+            1
+        );
+        assert_eq!(projection.identity_row_index("c1"), Some(0));
+
+        // Retire drops suffix identities into the retired set;
+        // the surviving prefix identity stays live.
+        let mut projection = TimelineProjection::new(&[
+            row(
+                1,
+                json!({"type": "tool_call", "callId": "keep", "name": "shell", "status": "completed"}),
+            ),
+            row(
+                2,
+                json!({"type": "tool_call", "callId": "gone", "name": "shell", "status": "completed"}),
+            ),
+        ]);
+        projection.retire(&json!({"seq": 3, "retireFromSeq": 2}));
+        assert_eq!(projection.identity_row_index("keep"), Some(0));
+        assert_eq!(projection.identity_row_index("gone"), None);
+        assert!(projection.is_retired(&row(
+            4,
+            json!({"type": "tool_call", "callId": "gone", "name": "shell", "status": "completed"}),
+        )));
+        assert!(!projection.is_retired(&row(
+            4,
+            json!({"type": "tool_call", "callId": "keep", "name": "shell", "status": "completed"}),
+        )));
+
+        // Provider-switch reset clears retired keys and live
+        // tool-call identities, so the same callId in the new
+        // segment opens a fresh row instead of folding/retiring.
+        projection.append(&row(
+            5,
+            json!({"type": "provider_switch", "fromProvider": "a", "toProvider": "b"}),
+        ));
+        assert_eq!(projection.identity_row_index("keep"), None);
+        assert!(!projection.is_retired(&row(
+            6,
+            json!({"type": "tool_call", "callId": "gone", "name": "shell", "status": "running"}),
+        )));
+        let before = projection.size();
+        projection.append(&row(
+            6,
+            json!({"type": "tool_call", "callId": "keep", "name": "shell", "status": "running"}),
+        ));
+        assert_eq!(projection.size(), before + 1);
     }
 }

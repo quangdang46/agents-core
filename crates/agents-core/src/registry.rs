@@ -385,6 +385,27 @@ impl AgentRegistry {
         out
     }
 
+    /// Parent id -> non-archived children, each list in
+    /// [`Self::children_of`] order, built in one registry pass.
+    /// Descendant walks (archive cascade, rewind child retire)
+    /// calling `children_of` per node rescanned and re-sorted
+    /// the whole registry for every descendant.
+    pub fn children_map(&self) -> HashMap<String, Vec<&AgentRecord>> {
+        let mut map: HashMap<String, Vec<&AgentRecord>> = HashMap::new();
+        for record in self.agents.values() {
+            if record.is_archived() {
+                continue;
+            }
+            if let Some(parent) = record.parent_agent_id() {
+                map.entry(parent.to_string()).or_default().push(record);
+            }
+        }
+        for children in map.values_mut() {
+            Self::sort_listing(children);
+        }
+        map
+    }
+
     fn record_lock(&self, record: &AgentRecord) -> Result<agents_fs::file_lock::FileLock> {
         // The nested agents/<project> dir holds private
         // records: ensure it private (0700, symlink refused)
@@ -767,6 +788,39 @@ mod tests {
         assert_eq!(ids(reg.list(false, false)), expected);
         assert_eq!(ids(reg.list_for_workspace("ws-1")), expected);
         assert_eq!(ids(reg.children_of("parent-1")), expected);
+    }
+
+    #[test]
+    fn children_map_matches_children_of_and_excludes_archived() {
+        let dir = tmp_home();
+        let mut reg = AgentRegistry::new(dir.path());
+        let stamp = AgentRecord::new("seed".into(), "mock".into(), "/tmp/work".into()).updated_at;
+        for (id, parent, archived) in [
+            ("b-child", "parent-1", false),
+            ("a-child", "parent-1", false),
+            ("gone-child", "parent-1", true),
+            ("grandchild", "a-child", false),
+            ("root", "parent-2", false),
+        ] {
+            let mut rec = AgentRecord::new(id.into(), "mock".into(), "/tmp/work".into());
+            rec.updated_at = stamp;
+            rec.labels
+                .insert("agents.parent-agent-id".into(), parent.into());
+            if archived {
+                rec.archived_at = Some(stamp);
+            }
+            reg.insert(rec).unwrap();
+        }
+        let map = reg.children_map();
+        let ids =
+            |records: &[&AgentRecord]| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        // Same order/filtering as children_of per parent; the
+        // archived child is absent, its would-be siblings stay.
+        assert_eq!(ids(&map["parent-1"]), ids(&reg.children_of("parent-1")));
+        assert_eq!(ids(&map["parent-1"]), vec!["a-child", "b-child"]);
+        assert_eq!(ids(&map["a-child"]), vec!["grandchild"]);
+        assert_eq!(ids(&map["parent-2"]), vec!["root"]);
+        assert!(!map.contains_key("gone-child"));
     }
 
     #[test]

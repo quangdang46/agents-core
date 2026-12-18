@@ -4917,7 +4917,7 @@ async fn dispatch_admitted_inner(
                             "error": e.to_string(),
                             "code": "turn_failed",
                             "usage": null,
-                            "timelineCount": ctx.core.fetch_timeline(&agent_id, 0, 10_000).await.len(),
+                            "timelineCount": ctx.core.timeline_count(&agent_id).await,
                         }),
                     ),
                 ),

@@ -9,7 +9,62 @@
 
 use serde_json::{json, Value};
 
+/// Strip credentials from a remote URL for cache storage:
+/// userinfo (`https://user:token@host/...`, `https://token@host/...`)
+/// and any query/fragment (token carriers) are removed. Returns
+/// `None` when the URL carries no credential — plain remotes and
+/// `ssh://git@host/...` (a login name, not a secret) keep their
+/// verbatim form, so existing cache keys do not change.
+fn stripped_credential_remote(remote_url: &str) -> Option<String> {
+    let scheme_end = remote_url.find("://")?;
+    let scheme = &remote_url[..scheme_end];
+    let rest = &remote_url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let (userinfo, host_port) = match authority.rfind('@') {
+        Some(at) => (Some(&authority[..at]), &authority[at + 1..]),
+        None => (None, authority),
+    };
+    let has_credential = match userinfo {
+        Some(userinfo) => {
+            userinfo.contains(':')
+                || scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+        }
+        None => false,
+    };
+    let has_query = tail.contains(['?', '#']);
+    if !has_credential && !has_query {
+        return None;
+    }
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    Some(format!("{scheme}://{host_port}{}", &tail[..path_end]))
+}
+
+/// Cache key for a forge-web entry. Plain remotes keep the
+/// `forge\0remoteUrl` form; a credential-bearing remote is
+/// keyed by its stripped form plus a hash of the full URL, so
+/// the secret never lands in a cache key/entry while a
+/// credential rotation still misses the cache and re-looks-up.
+/// The hash is process-local cache identity only, never stored
+/// or compared across processes.
+pub fn forge_web_remote_key(forge: &str, remote_url: &str) -> String {
+    match stripped_credential_remote(remote_url) {
+        None => format!("{forge}\0{remote_url}"),
+        Some(stripped) => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            remote_url.hash(&mut hasher);
+            format!("{forge}\0{stripped}#{:016x}", hasher.finish())
+        }
+    }
+}
+
 /// `forgeWebForResolution({ remoteUrl, resolution: {forge, host}, previous, nowMs }, hasLookup)`.
+/// The stored entry carries the credential-stripped `remoteUrl`
+/// (see [`forge_web_remote_key`]); the lookup itself still
+/// receives the operator's original remote from the caller.
 pub fn forge_web_for_resolution(
     remote_url: &str,
     forge: &str,
@@ -18,14 +73,16 @@ pub fn forge_web_for_resolution(
     now_ms: i64,
     has_lookup: bool,
 ) -> Value {
-    let remote_key = format!("{forge}\0{remote_url}");
+    let remote_key = forge_web_remote_key(forge, remote_url);
     if let Some(prev) = previous {
         if prev.get("remoteKey").and_then(Value::as_str) == Some(remote_key.as_str()) {
             return prev.clone();
         }
     }
+    let stored_url =
+        stripped_credential_remote(remote_url).unwrap_or_else(|| remote_url.to_string());
     json!({
-        "remoteUrl": remote_url,
+        "remoteUrl": stored_url,
         "remoteKey": remote_key,
         "forgeWeb": { "host": crate::git_remote::forge_web_host(forge, host) },
         "retryAtMs": if has_lookup { Value::from(now_ms) } else { Value::Null },
@@ -88,4 +145,59 @@ pub fn resolve_forge_web_reference(
     out.insert("forgeWeb".to_string(), Value::Object(forge_web));
     out.insert("retryAtMs".to_string(), json!(now_ms + retry_delay_ms));
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_remote_is_stripped_and_hashed_in_key_and_entry() {
+        // Assembled fake credential, never a real secret shape.
+        let fake = ["planted", "fake", "credential"].join("-");
+        let remote = format!("https://user:{fake}@github.com/o/r.git");
+        let entry = forge_web_for_resolution(&remote, "github", "github.com", None, 7, true);
+        let rendered = entry.to_string();
+        assert!(!rendered.contains(&fake), "secret in entry: {rendered}");
+        assert_eq!(entry["remoteUrl"], "https://github.com/o/r.git");
+        let key = entry["remoteKey"].as_str().unwrap();
+        assert!(
+            key.starts_with("github\0https://github.com/o/r.git#"),
+            "{key}"
+        );
+        assert_eq!(key, forge_web_remote_key("github", &remote));
+
+        // Same remote hits the cache; a rotated credential
+        // misses (different hash) without storing either secret.
+        let same =
+            forge_web_for_resolution(&remote, "github", "github.com", Some(&entry), 9, false);
+        assert_eq!(same, entry);
+        let rotated = format!(
+            "https://user:{}@github.com/o/r.git",
+            ["other", "fake"].join("-")
+        );
+        assert_ne!(
+            forge_web_remote_key("github", &rotated),
+            forge_web_remote_key("github", &remote)
+        );
+
+        // Token-only userinfo and query-carried tokens strip too.
+        let token_only = format!("https://{fake}@github.com/o/r.git?access_token={fake}");
+        let entry = forge_web_for_resolution(&token_only, "github", "github.com", None, 7, true);
+        assert!(!entry.to_string().contains(&fake), "{entry}");
+        assert_eq!(entry["remoteUrl"], "https://github.com/o/r.git");
+    }
+
+    #[test]
+    fn plain_and_ssh_login_remotes_keep_verbatim_key_and_entry() {
+        for remote in [
+            "https://github.com/o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+        ] {
+            let entry = forge_web_for_resolution(remote, "github", "github.com", None, 7, true);
+            assert_eq!(entry["remoteUrl"], remote);
+            assert_eq!(entry["remoteKey"], format!("github\0{remote}"));
+        }
+    }
 }

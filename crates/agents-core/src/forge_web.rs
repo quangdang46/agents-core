@@ -19,7 +19,9 @@
 //! thread, and a successful settle notifies registered waiters so
 //! the caller can republish the git-status event. Cache entries are
 //! keyed by the pure helpers' `remoteKey` (`forge\0remoteUrl`,
-//! `agents_forge::forge_web`), so a remote change misses the cache
+//! credential-bearing remotes stripped+hashed so no secret is
+//! retained in a key or entry, `agents_forge::forge_web`), so a
+//! remote change misses the cache
 //! and starts host-only again, a success is cached for as long as
 //! the remote stays the same, and a failure is retried by the next
 //! refresh once 60s have passed.
@@ -258,7 +260,8 @@ impl ForgeWebResolver {
         waiter: Option<(String, ForgeWebWaiter)>,
     ) -> ForgeWeb {
         let forge_key = resolution.forge.as_deref().unwrap_or_default();
-        let remote_key = format!("{forge_key}\0{}", resolution.remote_url);
+        let remote_key =
+            agents_forge::forge_web::forge_web_remote_key(forge_key, &resolution.remote_url);
         let has_lookup = lookup_possible(resolution);
         let now = (self.now_ms)();
         let (entry, spawn) = {
