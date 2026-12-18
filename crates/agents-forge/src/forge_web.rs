@@ -10,13 +10,16 @@
 use serde_json::{json, Value};
 
 /// Strip credentials from a remote URL for cache storage:
-/// userinfo (`https://user:token@host/...`, `https://token@host/...`)
-/// and any query/fragment (token carriers) are removed. Returns
-/// `None` when the URL carries no credential — plain remotes and
-/// `ssh://git@host/...` (a login name, not a secret) keep their
-/// verbatim form, so existing cache keys do not change.
+/// userinfo (`https://user:token@host/...`, `https://token@host/...`,
+/// scp-like `user:token@host:path`) and any query/fragment (token
+/// carriers) are removed. Returns `None` when the URL carries no
+/// credential — plain remotes, `ssh://git@host/...`, and scp-like
+/// `git@host:path` (a login name, not a secret) keep their verbatim
+/// form, so existing cache keys do not change.
 fn stripped_credential_remote(remote_url: &str) -> Option<String> {
-    let scheme_end = remote_url.find("://")?;
+    let Some(scheme_end) = remote_url.find("://") else {
+        return stripped_scp_remote(remote_url);
+    };
     let scheme = &remote_url[..scheme_end];
     let rest = &remote_url[scheme_end + 3..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -40,6 +43,39 @@ fn stripped_credential_remote(remote_url: &str) -> Option<String> {
     }
     let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     Some(format!("{scheme}://{host_port}{}", &tail[..path_end]))
+}
+
+/// Scp-like form (`[user[:password]@]host:path`, no scheme):
+/// a `:` in the userinfo is a password/token and strips to
+/// `host:path`, exactly like the URL form strips to
+/// `scheme://host/path`; a bare login (`git@host:path`) and a
+/// plain `host:path` keep their verbatim form. Query/fragment
+/// token carriers strip either way.
+fn stripped_scp_remote(remote_url: &str) -> Option<String> {
+    let (userinfo, host_path) = match remote_url.rfind('@') {
+        Some(at) => (Some(&remote_url[..at]), &remote_url[at + 1..]),
+        None => (None, remote_url),
+    };
+    let colon = host_path.find(':')?;
+    let host = &host_path[..colon];
+    let path = &host_path[colon + 1..];
+    // Not scp-like: empty host/path, or a `/`/`?`/`#` before
+    // the colon means the `@` sat in a path segment, not in
+    // an authority.
+    if host.is_empty()
+        || path.is_empty()
+        || host.contains(['/', '?', '#'])
+        || userinfo.is_some_and(|userinfo| userinfo.is_empty())
+    {
+        return None;
+    }
+    let has_credential = userinfo.is_some_and(|userinfo| userinfo.contains(':'));
+    let has_query = path.contains(['?', '#']);
+    if !has_credential && !has_query {
+        return None;
+    }
+    let path_end = path.find(['?', '#']).unwrap_or(path.len());
+    Some(format!("{host}:{}", &path[..path_end]))
 }
 
 /// Cache key for a forge-web entry. Plain remotes keep the
@@ -186,6 +222,45 @@ mod tests {
         let entry = forge_web_for_resolution(&token_only, "github", "github.com", None, 7, true);
         assert!(!entry.to_string().contains(&fake), "{entry}");
         assert_eq!(entry["remoteUrl"], "https://github.com/o/r.git");
+    }
+
+    #[test]
+    fn scp_credential_remote_is_stripped_and_hashed_in_key_and_entry() {
+        // Scp-like user:token@host:path has no `://`, so it
+        // used to bypass stripping entirely: the token landed
+        // verbatim in the cache key and the stored entry.
+        let fake = ["planted", "fake", "credential"].join("-");
+        let remote = format!("user:{fake}@github.com:owner/repo.git");
+        let entry = forge_web_for_resolution(&remote, "github", "github.com", None, 7, true);
+        let rendered = entry.to_string();
+        assert!(!rendered.contains(&fake), "secret in entry: {rendered}");
+        assert_eq!(entry["remoteUrl"], "github.com:owner/repo.git");
+        let key = entry["remoteKey"].as_str().unwrap();
+        assert!(
+            key.starts_with("github\0github.com:owner/repo.git#"),
+            "{key}"
+        );
+        assert_eq!(key, forge_web_remote_key("github", &remote));
+
+        // Same remote hits; a rotated token misses via the
+        // hash, storing neither secret.
+        let same =
+            forge_web_for_resolution(&remote, "github", "github.com", Some(&entry), 9, false);
+        assert_eq!(same, entry);
+        let rotated = format!(
+            "user:{}@github.com:owner/repo.git",
+            ["other", "fake"].join("-")
+        );
+        assert_ne!(
+            forge_web_remote_key("github", &rotated),
+            forge_web_remote_key("github", &remote)
+        );
+
+        // Query/fragment token carriers strip on scp form too.
+        let with_query = format!("user:{fake}@github.com:owner/repo.git?access_token={fake}");
+        let entry = forge_web_for_resolution(&with_query, "github", "github.com", None, 7, true);
+        assert!(!entry.to_string().contains(&fake), "{entry}");
+        assert_eq!(entry["remoteUrl"], "github.com:owner/repo.git");
     }
 
     #[test]
