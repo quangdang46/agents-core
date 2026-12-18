@@ -1812,6 +1812,13 @@ struct Inner {
     /// absent from it was left by a previous process and its
     /// outcome is unknown. Entries leave on completion/rollback.
     receipt_claims: Mutex<HashSet<(String, String, String)>>,
+    /// Test seam: when set, the next running-agent steer
+    /// admission's receipt transition reports `Ok(false)`
+    /// (receipt not in `admitted`), exercising the fail-closed
+    /// path that otherwise needs a concurrent settler racing
+    /// the claim.
+    #[cfg(test)]
+    fail_next_steer_receipt_transition: AtomicBool,
     /// Serializes idempotent creation in this process so
     /// concurrent retries share one operation (docs/hub.md).
     creation_lock: Mutex<()>,
@@ -2125,6 +2132,8 @@ impl AgentsCore {
                 queue_version_counter: AtomicU64::new(0),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
                 receipt_claims: Mutex::new(HashSet::new()),
+                #[cfg(test)]
+                fail_next_steer_receipt_transition: AtomicBool::new(false),
                 creation_lock: Mutex::new(()),
                 op_locks: Mutex::new(HashMap::new()),
                 workspace_lanes: Mutex::new(HashMap::new()),
@@ -8745,15 +8754,59 @@ impl AgentsCore {
                 let mut cleanup =
                     DispatchCleanupGuard::steer(self, id, &effective_id, message_id.is_some());
                 if message_id.is_some() {
-                    let _ = self
-                        .transition_prompt_receipt(
+                    // Fail closed, mirroring `promote_queued_steer`:
+                    // steer only once the receipt is durably
+                    // `dispatching`. Steering on a failed/refused
+                    // transition would hand the prompt to the
+                    // provider while its receipt still reads
+                    // `admitted` — a crash then resubmits it. The
+                    // message stays queued instead and the
+                    // admission honestly says so.
+                    #[cfg(test)]
+                    let injected_failure = self
+                        .inner
+                        .fail_next_steer_receipt_transition
+                        .swap(false, Ordering::SeqCst);
+                    #[cfg(not(test))]
+                    let injected_failure = false;
+                    let transitioned = if injected_failure {
+                        Ok(false)
+                    } else {
+                        self.transition_prompt_receipt(
                             id,
                             &effective_id,
                             ReceiptFrom::Admitted,
                             ReceiptTo::Dispatching,
                             Some((SendMessageStatus::Dispatched, behavior)),
                         )
-                        .await;
+                        .await
+                    };
+                    if !matches!(transitioned, Ok(true)) {
+                        cleanup.disarm();
+                        if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                            q.set_dispatching(&effective_id, false);
+                        }
+                        if let Err(e) = self.persist_queue(id).await {
+                            // The durable row may still read
+                            // dispatching: hold the queue so no
+                            // drain dispatches around it, and log.
+                            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
+                                q.hold();
+                            }
+                            eprintln!(
+                                "warning: steer receipt {effective_id} for agent {id} did not                                  transition and queue persist failed ({e}); queue held"
+                            );
+                        } else {
+                            eprintln!(
+                                "warning: steer receipt {effective_id} for agent {id} was not                                  in admitted state; message stays queued"
+                            );
+                        }
+                        self.publish_queue_changed(id);
+                        return Ok(MessageAdmission {
+                            receipt: receipt(SendMessageStatus::Queued),
+                            dispatch: None,
+                        });
+                    }
                 }
                 // Epoch may have rolled while persisting: never
                 // steer a prior epoch's prompt into a new
@@ -20597,6 +20650,90 @@ mod queue_track_tests {
 
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn steer_admission_fails_closed_when_receipt_transition_refused() {
+        // Receipt transition refused (seam): the prompt must not
+        // reach the provider's steer while its receipt still
+        // reads admitted; it stays queued and dispatches at
+        // drain once the running turn settles.
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        f.core
+            .inner
+            .fail_next_steer_receipt_transition
+            .store(true, Ordering::SeqCst);
+        let admission = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "steer text",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Steer),
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Queued);
+        assert!(
+            f.steered.lock().unwrap().is_empty(),
+            "provider steer must not be called"
+        );
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].message_id, "s1");
+        assert!(!snapshot.messages[0].dispatching);
+        assert!(!snapshot.held);
+        // Receipt never left admitted.
+        let agent_owned = f.agent_id.clone();
+        let record = f
+            .core
+            .sqlite_blocking(move |sqlite| {
+                sqlite.get_receipt(PROMPT_RECEIPT_NAMESPACE, &agent_owned, "s1")
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.state, agents_store::ReceiptState::Admitted);
+        // Turn settles: the queued row drains as a batch and
+        // its receipt completes through the normal path.
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        for _ in 0..200 {
+            if f.core
+                .queue_snapshot(&f.agent_id)
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            f.core
+                .queue_snapshot(&f.agent_id)
+                .await
+                .unwrap()
+                .messages
+                .is_empty(),
+            "queued steer row dispatched at drain"
+        );
+        assert!(f
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt == "steer text"));
         f.core.stop().await.unwrap();
     }
 
