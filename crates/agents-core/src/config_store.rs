@@ -35,11 +35,13 @@
 //! patch applies its live subset and still names every path
 //! that requires a restart — including paths an earlier patch
 //! changed, until a patch reverts them to the launch value.
-//! Known fields with no consumer at all (target-contract
-//! sections such as `log.*` or `daemon.relay.*`) are neither:
-//! they persist for forward compatibility and are reported as
-//! stored-no-consumer, never as applied or restart-required —
-//! a restart would not make them take effect either.
+//! Fields with no consumer at all — known target-contract
+//! sections such as `log.*` or `daemon.relay.*`, and far-unknown
+//! keys inside a known section (provider overrides included) —
+//! are neither: they persist for forward compatibility and are
+//! reported as stored-no-consumer, never as applied or
+//! restart-required — a restart would not make them take
+//! effect either.
 //!
 //! Reads redact secrets: `daemon.auth.password`, every
 //! `agents.providers.<id>.env` value, plugin `settings`, and
@@ -694,6 +696,12 @@ fn is_unknown_in_known_section(path: &[String]) -> bool {
         ["agents", "providers", _, "paseoTools" | "agentsTools", key, ..] => {
             unknown(key, &["enabled", "disabledTools"])
         }
+        // Provider overrides are a known section too: a
+        // far-unknown key is preserved in `extra` but no
+        // consumer reads it, so it is stored-no-consumer —
+        // never restart-required, which the daemon would move
+        // to applied after a registry rebuild.
+        ["agents", "providers", _, key, ..] => unknown(key, PROVIDER_OVERRIDE_KEYS),
         ["agents", key, ..] => unknown(key, AGENTS_KEYS),
         ["plugins", _, key, ..] => unknown(key, PLUGIN_KEYS),
         ["worktrees", "servicePorts", key, ..] => unknown(key, &["range", "portScript"]),
@@ -724,11 +732,12 @@ fn reject_near_miss(key: &str, known: &[&str], path: &str) -> Result<()> {
 }
 
 /// Fields whose consumers re-read config per session/operation,
-/// so a patch applies without a restart. Everything else —
-/// including unknown fields, which have no live consumer — is
-/// startup-only. Provider `options`/`paseoTools` resolve per
+/// so a patch applies without a restart. Provider
+/// `options`/`disallowedTools`/`paseoTools` resolve per
 /// session, while the provider registry itself (command, env,
-/// enabled, models) is built at launch.
+/// enabled, models, `options.rpcTimeoutMs`) is built at launch
+/// and rebuilt by the daemon on a provider patch. Paths that
+/// are neither live nor stored-no-consumer are startup-only.
 fn is_live_path(path: &[String]) -> bool {
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
     // Known leaves only: a typo'd subkey must not report applied.
@@ -781,9 +790,9 @@ fn is_live_path(path: &[String]) -> bool {
 /// runtime path reads them). They persist so a future consumer
 /// or an older/newer binary keeps the value, but classifying
 /// them live or restart-required would claim an effect a
-/// restart cannot deliver. Unknown fields are not listed here:
-/// a newer binary may consume them at startup, so they stay
-/// startup-only.
+/// restart cannot deliver. Far-unknown keys inside a known
+/// section (provider overrides included) are the same class;
+/// an unknown top-level section is startup-only instead.
 fn is_stored_no_consumer_path(path: &[String]) -> bool {
     if is_unknown_in_known_section(path) {
         return true;
@@ -1751,6 +1760,106 @@ mod tests {
         let view = store.get().unwrap();
         assert!(view.restart_required.is_empty());
         assert_eq!(view.stored_no_consumer, ["daemon.futureKnob"]);
+    }
+
+    /// Drift table for the three classification classes
+    /// (docs/data-model.md §2): each patch lands in exactly the
+    /// named list. Provider registry paths are restart-required
+    /// at the store; the daemon moves known ones to applied
+    /// after its registry rebuild, stored-no-consumer ones
+    /// never move.
+    #[test]
+    fn classification_table_applied_restart_stored() {
+        // (case, patch, applied, restart_required, stored)
+        type Case = (
+            &'static str,
+            Value,
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            (
+                "browserTools",
+                json!({"daemon": {"browserTools": {"enabled": true}}}),
+                &[],
+                &[],
+                &["daemon.browserTools.enabled"],
+            ),
+            (
+                "daemon.log",
+                json!({"daemon": {"log": {"level": "debug"}}}),
+                &[],
+                &[],
+                &["daemon.log.level"],
+            ),
+            (
+                "clientCapabilities",
+                json!({"agents": {"providers": {"claude": {
+                    "options": {"clientCapabilities": {"fs": true}},
+                }}}}),
+                &[],
+                &[],
+                &["agents.providers.claude.options.clientCapabilities.fs"],
+            ),
+            (
+                "rpcTimeoutMs",
+                json!({"agents": {"providers": {"claude": {
+                    "options": {"rpcTimeoutMs": 5000},
+                }}}}),
+                &[],
+                &["agents.providers.claude.options.rpcTimeoutMs"],
+                &[],
+            ),
+            (
+                "disallowedTools",
+                json!({"agents": {"providers": {"claude": {
+                    "disallowedTools": ["WebSearch"],
+                }}}}),
+                &["agents.providers.claude.disallowedTools"],
+                &[],
+                &[],
+            ),
+            (
+                "far-unknown known-section",
+                json!({"daemon": {"futureKnob": 3}}),
+                &[],
+                &[],
+                &["daemon.futureKnob"],
+            ),
+            (
+                "far-unknown provider key",
+                json!({"agents": {"providers": {"claude": {"futureKnob": 3}}}}),
+                &[],
+                &[],
+                &["agents.providers.claude.futureKnob"],
+            ),
+            (
+                "known provider key",
+                json!({"agents": {"providers": {"claude": {"label": "Claude"}}}}),
+                &[],
+                &["agents.providers.claude.label"],
+                &[],
+            ),
+        ];
+        for (case, patch, applied, restart, stored_paths) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let store = store_with(home.path(), Some(r#"{"version":1}"#));
+            let result = store.apply_patch(patch).unwrap();
+            assert_eq!(result.applied, *applied, "{case}: applied");
+            assert_eq!(result.restart_required, *restart, "{case}: restart");
+            assert_eq!(result.stored_no_consumer, *stored_paths, "{case}: stored");
+            // `get` agrees on the stored class from the raw file,
+            // and the unknown provider key really is preserved.
+            let view = store.get().unwrap();
+            assert_eq!(view.stored_no_consumer, *stored_paths, "{case}: get stored");
+            if *case == "far-unknown provider key" {
+                assert_eq!(
+                    stored(home.path())["agents"]["providers"]["claude"]["futureKnob"],
+                    json!(3)
+                );
+            }
+        }
     }
 
     #[test]
