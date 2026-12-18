@@ -56,6 +56,8 @@ pub struct GiteaIssue {
 pub struct GiteaClient {
     runner: TeaRunner,
     cwd_runner: TeaCwdRunner,
+    /// See `GitHubClient::default_runners`.
+    default_runners: bool,
 }
 
 /// Path-injection guard: repo is embedded in API paths, so it
@@ -152,7 +154,24 @@ impl GiteaClient {
         GiteaClient {
             runner: crate::forge::default_cli_runner("tea", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("tea", &[]),
+            default_runners: true,
         }
+    }
+
+    /// Same client, with every `tea` invocation cancellable
+    /// via `cancel` (secret-stripped as before: tea keeps auth
+    /// in its own config). Cancelling kills the local `tea`
+    /// process group only; a request already sent to the
+    /// instance may still land.
+    pub fn with_cancellation(mut self, cancel: crate::subprocess::CancelToken) -> Self {
+        if self.default_runners {
+            self.runner = crate::forge::default_cli_runner_with_cancel("tea", &[], cancel.clone());
+            self.cwd_runner = crate::forge::default_cli_cwd_runner_with_cancel("tea", &[], cancel);
+        } else {
+            self.runner = crate::forge::cancellable_runner(self.runner, cancel.clone());
+            self.cwd_runner = crate::forge::cancellable_cwd_runner(self.cwd_runner, cancel);
+        }
+        self
     }
 
     pub fn with_runner(runner: TeaRunner) -> Self {
@@ -160,7 +179,11 @@ impl GiteaClient {
             let runner = runner.clone();
             Arc::new(move |args: &[String], _cwd: &Path| runner(args))
         };
-        GiteaClient { runner, cwd_runner }
+        GiteaClient {
+            runner,
+            cwd_runner,
+            default_runners: false,
+        }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {

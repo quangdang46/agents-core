@@ -322,6 +322,11 @@ pub struct GitHubClient {
     strip_runner: Option<GhRunner>,
     strip_cwd_runner: Option<GhCwdRunner>,
     pinned_host: Option<String>,
+    /// True when the runners are the `default_cli_*` ones and
+    /// can be rebuilt capturing a cancellation token; injected
+    /// runners only get a pre-invocation check
+    /// (`forge::cancellable_runner`).
+    default_runners: bool,
 }
 
 impl Default for GitHubClient {
@@ -341,6 +346,7 @@ impl GitHubClient {
             strip_runner: Some(crate::forge::default_cli_runner("gh", &[])),
             strip_cwd_runner: Some(crate::forge::default_cli_cwd_runner("gh", &[])),
             pinned_host: None,
+            default_runners: true,
         }
     }
 
@@ -364,6 +370,55 @@ impl GitHubClient {
             strip_runner: self.strip_runner.map(|r| pin(r, host.to_string())),
             strip_cwd_runner: self.strip_cwd_runner.map(|r| pin_cwd(r, host.to_string())),
             pinned_host: Some(pinned_host),
+            default_runners: self.default_runners,
+        }
+    }
+
+    /// Same client, with every `gh` invocation cancellable via
+    /// `cancel`. Host pin and token-strip selection are
+    /// preserved: the default runners are rebuilt capturing the
+    /// token (preserve variant keeps the github.com token keys,
+    /// strip variant keeps none) and the pin is re-applied, so
+    /// `with_host(h).with_cancellation(t)` and
+    /// `with_cancellation(t).pinned(h)` behave the same.
+    /// Cancelling kills the local `gh` process group only; a
+    /// request already sent to GitHub may still land.
+    pub fn with_cancellation(mut self, cancel: crate::subprocess::CancelToken) -> Self {
+        if self.default_runners {
+            self.runner = crate::forge::default_cli_runner_with_cancel(
+                "gh",
+                crate::forge::GH_CLOUD_TOKEN_KEYS,
+                cancel.clone(),
+            );
+            self.cwd_runner = crate::forge::default_cli_cwd_runner_with_cancel(
+                "gh",
+                crate::forge::GH_CLOUD_TOKEN_KEYS,
+                cancel.clone(),
+            );
+            self.strip_runner = Some(crate::forge::default_cli_runner_with_cancel(
+                "gh",
+                &[],
+                cancel.clone(),
+            ));
+            self.strip_cwd_runner = Some(crate::forge::default_cli_cwd_runner_with_cancel(
+                "gh",
+                &[],
+                cancel,
+            ));
+            if let Some(host) = self.pinned_host.take() {
+                return self.pinned(&host);
+            }
+            self
+        } else {
+            self.runner = crate::forge::cancellable_runner(self.runner, cancel.clone());
+            self.cwd_runner = crate::forge::cancellable_cwd_runner(self.cwd_runner, cancel.clone());
+            self.strip_runner = self
+                .strip_runner
+                .map(|r| crate::forge::cancellable_runner(r, cancel.clone()));
+            self.strip_cwd_runner = self
+                .strip_cwd_runner
+                .map(|r| crate::forge::cancellable_cwd_runner(r, cancel));
+            self
         }
     }
 
@@ -381,6 +436,7 @@ impl GitHubClient {
             strip_runner: None,
             strip_cwd_runner: None,
             pinned_host: None,
+            default_runners: false,
         }
     }
 
@@ -1143,6 +1199,69 @@ mod tests {
     }
 
     #[test]
+    fn with_cancellation_preserves_pin_and_token_strip() {
+        // Labeled runners record (variant, argv) per call.
+        type Calls = Arc<Mutex<Vec<(&'static str, Vec<String>)>>>;
+        let make_client = |calls: &Calls| -> GitHubClient {
+            let labeled = |label: &'static str| -> GhRunner {
+                let calls = calls.clone();
+                Arc::new(move |args: &[String]| {
+                    calls.lock().unwrap().push((label, args.to_vec()));
+                    Ok(r#"{"nameWithOwner":"me/fork","defaultBranchRef":{"name":"main"},"parent":null,"url":null}"#.to_string())
+                })
+            };
+            let labeled_cwd = |label: &'static str| -> GhCwdRunner {
+                let calls = calls.clone();
+                Arc::new(move |args: &[String], _cwd: &Path| {
+                    calls.lock().unwrap().push((label, args.to_vec()));
+                    Ok(String::new())
+                })
+            };
+            GitHubClient {
+                runner: labeled("preserve"),
+                cwd_runner: labeled_cwd("preserve-cwd"),
+                strip_runner: Some(labeled("strip")),
+                strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
+                pinned_host: None,
+                default_runners: false,
+            }
+        };
+
+        // Pin first, then cancellation: a self-hosted pin still
+        // selects the stripped runner and host-qualifies argv.
+        let calls: Calls = Arc::default();
+        let token = crate::subprocess::CancelToken::new();
+        let client = make_client(&calls)
+            .pinned("ghe.corp.example")
+            .with_cancellation(token.clone());
+        client.repository("me/fork").unwrap();
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "strip");
+            assert!(calls[0].1.contains(&"ghe.corp.example/me/fork".to_string()));
+        }
+        // Cancelled: no further invocation reaches the runner.
+        token.cancel();
+        let err = client.repository("me/fork").unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Cancellation first, then pin: github.com still
+        // selects the token-preserving runner.
+        let calls: Calls = Arc::default();
+        let token = crate::subprocess::CancelToken::new();
+        let client = make_client(&calls)
+            .with_cancellation(token)
+            .pinned("github.com");
+        client.repository("me/fork").unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "preserve");
+        assert!(calls[0].1.contains(&"github.com/me/fork".to_string()));
+    }
+
+    #[test]
     fn cloud_token_runner_only_for_github_com_targets() {
         // Labeled runners record which env variant ran each call.
         let labels: Arc<Mutex<Vec<&'static str>>> = Arc::default();
@@ -1170,6 +1289,7 @@ mod tests {
             strip_runner: Some(labeled("strip")),
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
+            default_runners: false,
         };
         // Probe: github.com preserves, self-hosted/GHES strips.
         assert!(client.probe_host("github.com"));
@@ -1181,6 +1301,7 @@ mod tests {
             strip_runner: Some(labeled("strip")),
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
+            default_runners: false,
         }
         .pinned("ghe.corp.example");
         ghe.repository("me/fork").unwrap();
@@ -1190,6 +1311,7 @@ mod tests {
             strip_runner: Some(labeled("strip")),
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
+            default_runners: false,
         }
         .pinned("github.com");
         cloud.repository("me/fork").unwrap();

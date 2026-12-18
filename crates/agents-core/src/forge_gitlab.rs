@@ -74,6 +74,8 @@ pub struct GitLabIssue {
 pub struct GitLabClient {
     runner: GlabRunner,
     cwd_runner: GlabCwdRunner,
+    /// See `GitHubClient::default_runners`.
+    default_runners: bool,
 }
 
 impl Default for GitLabClient {
@@ -87,7 +89,24 @@ impl GitLabClient {
         GitLabClient {
             runner: crate::forge::default_cli_runner("glab", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("glab", &[]),
+            default_runners: true,
         }
+    }
+
+    /// Same client, with every `glab` invocation cancellable
+    /// via `cancel` (secret-stripped as before: glab keeps auth
+    /// in its own config). Cancelling kills the local `glab`
+    /// process group only; a request already sent to GitLab
+    /// may still land.
+    pub fn with_cancellation(mut self, cancel: crate::subprocess::CancelToken) -> Self {
+        if self.default_runners {
+            self.runner = crate::forge::default_cli_runner_with_cancel("glab", &[], cancel.clone());
+            self.cwd_runner = crate::forge::default_cli_cwd_runner_with_cancel("glab", &[], cancel);
+        } else {
+            self.runner = crate::forge::cancellable_runner(self.runner, cancel.clone());
+            self.cwd_runner = crate::forge::cancellable_cwd_runner(self.cwd_runner, cancel);
+        }
+        self
     }
 
     pub fn with_runner(runner: GlabRunner) -> Self {
@@ -95,7 +114,11 @@ impl GitLabClient {
             let runner = runner.clone();
             Arc::new(move |args: &[String], _cwd: &Path| runner(args))
         };
-        GitLabClient { runner, cwd_runner }
+        GitLabClient {
+            runner,
+            cwd_runner,
+            default_runners: false,
+        }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {

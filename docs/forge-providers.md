@@ -77,7 +77,12 @@ host's auth probe nor is routed to it.
 Execution bounds: daemon forge RPCs share a concurrency cap of 8
 in-flight operations; a ninth concurrent call is refused with
 `forge_error` ("too many concurrent forge operations"), not
-queued. The CLI runs forge operations in-process with no such cap
+queued. If the requesting session disconnects or is evicted
+mid-operation, the daemon cancels the forge CLI: its process
+group is killed and reaped, and the concurrency slot releases
+when the CLI exits. Cancellation stops the local CLI only — a
+request the CLI already sent to the forge may still land there,
+and nothing is rolled back. The CLI runs forge operations in-process with no such cap
 (one operation per CLI process). Both gates cap caller text
 before it reaches forge CLI argv: `repo` at most 512 bytes,
 issue `title` at most 1024 bytes, issue `body` and close

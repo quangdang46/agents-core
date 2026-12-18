@@ -6,13 +6,71 @@
 //! caps (excess discarded so a chatty child cannot deadlock on a
 //! full pipe or exhaust memory), a wall-clock timeout that kills
 //! the whole process group on Unix (checkout/clone grandchildren
-//! included), and daemon secret env stripped (the child's own CLI
-//! token may be kept explicitly, e.g. `GH_TOKEN` for `gh`).
+//! included), an optional [`CancelToken`] checked before spawn,
+//! while queueing for a git permit, and in the wait loop (same
+//! group kill), and daemon secret env stripped (the child's own
+//! CLI token may be kept explicitly, e.g. `GH_TOKEN` for `gh`).
+//! Cancellation stops the local CLI process only: a request the
+//! CLI already sent to a forge may still land there.
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Cooperative cancellation for a bounded command. Clones share
+/// one flag: the owner (e.g. an async RPC future) cancels, the
+/// blocking runner thread observes it before spawn, while
+/// waiting for a git permit, and in its wait loop, then kills
+/// and reaps the child's process group. Killing stops the
+/// local CLI only; work it already handed to a remote forge is
+/// not recalled or rolled back.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        CancelToken(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard: dropping it cancels the token unless disarmed.
+/// An async future holding this across a `spawn_blocking` await
+/// turns abort/drop (disconnect, eviction) into cancellation of
+/// the blocking child, which a started blocking task otherwise
+/// cannot be recalled from; disarm once the blocking work has
+/// completed normally so a late drop cancels nothing.
+pub struct CancelOnDrop {
+    token: Option<CancelToken>,
+}
+
+impl CancelOnDrop {
+    pub fn new(token: CancelToken) -> Self {
+        CancelOnDrop { token: Some(token) }
+    }
+
+    pub fn disarm(&mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = &self.token {
+            token.cancel();
+        }
+    }
+}
 
 /// Spawn a tokio child, retrying briefly on ETXTBSY ("Text file
 /// busy", os error 26). A just-written executable (provider update,
@@ -213,6 +271,9 @@ pub struct BoundedCommand {
     /// consulted when `program == "git"`. `None` inherits the
     /// thread-local lane set by [`with_git_priority`], else Normal.
     pub git_priority: Option<GitPriority>,
+    /// Cancellation checked before spawn, while queueing for a
+    /// git permit, and in the wait loop (group kill + reap).
+    pub cancel: Option<CancelToken>,
 }
 
 impl BoundedCommand {
@@ -227,6 +288,7 @@ impl BoundedCommand {
             keep_secret_keys: Vec::new(),
             env_set: Vec::new(),
             git_priority: None,
+            cancel: None,
         }
     }
 }
@@ -246,6 +308,11 @@ pub enum BoundedError {
     /// A bounded queue (the git process limiter) is full; the
     /// command was refused immediately instead of queueing.
     Overloaded(String),
+    /// The command's [`CancelToken`] was cancelled: before
+    /// spawn (nothing ran), while queueing for a git permit
+    /// (nothing ran), or mid-run (process group killed and
+    /// reaped; a remote request already sent may still land).
+    Cancelled,
     Io(std::io::Error),
 }
 
@@ -255,6 +322,7 @@ impl std::fmt::Display for BoundedError {
             BoundedError::Spawn(e) => write!(f, "spawn: {e}"),
             BoundedError::Timeout(d) => write!(f, "timed out after {}s", d.as_secs()),
             BoundedError::Overloaded(message) => write!(f, "{message}"),
+            BoundedError::Cancelled => write!(f, "cancelled"),
             BoundedError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -509,6 +577,7 @@ impl GitLimiter {
         self: &std::sync::Arc<Self>,
         priority: GitPriority,
         deadline: Instant,
+        cancel: Option<&CancelToken>,
     ) -> Result<GitPermit, GitAcquireError> {
         fn prune_starts(state: &mut GitLimiterState, now: Instant) {
             while state
@@ -530,6 +599,9 @@ impl GitLimiter {
                 && state.running < concurrency
                 && (state.starts.len() as u32) < rate
         }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GitAcquireError::Cancelled);
+        }
         let mut state = self.state.lock().unwrap();
         let ticket = state.next_ticket;
         // Fail fast on a full queue unless this command could
@@ -543,6 +615,13 @@ impl GitLimiter {
         state.waiters.push((priority, ticket));
         loop {
             let now = Instant::now();
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                state.waiters.retain(|&(_, t)| t != ticket);
+                // The departing waiter may have been the lane
+                // head blocking everyone behind it.
+                self.ready.notify_all();
+                return Err(GitAcquireError::Cancelled);
+            }
             if now >= deadline {
                 state.waiters.retain(|&(_, t)| t != ticket);
                 // The departing waiter may have been the lane
@@ -568,9 +647,14 @@ impl GitLimiter {
                 .front()
                 .map(|t| Duration::from_secs(1).saturating_sub(now.duration_since(*t)))
                 .unwrap_or(Duration::from_millis(50));
-            let wait = wait
-                .min(deadline.duration_since(now))
-                .max(Duration::from_millis(1));
+            let mut wait = wait.min(deadline.duration_since(now));
+            if cancel.is_some() {
+                // Poll the flag: a rate-window wait can be a
+                // full second, and cancellation must not queue
+                // behind it.
+                wait = wait.min(Duration::from_millis(10));
+            }
+            let wait = wait.max(Duration::from_millis(1));
             let (next, _) = self.ready.wait_timeout(state, wait).unwrap();
             state = next;
         }
@@ -581,6 +665,7 @@ impl GitLimiter {
 enum GitAcquireError {
     Timeout,
     QueueFull,
+    Cancelled,
 }
 
 fn git_limiter() -> &'static std::sync::Arc<GitLimiter> {
@@ -614,8 +699,9 @@ impl Drop for GitPermit {
 fn acquire_git_permit(
     priority: GitPriority,
     deadline: Instant,
+    cancel: Option<&CancelToken>,
 ) -> Result<GitPermit, GitAcquireError> {
-    git_limiter().acquire(priority, deadline)
+    git_limiter().acquire(priority, deadline, cancel)
 }
 
 /// Inherited `GIT_*` keys that redirect git's repository, config,
@@ -700,6 +786,11 @@ const GIT_NEUTRALIZE_ARGS: &[&str] = &[
 ];
 
 pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
+    // Pre-set cancellation spawns nothing and consumes no git
+    // permit / rate slot.
+    if cmd.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(BoundedError::Cancelled);
+    }
     // One deadline for queueing, spawn, and the child itself:
     // a git command stuck behind the limiter must not get a
     // fresh full timeout once it finally starts.
@@ -724,12 +815,15 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
             .git_priority
             .or_else(|| GIT_PRIORITY.with(|c| c.get()))
             .unwrap_or(GitPriority::Normal);
-        Some(acquire_git_permit(priority, deadline).map_err(|e| match e {
-            GitAcquireError::Timeout => BoundedError::Timeout(cmd.timeout),
-            GitAcquireError::QueueFull => BoundedError::Overloaded(format!(
-                "git process queue full ({MAX_GIT_WAITERS} waiters); refusing to queue"
-            )),
-        })?)
+        Some(
+            acquire_git_permit(priority, deadline, cmd.cancel.as_ref()).map_err(|e| match e {
+                GitAcquireError::Timeout => BoundedError::Timeout(cmd.timeout),
+                GitAcquireError::QueueFull => BoundedError::Overloaded(format!(
+                    "git process queue full ({MAX_GIT_WAITERS} waiters); refusing to queue"
+                )),
+                GitAcquireError::Cancelled => BoundedError::Cancelled,
+            })?,
+        )
     } else {
         None
     };
@@ -814,6 +908,9 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
         command.process_group(0);
     }
     die_with_parent_std(&mut command);
+    if cmd.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(BoundedError::Cancelled);
+    }
     let mut child = command.spawn().map_err(BoundedError::Spawn)?;
     #[cfg(unix)]
     let stdout_thread = child.stdout.take().map(|r| drain_pipe(r, cmd.stdout_cap));
@@ -827,20 +924,28 @@ pub fn run_bounded(cmd: BoundedCommand) -> Result<BoundedOutput, BoundedError> {
         match child.try_wait().map_err(BoundedError::Io)? {
             Some(status) => break status,
             None => {
-                if Instant::now() >= deadline {
+                let cancelled = cmd.cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+                if cancelled || Instant::now() >= deadline {
                     #[cfg(unix)]
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
                     #[cfg(not(unix))]
                     let _ = child.kill();
+                    // Reap the leader before returning: a killed
+                    // but unwaited child is a zombie, and its
+                    // group members got the same SIGKILL.
                     let _ = child.wait();
                     // Detach the drains: a grandchild that escaped
                     // the process group (setsid) may hold a pipe
                     // past the deadline; never join unboundedly.
                     drop(stdout_thread);
                     drop(stderr_thread);
-                    return Err(BoundedError::Timeout(cmd.timeout));
+                    return Err(if cancelled {
+                        BoundedError::Cancelled
+                    } else {
+                        BoundedError::Timeout(cmd.timeout)
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -924,10 +1029,26 @@ pub fn run_cli_text(
     timeout: Duration,
     keep_secret_keys: &[&'static str],
 ) -> crate::Result<String> {
+    run_cli_text_with_cancel(program, args, cwd, timeout, keep_secret_keys, None)
+}
+
+/// [`run_cli_text`] with a [`CancelToken`]: cancelling kills
+/// the local CLI's process group and reaps it. That stops the
+/// local CLI only — a request it already sent to the forge may
+/// still land, and nothing is rolled back.
+pub fn run_cli_text_with_cancel(
+    program: &str,
+    args: &[String],
+    cwd: Option<PathBuf>,
+    timeout: Duration,
+    keep_secret_keys: &[&'static str],
+    cancel: Option<CancelToken>,
+) -> crate::Result<String> {
     let mut cmd = BoundedCommand::new(program, args);
     cmd.cwd = cwd;
     cmd.timeout = timeout;
     cmd.keep_secret_keys = keep_secret_keys.to_vec();
+    cmd.cancel = cancel;
     let output = run_bounded(cmd).map_err(|e| match e {
         BoundedError::Spawn(io) => crate::AgentsError::Io(std::io::Error::new(
             io.kind(),
@@ -961,7 +1082,7 @@ mod tests {
     use super::*;
 
     fn acquire(priority: GitPriority) -> GitPermit {
-        acquire_git_permit(priority, Instant::now() + Duration::from_secs(10)).unwrap()
+        acquire_git_permit(priority, Instant::now() + Duration::from_secs(10), None).unwrap()
     }
 
     fn sh(script: &str) -> BoundedCommand {
@@ -1046,6 +1167,114 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         assert!(!marker.exists(), "grandchild survived group kill");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_mid_run_kills_process_group() {
+        // Same shape as the timeout group-kill test: the
+        // backgrounded grandchild would touch the marker at 1s
+        // if only the leader were killed.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let token = CancelToken::new();
+        let mut cmd = sh(&format!("(sleep 1; touch {}) & sleep 30", marker.display()));
+        cmd.timeout = Duration::from_secs(30);
+        cmd.cancel = Some(token.clone());
+        let started = Instant::now();
+        let runner = std::thread::spawn(move || run_bounded(cmd));
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel();
+        let result = runner.join().unwrap();
+        assert!(
+            matches!(result, Err(BoundedError::Cancelled)),
+            "expected Cancelled, got {:?}",
+            result.map(|_| ())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel did not stop the child promptly: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived cancel group kill");
+    }
+
+    #[test]
+    fn preset_cancel_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let token = CancelToken::new();
+        token.cancel();
+        let mut cmd = sh(&format!("touch {}", marker.display()));
+        cmd.cancel = Some(token);
+        assert!(matches!(run_bounded(cmd), Err(BoundedError::Cancelled)));
+        assert!(!marker.exists(), "pre-cancelled command still spawned");
+    }
+
+    #[test]
+    fn cancel_waiting_for_git_permit() {
+        use std::sync::Arc;
+        // Concurrency 1 with the only permit held: the waiter
+        // must leave the queue on cancel, promptly and without
+        // leaving a waiter behind to block the lane.
+        let limiter = Arc::new(GitLimiter::new((64, 1), 8));
+        let held = limiter
+            .acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(30),
+                None,
+            )
+            .unwrap();
+        let token = CancelToken::new();
+        let waiter_limiter = limiter.clone();
+        let waiter_token = token.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            waiter_limiter.acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(30),
+                Some(&waiter_token),
+            )
+        });
+        for _ in 0..200 {
+            if limiter.state.lock().unwrap().waiters.len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(limiter.state.lock().unwrap().waiters.len(), 1);
+        token.cancel();
+        let result = waiter.join().unwrap();
+        assert_eq!(result.err(), Some(GitAcquireError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelled waiter queued on: {:?}",
+            started.elapsed()
+        );
+        assert!(limiter.state.lock().unwrap().waiters.is_empty());
+        drop(held);
+        // The lane still works after the cancelled waiter left.
+        drop(
+            limiter
+                .acquire(
+                    GitPriority::Normal,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                )
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn cancel_on_drop_cancels_unless_disarmed() {
+        let token = CancelToken::new();
+        drop(CancelOnDrop::new(token.clone()));
+        assert!(token.is_cancelled());
+        let token = CancelToken::new();
+        let mut guard = CancelOnDrop::new(token.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(!token.is_cancelled());
     }
 
     #[test]
@@ -1186,7 +1415,11 @@ mod tests {
         // Concurrency 1, one waiter slot.
         let limiter = Arc::new(GitLimiter::new((64, 1), 1));
         let held = limiter
-            .acquire(GitPriority::Normal, Instant::now() + Duration::from_secs(5))
+            .acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(5),
+                None,
+            )
             .unwrap();
         // Deadline: a queued acquire gives up at its deadline
         // instead of waiting for the holder, and leaves no
@@ -1195,6 +1428,7 @@ mod tests {
         let err = limiter.acquire(
             GitPriority::Normal,
             Instant::now() + Duration::from_millis(100),
+            None,
         );
         assert_eq!(err.err(), Some(GitAcquireError::Timeout));
         assert!(
@@ -1211,6 +1445,7 @@ mod tests {
             queued_limiter.acquire(
                 GitPriority::Background,
                 Instant::now() + Duration::from_secs(5),
+                None,
             )
         });
         for _ in 0..100 {
@@ -1221,7 +1456,11 @@ mod tests {
         }
         assert_eq!(limiter.state.lock().unwrap().waiters.len(), 1);
         let started = Instant::now();
-        let err = limiter.acquire(GitPriority::Normal, Instant::now() + Duration::from_secs(5));
+        let err = limiter.acquire(
+            GitPriority::Normal,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        );
         assert_eq!(err.err(), Some(GitAcquireError::QueueFull));
         assert!(
             started.elapsed() < Duration::from_secs(1),
