@@ -4472,11 +4472,14 @@ impl AgentsCore {
     /// Creation preflight shared by plain and idempotent create:
     /// the provider must be registered, the merged
     /// `providerOptions` must pass the provider client's
-    /// validation, and the composed system prompt (agent
+    /// validation, the composed system prompt (agent
     /// `systemPrompt` + embedder/daemon appends) must be one
-    /// the driver can actually deliver, so an unknown key or
-    /// an undeliverable prompt is a creation error before any
-    /// record (or idempotency receipt) exists.
+    /// the driver can actually deliver, and the thinking
+    /// selection must be deliverable and catalog-declared
+    /// (when the selected model declares `thinkingOptions`),
+    /// so an unknown key or an undeliverable prompt/selection
+    /// is a creation error before any record (or idempotency
+    /// receipt) exists.
     async fn validate_create_options(&self, config: &AgentSessionConfig) -> Result<()> {
         // Blank model/thinking are input validation, before the
         // provider lookup: storing `model: ""` made the first
@@ -4542,6 +4545,25 @@ impl AgentsCore {
             ],
         );
         client.validate_system_prompt(composed_prompt.as_deref())?;
+        // Thinking selection must be one the driver can
+        // deliver (capability + driver value set), and one
+        // the selected model's catalog `thinkingOptions`
+        // declare when it declares any: persisting an
+        // undeliverable or undeclared id would stamp
+        // runtime info the session never applied. The
+        // catalog fetch is shared with the mode check below;
+        // a failed fetch still leaves the capability/driver
+        // check in force (catalog `None`).
+        let catalog = if config.mode_id.is_some() || config.thinking_option_id.is_some() {
+            client.fetch_catalog().await.ok()
+        } else {
+            None
+        };
+        client.validate_thinking_option(
+            config.thinking_option_id.as_deref(),
+            config.model.as_deref(),
+            catalog.as_ref(),
+        )?;
         // cwd must exist as a directory at create time: a typo'd
         // path previously created the agent happily and only
         // failed obscurely at first turn spawn (real dogfood).
@@ -4561,8 +4583,8 @@ impl AgentsCore {
                     "modeId must not be empty".into(),
                 ));
             }
-            if let Ok(catalog) = client.fetch_catalog().await {
-                let known: Vec<String> = catalog.modes.into_iter().map(|m| m.id).collect();
+            if let Some(catalog) = &catalog {
+                let known: Vec<String> = catalog.modes.iter().map(|m| m.id.clone()).collect();
                 if !known.is_empty() && !known.iter().any(|m| m == mode_id) {
                     return Err(AgentsError::InvalidConfig(format!(
                         "unknown mode '{mode_id}' for provider '{}' (known: {})",
@@ -7122,13 +7144,48 @@ impl AgentsCore {
         record: &AgentRecord,
         generation: u64,
     ) -> std::result::Result<AgentRunResult, DispatchFailure> {
+        // Validate a supplied thinking selection before any
+        // live setter runs: capability/driver value set plus
+        // the effective model's catalog `thinkingOptions`
+        // (switch model, else the record's model). An
+        // undeliverable or undeclared id refuses the switch
+        // pre-prompt with the batch held, instead of stamping
+        // record/runtime state the session never applied.
+        // When no client is registered the run below fails
+        // provider-unavailable as before; there is no driver
+        // to validate against.
+        if switch.thinking_option_id.is_some() {
+            if let Some(client) = self.inner.providers.read().await.get(&record.provider) {
+                let catalog = client.fetch_catalog().await.ok();
+                let model = switch
+                    .model
+                    .as_deref()
+                    .or_else(|| record.config.as_ref().and_then(|c| c.model.as_deref()));
+                client
+                    .validate_thinking_option(
+                        switch.thinking_option_id.as_deref(),
+                        model,
+                        catalog.as_ref(),
+                    )
+                    .map_err(DispatchFailure::return_batch)?;
+            }
+        }
         // Apply supplied settings to the live session first; a
         // refusal here is pre-prompt, so the batch returns held.
-        // Thinking has no live-session setter in the provider
-        // contract: it lands in the record config and applies to
-        // the next session creation.
+        // Thinking goes through `set_thinking_option` like
+        // mode/model: drivers respawn/reconfigure the live
+        // session, creation-only drivers (Pi) refuse a
+        // different value explicitly, and with no live
+        // session the record value applies at next session
+        // creation (validated above and again by the adapter).
         let session = self.inner.sessions.lock().await.get(id).cloned();
         if let Some(session) = &session {
+            if switch.thinking_option_id.is_some() {
+                session
+                    .set_thinking_option(switch.thinking_option_id.as_deref())
+                    .await
+                    .map_err(DispatchFailure::return_batch)?;
+            }
             if let Some(mode_id) = &switch.mode_id {
                 session
                     .set_mode(mode_id)
@@ -7153,6 +7210,22 @@ impl AgentsCore {
         }
         if switch.thinking_option_id.is_some() {
             config.thinking_option_id = switch.thinking_option_id.clone();
+            // The live setter above applied it (or no session
+            // is attached and it applies at next creation):
+            // only now may runtime info report it — as the
+            // session's effective value when a session is
+            // attached (a provider option may override the
+            // selection), else the validated selection.
+            if let Some(info) = &mut prospective.runtime_info {
+                info.thinking_option_id = match &session {
+                    Some(session) => session
+                        .get_runtime_info()
+                        .await
+                        .map(|runtime| runtime.thinking_option_id)
+                        .unwrap_or_else(|_| switch.thinking_option_id.clone()),
+                    None => switch.thinking_option_id.clone(),
+                };
+            }
         }
         prospective.config = Some(config);
         prospective.touch();
@@ -7185,6 +7258,20 @@ impl AgentsCore {
             .preflight_provider_switch(target)
             .await
             .map_err(DispatchFailure::return_batch)?;
+        // Thinking preflight with the target catalog, before
+        // handoff/session creation: an undeliverable or
+        // undeclared selection refuses pre-swap with the old
+        // provider untouched (create_session re-validates).
+        if switch.thinking_option_id.is_some() {
+            let catalog = client.fetch_catalog().await.ok();
+            client
+                .validate_thinking_option(
+                    switch.thinking_option_id.as_deref(),
+                    switch.model.as_deref(),
+                    catalog.as_ref(),
+                )
+                .map_err(DispatchFailure::return_batch)?;
+        }
         let from_model = record
             .config
             .as_ref()
@@ -7231,14 +7318,22 @@ impl AgentsCore {
             let _ = new_session.close().await;
             return Err(DispatchFailure::return_batch(e));
         }
-        prospective.runtime_info = Some(RuntimeInfo {
-            provider: target.to_string(),
-            session_id: new_session.id(),
-            model: switch.model.clone(),
-            thinking_option_id: switch.thinking_option_id.clone(),
-            mode_id: switch.mode_id.clone(),
-            extra: None,
-        });
+        // Runtime info is what the new session reports
+        // applied (model/mode/thinking effective values),
+        // never the switch request stamped unverified. The
+        // constructed fallback only covers a session whose
+        // runtime read fails after creation succeeded —
+        // creation itself applied or rejected the settings.
+        prospective.runtime_info = Some(new_session.get_runtime_info().await.unwrap_or_else(
+            |_| RuntimeInfo {
+                provider: target.to_string(),
+                session_id: new_session.id(),
+                model: switch.model.clone(),
+                thinking_option_id: switch.thinking_option_id.clone(),
+                mode_id: switch.mode_id.clone(),
+                extra: None,
+            },
+        ));
         // Swap the record (durable + in-memory in one save). A
         // failure here is still pre-swap: close the new session
         // and leave the old provider untouched.
@@ -14947,6 +15042,9 @@ mod idle_collection_tests {
         async fn set_model(&self, _m: Option<&str>) -> Result<()> {
             Ok(())
         }
+        async fn set_thinking_option(&self, _t: Option<&str>) -> Result<()> {
+            Ok(())
+        }
         fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
             if self.behavior.pending_permission.load(Ordering::SeqCst) {
                 vec![crate::provider::AgentPermissionRequest {
@@ -15007,6 +15105,7 @@ mod idle_collection_tests {
             FakeClient {
                 flags: crate::provider::AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
+                    supports_thinking_option: Some(true),
                     ..Default::default()
                 },
                 behavior: Arc::new(FakeBehavior::default()),
@@ -15016,6 +15115,7 @@ mod idle_collection_tests {
             FakeClient {
                 flags: crate::provider::AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
+                    supports_thinking_option: Some(true),
                     ..Default::default()
                 },
                 behavior,
@@ -20886,11 +20986,13 @@ mod provider_options_tests {
         id: String,
         seen: Arc<std::sync::Mutex<Vec<AgentSessionConfig>>>,
         flags: AgentCapabilityFlags,
+        catalog: crate::provider::ProviderCatalog,
     }
 
     struct StrictSession {
         provider: String,
         flags: AgentCapabilityFlags,
+        thinking_option_id: std::sync::Mutex<Option<String>>,
     }
 
     #[async_trait::async_trait]
@@ -20936,7 +21038,7 @@ mod provider_options_tests {
                 provider: self.provider.clone(),
                 session_id: Some("strict-session".into()),
                 model: None,
-                thinking_option_id: None,
+                thinking_option_id: self.thinking_option_id.lock().unwrap().clone(),
                 mode_id: None,
                 extra: None,
             })
@@ -20951,6 +21053,10 @@ mod provider_options_tests {
             Ok(())
         }
         async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        async fn set_thinking_option(&self, t: Option<&str>) -> Result<()> {
+            *self.thinking_option_id.lock().unwrap() = t.map(str::to_string);
             Ok(())
         }
         fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
@@ -20995,6 +21101,7 @@ mod provider_options_tests {
             Ok(Arc::new(StrictSession {
                 provider: self.id.clone(),
                 flags: self.flags.clone(),
+                thinking_option_id: std::sync::Mutex::new(config.thinking_option_id.clone()),
             }))
         }
         async fn resume_session(
@@ -21005,7 +21112,7 @@ mod provider_options_tests {
             self.create_session(config).await
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
-            Ok(Default::default())
+            Ok(self.catalog.clone())
         }
         async fn is_available(&self) -> bool {
             true
@@ -21043,8 +21150,10 @@ mod provider_options_tests {
                 seen: seen.clone(),
                 flags: AgentCapabilityFlags {
                     supports_system_prompt: Some(true),
+                    supports_thinking_option: Some(true),
                     ..Default::default()
                 },
+                catalog: Default::default(),
             }))
             .await;
         }
@@ -21088,6 +21197,7 @@ mod provider_options_tests {
                 id: id.to_string(),
                 seen: seen.clone(),
                 flags,
+                catalog: Default::default(),
             }))
             .await;
         }
@@ -21147,6 +21257,226 @@ mod provider_options_tests {
                 .as_deref(),
             Some("be terse\n\ndaemon append"),
             "supported driver receives the composed prompt"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_option_rejected_at_creation_and_switch_without_support() {
+        // Unknown/false capability rejects like systemPrompt;
+        // a supporting client whose catalog declares
+        // thinkingOptions for the selected model rejects ids
+        // outside the declaration, at creation and at switch
+        // dispatch (batch held, record untouched).
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let catalog = crate::provider::ProviderCatalog {
+            models: vec![crate::provider::AgentModelDefinition {
+                provider: "yes-thinking".into(),
+                id: "m1".into(),
+                aliases: None,
+                is_selectable: Some(true),
+                label: "M1".into(),
+                description: None,
+                is_default: Some(true),
+                context_window_max_tokens: None,
+                thinking_options: Some(vec![
+                    crate::agent::AgentSelectOption {
+                        id: "low".into(),
+                        label: "Low".into(),
+                        description: None,
+                        is_default: false,
+                    },
+                    crate::agent::AgentSelectOption {
+                        id: "high".into(),
+                        label: "High".into(),
+                        description: None,
+                        is_default: true,
+                    },
+                ]),
+                default_thinking_option_id: Some("high".into()),
+                legacy: None,
+            }],
+            ..Default::default()
+        };
+        for (id, flags, catalog) in [
+            (
+                "unknown-thinking",
+                AgentCapabilityFlags::default(),
+                Default::default(),
+            ),
+            (
+                "no-thinking",
+                AgentCapabilityFlags {
+                    supports_thinking_option: Some(false),
+                    ..Default::default()
+                },
+                Default::default(),
+            ),
+            (
+                "yes-thinking",
+                AgentCapabilityFlags {
+                    supports_thinking_option: Some(true),
+                    ..Default::default()
+                },
+                catalog,
+            ),
+        ] {
+            core.register_provider(Arc::new(StrictClient {
+                id: id.to_string(),
+                seen: seen.clone(),
+                flags,
+                catalog,
+            }))
+            .await;
+        }
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        for provider in ["unknown-thinking", "no-thinking"] {
+            let err = core
+                .create_agent(AgentSessionConfig {
+                    provider: provider.into(),
+                    cwd: cwd.clone(),
+                    thinking_option_id: Some("high".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_))
+                    && err.to_string().contains("thinkingOptionId")
+                    && err.to_string().contains(provider),
+                "{provider}: {err:?}"
+            );
+        }
+        // Catalog-declared ids only for the selected model.
+        let err = core
+            .create_agent(AgentSessionConfig {
+                provider: "yes-thinking".into(),
+                cwd: cwd.clone(),
+                model: Some("m1".into()),
+                thinking_option_id: Some("turbo".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown thinkingOptionId 'turbo'")
+                && err.to_string().contains("known: low, high"),
+            "{err}"
+        );
+        assert!(
+            core.list_snapshots(true, true).is_empty(),
+            "rejected creations persist no record"
+        );
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "yes-thinking".into(),
+                cwd: cwd.clone(),
+                model: Some("m1".into()),
+                thinking_option_id: Some("low".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .thinking_option_id
+                .as_deref(),
+            Some("low")
+        );
+        // Same-provider switch to a declared id applies live
+        // and stamps runtime info only after applying.
+        let receipt = core
+            .queue_provider_switch(
+                &record.id,
+                "yes-thinking",
+                ProviderSwitchSettings {
+                    thinking_option_id: Some("high".into()),
+                    ..Default::default()
+                },
+                "switch thinking",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap();
+        assert!(!receipt.queued, "{receipt:?}");
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(
+            snapshot
+                .record
+                .config
+                .as_ref()
+                .and_then(|c| c.thinking_option_id.as_deref()),
+            Some("high")
+        );
+        // Switch to an undeclared id refuses pre-swap: batch
+        // held, record still on the applied value.
+        let err = core
+            .queue_provider_switch(
+                &record.id,
+                "yes-thinking",
+                ProviderSwitchSettings {
+                    thinking_option_id: Some("turbo".into()),
+                    ..Default::default()
+                },
+                "switch turbo",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown thinkingOptionId 'turbo'"),
+            "{err}"
+        );
+        assert_eq!(core.queued_messages(&record.id).await.len(), 1);
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(
+            snapshot
+                .record
+                .config
+                .as_ref()
+                .and_then(|c| c.thinking_option_id.as_deref()),
+            Some("high")
+        );
+        // Cross-provider switch to an unsupported target
+        // refuses pre-swap the same way (separate agent: the
+        // held turbo switch above would queue behind it).
+        let other = core
+            .create_agent(AgentSessionConfig {
+                provider: "yes-thinking".into(),
+                cwd: cwd.clone(),
+                model: Some("m1".into()),
+                thinking_option_id: Some("low".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let err = core
+            .queue_provider_switch(
+                &other.id,
+                "no-thinking",
+                ProviderSwitchSettings {
+                    thinking_option_id: Some("high".into()),
+                    ..Default::default()
+                },
+                "switch provider",
+                ProviderSwitchBehavior::Queue,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("thinkingOptionId") && err.to_string().contains("no-thinking"),
+            "{err}"
+        );
+        assert_eq!(
+            core.snapshot(&other.id).unwrap().record.provider,
+            "yes-thinking"
         );
         core.stop().await.unwrap();
     }

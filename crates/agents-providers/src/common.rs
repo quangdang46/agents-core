@@ -104,6 +104,21 @@ pub(crate) fn default_model(models: &[AgentModelDefinition]) -> Option<String> {
         .map(|m| m.id.clone())
 }
 
+/// Catalog view over an adapter's own model list, for
+/// `validate_thinking_option` at session creation: the
+/// selected model's declared `thinkingOptions` (configured
+/// models carry them; static lists declare none) bound the
+/// accepted ids, exactly as the core's fetched-catalog check
+/// does at agent creation.
+pub(crate) fn models_catalog(
+    models: &[AgentModelDefinition],
+) -> agents_core::provider::ProviderCatalog {
+    agents_core::provider::ProviderCatalog {
+        models: models.to_vec(),
+        ..Default::default()
+    }
+}
+
 // -- providerOptions validation (docs/custom-providers.md) -------
 //
 // Claude, Codex, and OpenCode own a known option set and reject

@@ -52,6 +52,22 @@ pub struct AgentCapabilityFlags {
     /// silently dropping the prompt (docs/providers.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_system_prompt: Option<bool>,
+    /// The driver delivers `AgentSessionConfig.thinking_option_id`
+    /// to the provider through a proven thinking/reasoning
+    /// surface (Claude `--effort`, Codex thread config
+    /// `model_reasoning_effort`, Pi `--thinking`, ACP
+    /// `session/set_config_option` on an advertised
+    /// `thought_level` select). `Some(true)` is the only value
+    /// that accepts a non-blank id: `Some(false)` and
+    /// absent/`None` (unknown, e.g. an embedder client that
+    /// never declared it) both reject at agent/session
+    /// creation instead of silently dropping the selection
+    /// (docs/providers.md). ACP support is conditional on the
+    /// agent advertising `thought_level`; a session whose
+    /// agent does not advertise it rejects at creation even
+    /// though the driver declares the flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_thinking_option: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_http_mcp_servers: Option<bool>,
     // Wire key stays `supportsNativePaseoTools` until the alias unit.
@@ -84,6 +100,7 @@ impl Default for AgentCapabilityFlags {
             supports_dynamic_modes: false,
             supports_mcp_servers: true,
             supports_system_prompt: None,
+            supports_thinking_option: None,
             supports_http_mcp_servers: None,
             supports_native_agents_tools: None,
             supports_reasoning_stream: false,
@@ -430,6 +447,10 @@ pub struct AgentSessionConfig {
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Thinking/reasoning selection. Only a driver declaring
+    /// `supports_thinking_option: Some(true)` may receive a
+    /// non-blank value; every other client rejects it at
+    /// creation (see [`AgentClient::validate_thinking_option`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_option_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,6 +1026,33 @@ pub trait AgentSession: Send + Sync {
     async fn set_mode(&self, mode_id: &str) -> Result<()>;
     async fn set_model(&self, model_id: Option<&str>) -> Result<()>;
 
+    /// Apply a thinking selection to this live session.
+    /// `None`/blank clears the selection. The default is an
+    /// explicit refusal for a non-blank id: a session only
+    /// overrides this when the new selection really reaches
+    /// the provider (respawn argv, thread config, ACP
+    /// `set_config_option`, …), so a same-provider switch can
+    /// never stamp a thinking option the running session
+    /// does not use. Drivers that apply the selection only
+    /// at session creation (Pi `--thinking`) override this
+    /// to accept the already-applied value and refuse a
+    /// different one; the selection then applies when the
+    /// session is next created/resumed with no live session
+    /// attached.
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        if thinking_option_id.is_none_or(|id| id.trim().is_empty()) {
+            return Ok(());
+        }
+        Err(AgentsError::InvalidConfig(format!(
+            "thinkingOptionId cannot be applied to a live session of \
+             provider '{}' (no proven live thinking/reasoning surface \
+             is wired for this driver): remove thinkingOptionId or \
+             choose a provider that supports it \
+             (docs/providers.md capability matrix)",
+            self.provider()
+        )))
+    }
+
     fn get_pending_permissions(&self) -> Vec<AgentPermissionRequest>;
     async fn respond_to_permission(
         &self,
@@ -1137,6 +1185,88 @@ pub fn validate_system_prompt(
          remove systemPrompt and any daemon.appendSystemPrompt / \
          embedder append, or choose a provider that supports it \
          (docs/providers.md capability matrix)"
+    )))
+}
+
+/// Reject a non-blank thinking selection for a provider whose
+/// driver has no proven thinking/reasoning surface wired
+/// (`supports_thinking_option` is not `Some(true)`).
+/// Blank/absent is always accepted: it selects nothing (the
+/// core rejects present-but-blank ids earlier as input
+/// validation; direct session callers get the same no-op).
+pub fn validate_thinking_option(
+    provider: &str,
+    capabilities: &AgentCapabilityFlags,
+    thinking_option_id: Option<&str>,
+) -> Result<()> {
+    if thinking_option_id.is_none_or(|id| id.trim().is_empty())
+        || capabilities.supports_thinking_option == Some(true)
+    {
+        return Ok(());
+    }
+    Err(AgentsError::InvalidConfig(format!(
+        "thinkingOptionId is not supported by provider '{provider}' \
+         (capability supportsThinkingOption is not true; no proven \
+         thinking/reasoning surface is wired for this driver): \
+         remove thinkingOptionId or choose a provider that supports \
+         it (docs/providers.md capability matrix)"
+    )))
+}
+
+/// Validate a thinking selection against the catalog's declared
+/// `thinkingOptions`, when the selected model declares them.
+/// The selected model is `model` (matched by id or alias) or,
+/// when no model is selected, the catalog's default-flagged
+/// model. A model absent from the catalog, a catalog with no
+/// default model, and a model declaring no (or an empty)
+/// `thinkingOptions` list declare nothing to validate
+/// against, so the id passes through to the driver — the
+/// catalog is often partial (`incomplete: true`) and must not
+/// invent rejections for models it does not describe.
+pub fn validate_thinking_option_catalog(
+    provider: &str,
+    catalog: &ProviderCatalog,
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+) -> Result<()> {
+    let Some(thinking) = thinking_option_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(());
+    };
+    let selected = match model {
+        Some(model) => catalog.models.iter().find(|entry| {
+            entry.id == model
+                || entry
+                    .aliases
+                    .as_ref()
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == model))
+        }),
+        None => catalog
+            .models
+            .iter()
+            .find(|entry| entry.is_default == Some(true)),
+    };
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let Some(options) = selected
+        .thinking_options
+        .as_ref()
+        .filter(|options| !options.is_empty())
+    else {
+        return Ok(());
+    };
+    if options.iter().any(|option| option.id == thinking) {
+        return Ok(());
+    }
+    Err(AgentsError::InvalidConfig(format!(
+        "unknown thinkingOptionId '{thinking}' for provider '{provider}' \
+         model '{}' (known: {})",
+        selected.id,
+        options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     )))
 }
 
@@ -1293,6 +1423,41 @@ pub trait AgentClient: Send + Sync {
         )
     }
 
+    /// Validate a thinking selection for this client. The
+    /// default derives from the capability flag
+    /// ([`validate_thinking_option`]: only
+    /// `supports_thinking_option: Some(true)` accepts a
+    /// non-blank id) plus, when `catalog` is supplied, the
+    /// selected model's declared `thinkingOptions`
+    /// ([`validate_thinking_option_catalog`]). The core calls
+    /// this at agent creation and provider-switch dispatch
+    /// with the fetched catalog (when the fetch succeeds);
+    /// each adapter also calls it at the top of
+    /// `create_session`/`resume_session` with its own model
+    /// list as the catalog, so direct session callers, legacy
+    /// records, and provider switches reject explicitly
+    /// instead of the selection being silently dropped. A
+    /// driver with a narrower value set than the catalog
+    /// (Claude `--effort` levels) overrides this to add that
+    /// check; it does not override to accept more than the
+    /// capability flag allows.
+    fn validate_thinking_option(
+        &self,
+        thinking_option_id: Option<&str>,
+        model: Option<&str>,
+        catalog: Option<&ProviderCatalog>,
+    ) -> Result<()> {
+        validate_thinking_option(
+            self.provider(),
+            &self.capabilities_snapshot(),
+            thinking_option_id,
+        )?;
+        if let Some(catalog) = catalog {
+            validate_thinking_option_catalog(self.provider(), catalog, model, thinking_option_id)?;
+        }
+        Ok(())
+    }
+
     /// Best-effort native archive hook: `archive_agent` calls
     /// this after the record is durably archived, only when
     /// the record carries a persistence handle and this client
@@ -1415,6 +1580,83 @@ pub(crate) fn value_serialized_len(value: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_option_capability_and_catalog_validation() {
+        // Capability: only Some(true) accepts a non-blank id;
+        // absent/blank always passes.
+        for (flag, ok) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let caps = AgentCapabilityFlags {
+                supports_thinking_option: flag,
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_thinking_option("p", &caps, Some("high")).is_ok(),
+                ok,
+                "{flag:?}"
+            );
+            assert!(validate_thinking_option("p", &caps, None).is_ok());
+            assert!(validate_thinking_option("p", &caps, Some("  ")).is_ok());
+        }
+        let err =
+            validate_thinking_option("opencode", &Default::default(), Some("high")).unwrap_err();
+        assert!(err.to_string().contains("thinkingOptionId"), "{err}");
+        assert!(err.to_string().contains("supportsThinkingOption"), "{err}");
+        assert!(err.to_string().contains("'opencode'"), "{err}");
+
+        // Catalog: declared thinkingOptions on the selected
+        // model bound the id (by id or alias, or the default
+        // model when none is selected); undeclared models and
+        // models declaring none pass through.
+        let model = |id: &str, default: bool, thinking: Option<Vec<&str>>| AgentModelDefinition {
+            provider: "p".into(),
+            id: id.into(),
+            aliases: Some(vec![format!("{id}-alias")]),
+            is_selectable: Some(true),
+            label: id.into(),
+            description: None,
+            is_default: Some(default),
+            context_window_max_tokens: None,
+            thinking_options: thinking.map(|ids| {
+                ids.into_iter()
+                    .map(|id| AgentSelectOption {
+                        id: id.into(),
+                        label: id.into(),
+                        description: None,
+                        is_default: false,
+                    })
+                    .collect()
+            }),
+            default_thinking_option_id: None,
+            legacy: None,
+        };
+        let catalog = ProviderCatalog {
+            models: vec![
+                model("m1", true, Some(vec!["low", "high"])),
+                model("m2", false, None),
+                model("m3", false, Some(vec![])),
+            ],
+            ..Default::default()
+        };
+        let check = |model: Option<&str>, thinking: &str| {
+            validate_thinking_option_catalog("p", &catalog, model, Some(thinking))
+        };
+        assert!(check(Some("m1"), "high").is_ok());
+        assert!(check(Some("m1-alias"), "low").is_ok());
+        let err = check(Some("m1"), "turbo").unwrap_err();
+        assert!(
+            err.to_string().contains("unknown thinkingOptionId 'turbo'"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("known: low, high"), "{err}");
+        // No model selected: the default-flagged model bounds.
+        assert!(check(None, "high").is_ok());
+        assert!(check(None, "turbo").is_err());
+        // Undeclared model / no declared options: pass through.
+        assert!(check(Some("nope"), "turbo").is_ok());
+        assert!(check(Some("m2"), "turbo").is_ok());
+        assert!(check(Some("m3"), "turbo").is_ok());
+    }
 
     #[test]
     fn permission_response_strict_cross_behavior_fields() {

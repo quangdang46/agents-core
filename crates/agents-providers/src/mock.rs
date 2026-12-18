@@ -36,6 +36,9 @@ pub struct MockRecorder {
     pub modes_set: Mutex<Vec<(String, String)>>,
     /// `(session_id, model_id)` from `set_model`, in order.
     pub models_set: Mutex<Vec<(String, Option<String>)>>,
+    /// `(session_id, thinking_option_id)` from
+    /// `set_thinking_option`, in order.
+    pub thinking_set: Mutex<Vec<(String, Option<String>)>>,
     /// Targets passed to `rewind_conversation`, in order.
     pub rewinds: Mutex<Vec<RewindTarget>>,
 }
@@ -150,6 +153,10 @@ fn mock_capabilities() -> AgentCapabilityFlags {
         // any driver without a prompt surface, so tests and
         // demos cannot pass on a silently dropped prompt.
         supports_system_prompt: Some(false),
+        // The mock's thinking selection is recorded session
+        // state (like mode/model) and reported in runtime
+        // info, so switch tests observe it applied.
+        supports_thinking_option: Some(true),
         // The mock holds no provider history, so a rewind
         // is trivially applied (recorded for assertions).
         supports_rewind_conversation: Some(true),
@@ -318,6 +325,7 @@ struct MockState {
     steered: Mutex<Vec<String>>,
     mode: Mutex<String>,
     model: Mutex<Option<String>>,
+    thinking_option_id: Mutex<Option<String>>,
     pending_permissions: Mutex<Vec<AgentPermissionRequest>>,
     /// Scripted replies: if set, the session returns these instead of
     /// echoing the prompt (one per turn, in order).
@@ -361,6 +369,7 @@ impl MockSession {
                         .unwrap_or_else(|| "default".to_string()),
                 ),
                 model: Mutex::new(config.model.clone()),
+                thinking_option_id: Mutex::new(config.thinking_option_id.clone()),
                 pending_permissions: Mutex::new(Vec::new()),
                 scripted: Mutex::new(Vec::new()),
             },
@@ -557,7 +566,7 @@ impl AgentSession for MockSession {
             self.provider.clone(),
             self.id.clone(),
             self.state.model.lock().unwrap().clone(),
-            None,
+            self.state.thinking_option_id.lock().unwrap().clone(),
             Some(self.state.mode.lock().unwrap().clone()),
         ))
     }
@@ -589,6 +598,15 @@ impl AgentSession for MockSession {
         self.recorder.models_set.lock().unwrap().push((
             self.id.clone().unwrap_or_default(),
             model_id.map(str::to_string),
+        ));
+        Ok(())
+    }
+
+    async fn set_thinking_option(&self, thinking_option_id: Option<&str>) -> Result<()> {
+        *self.state.thinking_option_id.lock().unwrap() = thinking_option_id.map(str::to_string);
+        self.recorder.thinking_set.lock().unwrap().push((
+            self.id.clone().unwrap_or_default(),
+            thinking_option_id.map(str::to_string),
         ));
         Ok(())
     }
