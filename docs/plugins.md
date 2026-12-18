@@ -568,11 +568,17 @@ what is actually running.
   returns the stored load error until the source/manifest is fixed
   and `plugin.reload.request` reloads the plugin. `plugin.logs` and
   `plugin.restart.request` answer for failed entries instead of
-  reporting them not found.
+  reporting them not found. Cancelling a start, restart, or reload
+  while `initialize` is in flight group-kills that generation and
+  settles the entry `failed` with the cancellation in `lastError`;
+  no live uninitialized process is left behind, and restart can
+  respawn it.
 - Daemon shutdown stops plugins in parallel and wins races with
   respawn/restart/reload: nothing auto-restarts afterwards, and a
   restart or reload issued during shutdown is refused (one issued
-  after shutdown completes still works). A reload already in
+  after shutdown completes still works). Cancelling the shutdown
+  itself does not wedge the manager: a start or restart issued
+  afterwards still works. A reload already in
   flight when shutdown begins aborts instead of registering or
   spawning a generation the shutdown never saw, so nothing is
   resurrected or left running unregistered. Pending requests fail at
