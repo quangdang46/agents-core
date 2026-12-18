@@ -1,14 +1,49 @@
 # Remaining work
 
-Resumed 2026-12-18; loop 47 stacked on main `3295538`
-(10 units + docs, see Current state). Loop 46 is merged to
-main (`3295538`, PR through #617).
+Resumed 2026-12-18; loop 48 stacked on main `409cfb1`
+(12 units + docs, see Current state). Loop 47 is merged to
+main (`409cfb1`, PR through #628).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 47 (2026-12-18, stacked on main `3295538`, 10 units
+- Loop 48 (2026-12-18, stacked on main `409cfb1`, 12 units
+  + docs): loop-47 backlog done — rewind resolves cuts
+  with targeted indexed queries (no full timeline loads;
+  JSONL streaming scan), fork copies in cursor-paged
+  256-row chunks (one transaction/chunk), fetch text
+  batching + light retire. New audit: evicted session
+  close is terminal (no re-admit off-registry) + writer
+  stall bound; host-link connect RAII guard (abort
+  mid-registration closes link/transport); password-
+  configured/epoch facts cached behind stat fingerprints
+  (no store lock/parse per admit/server-info); plugin
+  tunnel reservation released on abort, usage listing
+  8-concurrent/60s total deadline, OpenCode password
+  from OS RNG (no pid+time fallback); routed MCP
+  notifyOnFinish persists via daemon agent.prompt,
+  blank schedule strings refused at admission on all
+  surfaces; unknown provider-override config keys are
+  stored-no-consumer, never reported applied; explicit
+  --daemon-url validated invalid_config/exit 2 on every
+  command, plugin timeout maps to timeout/124 with
+  routed deadline above respawn worst case; MCP schema
+  conditionals mirror the validator, routed schedule
+  timezone retime parity, docs drift corrected; queue
+  persist skips unchanged, timelineCount exact from
+  head, one-pass children map, hash projection
+  identities, forge-web credential remotes stripped.
+  Tests 1598 passed / 0 failed / 2 ignored measured
+  workspace stack head (loop 47 baseline 1543); fmt
+  --check CI package list clean on every loop-48
+  branch. Real 4-provider dogfood NOT claimed in
+  coordinator env (key absent; mock/smoke/error paths
+  pass) — parent re-runs real gate before shipping.
+  Owner/design/external list unchanged; queue
+  diff-sync persist and receipt retention TTL remain
+  backlog.
+- Loop 47 (2026-12-18, merged to main `409cfb1` through PR #628, 10 units
   + docs): loop-46 backlog done — forge cancellation token
   into BoundedCommand (evict/abort kills local CLI group;
   forge-side request may still land), MCP + provider stdio
