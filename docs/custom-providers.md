@@ -137,10 +137,13 @@ provider default with `null` (an unknown key still rejects even with
 a `null` value on Claude/Codex/OpenCode: `null` clears a known
 default, it does not make a typo'd key known). The core-owned keys
 `supportsMcpServers`, `rpcTimeoutMs`, and `clientCapabilities` in
-`agents.providers.<id>.options` are consumed by the core and never
-reach the provider, so e.g. a Pi profile may still set
-`options.rpcTimeoutMs`. Validation runs on the merged record at agent
-creation, before the agent record exists, so a bad key in provider
+`agents.providers.<id>.options` never reach the provider.
+`rpcTimeoutMs` is consumed only for Pi (a positive integer;
+anything else is a registry diagnostic, below), so a Pi profile
+may set `options.rpcTimeoutMs` and every other base rejects it
+the same way. `clientCapabilities` has no consumer on any base
+and is stored for forward compatibility. Validation runs on
+the merged record at agent creation, before the agent record exists, so a bad key in provider
 defaults — including any non-`null` default on a provider that
 consumes no options — is also a creation error naming the key
 (`providerOptions.<key>: ...`). Schedule `new-agent` targets carry
@@ -178,7 +181,7 @@ See [providers.md](providers.md) for the adapter contract.
 
 ## Extending a built-in provider
 
-Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, mock, muse, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending `mock` gives a custom mock (doctor `ok`); extending `muse` stays catalog-only (doctor `catalog-only`, `runnable: false` in provider listings, run unavailable), like the built-in. Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
+Use `extends` to create a new provider entry that inherits from a built-in provider (claude, codex, copilot, antigravity, opencode, pi, mock, muse, and the other built-in ACP providers cursor, kimi, kiro, trae, opencode-acp). Extending `mock` gives a custom mock (doctor `ok`); extending `muse` stays catalog-only (doctor `catalog-only`, `runnable: false` in provider listings, run unavailable), like the built-in. Fields the base never reads are not silently ignored: a `mock`-base entry's `command`/`args`/`env`/`envPassThrough`/`models`/`additionalModels`, a `muse`-base entry's launch fields (`command`/`args`/`env`/`envPassThrough`; its models do reach the catalog), and `options.rpcTimeoutMs` on any base except Pi make the entry list unavailable with an `error` naming the fields, and classify stored-no-consumer in config patches ([data-model.md](data-model.md)). Remove the fields or extend a base that consumes them. Extending copilot/antigravity (or overriding those ids) stays on the ACP driver with your command/env/models applied. `omp` is not wired yet: an `omp` entry or `extends: "omp"` lists with an `error` saying so instead of registering. The new provider gets its own entry in the provider list, with its own label, environment, and model definitions.
 
 ```json
 {
@@ -960,7 +963,7 @@ Built-in providers: `claude`, `codex`, `copilot`, `antigravity`, `opencode`, `pi
 
 Special value: `acp` — creates a generic ACP provider (requires `command`)
 
-`omp` is not a valid `extends` value in this build yet (see above): it produces a listing `error`, as do an invalid provider id, an unknown `extends`, `extends: "acp"` without a `command`, and an empty `command` (`""`, `[]`, `[""]`). An empty-`command` override on a built-in unregisters the built-in: the listing entry carries the error with `available: false` / `runnable: false`, `provider doctor <id>` reports `broken-config`, and `create`/`run` for that id refuse instead of running the default binary behind the error.
+`omp` is not a valid `extends` value in this build yet (see above): it produces a listing `error`, as do an invalid provider id, an unknown `extends`, `extends: "acp"` without a `command`, an empty `command` (`""`, `[]`, `[""]`), and a field the base has no consumer for (above). An empty-`command` override on a built-in unregisters the built-in: the listing entry carries the error with `available: false` / `runnable: false`, `provider doctor <id>` reports `broken-config`, and `create`/`run` for that id refuse instead of running the default binary behind the error.
 
 ### Full example
 

@@ -724,6 +724,89 @@ pub const PROVIDER_OVERRIDE_KEYS: &[&str] = &[
     "options",
 ];
 
+/// Whether one `agents.providers.<id>` field (segments after
+/// the provider id) has no consumer for the resolved base
+/// driver, so storing it can never take effect — not live,
+/// not after a restart, not after a registry rebuild
+/// (docs/custom-providers.md, docs/data-model.md):
+///
+/// - `mock` is in-process: it spawns nothing and its catalog
+///   is fixed, so launch fields (`command`/`args`/`env`/
+///   `envPassThrough`) and catalog fields (`models`/
+///   `additionalModels`) are inert.
+/// - `muse` is catalog-only (MSP library-only, never spawned
+///   by the registry), so its launch fields are inert; its
+///   `models`/`additionalModels` do reach the catalog.
+/// - `options.rpcTimeoutMs` is read only by the Pi driver;
+///   on every other base it is inert.
+/// - `options.clientCapabilities` has no consumer on any
+///   base (forward-compatibility storage only).
+///
+/// Other inert-looking fields are not listed here because a
+/// validator is their consumer: e.g. `disallowedTools` or a
+/// non-`null` `options` record on a base that consumes no
+/// options rejects agent creation key-specific instead of
+/// being silently dropped.
+pub fn provider_override_field_no_consumer(base: &str, field: &[&str]) -> bool {
+    match field {
+        ["options", "clientCapabilities", ..] => true,
+        ["options", "rpcTimeoutMs", ..] => base != "pi",
+        ["command" | "args" | "env" | "envPassThrough", ..] => {
+            matches!(base, "mock" | "muse")
+        }
+        ["models" | "additionalModels", ..] => base == "mock",
+        _ => false,
+    }
+}
+
+/// The no-consumer fields actually set on one override entry,
+/// for the registry diagnostic that refuses to register the
+/// entry as written instead of silently ignoring them.
+/// `options.clientCapabilities` is excluded: it is documented
+/// forward-compatibility storage (classified
+/// stored-no-consumer, never a registration error). A Pi
+/// `options.rpcTimeoutMs` that is not a positive integer is
+/// included: the driver would silently keep its default.
+pub fn provider_override_no_consumer_fields(
+    id: &str,
+    over: &ProviderOverride,
+) -> Vec<&'static str> {
+    let base = over.extends.as_deref().unwrap_or(id);
+    let mut fields = Vec::new();
+    let mut check = |present: bool, name: &'static str, segments: &[&str]| {
+        if present && provider_override_field_no_consumer(base, segments) {
+            fields.push(name);
+        }
+    };
+    check(over.command.is_some(), "command", &["command"]);
+    check(!over.args.is_empty(), "args", &["args"]);
+    check(!over.env.is_empty(), "env", &["env"]);
+    check(
+        !over.env_pass_through.is_empty(),
+        "envPassThrough",
+        &["envPassThrough"],
+    );
+    check(!over.models.is_empty(), "models", &["models"]);
+    check(
+        !over.additional_models.is_empty(),
+        "additionalModels",
+        &["additionalModels"],
+    );
+    if let Some(value) = over
+        .options
+        .as_ref()
+        .and_then(|options| options.get("rpcTimeoutMs"))
+        .filter(|value| !value.is_null())
+    {
+        if base != "pi" {
+            fields.push("options.rpcTimeoutMs");
+        } else if !value.as_u64().is_some_and(|ms| ms > 0) {
+            fields.push("options.rpcTimeoutMs (must be a positive integer)");
+        }
+    }
+    fields
+}
+
 /// Known keys of one detailed model / thinking-option object.
 const PROVIDER_MODEL_KEYS: &[&str] =
     &["id", "label", "description", "isDefault", "thinkingOptions"];

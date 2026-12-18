@@ -10,8 +10,8 @@ use crate::opencode::OpenCodeClient;
 use crate::pi::PiClient;
 use agents_core::provider::AgentModelDefinition;
 use agents_core::{
-    provider_config_fingerprint, ProviderDiagnostic, ProviderMetadata, ProviderOverride,
-    ProviderRegistry,
+    provider_config_fingerprint, provider_override_no_consumer_fields, ProviderDiagnostic,
+    ProviderMetadata, ProviderOverride, ProviderRegistry,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -403,7 +403,9 @@ pub fn builtin_registry() -> ProviderRegistry {
 ///
 /// An entry that cannot register as written (invalid id, unknown
 /// `extends`, `extends: "acp"` without a command, an empty
-/// `command`, a near-miss typo key, the unwired `omp`) is
+/// `command`, a near-miss typo key, a field the base never
+/// consumes (mock/muse launch fields, mock models,
+/// `options.rpcTimeoutMs` off Pi), the unwired `omp`) is
 /// skipped — a typo must not take the daemon down — but recorded
 /// as a [`ProviderDiagnostic`] on the registry instead of
 /// silently dropped. When the entry's id is a built-in, the
@@ -525,6 +527,51 @@ fn registry_with_discovered_claude_models(
                 ),
             );
             continue;
+        }
+        // Fields the resolved base never reads (mock/muse
+        // launch fields, mock models, `options.rpcTimeoutMs`
+        // off Pi) must not register as if applied: the entry
+        // lists unavailable naming them, like a typo key,
+        // instead of running with them silently ignored
+        // (docs/custom-providers.md). Unknown/`omp` extends
+        // keep their own diagnostic below.
+        if matches!(
+            extends,
+            "claude"
+                | "codex"
+                | "copilot"
+                | "antigravity"
+                | "opencode"
+                | "pi"
+                | "muse"
+                | "cursor"
+                | "kimi"
+                | "kiro"
+                | "trae"
+                | "opencode-acp"
+                | "mock"
+                | "acp"
+        ) {
+            let inert = provider_override_no_consumer_fields(id, over);
+            if !inert.is_empty() {
+                let listed = inert
+                    .iter()
+                    .map(|field| format!("'{field}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                diagnostic(
+                    &mut registry,
+                    id,
+                    over,
+                    format!(
+ "provider '{id}': {listed} ha{} no consumer for base '{extends}' and would be silently ignored; remove the field{} or extend a provider that consumes {} (docs/custom-providers.md)",
+                        if inert.len() == 1 { "s" } else { "ve" },
+                        if inert.len() == 1 { "" } else { "s" },
+                        if inert.len() == 1 { "it" } else { "them" },
+                    ),
+                );
+                continue;
+            }
         }
         if extends == "omp" {
             // Documented upstream as a built-in, but the OMP
@@ -1643,8 +1690,8 @@ mod tests {
         let build = |env: &str| {
             registry_with_overrides_and_claude_settings(
                 &overrides_from_json(serde_json::json!({
-                    "prov-a": { "extends": "mock", "env": { "TOKEN": env } },
-                    "prov-b": { "extends": "mock", "env": { "TOKEN": "same" } }
+                    "prov-a": { "extends": "claude", "env": { "TOKEN": env } },
+                    "prov-b": { "extends": "claude", "env": { "TOKEN": "same" } }
                 })),
                 None,
             )
@@ -1786,6 +1833,76 @@ mod tests {
             diagnostics["typo-model"].contains("'models[].isdefault' (did you mean 'isDefault'?)")
         );
         assert!(!diagnostics.contains_key("future"));
+    }
+
+    #[test]
+    fn no_consumer_override_fields_diagnose_per_base() {
+        // Fields the resolved base never reads must not
+        // register as if applied: mock launch/models, muse
+        // launch fields, and options.rpcTimeoutMs off Pi
+        // diagnose naming the fields. The same fields on a
+        // consuming base (claude env/models, muse models, Pi
+        // rpcTimeoutMs, clientCapabilities storage) register.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "mocky": {
+                "extends": "mock",
+                "command": ["mock-bin"],
+                "env": { "TOKEN": "x" },
+                "models": ["m1"]
+            },
+            "musey": { "extends": "muse", "env": { "TOKEN": "x" } },
+            "claude-rpc": {
+                "extends": "claude",
+                "options": { "rpcTimeoutMs": 5000 }
+            },
+            "pi-rpc-bad": {
+                "extends": "pi",
+                "options": { "rpcTimeoutMs": "soon" }
+            },
+            "claude-ok": {
+                "extends": "claude",
+                "env": { "TOKEN": "x" },
+                "models": ["m1"],
+                "options": { "clientCapabilities": { "fs": true } }
+            },
+            "muse-ok": { "extends": "muse", "models": ["m1"] },
+            "pi-ok": {
+                "extends": "pi",
+                "options": { "rpcTimeoutMs": 5000 }
+            },
+            "mock-off": {
+                "extends": "mock",
+                "env": { "TOKEN": "x" },
+                "enabled": false
+            }
+        })));
+        for id in ["mocky", "musey", "claude-rpc", "pi-rpc-bad"] {
+            assert!(registry.get(id).is_none(), "{id} must not register");
+            assert!(
+                registry.listing_ids().iter().any(|listed| listed == id),
+                "{id} lists with its error"
+            );
+        }
+        for id in ["claude-ok", "muse-ok", "pi-ok"] {
+            assert!(registry.get(id).is_some(), "{id} registers");
+            assert!(registry.diagnostic(id).is_none(), "{id} no diagnostic");
+        }
+        assert!(registry.diagnostic("mock-off").is_none());
+        let diagnostics: HashMap<&str, &str> = registry
+            .diagnostics()
+            .iter()
+            .map(|d| (d.provider.as_str(), d.error.as_str()))
+            .collect();
+        assert!(
+            diagnostics["mocky"].contains("'command', 'env', 'models'")
+                && diagnostics["mocky"].contains("no consumer for base 'mock'"),
+            "{diagnostics:?}"
+        );
+        assert!(diagnostics["musey"].contains("'env'"));
+        assert!(diagnostics["musey"].contains("base 'muse'"));
+        assert!(diagnostics["claude-rpc"].contains("'options.rpcTimeoutMs'"));
+        assert!(diagnostics["claude-rpc"].contains("base 'claude'"));
+        assert!(diagnostics["pi-rpc-bad"].contains("positive integer"));
     }
 
     #[test]

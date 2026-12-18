@@ -320,11 +320,11 @@ Live fields are the ones a consumer re-reads per session or per operation:
 `agents.providers.<id>.options.*`, `agents.providers.<id>.disallowedTools`,
 `agents.providers.<id>.agentsTools`/`paseoTools` `enabled`/`disabledTools`, and
 `worktrees.root`. Two `options` keys are excluded from the live class:
-`options.rpcTimeoutMs` is captured when the provider registry is built, and
+Pi's `options.rpcTimeoutMs` is captured when the provider registry is built, and
 `options.clientCapabilities` has no consumer (stored-no-consumer, below).
 Known provider registry fields — `extends`, `label`, `description`, `order`, `command`,
 `args`, `env`, `envPassThrough`, `enabled`, `models`, `additionalModels`, and
-`options.rpcTimeoutMs` — apply when patched through `daemon.config.update`, because the
+Pi's `options.rpcTimeoutMs` — apply when patched through `daemon.config.update`, because the
 daemon rebuilds the registry; editing `config.json` directly takes effect on restart or
 the next such patch. Applying includes live sessions: each provider's config
 fingerprint (hash of its override JSON and resolved `extends`, plus resolved
@@ -344,13 +344,25 @@ Fields with no consumer are a third class, reported in `storedNoConsumer` (chang
 on `update`, stored paths on `get`): `log.*`, `daemon.log.*`, `daemon.trustedProxies`,
 `daemon.agentProfiles`, `daemon.terminalProfiles`, `daemon.relay.*` (including
 `requireProtectedSecurity`), `daemon.browserTools.*`,
-`agents.providers.<id>.options.clientCapabilities`, `app.baseUrl`,
+`agents.providers.<id>.options.clientCapabilities`,
+`agents.providers.<id>.options.rpcTimeoutMs` on every base except Pi
+(and a non-positive-integer value on Pi), the launch fields
+(`command`/`args`/`env`/`envPassThrough`) of a `mock`- or
+`muse`-base entry plus a `mock`-base entry's
+`models`/`additionalModels` (mock is in-process with a fixed
+catalog; muse is catalog-only and never spawned, though its
+models reach the catalog), `app.baseUrl`,
 `worktrees.servicePorts`, `providers.local.modelsDir`, `agents.metadataGeneration`,
 `features.dictation`/`features.voiceMode`, and any far-unknown key inside a known section,
 `agents.providers.<id>.<unknown>` included. They persist for forward compatibility, but
 nothing reads them: they are never `applied` — the provider registry rebuild does not move
 them there — and a restart does not make them take effect, so they never appear in
-`restartRequired` either. There is no file logging: the daemon logs to stderr, and
+`restartRequired` either. The per-base provider fields above also
+make the registry refuse to register that entry as written: it
+lists unavailable with an `error` naming the fields
+([custom-providers.md](custom-providers.md)); `clientCapabilities`
+is the exception, stored without a diagnostic. There is no
+file logging: the daemon logs to stderr, and
 `log.*`/`daemon.log.*` configure nothing.
 
 `relay.requireProtectedSecurity` in a patch maps to the stored
@@ -505,7 +517,9 @@ agent record that already carries an `agents-core` (or legacy
 fails to load. Operator-configured `mcpServers` on the agent record
 are passed through regardless of this policy (subject to the
 driver-format validation in [providers.md](providers.md)); the
-policy governs only the injected core catalog.
+policy governs only the injected core catalog. A stored server
+that no longer parses fails session creation/resume naming the
+server instead of being dropped.
 
 The policy is resolved at two different times, and then kept live.
 When a session is created, resumed, imported, or reloaded, the core
