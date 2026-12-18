@@ -58,7 +58,13 @@ daemon; reload needs the daemon, so without one the edited
 config applies on the next daemon start. A plugin that fails to start never blocks the daemon, and it
 does not vanish either: it stays in `plugin.list` / `agents plugin ls`
 as a `failed` entry with `lastError`, and `plugin.logs` carries the
-failure line.
+failure line. At daemon start, configured plugins start
+concurrently (bounded) while the daemon already accepts
+connections and stays responsive to shutdown; a connection's
+RPC dispatch waits until startup settles, so `plugin.list`
+never transiently omits a configured plugin that is still
+starting. Shutdown during startup aborts the pending starts
+instead of waiting out a slow source resolution.
 
 A `git` source clones the plugin on start:
 
