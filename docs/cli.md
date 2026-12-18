@@ -200,6 +200,55 @@ local and routed alike.
 `logs --before-seq <seq>` pages backward (daemon `agent.logs`
 direction parity; the two conflict).
 
+## Provider `ls` / `catalog` / `doctor` shapes
+
+All three are in-process (see Routing) and read the configured
+registry, so custom providers and broken-config diagnostics
+appear alongside the built-ins.
+
+- `provider ls --json` prints an array of rows, one per listing
+  id (registered providers plus diagnostic-only entries), each
+  exactly `{provider, label, description, order, available,
+  runnable, error}`: `label`/`description`/`order`/`error` are
+  `null` when absent (`error` carries the broken-config
+  diagnostic), `available` is binary presence, and `runnable`
+  is `false` for catalog-only bases (muse, incl. customs
+  extending it) and diagnostic entries even when `available`
+  is true. Human output is one `id  status` line per row
+  (`available`, `unavailable (binary not installed)`,
+  `catalog-only`, or `error: ...`).
+- `provider catalog <id> --json` prints one catalog entry
+  object (not an array): `{provider, available, runnable,
+  models, modes}` always, plus `label`, `description`,
+  `order`, `defaultModeId`, `incomplete`, `error`, and
+  `capabilities` only when present (absent means unknown,
+  never unsupported — diagnostic entries omit `capabilities`).
+  `models[]` entries carry `provider`, `id`, and `label`, with
+  optional `aliases`, `isSelectable`, `description`,
+  `isDefault`, `contextWindowMaxTokens`, `thinkingOptions`,
+  `defaultThinkingOptionId`, and `legacy`; `modes[]` entries
+  carry `id` and `label`, with optional `description`, `icon`,
+  `colorTier`, and `isUnattended`. An unknown id is the
+  `provider_unavailable` error document (exit `1`); an entry
+  carrying `error` prints its one report document and exits
+  `1` (see Exit codes).
+- `provider doctor [<id>] --json` prints an array of rows even
+  for a single id, each exactly `{provider, status, version,
+  binary, missingEnv, auth, error}`: `version` is the first
+  `--version` line or `null`, `binary` is the resolved binary
+  name or `null` (built-ins resolve from the provider specs —
+  ACP spec wins, so `antigravity` is `agy`; a config override
+  `command` wins over the spec, and a custom provider resolves
+  through its `extends` chain; the built-in `mock`/`muse` are never probed
+  and report `binary: null`), `missingEnv` lists declared
+  `envPassThrough` variables that will not reach the child,
+  `auth` is always `"not checked"`, and `error` is the
+  diagnostic and/or missing-env explanation or `null`.
+  `status` is one of `ok`, `missing-env`, `missing`,
+  `unknown-binary`, `broken-config`, `not-registered`,
+  `disabled`, `catalog-only`, or `broken (...)` with the probe
+  failure in parentheses. Exit behavior is under Exit codes.
+
 ## `--json`
 
 `--json` prints one machine-readable JSON document on stdout

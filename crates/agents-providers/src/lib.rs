@@ -47,6 +47,30 @@ pub use registry::{
     registry_with_overrides_and_claude_settings,
 };
 
+/// Binary name for a built-in provider id, resolved from the
+/// specs that register it: ACP specs win over CLI one-shot
+/// specs for the same id (copilot/antigravity run over ACP, so
+/// `antigravity` resolves to `agy`, not the CLI spec's
+/// `antigravity`). `None` for ids with no spec (`mock`, custom
+/// ids, unknown ids). This is the one source `provider doctor`
+/// resolves built-in binaries from; a config override command
+/// still wins over it at the call site. `muse` returns `None`
+/// despite its CLI spec naming a binary: it is catalog-only,
+/// doctor never probes it, and its doctor row's `binary` stays
+/// `null` as before.
+pub fn builtin_binary(id: &str) -> Option<String> {
+    if id == "muse" {
+        return None;
+    }
+    if let Some(spec) = acp::builtin_acp_specs().into_iter().find(|s| s.id == id) {
+        return Some(spec.binary.into_owned());
+    }
+    cli::builtin_specs()
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.binary.into_owned())
+}
+
 /// Capacity of every provider transport's incoming channel
 /// (JSON-RPC notifications/requests, Pi events, Claude lines,
 /// OpenCode SSE events). The reader task
@@ -139,6 +163,45 @@ pub(crate) fn write_mock_script(
     let script = dir.join(name);
     std::fs::rename(&tmp, &script).unwrap();
     script
+}
+
+#[cfg(test)]
+mod builtin_binary_tests {
+    #[test]
+    fn every_registered_builtin_except_mock_and_muse_has_a_binary() {
+        // Doctor probes a binary for every registered built-in
+        // except mock (in-process) and muse (catalog-only):
+        // a new built-in registered without a spec binary
+        // would report unknown-binary forever.
+        for id in super::builtin_registry().listing_ids() {
+            if id == "mock" || id == "muse" {
+                continue;
+            }
+            let binary = super::builtin_binary(&id);
+            assert!(
+                binary.as_deref().is_some_and(|b| !b.is_empty()),
+                "registered built-in {id} has no builtin_binary"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_spec_wins_over_cli_spec() {
+        assert_eq!(super::builtin_binary("antigravity").as_deref(), Some("agy"));
+        assert_eq!(super::builtin_binary("copilot").as_deref(), Some("copilot"));
+        assert_eq!(
+            super::builtin_binary("opencode-acp").as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            super::builtin_binary("cursor").as_deref(),
+            Some("cursor-agent")
+        );
+        assert_eq!(super::builtin_binary("claude").as_deref(), Some("claude"));
+        assert_eq!(super::builtin_binary("mock"), None);
+        assert_eq!(super::builtin_binary("muse"), None);
+        assert_eq!(super::builtin_binary("no-such-provider"), None);
+    }
 }
 
 #[cfg(test)]

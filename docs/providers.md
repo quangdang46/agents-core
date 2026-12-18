@@ -85,7 +85,18 @@ Notes:
 
 `AgentClient` is the provider-level handle: `provider()`,
 `capabilities()`, `create_session`, `resume_session`, `fetch_catalog`
-(models and modes), `is_available`, and `shutdown`.
+(models and modes), `is_available`, `archive_native_session` /
+`unarchive_native_session`, and `shutdown`. The two native
+archive hooks are best-effort and default to a no-op (no built-in
+adapter overrides them yet): `archive_agent` calls
+`archive_native_session` after the record is durably archived,
+and workspace restore calls `unarchive_native_session` before
+unarchiving its stamped agents — in both cases only when the
+record carries a persistence handle and the provider client is
+still registered. A hook failure is logged, never fatal to the
+archive/restore, and re-archiving (or re-restoring) retries the
+hook, so an override must be idempotent; the core record stays
+the authoritative archive state.
 
 `AgentSession` is one live conversation: `run` / `start_turn`,
 `steer_active_turn`, `interrupt`, `close`, mode and model selection,
