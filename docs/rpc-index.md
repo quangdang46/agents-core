@@ -22,9 +22,13 @@ This table is kept honest by a drift test
 (`crates/agents-daemon/tests/rpc_index.rs`): it extracts the
 dispatch literals from `rpc.rs` and the forwardable set from
 host-link and fails if this table's method set, ordering, or
-forwardable marks diverge. The permission column is maintained
-by hand against the `require_any` / `require_all` gates in
-`rpc.rs` — update it in the same change that moves a gate.
+forwardable marks diverge, and it parses the `require_any` /
+`require_all` gate from each dispatch arm (combined arms, the
+auth helper arms, and the variable-`allowed` workspace arm are
+allowlisted in the test with reasons) and fails if a permission
+cell's grants or any-of/all-of shape diverge from the gate.
+Prose after the grants (self-revoke exception, `+ tool
+permissions`, …) is still hand-maintained.
 
 ## Envelope and admission
 

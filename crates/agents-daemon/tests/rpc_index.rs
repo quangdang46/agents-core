@@ -5,9 +5,11 @@
 //! `src/rpc.rs`, alphabetically, and its forwardable marks (with
 //! the canonical grant) must match the allowlist in
 //! `agents-host-link`'s `forwarded_rpc_permission`. The permission
-//! column is hand-maintained against the `require_any` /
-//! `require_all` gates; this test only checks it is present, and
-//! that each row's detail-doc link target exists. The server-events
+//! column is checked against the `require_any` / `require_all`
+//! gate parsed from each dispatch arm (combined arms, auth
+//! helper arms, and the variable-`allowed` workspace arm are
+//! allowlisted with reasons in the test), and each row's
+//! detail-doc link target must exist. The server-events
 //! list between the `server-events:begin` / `server-events:end`
 //! markers must name exactly the fan-out frame types constructed
 //! in `src/server.rs`.
@@ -471,5 +473,362 @@ fn rpc_index_permission_cells_name_known_permissions() {
                 );
             }
         }
+    }
+}
+
+/// `PERM_*` constant name -> permission value, from auth.rs.
+fn perm_consts() -> BTreeMap<String, String> {
+    let auth = read("crates/agents-daemon/src/auth.rs");
+    auth.lines()
+        .filter(|line| line.contains("pub const PERM_"))
+        .filter_map(|line| {
+            let name = line
+                .split("pub const ")
+                .nth(1)?
+                .split(':')
+                .next()?
+                .trim()
+                .to_string();
+            let value = line.split('"').nth(1)?.to_string();
+            Some((name, value))
+        })
+        .collect()
+}
+
+/// One parsed gate: `(all_of, permissions)`. A gate whose
+/// argument is a variable (`allowed`) parses to an empty set;
+/// the caller allowlists those arms explicitly.
+fn gates_in(body: &str, consts: &BTreeMap<String, String>) -> Vec<(bool, BTreeSet<String>)> {
+    let mut gates = Vec::new();
+    for (needle, all_of) in [("require_any(", false), ("require_all(", true)] {
+        let mut rest = body;
+        while let Some(start) = rest.find(needle) {
+            let segment = &rest[start..];
+            let end = segment.find(".await").unwrap_or(segment.len());
+            let segment = &segment[..end];
+            let perms = segment
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|token| token.starts_with("PERM_"))
+                .map(|token| {
+                    consts
+                        .get(token)
+                        .unwrap_or_else(|| panic!("unknown permission constant {token}"))
+                        .clone()
+                })
+                .collect();
+            gates.push((all_of, perms));
+            rest = &rest[start + needle.len()..];
+        }
+    }
+    gates
+}
+
+/// Dispatch arms of `dispatch_admitted_inner`: each arm's
+/// `.request` methods (combined arms list several) and body.
+fn dispatch_arms(source: &str) -> Vec<(Vec<String>, String)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let fn_start = lines
+        .iter()
+        .position(|line| line.starts_with("async fn dispatch_admitted_inner"))
+        .expect("dispatch_admitted_inner not found");
+    let match_start = lines[fn_start..]
+        .iter()
+        .position(|line| line.trim() == "match msg_type {")
+        .map(|offset| fn_start + offset)
+        .expect("dispatch match not found");
+    let mut arms: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut end = lines.len();
+    let mut i = match_start + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("        _ =>") {
+            end = i;
+            break;
+        }
+        if line.starts_with("        \"") {
+            // Arm header, possibly combined across lines:
+            // `"a" | "b" => {` or one method per line.
+            let mut header = String::new();
+            let mut j = i;
+            loop {
+                header.push_str(lines[j]);
+                header.push('\n');
+                if lines[j].contains("=>") || j - i > 6 {
+                    break;
+                }
+                j += 1;
+            }
+            if header.contains("=>") {
+                let methods: Vec<String> = dotted_literals(&header)
+                    .into_iter()
+                    .filter(|name| name.ends_with(".request"))
+                    .collect();
+                if !methods.is_empty() {
+                    arms.push((methods, i));
+                }
+                i = j;
+            }
+        }
+        i += 1;
+    }
+    arms.iter()
+        .enumerate()
+        .map(|(index, (methods, start))| {
+            let stop = arms.get(index + 1).map(|(_, start)| *start).unwrap_or(end);
+            (methods.clone(), lines[*start..stop].join("\n"))
+        })
+        .collect()
+}
+
+/// Body of a top-level helper fn in rpc.rs (auth handlers).
+fn helper_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(&format!("async fn {name}("))
+        .unwrap_or_else(|| panic!("helper {name} not found in rpc.rs"));
+    let rest = &source[start + 1..];
+    let stop = ["\nasync fn ", "\nfn "]
+        .iter()
+        .filter_map(|needle| rest.find(needle))
+        .min()
+        .map(|offset| start + 1 + offset)
+        .unwrap_or(source.len());
+    &source[start..stop]
+}
+
+#[test]
+fn rpc_index_permission_column_matches_dispatch_gates() {
+    // Combined arms: several methods share one arm and gate.
+    // Each group must still be one arm; splitting it means
+    // updating this list (and re-checking each gate).
+    const COMBINED: &[(&[&str], &str)] = &[
+        (
+            &[
+                "agent.detach.request",
+                "agent.attention.acknowledge.request",
+                "agent.mode.set.request",
+                "agent.model.set.request",
+            ],
+            "one arm dispatching on msg_type after a shared gate",
+        ),
+        (
+            &[
+                "workspace.archive.request",
+                "workspace.unarchive.request",
+                "workspace.recovery.restore.request",
+                "workspace.recovery.inspect.request",
+            ],
+            "one arm; inspect widens the allowed set (variable gate below)",
+        ),
+        (
+            &[
+                "schedule.pause.request",
+                "schedule.resume.request",
+                "schedule.delete.request",
+            ],
+            "one arm dispatching on the trimmed method name",
+        ),
+        (
+            &[
+                "plugin.provider.status.request",
+                "plugin.provider.catalog.request",
+            ],
+            "one arm; is_status picks the response shape",
+        ),
+    ];
+    // Helper arms: the arm only calls an auth handler; the
+    // gate lives in that helper.
+    const HELPER: &[(&str, &str, &str)] = &[
+        (
+            "daemon.auth.pairing.create.request",
+            "handle_pairing_create",
+            "gate inside the pairing handler",
+        ),
+        (
+            "daemon.auth.credential.revoke.request",
+            "handle_credential_revoke",
+            "gate inside the handler; self-revoke excepted there",
+        ),
+        (
+            "daemon.auth.principal.list.request",
+            "handle_principal_list",
+            "gate inside the handler",
+        ),
+        (
+            "daemon.auth.principal.revoke.request",
+            "handle_principal_revoke",
+            "gate inside the handler",
+        ),
+        (
+            "daemon.auth.password.set.request",
+            "handle_password_set",
+            "all-of gate inside the handler",
+        ),
+    ];
+    // Variable gate: `allowed` is chosen by the inspect flag,
+    // so the parsed gate has no PERM_* constants. Expected
+    // sets per method; the arm body must still contain both
+    // slice literals verbatim.
+    const VARIABLE: &[(&str, &[&str])] = &[
+        (
+            "workspace.archive.request",
+            &["workspace.manage", "hub.execute"],
+        ),
+        (
+            "workspace.unarchive.request",
+            &["workspace.manage", "hub.execute"],
+        ),
+        (
+            "workspace.recovery.restore.request",
+            &["workspace.manage", "hub.execute"],
+        ),
+        (
+            "workspace.recovery.inspect.request",
+            &["workspace.read", "workspace.manage", "hub.execute"],
+        ),
+    ];
+    // No gate at all, by design.
+    const NO_GATE: &[(&str, &str)] = &[
+        (
+            "agent.unsubscribe.request",
+            "admission only; dropping own subscription needs no grant",
+        ),
+        (
+            "daemon.auth.pairing.redeem.request",
+            "pre-admission; the pairing code is the secret, arm is in dispatch, not dispatch_admitted_inner",
+        ),
+    ];
+
+    let doc = read("docs/rpc-index.md");
+    let rows = index_rows(&doc);
+    let source = read("crates/agents-daemon/src/rpc.rs");
+    let consts = perm_consts();
+    let known: BTreeSet<String> = consts.values().cloned().collect();
+    let arms = dispatch_arms(&source);
+
+    // Every doc row is covered exactly once by an arm, plus
+    // the pre-admission redeem arm outside the admitted match.
+    let mut covered: BTreeMap<String, usize> = BTreeMap::new();
+    for (methods, _) in &arms {
+        for method in methods {
+            *covered.entry(method.clone()).or_default() += 1;
+        }
+    }
+    for row in &rows {
+        if row.method == "daemon.auth.pairing.redeem.request" {
+            assert!(
+                !covered.contains_key(&row.method),
+                "redeem moved into the admitted match; update NO_GATE"
+            );
+            continue;
+        }
+        assert_eq!(
+            covered.get(&row.method),
+            Some(&1),
+            "{}: covered {:?} times by dispatch arms",
+            row.method,
+            covered.get(&row.method)
+        );
+    }
+    assert_eq!(
+        covered.len() + 1,
+        rows.len(),
+        "dispatch arms and index rows diverge"
+    );
+
+    // Combined groups are still single arms.
+    for (group, reason) in COMBINED {
+        let arm = arms
+            .iter()
+            .find(|(methods, _)| methods.contains(&group[0].to_string()))
+            .unwrap_or_else(|| panic!("{}: no arm ({reason})", group[0]));
+        let arm_set: BTreeSet<&str> = arm.0.iter().map(String::as_str).collect();
+        let group_set: BTreeSet<&str> = group.iter().copied().collect();
+        assert_eq!(arm_set, group_set, "combined arm drift ({reason})");
+    }
+
+    for row in &rows {
+        let cell_perms: BTreeSet<String> = row
+            .permission
+            .split('`')
+            .filter(|token| known.contains(*token))
+            .map(str::to_string)
+            .collect();
+        if let Some((_, reason)) = NO_GATE.iter().find(|(method, _)| *method == row.method) {
+            assert!(
+                cell_perms.is_empty() && row.permission.contains("none"),
+                "{}: no-gate row must say none ({reason}): {}",
+                row.method,
+                row.permission
+            );
+            if let Some((_, body)) = arms
+                .iter()
+                .find(|(methods, _)| methods.contains(&row.method))
+            {
+                assert!(
+                    gates_in(body, &consts).is_empty(),
+                    "{}: gained a gate; update NO_GATE ({reason})",
+                    row.method
+                );
+            }
+            continue;
+        }
+        let (methods, body) = arms
+            .iter()
+            .find(|(methods, _)| methods.contains(&row.method))
+            .unwrap_or_else(|| panic!("{}: no dispatch arm", row.method));
+        let _ = methods;
+        let gates = if let Some((_, helper, reason)) =
+            HELPER.iter().find(|(method, _, _)| *method == row.method)
+        {
+            assert!(
+                body.contains(&format!("{helper}(")),
+                "{}: arm no longer calls {helper} ({reason})",
+                row.method
+            );
+            gates_in(helper_body(&source, helper), &consts)
+        } else if let Some((_, expected)) =
+            VARIABLE.iter().find(|(method, _)| *method == row.method)
+        {
+            // The variable gate's two slice literals, verbatim.
+            for slice in [
+                "&[PERM_WORKSPACE_READ, PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE]",
+                "&[PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE]",
+            ] {
+                assert!(
+                    body.contains(slice),
+                    "{}: variable-allowed slice {slice} changed; update VARIABLE",
+                    row.method
+                );
+            }
+            vec![(
+                false,
+                expected.iter().map(|perm| perm.to_string()).collect(),
+            )]
+        } else {
+            gates_in(body, &consts)
+        };
+        assert!(
+            !gates.is_empty(),
+            "{}: no require_any/require_all gate parsed from its arm",
+            row.method
+        );
+        let gate_perms: BTreeSet<String> = gates
+            .iter()
+            .flat_map(|(_, perms)| perms.iter().cloned())
+            .collect();
+        assert_eq!(
+            cell_perms, gate_perms,
+            "{}: permission cell `{}` drifted from dispatch gate(s) {gates:?}",
+            row.method, row.permission
+        );
+        // Any-of vs all-of must be visible in the cell.
+        let all_of = gates.iter().any(|(all_of, _)| *all_of);
+        assert_eq!(
+            all_of,
+            row.permission.contains("(all-of)"),
+            "{}: all-of gate vs cell `{}`",
+            row.method,
+            row.permission
+        );
     }
 }

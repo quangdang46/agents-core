@@ -2406,6 +2406,99 @@ async fn main() {
     }
 }
 
+/// Expected routing class per leaf command (docs/cli.md
+/// Routing): the table lives beside the dispatch below so a
+/// change that moves a command between `routed()` /
+/// daemon-required / in-process updates it in the same diff;
+/// `cli_doc_tests` fails if docs/cli.md's table diverges from
+/// this one (or from the clap tree).
+#[cfg(test)]
+const EXPECTED_ROUTING: &[(&str, &str)] = &[
+    ("archive", "daemon if it holds home"),
+    ("create", "daemon if it holds home"),
+    ("daemon pair", "in-process"),
+    ("daemon password clear", "daemon if it holds home"),
+    ("daemon password set", "daemon if it holds home"),
+    ("daemon principals", "in-process"),
+    ("daemon revoke", "in-process"),
+    ("daemon start", "in-process"),
+    ("delete", "daemon if it holds home"),
+    ("forge issue close", "in-process"),
+    ("forge issue create", "in-process"),
+    ("forge pr checkout", "in-process"),
+    ("forge pr facts", "in-process"),
+    ("forge pr merge", "in-process"),
+    ("forge pr poll", "in-process"),
+    ("forge pr view", "in-process"),
+    ("fork", "daemon if it holds home"),
+    ("host add", "in-process"),
+    ("host ls", "in-process"),
+    ("host probe", "daemon if it holds home"),
+    ("host remove", "in-process"),
+    ("host update", "daemon if it holds home"),
+    ("inspect", "in-process"),
+    ("logs", "in-process"),
+    ("ls", "in-process"),
+    ("permission respond", "daemon required"),
+    ("plugin call", "daemon if it holds home"),
+    ("plugin init", "in-process"),
+    ("plugin logs", "daemon required"),
+    ("plugin ls", "daemon if it holds home"),
+    ("plugin provider catalog", "daemon if it holds home"),
+    ("plugin provider session-run", "daemon if it holds home"),
+    ("plugin provider status", "daemon if it holds home"),
+    ("plugin reload", "daemon required"),
+    ("plugin restart", "daemon required"),
+    ("plugin settings get", "daemon if it holds home"),
+    ("plugin settings set", "daemon if it holds home"),
+    ("plugin stop", "daemon required"),
+    ("plugin tunnel close", "daemon required"),
+    ("plugin tunnel open", "daemon required"),
+    ("plugin tunnel status", "daemon required"),
+    ("plugin usage check", "daemon if it holds home"),
+    ("plugin usage reports", "daemon if it holds home"),
+    ("plugin validate", "in-process"),
+    ("plugin worktree create", "daemon if it holds home"),
+    ("plugin worktree remove", "daemon if it holds home"),
+    ("plugin worktree restore", "daemon if it holds home"),
+    ("provider catalog", "in-process"),
+    ("provider doctor", "in-process"),
+    ("provider ls", "in-process"),
+    ("queue list", "daemon required"),
+    ("queue promote", "daemon required"),
+    ("queue withdraw", "daemon required"),
+    ("rewind", "daemon if it holds home"),
+    ("run", "daemon if it holds home"),
+    ("schedule create", "in-process"),
+    ("schedule delete", "in-process"),
+    ("schedule ls", "in-process"),
+    ("schedule pause", "in-process"),
+    ("schedule resume", "in-process"),
+    ("schedule update", "in-process"),
+    ("skills import-legacy", "in-process"),
+    ("skills reconcile", "in-process"),
+    ("skills select", "in-process"),
+    ("skills status", "in-process"),
+    ("skills uninstall", "in-process"),
+    ("status", "in-process"),
+    ("stop", "daemon if it holds home"),
+    ("switch", "daemon if it holds home"),
+    ("wait", "in-process"),
+    ("workspace archive", "daemon if it holds home"),
+    ("workspace create", "daemon if it holds home"),
+    ("workspace inspect", "in-process"),
+    ("workspace labels create", "in-process"),
+    ("workspace labels delete", "in-process"),
+    ("workspace labels ls", "in-process"),
+    ("workspace labels set", "in-process"),
+    ("workspace labels update", "in-process"),
+    ("workspace ls", "in-process"),
+    ("workspace pin", "in-process"),
+    ("workspace restore", "daemon if it holds home"),
+    ("workspace status", "daemon if it holds home"),
+    ("workspace unpin", "in-process"),
+];
+
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
     let json_mode = cli.json;
     let daemon_url = resolve_daemon_url(&home, cli.daemon_url.clone())?;
@@ -7057,7 +7150,8 @@ mod cli_doc_tests {
     /// Drift test for docs/cli.md: the marker table must list
     /// exactly the leaf command paths in the clap tree (the forge
     /// positional is not a subcommand, so `forge pr view` covers
-    /// all three forges).
+    /// all three forges), and each row's routing class must
+    /// match `EXPECTED_ROUTING` beside the dispatch in `run`.
     #[test]
     fn cli_doc_table_matches_clap_tree() {
         fn walk(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
@@ -7092,7 +7186,7 @@ mod cli_doc_tests {
             .find("<!-- cli-commands:end -->")
             .expect("cli-commands:end marker");
         assert!(begin < end, "cli-commands markers out of order");
-        let rows: Vec<String> = doc[begin..end]
+        let rows: Vec<(String, String)> = doc[begin..end]
             .lines()
             .filter(|line| line.starts_with("| `"))
             .map(|line| {
@@ -7105,10 +7199,19 @@ mod cli_doc_tests {
                     ),
                     "unknown routing class in cli doc row: {line}"
                 );
-                cells[1].trim_matches('`').to_string()
+                (cells[1].trim_matches('`').to_string(), cells[2].to_string())
             })
             .collect();
-        assert_eq!(rows, expected, "docs/cli.md table drifted from clap tree");
+        let paths: Vec<String> = rows.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(paths, expected, "docs/cli.md table drifted from clap tree");
+        let expected_routing: Vec<(String, String)> = EXPECTED_ROUTING
+            .iter()
+            .map(|(path, class)| (path.to_string(), class.to_string()))
+            .collect();
+        assert_eq!(
+            rows, expected_routing,
+            "docs/cli.md routing classes drifted from EXPECTED_ROUTING beside dispatch"
+        );
     }
 
     /// Every visible subcommand and argument carries help text:
