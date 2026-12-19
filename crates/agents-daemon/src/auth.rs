@@ -113,12 +113,51 @@ pub fn default_pairing_permissions() -> Vec<String> {
 pub const DEFAULT_INVITATION_TTL_SECS: i64 = 600;
 pub const MAX_INVITATION_TTL_SECS: i64 = 3600;
 pub const BCRYPT_COST: u32 = 12;
+/// Highest bcrypt cost accepted for verification of a stored or
+/// legacy hash. Minting uses [`BCRYPT_COST`]; the headroom lets a
+/// hash minted at a somewhat higher cost by another build keep
+/// verifying. The cost is read from the hash itself, so without
+/// this cap a planted `$2b$31$…` in the store or legacy
+/// config.json would make every password attempt burn
+/// 2^31 rounds — an unbounded CPU DoS behind the attempt
+/// limiter's concurrency bound. Over-cap hashes fail closed
+/// (never verified, never migrated) instead of being honoured.
+pub const MAX_BCRYPT_VERIFY_COST: u32 = 14;
 pub const MAX_PASSWORD_BYTES: usize = 72;
 
-/// bcrypt hash shape (`$2a$`/`$2b$`/`$2y$`, 60 chars).
+/// Parse a bcrypt hash's cost, validating the full shape:
+/// `$2a$`/`$2b$`/`$2y$`, a two-digit cost, then 53 chars of
+/// bcrypt base64 (`./0-9A-Za-z`: 22-char salt + 31-char hash),
+/// 60 chars total. `None` for anything else. The cost range
+/// itself is the caller's policy (see [`is_bcrypt_hash`]).
+fn parse_bcrypt_cost(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 60
+        || bytes[0] != b'$'
+        || bytes[1] != b'2'
+        || !matches!(bytes[2], b'a' | b'b' | b'y')
+        || bytes[3] != b'$'
+        || bytes[6] != b'$'
+        || !bytes[7..]
+            .iter()
+            .all(|b| matches!(b, b'.' | b'/' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'))
+    {
+        return None;
+    }
+    let digits = value.get(4..6)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Whether `value` is a bcrypt hash this build will verify:
+/// well-formed (see [`parse_bcrypt_cost`]) with a cost in
+/// `4..=MAX_BCRYPT_VERIFY_COST` (4 is bcrypt's minimum).
+/// Stored and legacy hashes are both gated on this before
+/// `bcrypt::verify` ever sees them.
 fn is_bcrypt_hash(value: &str) -> bool {
-    value.len() == 60
-        && (value.starts_with("$2a$") || value.starts_with("$2b$") || value.starts_with("$2y$"))
+    parse_bcrypt_cost(value).is_some_and(|cost| (4..=MAX_BCRYPT_VERIFY_COST).contains(&cost))
 }
 /// Pairing/principal label cap, enforced before anything is
 /// persisted (labels are echoed in principal views forever).
@@ -546,7 +585,9 @@ fn check_store_unique_ids(store: &AuthStore, path: &Path) -> AuthResult<()> {
 /// hostile store with megabyte fields would otherwise be echoed
 /// in principal views and scanned on every auth operation.
 /// `extra` (forward-compat fields) is bounded by entry count
-/// and estimated serialized size per row.
+/// and estimated serialized size per row and at the top level;
+/// the top-level `password_hash` is capped like other hashes
+/// (it is echoed in the password epoch).
 const MAX_STORE_ID_BYTES: usize = 256;
 const MAX_STORE_HASH_BYTES: usize = 256;
 const MAX_STORE_PERMISSION_BYTES: usize = 128;
@@ -604,7 +645,9 @@ fn opt_field_over(value: &Option<String>, cap: usize) -> bool {
 }
 
 fn check_store_caps(store: &AuthStore, path: &Path) -> AuthResult<()> {
-    let over = store.principals.len() > MAX_PRINCIPALS
+    let over = opt_field_over(&store.password_hash, MAX_STORE_HASH_BYTES)
+        || extra_over_cap(&store.extra)
+        || store.principals.len() > MAX_PRINCIPALS
         || store.credentials.len() > MAX_CREDENTIALS
         || store.invitations.len() > MAX_STORED_INVITATIONS
         || store.principals.iter().any(|p| {
@@ -1421,8 +1464,10 @@ impl AuthManager {
     /// Migrate a bcrypt-format legacy hash into the auth store
     /// (only when the store has none) and remove it from
     /// config.json so a later password clear cannot resurrect
-    /// it. A non-bcrypt legacy value is not guessed at (it may
-    /// be a redaction placeholder); it is reported and ignored.
+    /// it. A non-bcrypt legacy value — or one whose cost is
+    /// over [`MAX_BCRYPT_VERIFY_COST`] — is not guessed at (it
+    /// may be a redaction placeholder, or a planted CPU DoS);
+    /// it is reported and ignored, never migrated.
     /// Best-effort: on any failure the legacy hash remains
     /// readable as a verify/configured fallback below.
     fn migrate_legacy_config_password(&self) {
@@ -1437,8 +1482,8 @@ impl AuthManager {
         };
         if !is_bcrypt_hash(&legacy) {
             eprintln!(
-                "daemon auth: config.json daemon.auth.password is not a bcrypt hash; \
-                 ignoring it (set a password with daemon.auth.password.set)"
+                "daemon auth: config.json daemon.auth.password is not a supported \
+                 bcrypt hash; ignoring it (set a password with daemon.auth.password.set)"
             );
             return;
         }
@@ -1973,18 +2018,26 @@ impl AuthManager {
         if candidate.len() > MAX_PASSWORD_BYTES {
             return (false, epoch);
         }
-        let hash = self
-            .read_store(|s| s.password_hash.clone())
-            .ok()
-            .flatten()
-            .or_else(|| {
-                (!self.legacy_password_retired())
+        let stored = self.read_store(|s| s.password_hash.clone()).ok().flatten();
+        let ok = match stored {
+            // A stored hash is verified only if it is a
+            // well-formed bcrypt hash within the verify cost
+            // cap; anything else (planted `$2b$31$…`, garbage)
+            // fails closed promptly and does not fall through
+            // to the legacy fallback — the store having a hash
+            // retires the legacy one.
+            Some(hash) => {
+                is_bcrypt_hash(&hash) && bcrypt::verify(candidate, &hash).unwrap_or(false)
+            }
+            None => {
+                let legacy = (!self.legacy_password_retired())
                     .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
-                    .flatten()
-            });
-        let ok = match hash {
-            Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
-            None => false,
+                    .flatten();
+                match legacy {
+                    Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
+                    None => false,
+                }
+            }
         };
         (ok, epoch)
     }
@@ -4241,6 +4294,83 @@ mod tests {
     }
 
     #[test]
+    fn bcrypt_cost_cap_rejects_planted_cost31_promptly() {
+        // Assembled fakes only: a real cost-31 verify would
+        // run for years, which is exactly the DoS being
+        // refused. Shape parsing reads the cost and charset
+        // before bcrypt ever sees the hash.
+        let fake = |cost: u32| format!("$2b${cost:02}${}", "a".repeat(53));
+        assert_eq!(parse_bcrypt_cost(&fake(31)), Some(31));
+        assert!(!is_bcrypt_hash(&fake(31)), "cost 31 over verify cap");
+        assert!(!is_bcrypt_hash(&fake(MAX_BCRYPT_VERIFY_COST + 1)));
+        assert!(is_bcrypt_hash(&fake(MAX_BCRYPT_VERIFY_COST)));
+        assert!(is_bcrypt_hash(&fake(4)));
+        assert!(!is_bcrypt_hash(&fake(3)), "below bcrypt minimum cost");
+        assert!(!is_bcrypt_hash(&format!("$2x$12${}", "a".repeat(53))));
+        assert!(!is_bcrypt_hash(&format!("$2b$1a${}", "a".repeat(53))));
+        assert!(!is_bcrypt_hash(&format!("$2b$12${}!", "a".repeat(52))));
+        assert!(!is_bcrypt_hash(&format!("$2b$12${}", "a".repeat(52))));
+
+        // Legacy: a planted cost-31 hash in config.json is
+        // neither migrated nor honoured as a fallback.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": fake(31)}}}).to_string(),
+        )
+        .unwrap();
+        let auth = AuthManager::new(home.path().to_path_buf(), None);
+        assert!(!auth.password_configured());
+        assert_eq!(
+            auth.read_store(|s| s.password_hash.clone()).unwrap(),
+            None,
+            "cost-31 legacy hash must not migrate into the store"
+        );
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            config["daemon"]["auth"].get("password").is_some(),
+            "rejected legacy value is left in place, not migrated/scrubbed"
+        );
+        let started = Instant::now();
+        assert!(!auth.verify_password("anything"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "legacy cost-31 verify must reject promptly: {:?}",
+            started.elapsed()
+        );
+
+        // Stored: a planted cost-31 hash in daemon-auth.json
+        // fails closed promptly instead of reaching bcrypt.
+        let (auth, home) = manager();
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::json!({"version": 1, "passwordHash": fake(31)}).to_string(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(!auth.verify_password("anything"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stored cost-31 verify must reject promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn bcrypt_minted_cost12_hash_roundtrips() {
+        let (auth, _home) = manager();
+        let hash = AuthManager::hash_password("correct horse").unwrap();
+        assert_eq!(parse_bcrypt_cost(&hash), Some(BCRYPT_COST));
+        assert!(is_bcrypt_hash(&hash));
+        auth.set_password_hash(Some(hash)).unwrap();
+        assert!(auth.verify_password("correct horse"));
+        assert!(!auth.verify_password("wrong"));
+    }
+
+    #[test]
     fn password_set_and_clear_succeed_with_corrupt_config() {
         // The store write commits (hash + legacy tombstone)
         // before config.json is scrubbed, so a corrupt config
@@ -4377,6 +4507,54 @@ mod tests {
         )
         .unwrap();
         assert!(auth.load_store().is_err(), "oversized extra refused");
+        // Oversized top-level password_hash also refused (it
+        // is echoed in the password epoch on every read).
+        let store = AuthStore {
+            version: 1,
+            password_hash: Some("x".repeat(MAX_STORE_HASH_BYTES + 1)),
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            auth.load_store().is_err(),
+            "oversized password_hash refused"
+        );
+        // Oversized top-level extra (unknown future sections)
+        // refused by size and by entry count, like row extra.
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "blob".into(),
+            serde_json::Value::String("y".repeat(MAX_STORE_EXTRA_BYTES + 1)),
+        );
+        let store = AuthStore {
+            version: 1,
+            extra,
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_err(), "oversized top extra refused");
+        let extra: serde_json::Map<String, serde_json::Value> = (0..=MAX_STORE_EXTRA_ENTRIES)
+            .map(|i| (format!("k{i}"), serde_json::Value::Null))
+            .collect();
+        let store = AuthStore {
+            version: 1,
+            extra,
+            ..Default::default()
+        };
+        std::fs::write(
+            home.path().join("daemon-auth.json"),
+            serde_json::to_string(&store).unwrap(),
+        )
+        .unwrap();
+        assert!(auth.load_store().is_err(), "top extra entry flood refused");
     }
 
     #[test]
