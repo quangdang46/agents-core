@@ -242,9 +242,8 @@ pub struct RemoveSkillTargets {
     pub codex_dir: String,
 }
 
-fn hash_file(path: &Path) -> Option<String> {
+fn hash_open_file(file: &mut std::fs::File) -> Option<String> {
     use std::io::Read;
-    let mut file = crate::open_regular_file(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -261,6 +260,11 @@ fn hash_file(path: &Path) -> Option<String> {
             .map(|b| format!("{b:02x}"))
             .collect(),
     )
+}
+
+fn hash_file(path: &Path) -> Option<String> {
+    let mut file = crate::open_regular_file(path).ok()?;
+    hash_open_file(&mut file)
 }
 
 fn files_equal(a: &Path, b: &Path) -> bool {
@@ -911,6 +915,166 @@ pub fn list_managed_skill_names(source_dir: &str) -> Vec<String> {
 type SkillFiles = std::collections::HashMap<String, String>;
 type TargetSkills = std::collections::HashMap<String, SkillFiles>;
 
+/// Status hashes are cached by stat identity, so a repeated
+/// `get_skills_status` stats the trees (added/removed files
+/// still show) without re-reading unchanged file contents.
+/// The key is the path plus length, mtime, and birth time,
+/// and on Unix device/inode/ctime: an atomic-rename replace
+/// changes the inode and an in-place edit changes ctime
+/// (which userspace cannot reset), so a same-length edit
+/// with a restored mtime still misses and drift is detected.
+/// The residual hole is the shared fingerprint one: an edit
+/// inside one ctime tick with the mtime restored.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SkillHashKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+/// Entries kept; each is a bounded path plus a hex digest.
+/// Past this the oldest quarter is evicted (batch, so
+/// eviction is amortized, not a scan per insert).
+const MAX_SKILL_HASH_CACHE_ENTRIES: usize = 4096;
+/// Longer paths are hashed uncached rather than retained.
+const MAX_SKILL_HASH_CACHE_PATH_BYTES: usize = 4096;
+
+impl SkillHashKey {
+    fn from_metadata(path: &Path, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        SkillHashKey {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(unix)]
+            ctime_nsec,
+        }
+    }
+
+    /// Key for a regular file at `path`; `None` (hash
+    /// uncached, preserving `hash_file` semantics) for a
+    /// symlink, a non-regular file, a missing file, or an
+    /// over-long path. The tree scan already excludes
+    /// symlinks; this keeps a swap after the scan uncached.
+    fn from_path(path: &Path) -> Option<Self> {
+        if path.as_os_str().len() > MAX_SKILL_HASH_CACHE_PATH_BYTES {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self::from_metadata(path, &meta))
+    }
+}
+
+/// Bounded LRU of status hashes, keyed by [`SkillHashKey`].
+struct SkillHashCache {
+    entries: std::collections::HashMap<SkillHashKey, (String, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl SkillHashCache {
+    fn new(cap: usize) -> Self {
+        SkillHashCache {
+            entries: std::collections::HashMap::new(),
+            tick: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &SkillHashKey) -> Option<String> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let (hash, stamp) = self.entries.get_mut(key)?;
+        *stamp = tick;
+        Some(hash.clone())
+    }
+
+    fn insert(&mut self, key: SkillHashKey, hash: String) {
+        self.tick = self.tick.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            // Evict the oldest quarter in one pass.
+            let mut by_age: Vec<(u64, SkillHashKey)> = self
+                .entries
+                .iter()
+                .map(|(key, (_, stamp))| (*stamp, key.clone()))
+                .collect();
+            by_age.sort_by_key(|(stamp, _)| *stamp);
+            for (_, evicted) in by_age.into_iter().take((self.cap / 4).max(1)) {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.entries.insert(key, (hash, self.tick));
+    }
+}
+
+fn skill_hash_cache() -> &'static std::sync::Mutex<SkillHashCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SkillHashCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SkillHashCache::new(MAX_SKILL_HASH_CACHE_ENTRIES)))
+}
+
+/// Hash through `cache`: a hit returns without calling
+/// `compute` (no file read); a miss computes outside the
+/// cache lock and stores the result only when `compute`
+/// reports the file identity stayed stable while reading.
+fn hash_with_cache(
+    path: &Path,
+    key: SkillHashKey,
+    cache: &std::sync::Mutex<SkillHashCache>,
+    compute: impl FnOnce(&Path, &SkillHashKey) -> Option<(String, bool)>,
+) -> Option<String> {
+    if let Some(hash) = cache.lock().unwrap().get(&key) {
+        return Some(hash);
+    }
+    let (hash, cacheable) = compute(path, &key)?;
+    if cacheable {
+        cache.lock().unwrap().insert(key, hash.clone());
+    }
+    Some(hash)
+}
+
+/// `hash_file` through the status cache. The opened handle
+/// must match the keyed identity before and after the read,
+/// so a file swapped or edited mid-hash is never cached
+/// under a stale identity.
+fn hash_file_cached(path: &Path) -> Option<String> {
+    let Some(key) = SkillHashKey::from_path(path) else {
+        return hash_file(path);
+    };
+    hash_with_cache(path, key, skill_hash_cache(), |path, key| {
+        let mut file = crate::open_regular_file(path).ok()?;
+        let before = file.metadata().ok()?;
+        let hash = hash_open_file(&mut file)?;
+        let after = file.metadata().ok()?;
+        let stable = SkillHashKey::from_metadata(path, &before) == *key
+            && SkillHashKey::from_metadata(path, &after) == *key;
+        Some((hash, stable))
+    })
+}
+
 fn hash_skill_dir(skill_dir: &Path) -> Option<SkillFiles> {
     if !skill_dir.is_dir() {
         return None;
@@ -918,7 +1082,7 @@ fn hash_skill_dir(skill_dir: &Path) -> Option<SkillFiles> {
     let rels = list_files_recursive(skill_dir).ok()?;
     let mut files = SkillFiles::new();
     for rel in rels {
-        let hash = hash_file(&skill_dir.join(&rel))?;
+        let hash = hash_file_cached(&skill_dir.join(&rel))?;
         files.insert(rel, hash);
     }
     Some(files)
@@ -1620,6 +1784,119 @@ mod tests {
             .iter()
             .any(|op| op.is_delete() && op.name() == "paseo-chat"));
         assert!(list_managed_skill_names(&targets.source_dir).contains(&"paseo-chat".to_string()));
+    }
+
+    #[test]
+    fn status_hash_cache_second_read_hits_and_drift_misses() {
+        // Counting compute: the second hash of an unchanged
+        // file must not read it again; a same-length edit
+        // with the mtime restored must miss (ctime/inode in
+        // the key) and recompute.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        std::fs::write(&file, "v1-content").unwrap();
+        let cache = std::sync::Mutex::new(SkillHashCache::new(16));
+        let computes = std::cell::Cell::new(0usize);
+        let hash = |cache: &std::sync::Mutex<SkillHashCache>| {
+            let key = SkillHashKey::from_path(&file).unwrap();
+            hash_with_cache(&file, key, cache, |path, _| {
+                computes.set(computes.get() + 1);
+                hash_file(path).map(|hash| (hash, true))
+            })
+            .unwrap()
+        };
+        let first = hash(&cache);
+        assert_eq!(hash(&cache), first);
+        assert_eq!(computes.get(), 1, "unchanged file re-read on second status");
+
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        // Past ctime granularity on coarse filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&file, "v2-content").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let drifted = hash(&cache);
+        assert_eq!(
+            computes.get(),
+            2,
+            "same-length restored-mtime edit hit cache"
+        );
+        assert_ne!(drifted, first);
+        // And the new identity is itself cached.
+        assert_eq!(hash(&cache), drifted);
+        assert_eq!(computes.get(), 2);
+    }
+
+    #[test]
+    fn status_hash_cache_is_bounded_lru() {
+        fn key(path: &str) -> SkillHashKey {
+            SkillHashKey {
+                path: PathBuf::from(path),
+                len: 1,
+                modified: None,
+                created: None,
+                #[cfg(unix)]
+                dev: 0,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                ctime: 0,
+                #[cfg(unix)]
+                ctime_nsec: 0,
+            }
+        }
+        let mut cache = SkillHashCache::new(4);
+        for name in ["a", "b", "c", "d"] {
+            cache.insert(key(name), name.to_string());
+        }
+        // Touch "a": "b" is now the oldest and evicts first.
+        assert_eq!(cache.get(&key("a")).as_deref(), Some("a"));
+        cache.insert(key("e"), "e".to_string());
+        assert!(cache.entries.len() <= 4);
+        assert!(cache.get(&key("a")).is_some(), "recently used evicted");
+        assert!(cache.get(&key("b")).is_none(), "oldest survived eviction");
+        // Sustained inserts never grow past the cap.
+        for i in 0..100 {
+            cache.insert(key(&format!("k{i}")), "x".to_string());
+            assert!(cache.entries.len() <= 4);
+        }
+    }
+
+    #[test]
+    fn status_repeated_unchanged_then_same_length_drift_detected() {
+        // End to end through get_skills_status: repeated
+        // status of an unchanged install stays up to date,
+        // and a same-length edit with restored mtime is
+        // drift, not a stale cache hit.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("alpha/SKILL.md"), "v1-content");
+        let targets = resolve_skill_targets(dir.path(), &src);
+        let status = install_skills(&targets, &SkillSelection::All, None).unwrap();
+        assert_eq!(status.state, SkillsState::UpToDate);
+        let again = get_skills_status(&targets, &SkillSelection::All).unwrap();
+        assert_eq!(again, status);
+
+        let installed = Path::new(&targets.install_dirs[0]).join("alpha/SKILL.md");
+        let mtime = std::fs::metadata(&installed).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&installed, "v2-content").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&installed)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let drift = get_skills_status(&targets, &SkillSelection::All).unwrap();
+        assert_eq!(drift.state, SkillsState::Drift);
+        assert!(drift
+            .ops
+            .iter()
+            .any(|op| matches!(op, SkillOp::Update { name } if name == "alpha")));
     }
 
     #[test]

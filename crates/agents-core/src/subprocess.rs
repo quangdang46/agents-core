@@ -521,12 +521,28 @@ struct GitLimiterState {
     running: u32,
     starts: std::collections::VecDeque<Instant>,
     next_ticket: u64,
-    waiters: Vec<(GitPriority, u64)>,
+    /// One FIFO queue per lane (high, normal, background).
+    /// Eligibility is a head-of-lane check, never a scan of
+    /// every waiter: a waiter may run only at the head of its
+    /// lane with every higher lane empty.
+    lanes: [std::collections::VecDeque<(u64, std::thread::Thread)>; 3],
+    /// Waiters still queued (tombstones below excluded); the
+    /// waiter cap counts these.
+    live_waiters: usize,
+    /// Tickets of non-head waiters that left (cancel/timeout).
+    /// Removing from the middle of a lane would be O(lane);
+    /// a tombstone is O(1) and is popped when it reaches the
+    /// head. Compacted once tombstones outnumber live waiters
+    /// so a stuck head cannot accumulate them without bound.
+    dead: std::collections::HashSet<u64>,
+    /// Targeted wakeups sent; tests pin that only the head
+    /// is woken, and only when a slot may have opened.
+    #[cfg(test)]
+    head_notifications: usize,
 }
 
 struct GitLimiter {
     state: std::sync::Mutex<GitLimiterState>,
-    ready: std::sync::Condvar,
     waiter_cap: usize,
 }
 
@@ -558,6 +574,93 @@ fn resolve_limits(persisted: Option<(u32, u32)>) -> (u32, u32) {
     )
 }
 
+impl GitLimiterState {
+    /// Pop tombstoned heads. Each entry is popped once, so
+    /// this is amortized O(1) per waiter.
+    fn clean_heads(&mut self) {
+        for lane in &mut self.lanes {
+            while lane
+                .front()
+                .is_some_and(|(ticket, _)| self.dead.contains(ticket))
+            {
+                let (ticket, _) = lane.pop_front().unwrap();
+                self.dead.remove(&ticket);
+            }
+        }
+    }
+
+    /// Lane position only: head of its lane (or, for a ticket
+    /// not yet queued, an empty lane) with every higher lane
+    /// empty. O(1): three lane heads, no waiter scan. FIFO
+    /// within a lane and lane priority both fall out of this.
+    fn at_head(&mut self, priority: GitPriority, ticket: Option<u64>) -> bool {
+        self.clean_heads();
+        let lane = priority as usize;
+        if self.lanes[..lane].iter().any(|higher| !higher.is_empty()) {
+            return false;
+        }
+        match ticket {
+            Some(ticket) => self.lanes[lane]
+                .front()
+                .is_some_and(|(head, _)| *head == ticket),
+            None => self.lanes[lane].is_empty(),
+        }
+    }
+
+    fn eligible(&mut self, priority: GitPriority, ticket: Option<u64>) -> bool {
+        let (rate, concurrency) = self.limits;
+        self.at_head(priority, ticket)
+            && self.running < concurrency
+            && (self.starts.len() as u32) < rate
+    }
+
+    /// Remove a queued waiter. Returns true when it held the
+    /// head position, so the next waiter may now be eligible.
+    fn leave(&mut self, priority: GitPriority, ticket: u64) -> bool {
+        let was_head = self.at_head(priority, Some(ticket));
+        let lane = &mut self.lanes[priority as usize];
+        if lane.front().is_some_and(|(head, _)| *head == ticket) {
+            lane.pop_front();
+        } else {
+            self.dead.insert(ticket);
+            if self.dead.len() > 64 && self.dead.len() > self.live_waiters {
+                for lane in &mut self.lanes {
+                    lane.retain(|(queued, _)| !self.dead.contains(queued));
+                }
+                self.dead.clear();
+            }
+        }
+        self.live_waiters = self.live_waiters.saturating_sub(1);
+        was_head
+    }
+
+    /// Wake only the waiter that could run next: the head of
+    /// the highest non-empty lane. Everyone else stays parked
+    /// until they reach that position — no notify-all herd
+    /// re-checking eligibility on every release.
+    fn notify_head(&mut self) {
+        self.clean_heads();
+        if let Some((_, thread)) = self.lanes.iter().find_map(|lane| lane.front()) {
+            #[cfg(test)]
+            {
+                self.head_notifications += 1;
+            }
+            thread.unpark();
+        }
+    }
+
+    /// Wake the head when a concurrency slot is open. The
+    /// rate window may still be full: the head then re-parks
+    /// with a timer for the window instead of sleeping to its
+    /// deadline (it may have queued as a non-head with no
+    /// rate timer armed).
+    fn notify_if_slot_open(&mut self) {
+        if self.running < self.limits.1 {
+            self.notify_head();
+        }
+    }
+}
+
 impl GitLimiter {
     fn new(limits: (u32, u32), waiter_cap: usize) -> Self {
         GitLimiter {
@@ -566,9 +669,12 @@ impl GitLimiter {
                 running: 0,
                 starts: std::collections::VecDeque::new(),
                 next_ticket: 0,
-                waiters: Vec::new(),
+                lanes: Default::default(),
+                live_waiters: 0,
+                dead: std::collections::HashSet::new(),
+                #[cfg(test)]
+                head_notifications: 0,
             }),
-            ready: std::sync::Condvar::new(),
             waiter_cap,
         }
     }
@@ -588,17 +694,6 @@ impl GitLimiter {
                 state.starts.pop_front();
             }
         }
-        // Lane order: no higher-priority waiter, and FIFO within
-        // the lane, may be overtaken.
-        fn eligible(state: &GitLimiterState, priority: GitPriority, ticket: u64) -> bool {
-            let (rate, concurrency) = state.limits;
-            !state
-                .waiters
-                .iter()
-                .any(|&(p, t)| (p, t) < (priority, ticket))
-                && state.running < concurrency
-                && (state.starts.len() as u32) < rate
-        }
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(GitAcquireError::Cancelled);
         }
@@ -608,55 +703,68 @@ impl GitLimiter {
         // run immediately (a high-lane command overtaking queued
         // background waiters while a slot is free).
         prune_starts(&mut state, Instant::now());
-        if state.waiters.len() >= self.waiter_cap && !eligible(&state, priority, ticket) {
+        if state.live_waiters >= self.waiter_cap && !state.eligible(priority, None) {
             return Err(GitAcquireError::QueueFull);
         }
         state.next_ticket = state.next_ticket.wrapping_add(1);
-        state.waiters.push((priority, ticket));
+        state.lanes[priority as usize].push_back((ticket, std::thread::current()));
+        state.live_waiters += 1;
         loop {
             let now = Instant::now();
             if cancel.is_some_and(CancelToken::is_cancelled) {
-                state.waiters.retain(|&(_, t)| t != ticket);
-                // The departing waiter may have been the lane
-                // head blocking everyone behind it.
-                self.ready.notify_all();
+                // Only a departing head can unblock the next
+                // waiter; a non-head departure wakes nobody.
+                if state.leave(priority, ticket) {
+                    state.notify_if_slot_open();
+                }
                 return Err(GitAcquireError::Cancelled);
             }
             if now >= deadline {
-                state.waiters.retain(|&(_, t)| t != ticket);
-                // The departing waiter may have been the lane
-                // head blocking everyone behind it.
-                self.ready.notify_all();
+                if state.leave(priority, ticket) {
+                    state.notify_if_slot_open();
+                }
                 return Err(GitAcquireError::Timeout);
             }
             prune_starts(&mut state, now);
-            if eligible(&state, priority, ticket) {
-                state.waiters.retain(|&(_, t)| t != ticket);
+            if state.eligible(priority, Some(ticket)) {
+                state.leave(priority, ticket);
                 state.running += 1;
                 state.starts.push_back(now);
-                self.ready.notify_all();
+                // Consuming the last slot wakes nobody; a slot
+                // still open wakes only the next head (which
+                // acquires, or arms its rate-window timer).
+                state.notify_if_slot_open();
                 return Ok(GitPermit {
                     limiter: self.clone(),
                 });
             }
-            // Wake when the oldest start leaves the one-second
-            // window even if no process exits meanwhile, and
-            // never sleep past the acquire deadline.
-            let wait = state
-                .starts
-                .front()
-                .map(|t| Duration::from_secs(1).saturating_sub(now.duration_since(*t)))
-                .unwrap_or(Duration::from_millis(50));
-            let mut wait = wait.min(deadline.duration_since(now));
+            // Park until woken as the eligible head, the
+            // deadline, or — for the head alone — the oldest
+            // start leaving the one-second rate window.
+            // Non-heads arm no rate timer: becoming head with
+            // a slot open notifies them to re-check/arm one.
+            let mut wait = deadline.duration_since(now);
+            let (rate, _) = state.limits;
+            if state.at_head(priority, Some(ticket)) && (state.starts.len() as u32) >= rate {
+                if let Some(oldest) = state.starts.front() {
+                    wait = wait
+                        .min(Duration::from_secs(1).saturating_sub(now.duration_since(*oldest)));
+                }
+            }
             if cancel.is_some() {
-                // Poll the flag: a rate-window wait can be a
-                // full second, and cancellation must not queue
+                // Poll the flag: a rate-window or deadline wait
+                // can be long, and cancellation must not queue
                 // behind it.
                 wait = wait.min(Duration::from_millis(10));
             }
             let wait = wait.max(Duration::from_millis(1));
-            let (next, _) = self.ready.wait_timeout(state, wait).unwrap();
-            state = next;
+            // Release the lock before parking. A notify racing
+            // this park sets the unpark token, so the park
+            // returns at once and the loop re-checks; spurious
+            // wakeups take the same path.
+            drop(state);
+            std::thread::park_timeout(wait);
+            state = self.state.lock().unwrap();
         }
     }
 }
@@ -680,7 +788,8 @@ pub fn configure_git_limits(max_processes_per_second: u32, max_process_concurren
     let limiter = git_limiter();
     let mut state = limiter.state.lock().unwrap();
     state.limits = resolve_limits(Some((max_processes_per_second, max_process_concurrency)));
-    limiter.ready.notify_all();
+    // Raised limits may open a slot; lowered ones wake nobody.
+    state.notify_if_slot_open();
 }
 
 struct GitPermit {
@@ -690,7 +799,8 @@ impl Drop for GitPermit {
     fn drop(&mut self) {
         let mut state = self.limiter.state.lock().unwrap();
         state.running = state.running.saturating_sub(1);
-        self.limiter.ready.notify_all();
+        // One slot opened: wake only the head that can take it.
+        state.notify_if_slot_open();
     }
 }
 
@@ -1237,12 +1347,12 @@ mod tests {
             )
         });
         for _ in 0..200 {
-            if limiter.state.lock().unwrap().waiters.len() == 1 {
+            if limiter.state.lock().unwrap().live_waiters == 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(limiter.state.lock().unwrap().waiters.len(), 1);
+        assert_eq!(limiter.state.lock().unwrap().live_waiters, 1);
         token.cancel();
         let result = waiter.join().unwrap();
         assert_eq!(result.err(), Some(GitAcquireError::Cancelled));
@@ -1251,7 +1361,7 @@ mod tests {
             "cancelled waiter queued on: {:?}",
             started.elapsed()
         );
-        assert!(limiter.state.lock().unwrap().waiters.is_empty());
+        assert!(limiter.state.lock().unwrap().live_waiters == 0);
         drop(held);
         // The lane still works after the cancelled waiter left.
         drop(
@@ -1436,7 +1546,7 @@ mod tests {
             "acquire ignored its deadline: {:?}",
             started.elapsed()
         );
-        assert!(limiter.state.lock().unwrap().waiters.is_empty());
+        assert!(limiter.state.lock().unwrap().live_waiters == 0);
 
         // Waiter cap: with the single slot occupied, the next
         // command fails fast instead of queueing.
@@ -1449,12 +1559,12 @@ mod tests {
             )
         });
         for _ in 0..100 {
-            if limiter.state.lock().unwrap().waiters.len() == 1 {
+            if limiter.state.lock().unwrap().live_waiters == 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(limiter.state.lock().unwrap().waiters.len(), 1);
+        assert_eq!(limiter.state.lock().unwrap().live_waiters, 1);
         let started = Instant::now();
         let err = limiter.acquire(
             GitPriority::Normal,
@@ -1469,6 +1579,212 @@ mod tests {
         );
         drop(held);
         drop(queued.join().unwrap().unwrap());
+    }
+
+    fn wait_live_waiters(limiter: &GitLimiter, want: usize) {
+        for _ in 0..400 {
+            if limiter.state.lock().unwrap().live_waiters == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(limiter.state.lock().unwrap().live_waiters, want);
+    }
+
+    #[test]
+    fn git_limiter_fifo_within_lane_and_lane_priority() {
+        use std::sync::Arc;
+        // Concurrency 1, permit held while five waiters queue
+        // in a known order across all three lanes. Release
+        // must drain high, then normal FIFO, then background
+        // FIFO — per-lane heads, nobody overtaken in-lane.
+        let limiter = Arc::new(GitLimiter::new((64, 1), 16));
+        let held = limiter
+            .acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let mut joins = Vec::new();
+        for (label, priority) in [
+            ("background-1", GitPriority::Background),
+            ("normal-1", GitPriority::Normal),
+            ("background-2", GitPriority::Background),
+            ("normal-2", GitPriority::Normal),
+            ("high-1", GitPriority::High),
+        ] {
+            let waiter = limiter.clone();
+            let tx = tx.clone();
+            joins.push(std::thread::spawn(move || {
+                let _permit = waiter
+                    .acquire(priority, Instant::now() + Duration::from_secs(5), None)
+                    .unwrap();
+                tx.send(label).unwrap();
+            }));
+            wait_live_waiters(&limiter, joins.len());
+        }
+        drop(held);
+        let order: Vec<&str> = (0..5)
+            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "high-1",
+                "normal-1",
+                "normal-2",
+                "background-1",
+                "background-2"
+            ]
+        );
+        for join in joins {
+            join.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn git_limiter_notifies_only_head_when_slot_opens() {
+        use std::sync::Arc;
+        // Concurrency 1: arrivals and a non-head cancel wake
+        // nobody; releasing the permit wakes exactly the head;
+        // the head consuming that slot wakes nobody else.
+        let limiter = Arc::new(GitLimiter::new((64, 1), 16));
+        let held = limiter
+            .acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let head = {
+            let waiter = limiter.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _permit = waiter
+                    .acquire(
+                        GitPriority::Normal,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                tx.send("head").unwrap();
+                // Hold the slot until the test releases it.
+                let _ = release_rx.recv();
+            })
+        };
+        wait_live_waiters(&limiter, 1);
+        let token = CancelToken::new();
+        let middle = {
+            let waiter = limiter.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                waiter.acquire(
+                    GitPriority::Normal,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&token),
+                )
+            })
+        };
+        wait_live_waiters(&limiter, 2);
+        let tail = {
+            let waiter = limiter.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _permit = waiter
+                    .acquire(
+                        GitPriority::Normal,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                tx.send("tail").unwrap();
+            })
+        };
+        wait_live_waiters(&limiter, 3);
+        assert_eq!(limiter.state.lock().unwrap().head_notifications, 0);
+
+        // Non-head departure: nobody is woken.
+        token.cancel();
+        assert_eq!(
+            middle.join().unwrap().err(),
+            Some(GitAcquireError::Cancelled)
+        );
+        assert_eq!(limiter.state.lock().unwrap().head_notifications, 0);
+        wait_live_waiters(&limiter, 2);
+
+        // Slot opens: exactly one wakeup, to the head. The
+        // head acquiring (consuming the slot) wakes nobody;
+        // the tail stays queued behind it.
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "head");
+        assert_eq!(limiter.state.lock().unwrap().head_notifications, 1);
+        wait_live_waiters(&limiter, 1);
+
+        // Releasing the head wakes exactly the tail.
+        release_tx.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "tail");
+        assert_eq!(limiter.state.lock().unwrap().head_notifications, 2);
+        head.join().unwrap();
+        tail.join().unwrap();
+    }
+
+    #[test]
+    fn git_limiter_head_cancel_wakes_next_to_arm_rate_timer() {
+        use std::sync::Arc;
+        // Rate 1/s, concurrency 1: the first start fills the
+        // window, so the head queues rate-blocked and the
+        // waiter behind it parks with no rate timer. Cancelling
+        // the head must wake the next waiter to arm its timer;
+        // without that wakeup it would sleep to its deadline
+        // and time out instead of starting when the window opens.
+        let limiter = Arc::new(GitLimiter::new((1, 1), 16));
+        drop(
+            limiter
+                .acquire(
+                    GitPriority::Normal,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                )
+                .unwrap(),
+        );
+        let token = CancelToken::new();
+        let head = {
+            let waiter = limiter.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                waiter.acquire(
+                    GitPriority::Normal,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&token),
+                )
+            })
+        };
+        wait_live_waiters(&limiter, 1);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let next = {
+            let waiter = limiter.clone();
+            std::thread::spawn(move || {
+                let _permit = waiter
+                    .acquire(
+                        GitPriority::Normal,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                tx.send(()).unwrap();
+            })
+        };
+        wait_live_waiters(&limiter, 2);
+        token.cancel();
+        assert_eq!(head.join().unwrap().err(), Some(GitAcquireError::Cancelled));
+        assert_eq!(limiter.state.lock().unwrap().head_notifications, 1);
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("next waiter never woke for the rate window");
+        next.join().unwrap();
     }
 
     #[test]
