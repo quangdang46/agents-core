@@ -48,9 +48,9 @@ struct Cli {
     json: bool,
 
     /// Running daemon WebSocket URL for daemon-backed commands
-    /// (plugin logs/restart/reload/stop/tunnel, queue, daemon
-    /// config, and live-agent/workspace mutations routed to a
-    /// daemon holding the home). Loopback only: the local
+    /// (agent logs, plugin logs/restart/reload/stop/tunnel,
+    /// queue, daemon config, and live-agent/workspace mutations
+    /// routed to a daemon holding the home). Loopback only: the local
     /// credential is owner-equivalent.
     #[arg(long, global = true, env = "AGENTS_DAEMON_URL")]
     daemon_url: Option<String>,
@@ -204,6 +204,9 @@ enum Commands {
         background: bool,
     },
     /// Show an agent's most recent timeline rows, oldest first.
+    /// Routed through the daemon (`agent.logs`) when it holds
+    /// the home, otherwise read in-process; `--json` prints
+    /// the full `agent.logs` wire payload either way.
     Logs {
         /// Agent id (from `agents ls`).
         agent_id: String,
@@ -218,12 +221,48 @@ enum Commands {
         /// least 1: `--after-seq 0` is a usage error (exit 2),
         /// never the tail page -- omit the flag for the most
         /// recent rows.
-        #[arg(long, conflicts_with = "before_seq", value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, conflicts_with_all = ["before_seq", "cursor"], value_parser = clap::value_parser!(u64).range(1..))]
         after_seq: Option<u64>,
         /// Page backward: the `--limit` rows before this seq
         /// (daemon `agent.logs` direction=before parity).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "cursor")]
         before_seq: Option<u64>,
+        /// Fetch direction (daemon `agent.logs` / MCP
+        /// `agent_logs` parity): tail (most recent; takes no
+        /// cursor), after, or before (both page from
+        /// `--cursor` or the matching seq flag). Omit to infer:
+        /// `--after-seq`/`--cursor` page after, `--before-seq`
+        /// pages before, otherwise tail.
+        #[arg(long, value_parser = ["tail", "after", "before"])]
+        direction: Option<String>,
+        /// Page cursor as a JSON object from a previous
+        /// `logs --json` page:
+        /// `{"seq":42,"epoch":"…","retirementCount":1}`
+        /// (`seq` required, integer >= 0; `epoch` and
+        /// `retirementCount` optional). Pages after it unless
+        /// `--direction before` is given. A stale epoch or
+        /// retirement count answers a reset tail page
+        /// (`reset`/`staleCursor` in `--json`), never the
+        /// pre-rewind rows.
+        #[arg(long, conflicts_with_all = ["epoch", "retirement_count"])]
+        cursor: Option<String>,
+        /// Cursor epoch (from a previous page's `epoch`) for
+        /// `--after-seq`/`--before-seq`: names the timeline
+        /// generation the seq belongs to, so a rewind since
+        /// then reads as `staleCursor` instead of silently
+        /// paging the new history. 1..=256 bytes.
+        #[arg(long)]
+        epoch: Option<String>,
+        /// Cursor retirement count (from a previous page's
+        /// `retirementCount`) for
+        /// `--after-seq`/`--before-seq`.
+        #[arg(long)]
+        retirement_count: Option<u64>,
+        /// Extend the page to whole-turn boundaries (daemon
+        /// `agent.logs` `wholeTurns` parity), so a page never
+        /// splits a turn; may return more than `--limit` rows.
+        #[arg(long)]
+        whole_turns: bool,
     },
     /// Stop an agent's running turn: routed to the daemon first
     /// when it holds the home, otherwise the detached worker's
@@ -2587,11 +2626,11 @@ fn doctor_broken_exit(status: std::process::ExitStatus) -> String {
     }
 }
 
-/// Rows from a `logs --before-seq` wire page. A malformed page
+/// Rows from a `logs` wire page (`items`). A malformed page
 /// or row is a serialization error, never silently dropped
 /// rows (`filter_map` hid a corrupt/short page as a shorter
 /// history with exit 0).
-fn parse_before_seq_page(
+fn parse_logs_items(
     page: &serde_json::Value,
 ) -> Result<Vec<agents_core::TimelineItem>, agents_core::AgentsError> {
     let items = page["items"].as_array().ok_or_else(|| {
@@ -2606,6 +2645,263 @@ fn parse_before_seq_page(
                 .map_err(agents_core::AgentsError::Serde)
         })
         .collect()
+}
+
+/// `logs` fetch flags, normalized by [`logs_fetch_params`]
+/// into the daemon `agent.logs` / MCP `agent_logs` params.
+struct LogsFetch<'a> {
+    agent_id: &'a str,
+    limit: u64,
+    after_seq: Option<u64>,
+    before_seq: Option<u64>,
+    direction: Option<&'a str>,
+    cursor: Option<&'a str>,
+    epoch: Option<&'a str>,
+    retirement_count: Option<u64>,
+    whole_turns: bool,
+}
+
+fn logs_usage(message: impl Into<String>) -> agents_core::AgentsError {
+    agents_core::AgentsError::InvalidConfig(message.into())
+}
+
+/// Cursor epoch bound shared with the RPC/MCP validators:
+/// non-blank, at most 256 bytes.
+fn validate_logs_epoch(epoch: &str) -> Result<(), agents_core::AgentsError> {
+    if epoch.trim().is_empty() || epoch.len() > 256 {
+        return Err(logs_usage(
+            "cursor epoch must be a non-empty string of at most 256 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `--cursor '<json>'`: exactly the RPC/MCP cursor
+/// object (`seq` required integer >= 0, optional `epoch` /
+/// `retirementCount`; explicit nulls are absent, unknown
+/// fields refuse instead of being silently dropped). Every
+/// failure is a usage error (exit 2) before routing, so the
+/// local and daemon paths refuse the same cursor.
+fn parse_logs_cursor(raw: &str) -> Result<serde_json::Value, agents_core::AgentsError> {
+    if raw.len() > 4096 {
+        return Err(logs_usage("--cursor must be a JSON object within 4 KiB"));
+    }
+    let object = parse_json_object_arg("--cursor", raw)?;
+    for key in object.keys() {
+        if !["seq", "epoch", "retirementCount"].contains(&key.as_str()) {
+            return Err(logs_usage(format!(
+                "--cursor does not accept field '{key}' (seq, epoch, retirementCount)"
+            )));
+        }
+    }
+    // i64 cap: the RPC validator reads seq/retirementCount as
+    // i64, so a larger value must refuse here too instead of
+    // paging locally and failing only when routed.
+    let Some(seq) = object
+        .get("seq")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|seq| *seq <= i64::MAX as u64)
+    else {
+        return Err(logs_usage(
+            "--cursor 'seq' is required and must be an integer >= 0",
+        ));
+    };
+    let mut cursor = serde_json::json!({ "seq": seq });
+    match object.get("epoch") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(epoch)) => {
+            validate_logs_epoch(epoch)?;
+            cursor["epoch"] = serde_json::json!(epoch);
+        }
+        Some(_) => {
+            return Err(logs_usage(
+                "--cursor 'epoch' must be a non-empty string of at most 256 bytes",
+            ))
+        }
+    }
+    match object.get("retirementCount") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => {
+            let Some(count) = value.as_u64().filter(|count| *count <= i64::MAX as u64) else {
+                return Err(logs_usage(
+                    "--cursor 'retirementCount' must be an integer >= 0",
+                ));
+            };
+            cursor["retirementCount"] = serde_json::json!(count);
+        }
+    }
+    Ok(cursor)
+}
+
+/// Normalized `agent.logs` params from the `logs` flags —
+/// one shape for the routed RPC and the local
+/// `fetch_timeline_wire` options (minus `agentId`), so both
+/// paths fetch the same page. Direction inference mirrors
+/// MCP: a cursor alone pages `after`, `--before-seq` pages
+/// `before`, no cursor is `tail`; `tail` refuses any cursor
+/// and `after`/`before` require one (the seq flags are the
+/// cursor's seq, `--epoch`/`--retirement-count` its other
+/// fields).
+fn logs_fetch_params(fetch: &LogsFetch<'_>) -> Result<serde_json::Value, agents_core::AgentsError> {
+    if fetch.agent_id.is_empty() || fetch.agent_id.len() > 256 {
+        return Err(logs_usage("agent id must be 1..=256 bytes"));
+    }
+    if fetch.limit == 0 || fetch.limit > 1000 {
+        return Err(logs_usage("--limit must be between 1 and 1000"));
+    }
+    if fetch
+        .after_seq
+        .or(fetch.before_seq)
+        .is_some_and(|seq| seq > i64::MAX as u64)
+        || fetch
+            .retirement_count
+            .is_some_and(|count| count > i64::MAX as u64)
+    {
+        return Err(logs_usage(
+            "cursor seq/retirementCount must fit in a signed 64-bit integer",
+        ));
+    }
+    if let Some(epoch) = fetch.epoch {
+        validate_logs_epoch(epoch)
+            .map_err(|_| logs_usage("--epoch must be a non-empty string of at most 256 bytes"))?;
+    }
+    let cursor = fetch.cursor.map(parse_logs_cursor).transpose()?;
+    let seq_flag = fetch.after_seq.or(fetch.before_seq);
+    if cursor.is_some() && seq_flag.is_some() {
+        return Err(logs_usage(
+            "--cursor conflicts with --after-seq/--before-seq (the cursor carries its seq)",
+        ));
+    }
+    if cursor.is_some() && (fetch.epoch.is_some() || fetch.retirement_count.is_some()) {
+        return Err(logs_usage(
+            "--cursor conflicts with --epoch/--retirement-count (put them in the cursor JSON)",
+        ));
+    }
+    if seq_flag.is_none() && (fetch.epoch.is_some() || fetch.retirement_count.is_some()) {
+        return Err(logs_usage(
+            "--epoch/--retirement-count annotate a seq: pass --after-seq or --before-seq (or use --cursor)",
+        ));
+    }
+    let direction = match fetch.direction {
+        Some("tail") => {
+            if cursor.is_some() || seq_flag.is_some() {
+                return Err(logs_usage(
+                    "--direction tail takes no --cursor/--after-seq/--before-seq",
+                ));
+            }
+            "tail"
+        }
+        Some(direction @ ("after" | "before")) => {
+            if direction == "after" && fetch.before_seq.is_some() {
+                return Err(logs_usage(
+                    "--direction after conflicts with --before-seq (use --after-seq or --cursor)",
+                ));
+            }
+            if direction == "before" && fetch.after_seq.is_some() {
+                return Err(logs_usage(
+                    "--direction before conflicts with --after-seq (use --before-seq or --cursor)",
+                ));
+            }
+            if cursor.is_none() && seq_flag.is_none() {
+                return Err(logs_usage(format!(
+                    "--direction {direction} requires --cursor or --{direction}-seq"
+                )));
+            }
+            direction
+        }
+        Some(other) => {
+            return Err(logs_usage(format!(
+                "--direction must be tail, after, or before, got '{other}'"
+            )))
+        }
+        None if fetch.before_seq.is_some() => "before",
+        None if cursor.is_some() || fetch.after_seq.is_some() => "after",
+        None => "tail",
+    };
+    let cursor = cursor.or_else(|| {
+        seq_flag.map(|seq| {
+            let mut cursor = serde_json::json!({ "seq": seq });
+            if let Some(epoch) = fetch.epoch {
+                cursor["epoch"] = serde_json::json!(epoch);
+            }
+            if let Some(count) = fetch.retirement_count {
+                cursor["retirementCount"] = serde_json::json!(count);
+            }
+            cursor
+        })
+    });
+    let mut params = serde_json::json!({
+        "agentId": fetch.agent_id,
+        "direction": direction,
+        "limit": fetch.limit,
+        "wholeTurns": fetch.whole_turns,
+    });
+    if let Some(cursor) = cursor {
+        params["cursor"] = cursor;
+    }
+    Ok(params)
+}
+
+/// `logs --json` document: the full daemon `agent.logs` wire
+/// payload, projected to the same key set MCP `agent_logs`
+/// returns, identically routed and local. Fields a page omits
+/// (the JSONL fallback has no `epoch`/`retirementCount`; an
+/// older daemon may omit the fetch-page fields) fill `null`,
+/// the page booleans `false`, and the arrays `[]` — transport
+/// keys (`requestId`) never leak. A present-but-malformed
+/// array field is an error, never a silently emptied page.
+fn logs_page_payload(
+    agent_id: &str,
+    page: &serde_json::Value,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    if !page.is_object() {
+        return Err(agents_core::AgentsError::Other(
+            "timeline page is malformed: not an object".to_string(),
+        ));
+    }
+    for key in ["items", "rows", "retirements"] {
+        if let Some(value) = page.get(key) {
+            if !value.is_array() {
+                return Err(agents_core::AgentsError::Other(format!(
+                    "timeline page is malformed: {key} is not an array"
+                )));
+            }
+        }
+    }
+    // Rows the human renderer would print must parse, on the
+    // --json path too: a corrupt page is not a short history.
+    if page.get("items").is_some() {
+        parse_logs_items(page)?;
+    }
+    let array_or_empty = |key: &str| {
+        page.get(key)
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]))
+    };
+    let bool_or_false = |key: &str| {
+        page.get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let value_or_null = |key: &str| page.get(key).cloned().unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({
+        "agentId": page["agentId"].as_str().filter(|id| !id.is_empty()).unwrap_or(agent_id),
+        "items": array_or_empty("items"),
+        "rows": array_or_empty("rows"),
+        "retirements": array_or_empty("retirements"),
+        "epoch": value_or_null("epoch"),
+        "direction": value_or_null("direction"),
+        "reset": bool_or_false("reset"),
+        "staleCursor": bool_or_false("staleCursor"),
+        "gap": bool_or_false("gap"),
+        "window": value_or_null("window"),
+        "hasOlder": bool_or_false("hasOlder"),
+        "hasNewer": bool_or_false("hasNewer"),
+        "startSeq": value_or_null("startSeq"),
+        "endSeq": value_or_null("endSeq"),
+        "retirementCount": value_or_null("retirementCount"),
+    }))
 }
 
 /// `status --json` document. `home` is a lossy string: a
@@ -2846,7 +3142,7 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("host remove", "daemon if it holds home"),
     ("host update", "daemon if it holds home"),
     ("inspect", "in-process"),
-    ("logs", "in-process"),
+    ("logs", "daemon if it holds home"),
     ("ls", "in-process"),
     ("metadata", "daemon if it holds home"),
     ("mode", "daemon if it holds home"),
@@ -3423,32 +3719,64 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             limit,
             after_seq,
             before_seq,
+            direction,
+            cursor,
+            epoch,
+            retirement_count,
+            whole_turns,
         } => {
-            let core = build_core(home, StartMode::ReadOnly).await?;
-            if core.snapshot_async(&agent_id).await.is_none() {
-                return Err(agents_core::AgentsError::AgentNotFound(agent_id));
-            }
-            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-            let rows = match (after_seq, before_seq) {
-                (Some(after), None) => core.fetch_timeline(&agent_id, after, limit).await,
-                (None, Some(before)) => {
-                    let page = core
-                        .fetch_timeline_wire(
-                            &agent_id,
-                            serde_json::json!({
-                                "direction": "before",
-                                "cursor": { "seq": before },
-                                "limit": limit,
-                            }),
-                        )
-                        .await;
-                    parse_before_seq_page(&page)?
+            // Validate + normalize before routing: a malformed
+            // cursor/direction is the same usage error (exit 2)
+            // with or without a daemon, and both paths fetch
+            // with identical params.
+            let params = logs_fetch_params(&LogsFetch {
+                agent_id: &agent_id,
+                limit,
+                after_seq,
+                before_seq,
+                direction: direction.as_deref(),
+                cursor: cursor.as_deref(),
+                epoch: epoch.as_deref(),
+                retirement_count,
+                whole_turns,
+            })?;
+            // Routed when the daemon holds the home (its page
+            // is authoritative for the live timeline and an
+            // unreachable daemon fails closed); otherwise the
+            // read-only local core answers the same wire fetch.
+            let page = match routed(&home, &daemon_url, "agent.logs", params.clone(), 40).await? {
+                Some(payload) => payload,
+                None => {
+                    let core = build_core(home, StartMode::ReadOnly).await?;
+                    if core.snapshot_async(&agent_id).await.is_none() {
+                        return Err(agents_core::AgentsError::AgentNotFound(agent_id));
+                    }
+                    let mut options = params;
+                    if let Some(object) = options.as_object_mut() {
+                        object.remove("agentId");
+                    }
+                    core.fetch_timeline_wire(&agent_id, options).await
                 }
-                _ => core.fetch_timeline(&agent_id, 0, limit).await,
             };
+            let payload = logs_page_payload(&agent_id, &page)?;
             if json_mode {
-                print_json(true, &rows);
-            } else if rows.is_empty() {
+                print_json(true, &payload);
+                return Ok(());
+            }
+            if payload["reset"] == serde_json::json!(true) {
+                let why = match (
+                    payload["staleCursor"] == serde_json::json!(true),
+                    payload["gap"] == serde_json::json!(true),
+                ) {
+                    (true, true) => "stale cursor, gap",
+                    (true, false) => "stale cursor",
+                    (false, true) => "gap",
+                    (false, false) => "cursor reset",
+                };
+                outln!("(cursor reset: {why}; showing the most recent rows)");
+            }
+            let rows = parse_logs_items(&payload)?;
+            if rows.is_empty() {
                 outln!("No timeline rows for {}.", display_field(&agent_id));
             } else {
                 for row in rows {
@@ -8014,13 +8342,13 @@ mod cli_taxonomy_tests {
         assert!(Cli::try_parse_from(["agents", "logs", "a", "--before-seq", "0"]).is_ok());
         // Before-seq page: a malformed row/page errors instead
         // of being silently dropped to a shorter history.
-        assert!(parse_before_seq_page(&serde_json::json!({"items": []}))
+        assert!(parse_logs_items(&serde_json::json!({"items": []}))
             .unwrap()
             .is_empty());
-        let err = parse_before_seq_page(&serde_json::json!({"items": [{"bogus": 1}]})).unwrap_err();
+        let err = parse_logs_items(&serde_json::json!({"items": [{"bogus": 1}]})).unwrap_err();
         assert_eq!(err.cli_exit_code(), 1, "{err}");
-        assert!(parse_before_seq_page(&serde_json::json!({})).is_err());
-        assert!(parse_before_seq_page(&serde_json::json!({"items": {}})).is_err());
+        assert!(parse_logs_items(&serde_json::json!({})).is_err());
+        assert!(parse_logs_items(&serde_json::json!({"items": {}})).is_err());
         // Bare forge (with/without a forge name) is the help
         // shape `run` answers before daemon-URL validation;
         // a real forge command is not.
@@ -8120,6 +8448,219 @@ mod cli_taxonomy_tests {
             Some(Commands::Workspace(WorkspaceCommands::Create { action, .. }))
                 if action.as_deref() == Some("checkout-branch")
         ));
+    }
+
+    #[test]
+    fn logs_fetch_params_cursor_whole_turns_and_envelope() {
+        let fetch = |overrides: &dyn Fn(&mut LogsFetch<'_>)| {
+            let mut fetch = LogsFetch {
+                agent_id: "a1",
+                limit: 200,
+                after_seq: None,
+                before_seq: None,
+                direction: None,
+                cursor: None,
+                epoch: None,
+                retirement_count: None,
+                whole_turns: false,
+            };
+            overrides(&mut fetch);
+            logs_fetch_params(&fetch)
+        };
+        // Tail default; wholeTurns always rides (RPC shape).
+        assert_eq!(
+            fetch(&|_| {}).unwrap(),
+            serde_json::json!({
+                "agentId": "a1", "direction": "tail", "limit": 200, "wholeTurns": false,
+            })
+        );
+        // Seq flags + epoch/retirement flags compose the cursor.
+        assert_eq!(
+            fetch(&|f| {
+                f.after_seq = Some(7);
+                f.epoch = Some("e1");
+                f.retirement_count = Some(2);
+                f.whole_turns = true;
+            })
+            .unwrap(),
+            serde_json::json!({
+                "agentId": "a1", "direction": "after", "limit": 200, "wholeTurns": true,
+                "cursor": { "seq": 7, "epoch": "e1", "retirementCount": 2 },
+            })
+        );
+        assert_eq!(
+            fetch(&|f| f.before_seq = Some(0)).unwrap()["direction"],
+            "before"
+        );
+        // --cursor JSON: alone pages after (seq 0 allowed, RPC
+        // parity), explicit nulls strip, direction before flips.
+        let cursor = r#"{"seq":0,"epoch":null,"retirementCount":null}"#;
+        assert_eq!(
+            fetch(&|f| f.cursor = Some(cursor)).unwrap(),
+            serde_json::json!({
+                "agentId": "a1", "direction": "after", "limit": 200, "wholeTurns": false,
+                "cursor": { "seq": 0 },
+            })
+        );
+        let cursor = r#"{"seq":9,"epoch":"e9","retirementCount":3}"#;
+        let params = fetch(&|f| {
+            f.cursor = Some(cursor);
+            f.direction = Some("before");
+            f.limit = 1;
+            f.whole_turns = true;
+        })
+        .unwrap();
+        assert_eq!(params["direction"], "before");
+        assert_eq!(
+            params["cursor"],
+            serde_json::json!({ "seq": 9, "epoch": "e9", "retirementCount": 3 })
+        );
+        assert_eq!(params["wholeTurns"], true);
+        // Every malformed combination is a usage error (exit 2)
+        // before routing, never a reinterpreted page.
+        for bad in [
+            fetch(&|f| f.cursor = Some("nope")),
+            fetch(&|f| f.cursor = Some(r#"{"epoch":"e"}"#)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":-1}"#)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":1.5}"#)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":1,"bogus":2}"#)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":1,"epoch":"  "}"#)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":1,"retirementCount":-1}"#)),
+            fetch(&|f| {
+                f.cursor = Some(r#"{"seq":1}"#);
+                f.direction = Some("tail");
+            }),
+            fetch(&|f| f.direction = Some("after")),
+            fetch(&|f| {
+                f.direction = Some("before");
+                f.after_seq = Some(1);
+            }),
+            fetch(&|f| {
+                f.direction = Some("after");
+                f.before_seq = Some(1);
+            }),
+            fetch(&|f| f.epoch = Some("e1")),
+            fetch(&|f| f.retirement_count = Some(1)),
+            fetch(&|f| {
+                f.after_seq = Some(1);
+                f.epoch = Some("");
+            }),
+            fetch(&|f| {
+                f.cursor = Some(r#"{"seq":1}"#);
+                f.after_seq = Some(1);
+            }),
+            fetch(&|f| f.after_seq = Some(i64::MAX as u64 + 1)),
+            fetch(&|f| f.cursor = Some(r#"{"seq":9223372036854775808}"#)),
+            fetch(&|f| f.limit = 0),
+            fetch(&|f| f.limit = 1001),
+            fetch(&|f| f.agent_id = ""),
+        ] {
+            let err = bad.unwrap_err();
+            assert_eq!(err.cli_exit_code(), 2, "{err}");
+        }
+        // Clap conflicts/values: cursor vs seq/epoch flags,
+        // direction spelling; whole-turns parses.
+        for args in [
+            vec![
+                "agents",
+                "logs",
+                "a",
+                "--cursor",
+                r#"{"seq":1}"#,
+                "--after-seq",
+                "1",
+            ],
+            vec![
+                "agents",
+                "logs",
+                "a",
+                "--cursor",
+                r#"{"seq":1}"#,
+                "--epoch",
+                "e",
+            ],
+            vec!["agents", "logs", "a", "--direction", "sideways"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from([
+            "agents",
+            "logs",
+            "a",
+            "--whole-turns",
+            "--direction",
+            "before",
+            "--cursor",
+            r#"{"seq":1,"epoch":"e","retirementCount":0}"#,
+        ])
+        .is_ok());
+
+        // Envelope: full wire payload, exact MCP key set,
+        // transport keys dropped.
+        let page = serde_json::json!({
+            "agentId": "a1", "items": [], "rows": [], "retirements": [{"seq": 3}],
+            "epoch": "e1", "direction": "after", "reset": true, "staleCursor": true,
+            "gap": false, "window": {"minSeq": 1, "maxSeq": 9, "nextSeq": 10},
+            "hasOlder": true, "hasNewer": false, "startSeq": 5, "endSeq": 9,
+            "retirementCount": 2, "requestId": "cli-1-agent.logs",
+        });
+        let payload = logs_page_payload("a1", &page).unwrap();
+        assert_eq!(payload["epoch"], "e1");
+        assert_eq!(payload["reset"], true);
+        assert_eq!(payload["staleCursor"], true);
+        assert_eq!(payload["window"]["maxSeq"], 9);
+        assert_eq!(payload["retirements"][0]["seq"], 3);
+        assert!(payload.get("requestId").is_none(), "{payload}");
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "agentId",
+                "direction",
+                "endSeq",
+                "epoch",
+                "gap",
+                "hasNewer",
+                "hasOlder",
+                "items",
+                "reset",
+                "retirementCount",
+                "retirements",
+                "rows",
+                "staleCursor",
+                "startSeq",
+                "window",
+            ]
+        );
+        // Omitted fields (JSONL fallback / older daemon) fill
+        // null/false/[] with the same keys; agentId falls back
+        // to the requested id.
+        let payload = logs_page_payload("a9", &serde_json::json!({ "items": [] })).unwrap();
+        assert_eq!(payload["agentId"], "a9");
+        assert_eq!(payload["epoch"], serde_json::Value::Null);
+        assert_eq!(payload["retirementCount"], serde_json::Value::Null);
+        assert_eq!(payload["window"], serde_json::Value::Null);
+        assert_eq!(payload["reset"], false);
+        assert_eq!(payload["hasOlder"], false);
+        assert_eq!(payload["rows"], serde_json::json!([]));
+        assert_eq!(payload["retirements"], serde_json::json!([]));
+        // Present-but-malformed arrays/rows error, never an
+        // silently emptied page.
+        for bad in [
+            serde_json::json!({ "items": {} }),
+            serde_json::json!({ "items": [], "rows": {} }),
+            serde_json::json!({ "items": [], "retirements": 1 }),
+            serde_json::json!({ "items": [{ "bogus": 1 }] }),
+            serde_json::json!([]),
+        ] {
+            assert!(logs_page_payload("a1", &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -8431,6 +8972,16 @@ mod cli_doc_tests {
             "Daemon-if-it-holds-home commands route",
             "Daemon-required commands act on state",
             "`plugin tunnel\nstatus|open|close`",
+            "`workspace status`",
+            "the `logs`\ntimeline fetch (`agent.logs`)",
+            "`daemon password set|clear`",
+            "`host probe|update`",
+            "`plugin call|ls`",
+            "list|promote|withdraw",
+            "`permission respond`",
+            "`plugin logs|reload|restart|stop`",
+            "`plugin tunnel",
+            "<home>/daemon-listen.json",
         ] {
             assert!(!architecture.contains(needle), "architecture: {needle}");
         }
@@ -8445,6 +8996,9 @@ mod cli_doc_tests {
         // Loop 52 CLI parity claims stay in cli.md.
         for needle in [
             "`--after-seq 0` is a usage error (exit `2`)",
+            "`logs --json` prints the full `agent.logs` wire payload",
+            "replaces the previous bare `items` array",
+            "`--whole-turns` extends the page to",
             "Human `plugin ls` prints the lowercase status spelling",
             "with empty output reports `null`, never",
             "`broken (exit 1)` for a nonzero",
