@@ -74,6 +74,41 @@ const MAX_LOG_LINES: usize = 200;
 /// byte-capped, this closes the stdout path.
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_LOG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Serialized caps for tool / provider-session payloads,
+/// mirroring the worktree request's 64 KiB bound at the
+/// scale these surfaces carry: arguments and session
+/// requests hold prompt-sized text (256 KiB), results hold
+/// settled output text (1 MiB, the core final-text bound).
+/// Without them a caller (or a plugin answering on the
+/// 100 MiB stdio line) could move attachment-sized values
+/// through surfaces every consumer treats as small settled
+/// objects. Inbound refusals are `-32602` before any
+/// lookup/respawn; oversize results are `-32000` and never
+/// reach the caller. Documented in docs/plugins.md.
+pub const MAX_PLUGIN_TOOL_ARGUMENTS_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+pub const MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES: usize = 1024 * 1024;
+
+/// Refuse `value` when its serialized form exceeds `cap`
+/// (counted with the capped writer, never allocated to
+/// measure). `message` names the surface and its cap.
+fn check_serialized_cap(
+    plugin_id: &str,
+    value: &Value,
+    cap: usize,
+    code: i64,
+    message: &str,
+) -> Result<()> {
+    if agents_core::serialized_len_capped(value, cap) > cap {
+        return Err(PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code,
+            message: message.to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// Redact then truncate one retained log line (see
 /// `PluginProcess::log`).
@@ -224,6 +259,32 @@ impl TokenBucket {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Retained plugin log lines with their byte total kept
+/// incrementally: eviction is O(1) amortized instead of
+/// re-summing every retained line on each push, which a
+/// stderr flood turned into per-line work over the whole
+/// buffer.
+#[derive(Clone, Default)]
+struct LogBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl LogBuffer {
+    fn push(&mut self, line: String) {
+        self.total_bytes = self.total_bytes.saturating_add(line.len());
+        self.lines.push_back(line);
+        while self.lines.len() > MAX_LOG_LINES || self.total_bytes > MAX_LOG_TOTAL_BYTES {
+            match self.lines.pop_front() {
+                Some(evicted) => {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                }
+                None => break,
+            }
         }
     }
 }
@@ -1531,7 +1592,12 @@ struct PluginProcess {
     /// after a respawn can never poison the successor, and no
     /// reset-on-spawn is needed.
     write_poisoned_generation: AtomicU64,
-    logs: StdMutex<VecDeque<String>>,
+    logs: StdMutex<LogBuffer>,
+    /// Plugin-originated log lines the shared bucket refused
+    /// (stderr, blank/malformed stdout, `plugin.log`): the
+    /// next admitted line carries the coalesced count, so a
+    /// flood is accounted without a log line per refusal.
+    suppressed_log_lines: AtomicU64,
     host_callback_bucket: StdMutex<TokenBucket>,
     restart_count: AtomicU64,
     auto_restart: bool,
@@ -1577,12 +1643,34 @@ impl PluginProcess {
         // plugin printed. Redact before truncation so a secret
         // split by the cap cannot leak its prefix.
         let line = sanitize_log_line(&line);
-        let mut logs = self.logs.lock().unwrap();
-        logs.push_back(line);
-        while logs.len() > MAX_LOG_LINES
-            || logs.iter().map(|entry| entry.len()).sum::<usize>() > MAX_LOG_TOTAL_BYTES
-        {
-            logs.pop_front();
+        self.logs.lock().unwrap().push(line);
+    }
+
+    /// Log one plugin-originated line (stderr, blank or
+    /// malformed stdout, `plugin.log`/`plugin.event`)
+    /// through the shared host-callback bucket: every such
+    /// line costs the same reader/drain work and log churn,
+    /// so a flood on any of them is rate-limited like a
+    /// callback flood instead of evicting the whole buffer
+    /// (and re-redacting) per line. Refused lines are
+    /// coalesced into a count the next admitted line
+    /// carries. `line` is built only when admitted, so a
+    /// refused flood pays no formatting either. Host
+    /// lifecycle lines use [`Self::log`] directly and are
+    /// never suppressed.
+    fn log_bucketed(&self, line: impl FnOnce() -> String) {
+        if self.try_take_host_callback() {
+            let suppressed = self.suppressed_log_lines.swap(0, Ordering::SeqCst);
+            if suppressed > 0 {
+                self.log(format!(
+                    "{} [+{suppressed} plugin output lines suppressed: rate limited]",
+                    line()
+                ));
+            } else {
+                self.log(line());
+            }
+        } else {
+            self.suppressed_log_lines.fetch_add(1, Ordering::SeqCst);
         }
     }
     /// Record a start failure on the registration itself:
@@ -1690,6 +1778,19 @@ pub struct PluginManager {
     /// dispatch so constructing a manager needs no runtime.
     hook_tx: StdMutex<Option<mpsc::Sender<HookJob>>>,
     hook_worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Set by `shutdown_all` (under the `hook_tx` lock, so
+    /// it cannot race a dispatch spawning the worker):
+    /// dispatch refuses instead of respawning the worker
+    /// past the shutdown. Cleared when a start/restart/
+    /// reload next completes, so the reusable manager's
+    /// hooks work again after a post-shutdown revival.
+    hook_worker_closed: AtomicBool,
+    /// Hook events dropped by `dispatch_hook` (queue full,
+    /// no runtime, worker closed, shutting down): the drop
+    /// log is coalesced to the first and every 1000th, with
+    /// the running total, instead of one stderr line per
+    /// dropped event on the fan-out path.
+    hook_dropped: AtomicU64,
     host: Option<Arc<dyn PluginHost>>,
     core_home: Option<PathBuf>,
     settings: Option<PluginSettingsStore>,
@@ -1757,6 +1858,8 @@ impl PluginManager {
             plugins: Arc::new(Mutex::new(BTreeMap::new())),
             hook_tx: StdMutex::new(None),
             hook_worker: StdMutex::new(None),
+            hook_worker_closed: AtomicBool::new(false),
+            hook_dropped: AtomicU64::new(0),
             host,
             core_home,
             settings,
@@ -1897,7 +2000,8 @@ impl PluginManager {
             generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
-            logs: StdMutex::new(VecDeque::new()),
+            logs: StdMutex::new(LogBuffer::default()),
+            suppressed_log_lines: AtomicU64::new(0),
             host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
@@ -1956,6 +2060,7 @@ impl PluginManager {
                 message: "plugin manager is shutting down".to_string(),
             });
         }
+        self.reopen_hook_worker(epoch_at_entry);
         Ok(process.info().await)
     }
 
@@ -2028,7 +2133,8 @@ impl PluginManager {
                         generation: AtomicU64::new(0),
                         terminal: AtomicBool::new(false),
                         write_poisoned_generation: AtomicU64::new(0),
-                        logs: StdMutex::new(VecDeque::new()),
+                        logs: StdMutex::new(LogBuffer::default()),
+                        suppressed_log_lines: AtomicU64::new(0),
                         host_callback_bucket: StdMutex::new(TokenBucket::new()),
                         restart_count: AtomicU64::new(0),
                         auto_restart: self.auto_restart,
@@ -2249,12 +2355,14 @@ impl PluginManager {
                 {
                     Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                         if p.generation.load(Ordering::SeqCst) == generation {
-                            p.log(format!("stderr: {line}"));
+                            p.log_bucketed(|| format!("stderr: {line}"));
                         }
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         if p.generation.load(Ordering::SeqCst) == generation {
-                            p.log("stderr: [line truncated: exceeds 64 KiB]".to_string());
+                            p.log_bucketed(|| {
+                                "stderr: [line truncated: exceeds 64 KiB]".to_string()
+                            });
                         }
                         if agents_core::line_reader::discard_until_newline(&mut reader)
                             .await
@@ -2268,7 +2376,7 @@ impl PluginManager {
                         // draining or the stderr pipe fills and
                         // deadlocks the plugin.
                         if p.generation.load(Ordering::SeqCst) == generation {
-                            p.log("stderr: [invalid utf-8 line]".to_string());
+                            p.log_bucketed(|| "stderr: [invalid utf-8 line]".to_string());
                         }
                     }
                     _ => break,
@@ -2292,6 +2400,24 @@ impl PluginManager {
                 {
                     Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                         if line.trim().is_empty() {
+                            // A blank line is not a JSON-RPC
+                            // frame: count it malformed and
+                            // charge the shared bucket like any
+                            // other plugin output, instead of
+                            // letting a blank-line flood spin
+                            // the reader unaccounted. A stale
+                            // generation's blanks drop whole.
+                            if p.generation.load(Ordering::SeqCst) == generation {
+                                {
+                                    let mut inner = p.inner.lock().await;
+                                    if p.generation.load(Ordering::SeqCst) == generation {
+                                        inner.malformed_lines += 1;
+                                    }
+                                }
+                                p.log_bucketed(|| {
+                                    "malformed stdout line ignored: blank line".to_string()
+                                });
+                            }
                             continue;
                         }
                         // Charge parse expansion before parsing;
@@ -2530,7 +2656,7 @@ impl PluginManager {
 
     pub async fn logs(&self, id: &str) -> Result<Vec<String>> {
         let p = self.get(id).await?;
-        let lines = p.logs.lock().unwrap().iter().cloned().collect();
+        let lines = p.logs.lock().unwrap().lines.iter().cloned().collect();
         Ok(lines)
     }
 
@@ -2746,6 +2872,13 @@ impl PluginManager {
                 message: "tool arguments must be a JSON object".to_string(),
             });
         }
+        check_serialized_cap(
+            plugin_id,
+            &arguments,
+            MAX_PLUGIN_TOOL_ARGUMENTS_BYTES,
+            -32602,
+            "tool arguments must be an object of at most 256 KiB",
+        )?;
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<()> {
             let definition = declared
@@ -2775,13 +2908,22 @@ impl PluginManager {
         }
         self.ensure_running(&process).await?;
         authorize(&Self::current_declarations(&process).await)?;
-        self.request(
-            &process,
-            "plugin.tool.call",
-            json!({ "name": tool, "arguments": arguments }),
-            self.request_timeout,
-        )
-        .await
+        let result = self
+            .request(
+                &process,
+                "plugin.tool.call",
+                json!({ "name": tool, "arguments": arguments }),
+                self.request_timeout,
+            )
+            .await?;
+        check_serialized_cap(
+            plugin_id,
+            &result,
+            MAX_PLUGIN_TOOL_RESULT_BYTES,
+            -32000,
+            "tool result exceeds the 1 MiB serialized cap",
+        )?;
+        Ok(result)
     }
 
     /// Check one contributed usage source: the caller session and
@@ -3437,6 +3579,13 @@ impl PluginManager {
             }
         };
         if method == "plugin.provider.session.run" {
+            check_serialized_cap(
+                plugin_id,
+                &result,
+                MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES,
+                -32000,
+                "provider session result exceeds the 1 MiB serialized cap",
+            )?;
             for key in ["status", "text"] {
                 if let Some(value) = result.get(key) {
                     if !value.is_string() {
@@ -3551,6 +3700,13 @@ impl PluginManager {
                 }
             }
         }
+        check_serialized_cap(
+            plugin_id,
+            &request,
+            MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES,
+            -32602,
+            "provider session request must be an object of at most 256 KiB",
+        )?;
         static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
         let session_id = format!(
             "plugin-session-{}-{}",
@@ -3827,15 +3983,57 @@ impl PluginManager {
     /// Queue a lifecycle hook on the bounded worker without
     /// awaiting any plugin: event fan-out to clients is never
     /// delayed by a slow hook. Returns `true` when queued.
-    /// When the queue is full (or no runtime is running) the
-    /// event is dropped and logged — hooks are notifications,
-    /// not a delivery guarantee.
+    /// When the queue is full, no runtime is running, or the
+    /// manager is shutting down / shut down (until a plugin
+    /// runs again) the event is dropped and the drop logged
+    /// coalesced (first and every 1000th, with the total) —
+    /// hooks are notifications, not a delivery guarantee,
+    /// and dispatch never respawns the worker past a
+    /// shutdown.
+    /// Count one dropped hook event and return the log
+    /// line to emit, coalesced: the first drop and every
+    /// 1000th log, carrying the running total, so a fan-out
+    /// flood against a full/closed queue cannot turn into
+    /// one daemon stderr line per event.
+    fn note_hook_drop(&self, hook: &str, reason: &str) -> Option<String> {
+        let dropped = self.hook_dropped.fetch_add(1, Ordering::SeqCst) + 1;
+        if dropped == 1 || dropped.is_multiple_of(1000) {
+            Some(format!(
+                "daemon: plugin hook '{hook}' dropped: {reason} ({dropped} dropped total)"
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn log_hook_drop(&self, hook: &str, reason: &str) {
+        if let Some(line) = self.note_hook_drop(hook, reason) {
+            eprintln!("{line}");
+        }
+    }
+
     pub fn dispatch_hook(&self, hook: &str, payload: Value) -> bool {
         let tx = {
             let mut slot = self.hook_tx.lock().unwrap();
+            // Refuse while a shutdown is draining and after
+            // one completed (until a plugin runs again):
+            // respawning the worker here would resurrect
+            // hook delivery past `shutdown_all`, against
+            // stopping or stopped plugins. The check runs
+            // under the `hook_tx` lock `shutdown_all` takes
+            // to close the worker, so spawn-vs-close cannot
+            // interleave.
+            if self.shutdown_active.load(Ordering::SeqCst) > 0
+                || self.hook_worker_closed.load(Ordering::SeqCst)
+            {
+                drop(slot);
+                self.log_hook_drop(hook, "plugin manager is shutting down");
+                return false;
+            }
             if slot.is_none() {
                 if tokio::runtime::Handle::try_current().is_err() {
-                    eprintln!("daemon: plugin hook '{hook}' dropped: no async runtime");
+                    drop(slot);
+                    self.log_hook_drop(hook, "no async runtime");
                     return false;
                 }
                 let (tx, rx) = mpsc::channel(HOOK_QUEUE_CAPACITY);
@@ -3854,15 +4052,21 @@ impl PluginManager {
         match tx.try_send(job) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(job)) => {
-                eprintln!(
-                    "daemon: plugin hook '{}' dropped: queue full ({HOOK_QUEUE_CAPACITY})",
-                    job.name
-                );
+                self.log_hook_drop(&job.name, &format!("queue full ({HOOK_QUEUE_CAPACITY})"));
                 false
             }
             Err(mpsc::error::TrySendError::Closed(job)) => {
-                eprintln!("daemon: plugin hook '{}' dropped: worker closed", job.name);
-                *self.hook_tx.lock().unwrap() = None;
+                self.log_hook_drop(&job.name, "worker closed");
+                // Clear only the sender that closed: a late
+                // handler must not clear a successor worker
+                // another dispatch already respawned.
+                let mut slot = self.hook_tx.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| current.same_channel(&tx))
+                {
+                    *slot = None;
+                }
                 false
             }
         }
@@ -3882,6 +4086,7 @@ impl PluginManager {
         if process.manifest.is_none() {
             return Err(Self::load_failure_error(&process).await);
         }
+        let epoch_at_entry = self.shutdown_epoch.load(Ordering::SeqCst);
         let terminal_at_entry = process.terminal.load(Ordering::SeqCst);
         if self.shutdown_active.load(Ordering::SeqCst) > 0 {
             return Err(PluginError::NotRunning {
@@ -3912,6 +4117,7 @@ impl PluginManager {
         }
         process.restart_count.fetch_add(1, Ordering::SeqCst);
         self.spawn_and_initialize_locked(&process).await?;
+        self.reopen_hook_worker(epoch_at_entry);
         Ok(process.info().await)
     }
 
@@ -3982,6 +4188,21 @@ impl PluginManager {
         result
     }
 
+    /// A start/restart/reload that entered at
+    /// `epoch_at_entry` completed: hook dispatch may spawn
+    /// its worker again after a shutdown. Guarded by the
+    /// epoch under the `hook_tx` lock `shutdown_all` closes
+    /// under, so a revival racing a shutdown cannot clear
+    /// the closed flag that shutdown set (or is about to).
+    fn reopen_hook_worker(&self, epoch_at_entry: u64) {
+        let _slot = self.hook_tx.lock().unwrap();
+        if self.shutdown_active.load(Ordering::SeqCst) == 0
+            && self.shutdown_epoch.load(Ordering::SeqCst) == epoch_at_entry
+        {
+            self.hook_worker_closed.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn shutting_down_error(plugin: &str) -> PluginError {
         PluginError::NotRunning {
             plugin: plugin.to_string(),
@@ -4049,9 +4270,10 @@ impl PluginManager {
             None => requested,
         };
         let old = self.plugins.lock().await.get(expected_id).cloned();
-        let (logs, restart_count, host_callback_bucket) = match &old {
+        let (logs, suppressed_log_lines, restart_count, host_callback_bucket) = match &old {
             Some(old) => (
                 old.logs.lock().unwrap().clone(),
+                old.suppressed_log_lines.load(Ordering::SeqCst),
                 old.restart_count.load(Ordering::SeqCst) + 1,
                 // Reload must not reset the callback rate limit.
                 old.host_callback_bucket
@@ -4059,7 +4281,7 @@ impl PluginManager {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone(),
             ),
-            None => (std::collections::VecDeque::new(), 0, TokenBucket::new()),
+            None => (LogBuffer::default(), 0, 0, TokenBucket::new()),
         };
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
@@ -4095,6 +4317,7 @@ impl PluginManager {
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(logs),
+            suppressed_log_lines: AtomicU64::new(suppressed_log_lines),
             host_callback_bucket: StdMutex::new(host_callback_bucket),
             restart_count: AtomicU64::new(restart_count),
             auto_restart: self.auto_restart,
@@ -4155,6 +4378,7 @@ impl PluginManager {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
             return Err(Self::shutting_down_error(expected_id));
         }
+        self.reopen_hook_worker(epoch_at_entry);
         Ok(process.info().await)
     }
 
@@ -4193,7 +4417,16 @@ impl PluginManager {
         self.lock_exposures().clear();
         // Close + abort the hook worker first so no new hook
         // starts against stopping plugins; queued hooks drop.
-        *self.hook_tx.lock().unwrap() = None;
+        // `hook_worker_closed` is set under the same lock
+        // dispatch checks it under, so a racing dispatch
+        // either queued before this close (and drops with
+        // the abort) or refuses — it never respawns the
+        // worker past the shutdown.
+        {
+            let mut slot = self.hook_tx.lock().unwrap();
+            self.hook_worker_closed.store(true, Ordering::SeqCst);
+            *slot = None;
+        }
         if let Some(worker) = self.hook_worker.lock().unwrap().take() {
             worker.abort();
         }
@@ -5918,12 +6151,7 @@ async fn handle_plugin_line(
             }
             inner.malformed_lines += 1;
             drop(inner);
-            // Malformed/log floods share the host-callback
-            // bucket: they cost the same reader work and must
-            // not churn the log buffer ahead of tool responses.
-            if process.try_take_host_callback() {
-                process.log(format!("malformed stdout line ignored: {e}"));
-            }
+            process.log_bucketed(|| format!("malformed stdout line ignored: {e}"));
             return;
         }
     };
@@ -5939,9 +6167,9 @@ async fn handle_plugin_line(
                 inner.malformed_lines += 1;
             }
             drop(inner);
-            if process.try_take_host_callback() {
-                process.log("malformed stdout line ignored: invalid JSON-RPC envelope".to_string());
-            }
+            process.log_bucketed(|| {
+                "malformed stdout line ignored: invalid JSON-RPC envelope".to_string()
+            });
         }
     };
     if !value.is_object()
@@ -5971,13 +6199,13 @@ async fn handle_plugin_line(
                     malformed(process).await;
                     return;
                 }
-                if process.generation.load(Ordering::SeqCst) == generation
-                    && process.try_take_host_callback()
-                {
-                    process.log(format!(
-                        "{method}: {}",
-                        format_params_capped(&params, MAX_LOG_LINE_BYTES)
-                    ));
+                if process.generation.load(Ordering::SeqCst) == generation {
+                    process.log_bucketed(|| {
+                        format!(
+                            "{method}: {}",
+                            format_params_capped(&params, MAX_LOG_LINE_BYTES)
+                        )
+                    });
                 }
             }
             return;
@@ -6241,6 +6469,11 @@ for line in sys.stdin:
             continue
         if mode == "garbage":
             sys.stdout.write("this is not json\n"); sys.stdout.flush()
+        if mode == "stderr-blank-flood":
+            for i in range(200):
+                sys.stderr.write("flood %d\n" % i)
+                sys.stdout.write("\n")
+            sys.stderr.flush(); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.state"]}
         if mode in ("usage", "usage-crash-initfail", "usage-slow"):
             result["capabilities"].append("usage")
@@ -6317,7 +6550,9 @@ for line in sys.stdin:
             time.sleep(2)
         if mode == "slow-tool":
             time.sleep(10)
-        if name == "hostcall" and mode == "settings-set-delayed":
+        if mode == "big-tool-result":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"blob":"x"*(1024*1024)}})
+        elif name == "hostcall" and mode == "settings-set-delayed":
             time.sleep(0.8)
             send({"jsonrpc":"2.0","id":901,"method":"host.settings.set","params":{"settings":{"bumped":True}}})
             set_reply = json.loads(sys.stdin.readline())
@@ -6389,7 +6624,10 @@ for line in sys.stdin:
     elif method == "plugin.provider.session.run":
         if mode == "provider-slow-session":
             time.sleep(0.6)
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
+        if mode == "provider-big-session-result":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"completed","text":"ran: "+msg["params"]["request"]["prompt"],"session":msg["params"]["sessionId"]}})
     elif method == "plugin.usage.check":
         if mode.startswith("usage-slow"):
             time.sleep(0.6)
@@ -7762,10 +8000,11 @@ for line in sys.stdin:
         let mut manager = PluginManager::new(None, None);
         manager.write_timeout = Duration::from_millis(300);
         manager.start_plugin(dir.path(), None).await.unwrap();
-        // Far larger than the pipe buffer: the plugin never reads,
-        // so the write itself must hit the deadline instead of
+        // Far larger than the pipe buffer (within the tool
+        // arguments cap): the plugin never reads, so the
+        // write itself must hit the deadline instead of
         // wedging behind the stdin lock.
-        let big = "x".repeat(1024 * 1024);
+        let big = "x".repeat(200 * 1024);
         let started = std::time::Instant::now();
         let err = tokio::time::timeout(
             Duration::from_secs(10),
@@ -7818,7 +8057,7 @@ for line in sys.stdin:
                 .call_tool(
                     "test-plugin",
                     "echo",
-                    json!({ "big": "x".repeat(1024 * 1024) }),
+                    json!({ "big": "x".repeat(200 * 1024) }),
                     &perms(&["workspace.read"]),
                 )
                 .await
@@ -8276,6 +8515,120 @@ for line in sys.stdin:
         // rest drop instead of blocking or growing unboundedly.
         assert!(queued <= HOOK_QUEUE_CAPACITY + 1, "queued {queued}");
         assert!(dropped > 0, "nothing dropped: queued {queued}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stderr_and_blank_stdout_flood_bucketed_and_counted() {
+        let dir = write_plugin("stderr-blank-flood", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // Blank stdout lines are counted malformed (the
+        // reader processed all 200 before the initialize
+        // result queued behind them).
+        assert_eq!(manager.list().await[0].malformed_lines, 200);
+        // 200 stderr + 200 blank lines share the bucket:
+        // retained log lines stay near the burst, not 400.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let logs = manager.logs("test-plugin").await.unwrap();
+        assert!(logs.len() < 100, "flood retained {} log lines", logs.len());
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tool_and_provider_session_payload_caps() {
+        // Inbound caps refuse before lookup/respawn: an
+        // empty manager answers the cap, not not-found.
+        let manager = PluginManager::new(None, None);
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({"blob": "x".repeat(MAX_PLUGIN_TOOL_ARGUMENTS_BYTES)}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32602, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("256 KiB"), "{err}");
+        let err = manager
+            .provider_session_run(
+                "test-plugin",
+                "acme",
+                json!({"prompt": "x".repeat(MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES)}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32602, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("256 KiB"), "{err}");
+
+        // Oversize tool result: typed refusal, never returned.
+        let dir = write_plugin("big-tool-result", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32000, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("tool result"), "{err}");
+        manager.shutdown_all().await;
+
+        // Oversize provider-session result: same.
+        let dir = write_plugin("provider-big-session-result", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .provider_session_run(
+                "test-plugin",
+                "acme",
+                json!({"prompt": "hi"}),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32000, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("provider session result"), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_hook_refuses_during_and_after_shutdown_until_restart() {
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
+        // While a shutdown is draining: refuse, spawn nothing.
+        manager.shutdown_active.fetch_add(1, Ordering::SeqCst);
+        assert!(!manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
+        manager.shutdown_active.fetch_sub(1, Ordering::SeqCst);
+        manager.shutdown_all().await;
+        // After shutdown: still refuse instead of respawning
+        // the worker past it.
+        assert!(!manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
+        assert!(manager.hook_tx.lock().unwrap().is_none());
+        assert!(manager.hook_worker.lock().unwrap().is_none());
+        // Manager stays reusable: restart revives dispatch.
+        manager.restart("test-plugin").await.unwrap();
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
         manager.shutdown_all().await;
     }
 
@@ -9123,7 +9476,8 @@ for line in sys.stdin:
             generation: AtomicU64::new(1),
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
-            logs: StdMutex::new(VecDeque::new()),
+            logs: StdMutex::new(LogBuffer::default()),
+            suppressed_log_lines: AtomicU64::new(0),
             host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: false,
@@ -9413,6 +9767,102 @@ for line in sys.stdin:
         let line = truncate_log_line("\u{1f600}".repeat(40_000));
         assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
         assert_eq!(truncate_log_line("short".into()), "short");
+    }
+
+    #[test]
+    fn log_buffer_evicts_by_count_and_bytes_with_tracked_total() {
+        let mut buffer = LogBuffer::default();
+        for i in 0..300 {
+            buffer.push(format!("line {i}"));
+        }
+        assert_eq!(buffer.lines.len(), MAX_LOG_LINES);
+        assert_eq!(buffer.lines.front().unwrap(), "line 100");
+        assert_eq!(
+            buffer.total_bytes,
+            buffer.lines.iter().map(|line| line.len()).sum::<usize>()
+        );
+        // Byte cap evicts too, and the tracked total stays
+        // exact through every eviction (no re-sum on push).
+        for _ in 0..100 {
+            buffer.push("x".repeat(MAX_LOG_LINE_BYTES));
+        }
+        assert!(buffer.total_bytes <= MAX_LOG_TOTAL_BYTES);
+        assert!(buffer.lines.len() <= MAX_LOG_LINES);
+        assert_eq!(
+            buffer.total_bytes,
+            buffer.lines.iter().map(|line| line.len()).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn bucketed_log_coalesces_suppressed_lines() {
+        let process = test_process();
+        {
+            let mut bucket = process.host_callback_bucket.lock().unwrap();
+            bucket.tokens = 0.0;
+            bucket.last = Instant::now();
+        }
+        for i in 0..5 {
+            process.log_bucketed(|| format!("stderr: flood {i}"));
+        }
+        assert!(process.logs.lock().unwrap().lines.is_empty());
+        assert_eq!(process.suppressed_log_lines.load(Ordering::SeqCst), 5);
+        // Next admitted line carries the coalesced count.
+        process.host_callback_bucket.lock().unwrap().tokens = 1.0;
+        process.log_bucketed(|| "stderr: after".to_string());
+        assert_eq!(process.suppressed_log_lines.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            process
+                .logs
+                .lock()
+                .unwrap()
+                .lines
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![&"stderr: after [+5 plugin output lines suppressed: rate limited]".to_string()]
+        );
+    }
+
+    #[test]
+    fn hook_drop_log_is_coalesced() {
+        let manager = PluginManager::new(None, None);
+        let first = manager.note_hook_drop("agent.state", "queue full (64)");
+        assert!(first.unwrap().contains("(1 dropped total)"));
+        for _ in 0..998 {
+            assert!(manager
+                .note_hook_drop("agent.state", "queue full (64)")
+                .is_none());
+        }
+        let thousandth = manager.note_hook_drop("agent.state", "queue full (64)");
+        assert!(thousandth.unwrap().contains("(1000 dropped total)"));
+    }
+
+    #[test]
+    fn serialized_cap_boundary() {
+        // Serialized string of exactly `cap` bytes passes;
+        // one byte over refuses with the typed code.
+        let at_cap = json!("x".repeat(MAX_PLUGIN_TOOL_ARGUMENTS_BYTES - 2));
+        assert!(check_serialized_cap(
+            "p",
+            &at_cap,
+            MAX_PLUGIN_TOOL_ARGUMENTS_BYTES,
+            -32602,
+            "too big"
+        )
+        .is_ok());
+        let over_cap = json!("x".repeat(MAX_PLUGIN_TOOL_ARGUMENTS_BYTES - 1));
+        let err = check_serialized_cap(
+            "p",
+            &over_cap,
+            MAX_PLUGIN_TOOL_ARGUMENTS_BYTES,
+            -32602,
+            "too big",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32602, .. }),
+            "{err}"
+        );
     }
 
     #[test]
