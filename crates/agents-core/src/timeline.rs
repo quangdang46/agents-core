@@ -315,32 +315,63 @@ fn approx_item_bytes(item: &TimelineItem) -> usize {
     payload + 256
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct TimelineProjection {
+    /// Backing rows; the live mirror is `rows[head..]`.
+    /// Trimming only advances `head` (amortized compaction
+    /// below physically drops the trimmed prefix), so an
+    /// append at the mirror cap no longer shifts every
+    /// retained row the way `Vec::drain(..1)` did — that
+    /// made a long stream quadratic in the cap.
     rows: Vec<TimelineItem>,
+    head: usize,
+    /// Approximate bytes of the trimmed prefix `rows[..head]`
+    /// still awaiting compaction, so retained-but-trimmed
+    /// payloads stay bounded between compactions.
+    trimmed_bytes: usize,
     next_seq: u64,
     mirror_bytes: usize,
 }
 
+impl Clone for TimelineProjection {
+    /// Clone only the live mirror, never the trimmed prefix
+    /// awaiting compaction.
+    fn clone(&self) -> Self {
+        TimelineProjection {
+            rows: self.rows().to_vec(),
+            head: 0,
+            trimmed_bytes: 0,
+            next_seq: self.next_seq,
+            mirror_bytes: self.mirror_bytes,
+        }
+    }
+}
+
 /// Undo log for one [`TimelineProjection::append_batch`]: the
-/// counters and row count at batch start, the pre-batch rows
-/// the batch trimmed away (moved, not cloned), and a clone of
-/// each pre-batch row the batch first folded into, keyed by
-/// its pre-batch index. Rollback therefore costs the batch's
-/// footprint, never a clone of the whole mirror — the JSONL
-/// fork copy folds a chunk in place and rolls it back when
-/// the chunk's durable write fails.
+/// counters, head offset, and row count at batch start, plus
+/// a clone of each pre-batch row the batch first folded
+/// into, keyed by its pre-batch index. Rows the batch trims
+/// stay in the backing vec before the head offset
+/// (compaction is suppressed while a checkpoint is live),
+/// so rollback restores the head and truncates the batch
+/// rows instead of moving drained rows through the undo
+/// log. Rollback therefore costs the batch's footprint,
+/// never a clone of the whole mirror — the JSONL fork copy
+/// folds a chunk in place and rolls it back when the
+/// chunk's durable write fails.
 pub(crate) struct ProjectionCheckpoint {
     next_seq: u64,
     mirror_bytes: usize,
+    trimmed_bytes: usize,
+    initial_head: usize,
     initial_len: usize,
-    /// Rows drained from the front so far, pre-batch and
+    /// Rows trimmed from the front so far, pre-batch and
     /// batch rows alike: the surviving pre-batch rows are
-    /// always the first `initial_len - drained` rows, since
-    /// batch rows only ever append behind them.
+    /// always the first `initial_len - drained` live rows,
+    /// since batch rows only ever append behind them.
     drained: usize,
-    drained_initial: Vec<TimelineItem>,
     mutated_initial: Vec<(usize, TimelineItem)>,
+    mutated_ordinals: std::collections::HashSet<usize>,
 }
 
 impl ProjectionCheckpoint {
@@ -348,41 +379,36 @@ impl ProjectionCheckpoint {
         ProjectionCheckpoint {
             next_seq: projection.next_seq,
             mirror_bytes: projection.mirror_bytes,
-            initial_len: projection.rows.len(),
+            trimmed_bytes: projection.trimmed_bytes,
+            initial_head: projection.head,
+            initial_len: projection.rows().len(),
             drained: 0,
-            drained_initial: Vec::new(),
             mutated_initial: Vec::new(),
+            mutated_ordinals: std::collections::HashSet::new(),
         }
     }
 
-    /// Record the pre-batch original of the row at `pos`
-    /// before a fold mutates it, when that row predates the
-    /// batch and no earlier fold in the batch recorded it.
+    /// Record the pre-batch original of the live row at
+    /// `pos` before a fold mutates it, when that row
+    /// predates the batch and no earlier fold in the batch
+    /// recorded it.
     fn record_mutation(&mut self, rows: &[TimelineItem], pos: usize) {
         let surviving_initial = self.initial_len.saturating_sub(self.drained);
         if pos >= surviving_initial {
             return;
         }
         let ordinal = self.drained + pos;
-        if self
-            .mutated_initial
-            .iter()
-            .any(|(recorded, _)| *recorded == ordinal)
-        {
+        if !self.mutated_ordinals.insert(ordinal) {
             return;
         }
         self.mutated_initial.push((ordinal, rows[pos].clone()));
     }
 
-    /// Record `drained_rows` leaving the front of the mirror:
-    /// pre-batch rows move into the undo log, batch rows drop.
-    fn record_drain(&mut self, drained_rows: impl IntoIterator<Item = TimelineItem>) {
-        for row in drained_rows {
-            if self.drained < self.initial_len {
-                self.drained_initial.push(row);
-            }
-            self.drained += 1;
-        }
+    /// Record `drop` rows trimmed from the front of the
+    /// mirror. The rows themselves stay before the head
+    /// offset for rollback; only the count is logged.
+    fn record_drain(&mut self, drop: usize) {
+        self.drained += drop;
     }
 }
 
@@ -396,9 +422,8 @@ impl TimelineProjection {
     /// seqs 1.. over rows already durable in the JSONL file.
     pub fn with_next_seq(next_seq: u64) -> Self {
         TimelineProjection {
-            rows: Vec::new(),
             next_seq,
-            mirror_bytes: 0,
+            ..TimelineProjection::default()
         }
     }
 
@@ -425,6 +450,7 @@ impl TimelineProjection {
             mirror_bytes: rows.iter().map(approx_item_bytes).sum(),
             rows,
             next_seq,
+            ..TimelineProjection::default()
         };
         projection.trim_mirror();
         projection
@@ -444,42 +470,70 @@ impl TimelineProjection {
         self.trim_mirror_protect(None, None);
     }
 
-    /// Trim oldest rows, never dropping `protect` (the row a
-    /// fold just merged into, whose reference the caller
-    /// returns) or the newest row. Returns the protected
-    /// row's new index. If caps still do not hold because
-    /// protected/newer rows alone exceed them, the next
-    /// append trims further — overshoot is bounded by one
-    /// fold's growth. A batch checkpoint, when present,
-    /// records the drained pre-batch rows for rollback.
+    /// Trim oldest rows, never dropping `protect` (the live
+    /// row a fold just merged into, whose reference the
+    /// caller returns) or the newest row. Returns the
+    /// protected row's new live index. If caps still do not
+    /// hold because protected/newer rows alone exceed them,
+    /// the next append trims further — overshoot is bounded
+    /// by one fold's growth. Trimming advances the head
+    /// offset; physical compaction is amortized (see
+    /// [`TimelineProjection::compact_if_needed`]) and is
+    /// suppressed while a batch checkpoint is live so
+    /// rollback can restore the trimmed rows by rewinding
+    /// the head.
     fn trim_mirror_protect(
         &mut self,
         protect: Option<usize>,
         checkpoint: Option<&mut ProjectionCheckpoint>,
     ) -> usize {
+        let live_len = self.rows.len() - self.head;
         let mut drop = 0;
-        while self.rows.len() - drop > 1
+        let mut dropped_bytes = 0usize;
+        while live_len - drop > 1
             && protect.is_none_or(|pos| drop < pos)
-            && (self.rows.len() - drop > MAX_MIRROR_ROWS || self.mirror_bytes > MAX_MIRROR_BYTES)
+            && (live_len - drop > MAX_MIRROR_ROWS || self.mirror_bytes > MAX_MIRROR_BYTES)
         {
-            self.mirror_bytes = self
-                .mirror_bytes
-                .saturating_sub(approx_item_bytes(&self.rows[drop]));
+            let bytes = approx_item_bytes(&self.rows[self.head + drop]);
+            dropped_bytes = dropped_bytes.saturating_add(bytes);
+            self.mirror_bytes = self.mirror_bytes.saturating_sub(bytes);
             drop += 1;
         }
         if drop > 0 {
+            self.head += drop;
+            self.trimmed_bytes = self.trimmed_bytes.saturating_add(dropped_bytes);
             match checkpoint {
-                Some(checkpoint) => checkpoint.record_drain(self.rows.drain(..drop)),
-                None => {
-                    self.rows.drain(..drop);
-                }
+                Some(checkpoint) => checkpoint.record_drain(drop),
+                None => self.compact_if_needed(),
             }
         }
         protect.map_or(0, |pos| pos - drop)
     }
 
+    /// Physically drop the trimmed prefix once it is large
+    /// enough that the shift is amortized over the rows it
+    /// removes (at least 1024 rows and at least half the
+    /// backing vec), or once its retained payload reaches
+    /// 4 MiB (few-but-large rows: the live shift is then
+    /// bounded by the byte cap's row count). Either way the
+    /// trimmed prefix stays bounded and each row pays O(1)
+    /// amortized for its own removal.
+    fn compact_if_needed(&mut self) {
+        const COMPACT_MIN_ROWS: usize = 1024;
+        const COMPACT_MIN_BYTES: usize = 4 * 1024 * 1024;
+        if self.head == 0 {
+            return;
+        }
+        let amortized_rows = self.head >= COMPACT_MIN_ROWS && self.head * 2 >= self.rows.len();
+        if amortized_rows || self.trimmed_bytes >= COMPACT_MIN_BYTES {
+            self.rows.drain(..self.head);
+            self.head = 0;
+            self.trimmed_bytes = 0;
+        }
+    }
+
     pub fn rows(&self) -> &[TimelineItem] {
-        &self.rows
+        &self.rows[self.head..]
     }
 
     /// Append an item, assigning the next sequence. Assistant chunks that
@@ -519,18 +573,22 @@ impl TimelineProjection {
     /// since (the per-agent timeline lock guarantees both on
     /// the fork copy path).
     pub(crate) fn rollback(&mut self, checkpoint: ProjectionCheckpoint) {
-        let surviving_initial = checkpoint.initial_len.saturating_sub(checkpoint.drained);
-        let mut restored = checkpoint.drained_initial;
-        restored.extend(self.rows.drain(..surviving_initial));
-        debug_assert_eq!(restored.len(), checkpoint.initial_len);
+        // Compaction was suppressed during the batch, so the
+        // pre-batch rows are still exactly where they were:
+        // truncating the batch rows and rewinding the head
+        // restores trimmed and surviving rows alike.
+        self.rows
+            .truncate(checkpoint.initial_head + checkpoint.initial_len);
+        self.head = checkpoint.initial_head;
+        debug_assert_eq!(self.rows().len(), checkpoint.initial_len);
         for (ordinal, original) in checkpoint.mutated_initial {
-            if let Some(row) = restored.get_mut(ordinal) {
+            if let Some(row) = self.rows.get_mut(checkpoint.initial_head + ordinal) {
                 *row = original;
             }
         }
-        self.rows = restored;
         self.next_seq = checkpoint.next_seq;
         self.mirror_bytes = checkpoint.mirror_bytes;
+        self.trimmed_bytes = checkpoint.trimmed_bytes;
     }
 
     /// Append an entry already durably stored in SQLite with source
@@ -562,44 +620,59 @@ impl TimelineProjection {
         // the marker): the new provider may reuse a call_id, and
         // folding across the marker would rewrite the previous
         // provider's row instead of opening a new one.
-        if let Some(call_id) = item.tool_call_id().map(str::to_string) {
-            let segment_start = self
-                .rows
-                .iter()
-                .rposition(|r| matches!(r.kind, TimelineKind::ProviderSwitch { .. }))
-                .map(|pos| pos + 1)
-                .unwrap_or(0);
-            if let Some(pos) = self.rows[segment_start..]
-                .iter()
-                .rposition(|r| r.tool_call_id() == Some(call_id.as_str()))
-                .map(|pos| pos + segment_start)
-            {
-                if let Some(checkpoint) = checkpoint.as_deref_mut() {
-                    checkpoint.record_mutation(&self.rows, pos);
+        if let Some(call_id) = item.tool_call_id() {
+            // One reverse scan, stopping at whichever comes
+            // first: the matching call (fold into it) or the
+            // segment's provider-switch marker (no fold).
+            // The previous two scans (find the marker, then
+            // find the call) each walked the whole mirror,
+            // so a stream of tool updates against a full
+            // mirror was quadratic in the cap.
+            let live = self.rows();
+            let mut found = None;
+            for (rev_idx, row) in live.iter().rev().enumerate() {
+                if matches!(row.kind, TimelineKind::ProviderSwitch { .. }) {
+                    break;
                 }
-                let merged = merge_tool_call_items(&self.rows[pos], &item);
+                if row.tool_call_id() == Some(call_id) {
+                    found = Some(live.len() - 1 - rev_idx);
+                    break;
+                }
+            }
+            if let Some(pos) = found {
+                if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                    checkpoint.record_mutation(self.rows(), pos);
+                }
+                let physical = self.head + pos;
+                let merged = merge_tool_call_items(&self.rows[physical], &item);
                 self.mirror_bytes = self
                     .mirror_bytes
-                    .saturating_sub(approx_item_bytes(&self.rows[pos]))
+                    .saturating_sub(approx_item_bytes(&self.rows[physical]))
                     .saturating_add(approx_item_bytes(&merged));
-                self.rows[pos] = merged;
+                self.rows[physical] = merged;
                 let pos = self.trim_mirror_protect(Some(pos), checkpoint);
-                return &self.rows[pos];
+                return &self.rows[self.head + pos];
             }
         }
         // Assistant continuation: fold into the previous row.
-        if let Some(last) = self.rows.last() {
-            if item.continues_assistant(last) {
-                if let Some(checkpoint) = checkpoint.as_deref_mut() {
-                    checkpoint.record_mutation(&self.rows, self.rows.len() - 1);
-                }
-                let prev_text = last.assistant_text().unwrap_or("").to_string();
-                let new_text = item.assistant_text().unwrap_or("").to_string();
-                let before = approx_item_bytes(self.rows.last().unwrap());
-                if let TimelineKind::AssistantMessage { text, .. } =
-                    &mut self.rows.last_mut().unwrap().kind
-                {
-                    *text = format!("{prev_text}{new_text}");
+        if self
+            .rows()
+            .last()
+            .is_some_and(|last| item.continues_assistant(last))
+        {
+            if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                checkpoint.record_mutation(self.rows(), self.rows().len() - 1);
+            }
+            let before = approx_item_bytes(self.rows().last().unwrap());
+            let timestamp = item.timestamp;
+            // Move the chunk text out and push it in place:
+            // rebuilding the folded string per chunk copied
+            // the whole accumulated text every time, which
+            // is quadratic in the message length.
+            if let TimelineKind::AssistantMessage { text: new_text, .. } = item.kind {
+                let last = self.rows.last_mut().unwrap();
+                if let TimelineKind::AssistantMessage { text, .. } = &mut last.kind {
+                    text.push_str(&new_text);
                     // The durable row is content-bounded to
                     // 256 KiB; an unbounded fold concatenation
                     // would pin the mirror past every cap.
@@ -614,15 +687,15 @@ impl TimelineProjection {
                         text.drain(..start);
                     }
                 }
-                self.rows.last_mut().unwrap().timestamp = item.timestamp;
-                self.mirror_bytes = self
-                    .mirror_bytes
-                    .saturating_sub(before)
-                    .saturating_add(approx_item_bytes(self.rows.last().unwrap()));
-                let pos = self.rows.len() - 1;
-                let pos = self.trim_mirror_protect(Some(pos), checkpoint);
-                return &self.rows[pos];
+                last.timestamp = timestamp;
             }
+            self.mirror_bytes = self
+                .mirror_bytes
+                .saturating_sub(before)
+                .saturating_add(approx_item_bytes(self.rows().last().unwrap()));
+            let pos = self.rows().len() - 1;
+            let pos = self.trim_mirror_protect(Some(pos), checkpoint);
+            return &self.rows[self.head + pos];
         }
         let seq = match stored_seq {
             Some(seq) => seq,
@@ -644,15 +717,15 @@ impl TimelineProjection {
         item.seq = seq;
         self.mirror_bytes = self.mirror_bytes.saturating_add(approx_item_bytes(&item));
         self.rows.push(item);
-        let pos = self.rows.len() - 1;
+        let pos = self.rows().len() - 1;
         let pos = self.trim_mirror_protect(Some(pos), checkpoint);
-        &self.rows[pos]
+        &self.rows[self.head + pos]
     }
 
     /// Fetch a page of rows (authoritative catch-up): `after_seq` is
     /// exclusive; at most `limit` rows, oldest first.
     pub fn fetch_page(&self, after_seq: u64, limit: usize) -> Vec<&TimelineItem> {
-        self.rows
+        self.rows()
             .iter()
             .filter(|r| r.seq > after_seq)
             .take(limit)
@@ -1741,6 +1814,171 @@ mod tests {
             }
             other => panic!("expected tool call, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_call_scan_stops_at_switch_and_finds_nearest() {
+        // Equivalence for the single reverse scan: with a
+        // long filler tail, an update whose call_id only
+        // exists before the switch opens a new row (scan
+        // stops at the marker), and once the new segment has
+        // its own row for the call_id, updates fold into
+        // that nearest row, never the pre-switch one.
+        let tool = |call_id: &str, status: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: call_id.into(),
+                    name: "bash".into(),
+                    input: None,
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let status_of = |p: &TimelineProjection, pos: usize| match &p.rows()[pos].kind {
+            TimelineKind::ToolCall { status, .. } => status.clone(),
+            other => panic!("expected tool call, got {other:?}"),
+        };
+        let mut p = TimelineProjection::new();
+        p.append(tool("c1", "running"));
+        p.append(provider_switch());
+        for i in 0..500 {
+            p.append(assistant(&format!("f{i}"), "x", "t1"));
+        }
+        // No c1 in the new segment yet: new row at the tail.
+        let folded = p.append(tool("c1", "completed")).clone();
+        assert_eq!(p.rows().len(), 503);
+        assert_eq!(folded.seq, 503);
+        assert_eq!(status_of(&p, 0).as_deref(), Some("running"));
+        assert_eq!(status_of(&p, 502).as_deref(), Some("completed"));
+        // Now the nearest c1 is the post-switch row: fold
+        // into it in place, pre-switch row still untouched.
+        for i in 0..500 {
+            p.append(assistant(&format!("g{i}"), "x", "t1"));
+        }
+        let folded = p.append(tool("c1", "failed")).clone();
+        assert_eq!(p.rows().len(), 1003);
+        assert_eq!(folded.seq, 503, "fold keeps the post-switch row's seq");
+        assert_eq!(status_of(&p, 0).as_deref(), Some("running"));
+        assert_eq!(status_of(&p, 502).as_deref(), Some("failed"));
+        // An unknown call_id with no switch in the mirror
+        // scans to the front and opens a new row.
+        let mut q = TimelineProjection::new();
+        for i in 0..500 {
+            q.append(assistant(&format!("f{i}"), "x", "t1"));
+        }
+        q.append(tool("nope", "running"));
+        assert_eq!(q.rows().len(), 501);
+        q.append(tool("nope", "completed"));
+        assert_eq!(q.rows().len(), 501);
+        assert_eq!(status_of(&q, 500).as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn assistant_fold_truncation_matches_naive_oracle() {
+        // Equivalence for in-place push_str folding: the
+        // folded text must match the old rebuild-and-truncate
+        // algorithm chunk for chunk, including multibyte
+        // characters straddling the 256 KiB tail cut.
+        const MAX_FOLDED_TEXT: usize = 256 * 1024;
+        let naive_fold = |chunks: &[String]| {
+            let mut text = String::new();
+            for chunk in chunks {
+                text = format!("{text}{chunk}");
+                if text.len() > MAX_FOLDED_TEXT {
+                    let mut start = text.len() - MAX_FOLDED_TEXT;
+                    while !text.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    text.drain(..start);
+                }
+            }
+            text
+        };
+        // Many small chunks, then large multibyte chunks
+        // that push the fold past the cap repeatedly.
+        let mut chunks: Vec<String> = (0..1000).map(|i| format!("chunk-{i};")).collect();
+        chunks.push("é".repeat(100 * 1024));
+        chunks.push("🦀".repeat(60 * 1024));
+        chunks.push("x".repeat(300 * 1024));
+        chunks.push("é".repeat(1000));
+        let mut p = TimelineProjection::new();
+        for chunk in &chunks {
+            p.append(assistant("big", chunk, "t1"));
+        }
+        assert_eq!(p.rows().len(), 1);
+        assert_eq!(p.rows()[0].seq, 1);
+        assert_eq!(
+            p.rows()[0].assistant_text().unwrap(),
+            naive_fold(&chunks).as_str()
+        );
+        assert!(p.rows()[0].assistant_text().unwrap().len() <= MAX_FOLDED_TEXT);
+    }
+
+    #[test]
+    fn rollback_after_compaction_and_batch_trimming_past_initial() {
+        // Fill well past the cap so head-offset trims and
+        // amortized compactions have both run, then fold a
+        // batch large enough to trim every pre-batch row
+        // (and some batch rows) with folds into pre-batch
+        // rows first. Rollback must restore the exact
+        // pre-batch mirror and sequence counter.
+        let tool = |status: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    input: None,
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let mut p = TimelineProjection::new();
+        for i in 0..(MAX_MIRROR_ROWS + 2500) {
+            p.append(assistant(&format!("m{i}"), "x", "t1"));
+        }
+        p.append(tool("running"));
+        p.append(assistant("tail", "Hel", "t1"));
+        assert_eq!(p.rows().len(), MAX_MIRROR_ROWS);
+        let before = serde_json::to_string(p.rows()).unwrap();
+        let before_next_seq = p.next_seq();
+
+        let mut batch = vec![assistant("tail", "lo", "t1"), tool("completed")];
+        for i in 0..(MAX_MIRROR_ROWS + 500) {
+            batch.push(assistant(&format!("b{i}"), "y", "t1"));
+        }
+        // Batch fold equals one-by-one appends on a clone
+        // (the clone drops the trimmed prefix, so this also
+        // proves head state does not leak into semantics).
+        let mut oracle = p.clone();
+        let oracle_folded: Vec<TimelineItem> = batch
+            .iter()
+            .cloned()
+            .map(|item| oracle.append(item).clone())
+            .collect();
+        let (folded, checkpoint) = p.append_batch(batch);
+        assert_eq!(
+            serde_json::to_string(&folded).unwrap(),
+            serde_json::to_string(&oracle_folded).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(p.rows()).unwrap(),
+            serde_json::to_string(oracle.rows()).unwrap()
+        );
+
+        p.rollback(checkpoint);
+        assert_eq!(serde_json::to_string(p.rows()).unwrap(), before);
+        assert_eq!(p.next_seq(), before_next_seq);
+        // The mirror keeps working after rollback: the tail
+        // fold and the next sequence are the pre-batch ones.
+        let folded = p.append(assistant("tail", "lo", "t1")).clone();
+        assert_eq!(folded.assistant_text(), Some("Hello"));
+        assert_eq!(p.next_seq(), before_next_seq);
+        let next = p.append(assistant("after", "z", "t1")).clone();
+        assert_eq!(next.seq, before_next_seq + 1);
     }
 
     #[test]
