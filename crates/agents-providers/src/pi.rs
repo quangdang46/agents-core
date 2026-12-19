@@ -780,9 +780,10 @@ fn normalize_pi_model(model: Option<String>, synthetic: bool) -> Option<String> 
 /// A Pi client.
 pub struct PiClient {
     id: String,
-    /// Resolved at construction; re-resolved while `None`
-    /// (installed since) at is_available/create/resume.
-    binary: Mutex<Option<PathBuf>>,
+    /// Resolved at construction; re-resolved while missing
+    /// (installed since; bare-name misses negative-cached
+    /// briefly) at is_available/create/resume.
+    binary: crate::common::BinarySlot,
     binary_name: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -808,7 +809,7 @@ impl PiClient {
     pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         PiClient {
             id: spec.id.to_string(),
-            binary: Mutex::new(find_binary(&spec.binary)),
+            binary: crate::common::BinarySlot::new(find_binary(&spec.binary), &spec.binary),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
@@ -838,7 +839,7 @@ impl PiClient {
         PiClient {
             id: id.to_string(),
             binary_name: binary.to_string_lossy().to_string(),
-            binary: Mutex::new(Some(binary)),
+            binary: crate::common::BinarySlot::resolved(binary),
             args,
             env: HashMap::new(),
             models: Vec::new(),

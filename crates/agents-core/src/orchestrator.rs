@@ -363,6 +363,126 @@ pub struct ProviderCatalogEntry {
     pub capabilities: Option<crate::provider::AgentCapabilityFlags>,
 }
 
+/// Max provider catalog probes in flight at once in
+/// [`AgentsCore::provider_catalogs`]: enough that list
+/// latency tracks the slowest few providers instead of the
+/// sum, bounded so a registry full of subprocess/HTTP
+/// drivers cannot stampede the machine (or a shared
+/// endpoint) on every listing.
+const MAX_PROVIDER_CATALOG_PROBES: usize = 6;
+
+/// One provider's catalog listing inputs, snapshotted from
+/// the registry before probing (the registry lock is never
+/// held across a probe).
+struct CatalogListing {
+    id: String,
+    client: Option<Arc<dyn AgentClient>>,
+    metadata: ProviderMetadata,
+    diagnostic: Option<ProviderDiagnostic>,
+}
+
+/// Build one catalog entry: probe availability + catalog
+/// under `catalog_timeout`, degrading failure/timeout to an
+/// `incomplete` entry carrying the diagnostic (if any) plus
+/// the probe error — never failing the whole list.
+async fn catalog_entry(
+    listing: CatalogListing,
+    catalog_timeout: std::time::Duration,
+) -> ProviderCatalogEntry {
+    let CatalogListing {
+        id,
+        client,
+        metadata,
+        diagnostic,
+    } = listing;
+    let diagnostic_error = diagnostic.map(|d| d.error);
+    let runnable = diagnostic_error.is_none() && client.as_ref().is_some_and(|c| c.runnable());
+    // Caps are known even when the catalog probe
+    // fails/times out; only a diagnostic (no client)
+    // entry omits them.
+    let capabilities = client.as_ref().map(|c| c.capabilities_snapshot());
+    match client {
+        None => ProviderCatalogEntry {
+            provider: id,
+            label: metadata.label,
+            description: metadata.description,
+            order: metadata.order,
+            available: false,
+            runnable,
+            models: Vec::new(),
+            modes: Vec::new(),
+            default_mode_id: None,
+            incomplete: Some(true),
+            error: diagnostic_error,
+            capabilities,
+        },
+        Some(client) => {
+            let probe = async {
+                let available = client.is_available().await;
+                (available, client.fetch_catalog().await)
+            };
+            match tokio::time::timeout(catalog_timeout, probe).await {
+                Ok((available, Ok(catalog))) => ProviderCatalogEntry {
+                    provider: id,
+                    label: metadata.label,
+                    description: metadata.description,
+                    order: metadata.order,
+                    available,
+                    runnable,
+                    models: catalog.models,
+                    modes: catalog.modes,
+                    default_mode_id: catalog.default_mode_id,
+                    incomplete: catalog.incomplete,
+                    error: diagnostic_error,
+                    capabilities: capabilities.clone(),
+                },
+                Ok((available, Err(e))) => ProviderCatalogEntry {
+                    provider: id,
+                    label: metadata.label,
+                    description: metadata.description,
+                    order: metadata.order,
+                    available,
+                    runnable,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    default_mode_id: None,
+                    incomplete: Some(true),
+                    error: Some(match diagnostic_error {
+                        Some(diagnostic) => format!("{diagnostic}; {e}"),
+                        None => e.to_string(),
+                    }),
+                    capabilities: capabilities.clone(),
+                },
+                Err(_elapsed) => {
+                    let timeout_error = format!(
+                        "catalog refresh timed out after {}ms",
+                        catalog_timeout.as_millis()
+                    );
+                    ProviderCatalogEntry {
+                        provider: id,
+                        label: metadata.label,
+                        description: metadata.description,
+                        order: metadata.order,
+                        available: false,
+                        runnable,
+                        models: Vec::new(),
+                        modes: Vec::new(),
+                        default_mode_id: None,
+                        incomplete: Some(true),
+                        error: Some(match diagnostic_error {
+                            Some(diagnostic) => {
+                                format!("{diagnostic}; {timeout_error}")
+                            }
+                            None => timeout_error,
+                        }),
+                        capabilities,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Point-in-time view of an agent (record + live state).
 #[derive(Debug, Clone)]
 pub struct AgentSnapshot {
@@ -3738,18 +3858,14 @@ impl AgentsCore {
     /// every call so a patch applies live. A provider that
     /// exceeds the limit degrades to an `incomplete` entry with
     /// empty models/modes and a timeout `error`; the remaining
-    /// providers still list.
+    /// providers still list. Probes run concurrently (bounded,
+    /// see `MAX_PROVIDER_CATALOG_PROBES`) and entries keep
+    /// listing order regardless of completion order.
     pub async fn provider_catalogs(
         &self,
         provider_id: Option<&str>,
     ) -> Result<Vec<ProviderCatalogEntry>> {
-        struct Listing {
-            id: String,
-            client: Option<Arc<dyn AgentClient>>,
-            metadata: ProviderMetadata,
-            diagnostic: Option<ProviderDiagnostic>,
-        }
-        let listings: Vec<Listing> = {
+        let listings: Vec<CatalogListing> = {
             let registry = self.inner.providers.read().await;
             let ids = match provider_id {
                 Some(id) => {
@@ -3771,7 +3887,7 @@ impl AgentsCore {
                             .or_else(|| diagnostic.description.clone());
                         metadata.order = metadata.order.or(diagnostic.order);
                     }
-                    Listing {
+                    CatalogListing {
                         client: registry.get(&id),
                         id,
                         metadata,
@@ -3794,104 +3910,52 @@ impl AgentsCore {
                 .ok()
                 .as_deref(),
         );
-        let mut entries = Vec::with_capacity(listings.len());
-        for listing in listings {
-            let Listing {
-                id,
-                client,
-                metadata,
-                diagnostic,
-            } = listing;
-            let diagnostic_error = diagnostic.map(|d| d.error);
-            let runnable =
-                diagnostic_error.is_none() && client.as_ref().is_some_and(|c| c.runnable());
-            // Caps are known even when the catalog probe
-            // fails/times out; only a diagnostic (no client)
-            // entry omits them.
-            let capabilities = client.as_ref().map(|c| c.capabilities_snapshot());
-            let entry = match client {
-                None => ProviderCatalogEntry {
-                    provider: id,
-                    label: metadata.label,
-                    description: metadata.description,
-                    order: metadata.order,
-                    available: false,
-                    runnable,
-                    models: Vec::new(),
-                    modes: Vec::new(),
-                    default_mode_id: None,
-                    incomplete: Some(true),
-                    error: diagnostic_error,
-                    capabilities,
-                },
-                Some(client) => {
-                    let probe = async {
-                        let available = client.is_available().await;
-                        (available, client.fetch_catalog().await)
-                    };
-                    match tokio::time::timeout(catalog_timeout, probe).await {
-                        Ok((available, Ok(catalog))) => ProviderCatalogEntry {
-                            provider: id,
-                            label: metadata.label,
-                            description: metadata.description,
-                            order: metadata.order,
-                            available,
-                            runnable,
-                            models: catalog.models,
-                            modes: catalog.modes,
-                            default_mode_id: catalog.default_mode_id,
-                            incomplete: catalog.incomplete,
-                            error: diagnostic_error,
-                            capabilities: capabilities.clone(),
-                        },
-                        Ok((available, Err(e))) => ProviderCatalogEntry {
-                            provider: id,
-                            label: metadata.label,
-                            description: metadata.description,
-                            order: metadata.order,
-                            available,
-                            runnable,
-                            models: Vec::new(),
-                            modes: Vec::new(),
-                            default_mode_id: None,
-                            incomplete: Some(true),
-                            error: Some(match diagnostic_error {
-                                Some(diagnostic) => format!("{diagnostic}; {e}"),
-                                None => e.to_string(),
-                            }),
-                            capabilities: capabilities.clone(),
-                        },
-                        Err(_elapsed) => {
-                            let timeout_error = format!(
-                                "catalog refresh timed out after {}ms",
-                                catalog_timeout.as_millis()
-                            );
-                            ProviderCatalogEntry {
-                                provider: id,
-                                label: metadata.label,
-                                description: metadata.description,
-                                order: metadata.order,
-                                available: false,
-                                runnable,
-                                models: Vec::new(),
-                                modes: Vec::new(),
-                                default_mode_id: None,
-                                incomplete: Some(true),
-                                error: Some(match diagnostic_error {
-                                    Some(diagnostic) => {
-                                        format!("{diagnostic}; {timeout_error}")
-                                    }
-                                    None => timeout_error,
-                                }),
-                                capabilities,
-                            }
-                        }
-                    }
-                }
-            };
-            entries.push(entry);
+        // Probes run concurrently, bounded by
+        // `MAX_PROVIDER_CATALOG_PROBES`: sequentially, list
+        // latency was the sum of every provider's
+        // availability + catalog probe (a subprocess or HTTP
+        // round-trip for some drivers), and one slow provider
+        // head-of-line blocked the rest until its timeout.
+        // Each probe's timeout starts when its permit lands,
+        // not while it queues for one, so queueing never eats
+        // a provider's budget. Entries reassemble in listing
+        // order regardless of completion order, diagnostics
+        // riding each entry as before; diagnostic-only
+        // entries probe nothing and take no permit.
+        let count = listings.len();
+        let permits = Arc::new(Semaphore::new(MAX_PROVIDER_CATALOG_PROBES));
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, listing) in listings.into_iter().enumerate() {
+            let permits = permits.clone();
+            probes.spawn(async move {
+                let _permit = if listing.client.is_some() {
+                    Some(
+                        permits
+                            .acquire_owned()
+                            .await
+                            .expect("catalog probe semaphore never closes"),
+                    )
+                } else {
+                    None
+                };
+                (index, catalog_entry(listing, catalog_timeout).await)
+            });
         }
-        Ok(entries)
+        let mut slots: Vec<Option<ProviderCatalogEntry>> = (0..count).map(|_| None).collect();
+        while let Some(joined) = probes.join_next().await {
+            match joined {
+                Ok((index, entry)) => slots[index] = Some(entry),
+                // A panicking probe panics the caller, exactly
+                // as the sequential probe did — not a silently
+                // degraded entry.
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => panic!("catalog probe task failed: {error}"),
+            }
+        }
+        Ok(slots
+            .into_iter()
+            .map(|entry| entry.expect("every catalog probe joined"))
+            .collect())
     }
 
     /// Subscribe to all core events.
@@ -19203,6 +19267,217 @@ mod idle_collection_tests {
         let entries = core.provider_catalogs(Some("slow")).await.unwrap();
         assert_eq!(entries[0].models.len(), 1);
         assert!(entries[0].error.is_none() && entries[0].available);
+    }
+
+    struct TimedCatalogClient {
+        id: String,
+        delay: std::time::Duration,
+        fail: bool,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl AgentClient for TimedCatalogClient {
+        fn provider(&self) -> &str {
+            &self.id
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            static FLAGS: std::sync::OnceLock<crate::provider::AgentCapabilityFlags> =
+                std::sync::OnceLock::new();
+            FLAGS.get_or_init(Default::default)
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable(self.id.clone()))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Err(AgentsError::ProviderUnavailable(self.id.clone()))
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(AgentsError::provider(
+                    self.id.clone(),
+                    format!("catalog boom {}", self.id),
+                ));
+            }
+            Ok(crate::provider::ProviderCatalog {
+                models: vec![crate::provider::AgentModelDefinition {
+                    provider: self.id.clone(),
+                    id: format!("{}-1", self.id),
+                    aliases: None,
+                    is_selectable: None,
+                    label: format!("{} 1", self.id),
+                    description: None,
+                    is_default: Some(true),
+                    context_window_max_tokens: None,
+                    thinking_options: None,
+                    default_thinking_option_id: None,
+                    legacy: None,
+                }],
+                ..Default::default()
+            })
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    fn timed_catalog_registry(
+        count: usize,
+        delay: impl Fn(usize) -> std::time::Duration,
+        fail_at: Option<usize>,
+    ) -> (ProviderRegistry, Arc<std::sync::atomic::AtomicUsize>) {
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = ProviderRegistry::new();
+        for index in 0..count {
+            registry.register(Arc::new(TimedCatalogClient {
+                id: format!("p{index:02}"),
+                delay: delay(index),
+                fail: fail_at == Some(index),
+                in_flight: in_flight.clone(),
+                max_in_flight: max_in_flight.clone(),
+            }));
+        }
+        (registry, max_in_flight)
+    }
+
+    #[tokio::test]
+    async fn provider_catalogs_probe_in_parallel_bounded_preserving_order_and_diagnostics() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"catalogRefreshTimeoutMs":5000}}"#,
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        // Reverse delays: completion order is the opposite of
+        // listing order, and the sequential sum is 780ms.
+        let (mut registry, max_in_flight) = timed_catalog_registry(
+            12,
+            |index| std::time::Duration::from_millis(120 - index as u64 * 10),
+            Some(5),
+        );
+        registry.add_diagnostic(ProviderDiagnostic {
+            provider: "broken".into(),
+            error: "bad config entry".into(),
+            label: Some("Broken".into()),
+            description: None,
+            order: Some(-1.0),
+        });
+        core.register_provider_registry(registry).await;
+        let started = std::time::Instant::now();
+        let entries = core.provider_catalogs(None).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(450),
+            "catalog probes ran sequentially: {elapsed:?}"
+        );
+        let max = max_in_flight.load(Ordering::SeqCst);
+        assert!(max > 1, "catalog probes never overlapped");
+        assert!(
+            max <= MAX_PROVIDER_CATALOG_PROBES,
+            "catalog probes exceeded the bound: {max}"
+        );
+        // Listing order (diagnostic order first, then id)
+        // survives reverse completion order.
+        let ids: Vec<&str> = entries.iter().map(|e| e.provider.as_str()).collect();
+        let mut expected: Vec<String> = vec!["broken".to_string()];
+        expected.extend((0..12).map(|index| format!("p{index:02}")));
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        // The diagnostic entry keeps its error/label and
+        // probes nothing; the failing provider degrades in
+        // place; every other entry carries its own catalog.
+        let broken = &entries[0];
+        assert_eq!(broken.error.as_deref(), Some("bad config entry"));
+        assert_eq!(broken.label.as_deref(), Some("Broken"));
+        assert_eq!(broken.incomplete, Some(true));
+        assert!(broken.capabilities.is_none() && !broken.available);
+        for entry in &entries[1..] {
+            if entry.provider == "p05" {
+                assert!(
+                    entry
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("catalog boom p05")),
+                    "{entry:?}"
+                );
+                assert!(entry.models.is_empty());
+            } else {
+                assert!(entry.error.is_none() && entry.available, "{entry:?}");
+                assert_eq!(entry.models.len(), 1);
+                assert_eq!(entry.models[0].id, format!("{}-1", entry.provider));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_catalogs_timeout_is_per_probe_not_per_queue() {
+        // Queueing for a probe permit must not eat a
+        // provider's timeout budget: 12 providers x 100ms
+        // under a 160ms limit all succeed even though the
+        // second wave only starts at ~100ms (a timeout counted
+        // from enqueue would kill it at 160ms mid-probe).
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"catalogRefreshTimeoutMs":160}}"#,
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let (registry, _) =
+            timed_catalog_registry(12, |_| std::time::Duration::from_millis(100), None);
+        core.register_provider_registry(registry).await;
+        let entries = core.provider_catalogs(None).await.unwrap();
+        assert_eq!(entries.len(), 12);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.error.is_none() && e.available && e.models.len() == 1),
+            "queued probes timed out on queue wait: {entries:?}"
+        );
+        // And each slow provider still times out on its own
+        // budget, concurrently: 8 x (400ms probe, 50ms limit)
+        // degrade in ~two bounded waves, not 8 sequential
+        // timeouts, and the fast provider still lists.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"catalogRefreshTimeoutMs":50}}"#,
+        )
+        .unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let (registry, _) =
+            timed_catalog_registry(8, |_| std::time::Duration::from_millis(400), None);
+        core.register_provider_registry(registry).await;
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        let started = std::time::Instant::now();
+        let entries = core.provider_catalogs(None).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "slow providers timed out sequentially: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(entries.len(), 9);
+        for entry in entries.iter().filter(|e| e.provider != "mock") {
+            assert!(!entry.available && entry.models.is_empty(), "{entry:?}");
+            assert!(
+                entry
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("catalog refresh timed out after 50ms")),
+                "{entry:?}"
+            );
+        }
+        let mock = entries.iter().find(|e| e.provider == "mock").unwrap();
+        assert!(mock.error.is_none() && mock.available);
     }
 
     #[tokio::test]

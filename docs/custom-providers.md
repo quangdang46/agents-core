@@ -94,7 +94,8 @@ agent catalog during startup, raise the limit in milliseconds:
 ```
 
 The limit applies independently to every provider refresh and covers availability plus the entire
-catalog probe. `AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
+catalog probe. Providers probe concurrently (bounded), each limit counting from when that
+provider's probe starts, and entries keep their listing order regardless of completion order. `AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
 The maximum is 3600000 ms (1 hour): config patches above it are rejected, and hand-edited or
 environment values above it are clamped to it.
 
@@ -532,7 +533,7 @@ Override the command used to launch any provider with the `command` field. This 
 }
 ```
 
-The `command` array completely replaces the default command for that provider. The binary must exist on the system — the core checks for its availability and will mark the provider as unavailable if not found. A binary installed after the daemon started is picked up without a restart: availability, session create, and resume re-resolve while the binary is still missing.
+The `command` array completely replaces the default command for that provider. The binary must exist on the system — the core checks for its availability and will mark the provider as unavailable if not found. A binary installed after the daemon started is picked up without a restart: availability, session create, and resume re-resolve while the binary is still missing (a missing bare name is negative-cached for 10 seconds between `PATH` scans, so a fresh install can take that long to appear; an explicit path is rechecked immediately).
 
 ### OMP profiles and Pi-compatible forks
 

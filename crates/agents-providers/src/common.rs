@@ -707,22 +707,147 @@ pub(crate) fn resume_rpc_error(provider: &str, error: &Value) -> AgentsError {
     }
 }
 
+/// How long a missing bare-name binary stays negative-cached
+/// before the next resolve re-scans `PATH`. Long enough that
+/// catalog/`is_available` polling for an uninstalled provider
+/// does not pay a full `PATH` scan (one stat per entry, slow
+/// on network/overlay filesystems) on every call; short
+/// enough that installing the CLI becomes visible without a
+/// daemon restart. Explicit slash paths are exempt: checking
+/// one configured path is a single stat, so an install there
+/// is picked up immediately.
+pub(crate) const MISSING_BINARY_NEGATIVE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// A client's provider-binary slot: the resolved path once
+/// found, plus when a bare-name lookup last came up missing
+/// (the negative cache above). The scan itself runs outside
+/// the lock (see [`resolve_binary`]), so a slow filesystem
+/// never serializes `is_available`/create/resume behind it.
+#[derive(Debug, Default)]
+pub(crate) struct BinarySlot {
+    state: Mutex<BinarySlotState>,
+}
+
+#[derive(Debug, Default)]
+struct BinarySlotState {
+    path: Option<std::path::PathBuf>,
+    /// Negative cache: the bare name that missed and when.
+    /// Keyed by name so a miss for one binary never answers
+    /// for another.
+    missing: Option<(String, std::time::Instant)>,
+}
+
+impl BinarySlot {
+    /// Slot seeded with a construction-time lookup: a `None`
+    /// seed stamps the negative cache (the scan just ran), a
+    /// resolved path is kept as is.
+    pub(crate) fn new(path: Option<std::path::PathBuf>, binary_name: &str) -> Self {
+        BinarySlot {
+            state: Mutex::new(BinarySlotState {
+                missing: path
+                    .is_none()
+                    .then(|| (binary_name.to_string(), std::time::Instant::now())),
+                path,
+            }),
+        }
+    }
+
+    /// Slot for a caller-supplied resolved path.
+    pub(crate) fn resolved(path: std::path::PathBuf) -> Self {
+        BinarySlot {
+            state: Mutex::new(BinarySlotState {
+                path: Some(path),
+                missing: None,
+            }),
+        }
+    }
+
+    /// Install a freshly resolved path (OpenCode's stale-path
+    /// re-resolve after a spawn failure).
+    pub(crate) fn set(&self, path: std::path::PathBuf) {
+        let mut state = self.lock();
+        state.path = Some(path);
+        state.missing = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BinarySlotState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Resolve a client's provider binary, re-resolving when the
-/// slot is still `None`: a binary installed after the client
+/// slot is still missing: a binary installed after the client
 /// was constructed (daemon start, registry build) must become
-/// available without a restart instead of the cached `None`
+/// available without a restart instead of the cached miss
 /// reading unavailable forever. A resolved path is kept as
 /// is — only the missing case retries, matching OpenCode's
 /// serve client. Callers: `is_available`, create, and resume.
-pub(crate) fn resolve_binary(
-    slot: &Mutex<Option<std::path::PathBuf>>,
+///
+/// A missing bare name is negative-cached for
+/// [`MISSING_BINARY_NEGATIVE_TTL`]: repeat resolves inside
+/// the window answer `None` without re-scanning `PATH`, and
+/// the first resolve after it re-scans, so a later install
+/// is picked up. The scan runs outside the slot lock and
+/// the result is installed under a double-check, so
+/// concurrent resolves never queue behind a slow scan and a
+/// path another thread resolved meanwhile wins.
+pub(crate) fn resolve_binary(slot: &BinarySlot, binary_name: &str) -> Option<std::path::PathBuf> {
+    resolve_binary_at(slot, binary_name, std::time::Instant::now(), |name| {
+        crate::process::find_binary(name)
+    })
+}
+
+fn resolve_binary_at(
+    slot: &BinarySlot,
     binary_name: &str,
+    now: std::time::Instant,
+    scan: impl FnOnce(&str) -> Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.is_none() {
-        *slot = crate::process::find_binary(binary_name);
+    {
+        let state = slot.lock();
+        if let Some(path) = &state.path {
+            return Some(path.clone());
+        }
+        // Negative cache, bare names only (a slash path is
+        // one stat — see the TTL docs). `checked_duration_since`
+        // guards a stamp from a later clock reading than `now`
+        // (test-injected times): that reads as still-fresh.
+        if !binary_name.contains('/')
+            && state.missing.as_ref().is_some_and(|(name, since)| {
+                name == binary_name
+                    && now
+                        .checked_duration_since(*since)
+                        .is_none_or(|age| age < MISSING_BINARY_NEGATIVE_TTL)
+            })
+        {
+            return None;
+        }
     }
-    slot.clone()
+    // Scan outside the lock: `PATH` entries can sit on slow
+    // filesystems, and holding the slot across the scan
+    // serialized every availability/create/resume caller
+    // behind it.
+    let found = scan(binary_name);
+    let mut state = slot.lock();
+    // Double-check: a concurrent resolve may have installed
+    // a path while this scan ran; it wins over this result.
+    if let Some(path) = &state.path {
+        return Some(path.clone());
+    }
+    match found {
+        Some(path) => {
+            state.path = Some(path.clone());
+            state.missing = None;
+            Some(path)
+        }
+        None => {
+            state.missing = Some((binary_name.to_string(), now));
+            None
+        }
+    }
 }
 
 /// Validate a resume handle before any spawn: a handle
@@ -1277,18 +1402,82 @@ mod turn_claim_tests {
 
     #[test]
     fn resolve_binary_retries_only_while_missing() {
-        // A missing binary stays missing (and retryable); a
-        // resolved slot is returned as cached.
-        let slot = Mutex::new(None);
+        // A missing binary stays missing (and retryable after
+        // the negative-cache TTL); a resolved slot is returned
+        // as cached.
+        let slot = BinarySlot::default();
         assert!(resolve_binary(&slot, "definitely-not-a-real-binary-xyz").is_none());
-        assert!(slot.lock().unwrap().is_none());
+        assert!(resolve_binary(&slot, "definitely-not-a-real-binary-xyz").is_none());
         let sh = crate::process::find_binary("sh").expect("sh on PATH");
-        let slot = Mutex::new(None);
+        let slot = BinarySlot::default();
         assert_eq!(resolve_binary(&slot, "sh"), Some(sh.clone()));
         assert_eq!(
             resolve_binary(&slot, "definitely-not-a-real-binary-xyz"),
             Some(sh)
         );
+    }
+
+    #[test]
+    fn missing_binary_negative_cached_until_ttl_then_late_install_resolves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slot = BinarySlot::default();
+        let scans = AtomicUsize::new(0);
+        let installed: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+        let scan = |_: &str| {
+            scans.fetch_add(1, Ordering::SeqCst);
+            installed.lock().unwrap().clone()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(resolve_binary_at(&slot, "late-cli", t0, scan).is_none());
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        // Installed during the TTL window: repeat resolves
+        // answer from the negative cache, no re-scan.
+        *installed.lock().unwrap() = Some("/usr/bin/late-cli".into());
+        let within = t0 + MISSING_BINARY_NEGATIVE_TTL / 2;
+        assert!(resolve_binary_at(&slot, "late-cli", within, scan).is_none());
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "negative cache re-scanned");
+        // First resolve at/after the TTL re-scans and picks
+        // the late install up without a restart.
+        let after = t0 + MISSING_BINARY_NEGATIVE_TTL;
+        assert_eq!(
+            resolve_binary_at(&slot, "late-cli", after, scan),
+            Some("/usr/bin/late-cli".into())
+        );
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        // A miss for one name never answers for another.
+        let slot = BinarySlot::default();
+        *installed.lock().unwrap() = None;
+        assert!(resolve_binary_at(&slot, "missing-a", t0, scan).is_none());
+        assert!(resolve_binary_at(&slot, "missing-b", within, scan).is_none());
+        assert_eq!(scans.load(Ordering::SeqCst), 4, "miss leaked across names");
+        // Explicit slash paths are exempt (one stat): an
+        // install there resolves immediately, inside the TTL.
+        let slot = BinarySlot::default();
+        assert!(resolve_binary_at(&slot, "/opt/late/cli", t0, scan).is_none());
+        *installed.lock().unwrap() = Some("/opt/late/cli".into());
+        assert_eq!(
+            resolve_binary_at(&slot, "/opt/late/cli", within, scan),
+            Some("/opt/late/cli".into())
+        );
+    }
+
+    #[test]
+    fn binary_scan_runs_outside_slot_lock_and_double_checks() {
+        let slot = BinarySlot::default();
+        let t0 = std::time::Instant::now();
+        // The scan observes the slot unlocked, and a path a
+        // concurrent resolve installed meanwhile wins over
+        // this scan's own result.
+        let winner = std::path::PathBuf::from("/usr/bin/winner");
+        let resolved = resolve_binary_at(&slot, "race-cli", t0, |_| {
+            assert!(
+                slot.state.try_lock().is_ok(),
+                "scan ran under the slot lock"
+            );
+            slot.set(winner.clone());
+            Some("/usr/bin/loser".into())
+        });
+        assert_eq!(resolved, Some(winner));
     }
 
     fn permission_request(id: &str) -> AgentPermissionRequest {

@@ -1450,6 +1450,30 @@ fn queue_error_payload(
     }
 }
 
+/// Whether fan-out must snapshot the agent for this event.
+/// A snapshot (registry lock + cloned record) is only paid
+/// when someone can consume it: a plugin hook recipient
+/// (enriched hook payload), or a potential client recipient
+/// — for `AgentState` the `agent.update` payload *is* the
+/// snapshot, and for `Attention` the snapshot only answers
+/// the background-visibility flag, so a cached flag makes it
+/// unnecessary. With neither, the event drops (or dispatches
+/// a minimal hook payload) without touching the registry.
+fn fanout_snapshot_needed(
+    event: &CoreEvent,
+    hook_recipient: bool,
+    has_potential_recipient: bool,
+    background_known: bool,
+) -> bool {
+    match event {
+        CoreEvent::AgentState { .. } => hook_recipient || has_potential_recipient,
+        CoreEvent::Attention { .. } => {
+            hook_recipient || (has_potential_recipient && !background_known)
+        }
+        _ => false,
+    }
+}
+
 /// Forward core events to admitted, subscribed connections. Every event
 /// type is gated the same way (authenticated + `workspace.read` or
 /// `hub.execute` + subscription match); unauthenticated sockets receive
@@ -1507,23 +1531,93 @@ async fn fanout_loop(
             }
         }
         for event in coalesce_queue_changed(batch) {
+            let agent_id = event.agent_id().map(str::to_string);
+            // `AgentRemoved` eviction happens even with no
+            // recipients and no hook recipient: a recreated id
+            // must not inherit the removed agent's cached
+            // background flag.
+            let evicted_background = match &event {
+                CoreEvent::AgentRemoved { agent_id } => background_cache.evict(agent_id),
+                _ => None,
+            };
+            // Potential recipients before any snapshot work:
+            // sessions that could receive this event if the
+            // agent is foreground (`may_receive_events` with
+            // `background = false` is the superset — the flag
+            // only ever restricts). Building a snapshot for an
+            // event no admitted, subscribed session may receive
+            // (and no plugin hook declares) is pure waste, so
+            // with no potential recipient and no hook recipient
+            // the snapshot is skipped entirely. The send loop
+            // rechecks under each session lock, so an eviction
+            // landing while the payload builds still cannot
+            // deliver a frame under the old admission; a session
+            // admitted after this snapshot of the registry
+            // misses the event, as before.
+            let handles: Vec<ConnHandle> = {
+                let conns = registry.lock().await;
+                conns.values().cloned().collect()
+            };
+            let mut potential: Vec<ConnHandle> = Vec::new();
+            for handle in handles {
+                let session = handle.session.lock().await;
+                let allowed = match &agent_id {
+                    Some(agent_id) => session.may_receive_events(agent_id, false),
+                    None => session.may_receive_workspace_events(),
+                };
+                drop(session);
+                if allowed {
+                    potential.push(handle);
+                }
+            }
+            let background_known = agent_id
+                .as_deref()
+                .is_some_and(|id| background_cache.peek(id).is_some());
+            // Only ask the plugin manager when the answer can
+            // change the decision (a snapshot already owed to a
+            // client recipient needs no hook justification).
+            let hook_recipient =
+                if fanout_snapshot_needed(&event, false, !potential.is_empty(), background_known) {
+                    false
+                } else {
+                    match &event {
+                        CoreEvent::AgentState { .. } => {
+                            plugins.has_hook_recipient("agent.state").await
+                        }
+                        CoreEvent::Attention { .. } => {
+                            plugins.has_hook_recipient("agent.attention").await
+                        }
+                        _ => false,
+                    }
+                };
+            let snapshot_needed = fanout_snapshot_needed(
+                &event,
+                hook_recipient,
+                !potential.is_empty(),
+                background_known,
+            );
             // Lifecycle hooks for plugins that declared them and hold
             // the workspace.read grant. Queued on the plugin manager's
             // bounded hook worker (try_send, drop + log when full):
             // fan-out to clients never awaits a plugin hook.
             // Async snapshot: a wedged registry save must not
             // pin the fan-out worker (see `snapshot_async`).
-            let mut hook_snapshot = match &event {
-                CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
-                    core.snapshot_async(agent_id).await
+            let mut hook_snapshot = if snapshot_needed {
+                match &event {
+                    CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
+                        core.snapshot_async(agent_id).await
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             // Background flag already known without another
-            // snapshot: from the hook snapshot just taken, or
-            // the cache entry an `AgentRemoved` evicts. `None`
-            // means resolve through the cache (snapshot only
-            // on a miss) at gating time below.
+            // snapshot: from the hook snapshot just taken, the
+            // cache, or the entry an `AgentRemoved` evicted.
+            // `None` means resolve through the cache (snapshot
+            // only on a miss) at gating time below — and only
+            // when a potential recipient exists.
             let known_background: Option<bool> = match &event {
                 CoreEvent::AgentState { agent_id } | CoreEvent::Attention { agent_id, .. } => {
                     match &hook_snapshot {
@@ -1532,7 +1626,7 @@ async fn fanout_loop(
                             background_cache.observe(agent_id, background);
                             Some(background)
                         }
-                        // Snapshot just came back empty: the
+                        // Snapshot taken and came back empty: the
                         // agent is gone (removal race). Gate by
                         // the cached flag when one was learned;
                         // unknown gates as background
@@ -1542,10 +1636,16 @@ async fn fanout_loop(
                         // learned — a real removal still reaches
                         // everyone via `agent.removed`). Not
                         // cached, so a recreated id re-snapshots.
-                        None => Some(background_cache.peek(agent_id).unwrap_or(true)),
+                        None if snapshot_needed => {
+                            Some(background_cache.peek(agent_id).unwrap_or(true))
+                        }
+                        // No snapshot taken (no recipient/hook, or
+                        // `Attention` with the flag cached): the
+                        // cached flag, if any, is the answer.
+                        None => background_cache.peek(agent_id),
                     }
                 }
-                CoreEvent::AgentRemoved { agent_id } => background_cache.evict(agent_id),
+                CoreEvent::AgentRemoved { .. } => evicted_background,
                 _ => None,
             };
             let hook = match &event {
@@ -1565,21 +1665,7 @@ async fn fanout_loop(
             if let Some((name, payload)) = hook {
                 plugins.dispatch_hook(name, payload);
             }
-            // Recipients before payload: building a queue
-            // snapshot (clone rows + serialize the whole
-            // queue) for an event no admitted, subscribed
-            // session may receive is pure waste, so with no
-            // recipients the event drops here, before any
-            // snapshot work. The send loop rechecks under
-            // each session lock, so an eviction landing while
-            // the payload builds still cannot deliver a frame
-            // under the old admission.
-            let agent_id = event.agent_id().map(str::to_string);
-            let handles: Vec<ConnHandle> = {
-                let conns = registry.lock().await;
-                conns.values().cloned().collect()
-            };
-            if handles.is_empty() {
+            if potential.is_empty() {
                 continue;
             }
             let agent_background = match (agent_id.as_deref(), known_background) {
@@ -1595,18 +1681,27 @@ async fn fanout_loop(
                 }
                 (None, _) => false,
             };
-            let mut recipients: Vec<ConnHandle> = Vec::new();
-            for handle in handles {
-                let session = handle.session.lock().await;
-                let allowed = match &agent_id {
-                    Some(agent_id) => session.may_receive_events(agent_id, agent_background),
-                    None => session.may_receive_workspace_events(),
-                };
-                drop(session);
-                if allowed {
-                    recipients.push(handle);
+            // Foreground (or workspace) events: the potential
+            // set already is the recipient set — the send loop
+            // rechecks each session under its lock. Only a
+            // background agent needs the second filter pass.
+            let recipients: Vec<ConnHandle> = if agent_background {
+                let mut recipients = Vec::new();
+                for handle in potential {
+                    let session = handle.session.lock().await;
+                    let allowed = match &agent_id {
+                        Some(agent_id) => session.may_receive_events(agent_id, true),
+                        None => session.may_receive_workspace_events(),
+                    };
+                    drop(session);
+                    if allowed {
+                        recipients.push(handle);
+                    }
                 }
-            }
+                recipients
+            } else {
+                potential
+            };
             if recipients.is_empty() {
                 continue;
             }
@@ -3563,6 +3658,74 @@ mod fanout_background_cache_tests {
         assert_eq!(snapshots.load(Ordering::SeqCst), 2);
         // Evicting an unknown id is a no-op miss.
         assert_eq!(cache.evict("never-seen"), None);
+    }
+
+    #[test]
+    fn fanout_snapshots_only_for_recipient_or_hook() {
+        let state = CoreEvent::AgentState {
+            agent_id: "a".into(),
+        };
+        let attention = CoreEvent::Attention {
+            agent_id: "a".into(),
+            reason: "done".into(),
+        };
+        // No potential recipient and no hook recipient: no
+        // snapshot for either snapshot-bearing event, whatever
+        // the background cache holds.
+        for known in [false, true] {
+            assert!(!fanout_snapshot_needed(&state, false, false, known));
+            assert!(!fanout_snapshot_needed(&attention, false, false, known));
+        }
+        // A hook recipient alone justifies the enriched
+        // payload snapshot.
+        assert!(fanout_snapshot_needed(&state, true, false, false));
+        assert!(fanout_snapshot_needed(&attention, true, false, true));
+        // A potential recipient: `agent.update` is the
+        // snapshot, so AgentState always snapshots;
+        // Attention only needs the background flag, so a
+        // cached flag skips the snapshot.
+        assert!(fanout_snapshot_needed(&state, false, true, true));
+        assert!(fanout_snapshot_needed(&attention, false, true, false));
+        assert!(!fanout_snapshot_needed(&attention, false, true, true));
+        // Other events never take the hook snapshot (queue
+        // snapshots are gated on actual recipients later).
+        for event in [
+            CoreEvent::AgentRemoved {
+                agent_id: "a".into(),
+            },
+            CoreEvent::QueueChanged {
+                agent_id: "a".into(),
+            },
+        ] {
+            assert!(!fanout_snapshot_needed(&event, true, true, false));
+        }
+    }
+
+    #[test]
+    fn potential_recipient_check_is_the_foreground_superset() {
+        // The pre-snapshot filter admits exactly the sessions
+        // that could receive a foreground event; the
+        // background flag only narrows it afterwards.
+        let plain = all_agents_session(&[]);
+        assert!(plain.may_receive_events("bg", false), "not potential");
+        assert!(!plain.may_receive_events("bg", true));
+        let capable = all_agents_session(&["background_agents"]);
+        assert!(capable.may_receive_events("bg", false));
+        assert!(capable.may_receive_events("bg", true));
+        // Unauthenticated or unsubscribed sessions are not
+        // potential recipients for any agent, so fan-out
+        // snapshots nothing on their account.
+        let unauthenticated = SessionState {
+            subscriptions: [None].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(!unauthenticated.may_receive_events("a", false));
+        let unsubscribed = SessionState {
+            authenticated: true,
+            permissions: ["workspace.read".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(!unsubscribed.may_receive_events("a", false));
     }
 
     #[tokio::test]

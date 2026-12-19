@@ -346,9 +346,10 @@ impl MspTransport {
 
 /// A Muse client.
 pub struct MspClient {
-    /// Resolved at construction; re-resolved while `None`
-    /// (installed since) at is_available/create/resume.
-    binary: Mutex<Option<PathBuf>>,
+    /// Resolved at construction; re-resolved while missing
+    /// (installed since; bare-name misses negative-cached
+    /// briefly) at is_available/create/resume.
+    binary: crate::common::BinarySlot,
     args: Vec<String>,
 }
 
@@ -357,7 +358,7 @@ impl MspClient {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         MspClient {
-            binary: Mutex::new(find_binary("muse")),
+            binary: crate::common::BinarySlot::new(find_binary("muse"), "muse"),
             // TS defaults: sandbox disabled, workspace trust enabled.
             args: vec![
                 "serve".to_string(),
@@ -370,7 +371,7 @@ impl MspClient {
     /// Build a client around an explicit command (tests use a mock script).
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         MspClient {
-            binary: Mutex::new(Some(binary)),
+            binary: crate::common::BinarySlot::resolved(binary),
             args,
         }
     }
