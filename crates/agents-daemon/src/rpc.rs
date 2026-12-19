@@ -1857,6 +1857,113 @@ fn forge_checkout_cwd_gate(msg_type: &str, body: &Value) -> Result<(), String> {
     }
 }
 
+/// Forge trust gate: repo shape, positive number, and explicit
+/// host are validated before any forge CLI is spawned. The host
+/// is never caller-selected through the repo string. Optional
+/// fields (`state`/`host`/`method`/`title`/`body`/`comment`/
+/// `deleteBranch`/`squash`) treat `null` as absent, matching
+/// the handlers (`req_str`/`opt_bool_or_err`): `title: null`
+/// is a missing title, `method: null` the default method,
+/// `host: null` unpinned, and so on. Required `repo` stays
+/// strict: `repo: null` is not a string.
+fn forge_rpc_gate(msg_type: &str, body: &Value) -> Result<(), String> {
+    let Some(forge) = msg_type
+        .strip_prefix("forge.")
+        .and_then(|rest| rest.split('.').next())
+    else {
+        return Ok(());
+    };
+    // No forge RPC consumes `state` (there is no list
+    // operation on this surface; the CLI list filter is
+    // in-process): a supplied value was validated then
+    // silently dropped, so refuse it instead. Null is
+    // absent, as everywhere else.
+    if body.get("state").is_some_and(|v| !v.is_null()) {
+        return Err("forge 'state' is not consumed by any forge RPC; omit it".to_string());
+    }
+    for field in [
+        "repo", "host", "method", "state", "title", "body", "comment",
+    ] {
+        if let Some(value) = body.get(field) {
+            if value.is_null() && field != "repo" {
+                continue;
+            }
+            if !value.is_string() {
+                return Err(format!("forge '{field}' must be a string"));
+            }
+        }
+    }
+    // Caller strings ride into forge CLI argv: cap
+    // them at the gate (repo is capped inside
+    // `validate_forge_repo`, incl. poll targets).
+    if let Some(title) = req_str(body, "title") {
+        agents_core::forge::validate_forge_field_cap(
+            "title",
+            &title,
+            agents_core::forge::MAX_FORGE_TITLE_BYTES,
+        )?;
+    }
+    for field in ["body", "comment"] {
+        if let Some(text) = req_str(body, field) {
+            agents_core::forge::validate_forge_field_cap(
+                field,
+                &text,
+                agents_core::forge::MAX_FORGE_BODY_BYTES,
+            )?;
+        }
+    }
+    for field in ["deleteBranch", "squash"] {
+        if let Some(value) = body.get(field) {
+            if !value.is_null() && !value.is_boolean() {
+                return Err(format!("forge '{field}' must be a boolean"));
+            }
+        }
+    }
+    forge_checkout_cwd_gate(msg_type, body)?;
+    if let Some(repo) = req_str(body, "repo") {
+        agents_core::forge::validate_forge_repo(forge, &repo)?;
+    }
+    if let Some(number) = body.get("number") {
+        if number.as_u64().map(|n| n == 0).unwrap_or(true) {
+            return Err("forge 'number' must be a positive integer".to_string());
+        }
+    }
+    if let Some(host) = req_str(body, "host") {
+        agents_core::forge::validate_forge_host(forge, &host)?;
+    }
+    for field in ["method", "state"] {
+        if let Some(value) = req_str(body, field) {
+            agents_core::forge::validate_forge_enum_field(field, &value)?;
+        }
+    }
+    if let Some(targets) = body.get("targets") {
+        let Some(targets) = targets.as_array() else {
+            return Err("forge 'targets' must be an array".to_string());
+        };
+        if targets.is_empty() {
+            return Err("forge 'targets' requires at least one entry".to_string());
+        }
+        if targets.len() > agents_core::forge_github::MAX_POLL_TARGETS {
+            return Err(format!(
+                "forge 'targets' exceeds {} entries",
+                agents_core::forge_github::MAX_POLL_TARGETS
+            ));
+        }
+        for raw in targets {
+            let repo = raw
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .ok_or("forge poll targets need string 'repo'")?;
+            agents_core::forge::validate_forge_repo(forge, repo)?;
+            match raw.get("number").and_then(|v| v.as_u64()) {
+                Some(n) if n > 0 => {}
+                _ => return Err("forge poll target 'number' must be positive".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One validated `agent.timeline.set_subscription` entry: the agent
 /// to attach and the client's cached cursor, if it has one.
 struct FreshnessSubscription {
@@ -6176,105 +6283,9 @@ async fn dispatch_admitted_inner(
     request_id: Option<&str>,
     body: &Value,
 ) {
-    // Forge trust gate: repo shape, positive number, and explicit
-    // host are validated before any forge CLI is spawned. The host
-    // is never caller-selected through the repo string.
-    if let Some(forge) = msg_type
-        .strip_prefix("forge.")
-        .and_then(|rest| rest.split('.').next())
-    {
-        let gate = (|| -> Result<(), String> {
-            // No forge RPC consumes `state` (there is no list
-            // operation on this surface; the CLI list filter is
-            // in-process): a supplied value was validated then
-            // silently dropped, so refuse it instead. Null is
-            // absent, as everywhere else.
-            if body.get("state").is_some_and(|v| !v.is_null()) {
-                return Err("forge 'state' is not consumed by any forge RPC; omit it".to_string());
-            }
-            for field in [
-                "repo", "host", "method", "state", "title", "body", "comment",
-            ] {
-                if let Some(value) = body.get(field) {
-                    if !value.is_string() {
-                        return Err(format!("forge '{field}' must be a string"));
-                    }
-                }
-            }
-            // Caller strings ride into forge CLI argv: cap
-            // them at the gate (repo is capped inside
-            // `validate_forge_repo`, incl. poll targets).
-            if let Some(title) = req_str(body, "title") {
-                agents_core::forge::validate_forge_field_cap(
-                    "title",
-                    &title,
-                    agents_core::forge::MAX_FORGE_TITLE_BYTES,
-                )?;
-            }
-            for field in ["body", "comment"] {
-                if let Some(text) = req_str(body, field) {
-                    agents_core::forge::validate_forge_field_cap(
-                        field,
-                        &text,
-                        agents_core::forge::MAX_FORGE_BODY_BYTES,
-                    )?;
-                }
-            }
-            for field in ["deleteBranch", "squash"] {
-                if let Some(value) = body.get(field) {
-                    if !value.is_boolean() {
-                        return Err(format!("forge '{field}' must be a boolean"));
-                    }
-                }
-            }
-            forge_checkout_cwd_gate(msg_type, body)?;
-            if let Some(repo) = req_str(body, "repo") {
-                agents_core::forge::validate_forge_repo(forge, &repo)?;
-            }
-            if let Some(number) = body.get("number") {
-                if number.as_u64().map(|n| n == 0).unwrap_or(true) {
-                    return Err("forge 'number' must be a positive integer".to_string());
-                }
-            }
-            if let Some(host) = req_str(body, "host") {
-                agents_core::forge::validate_forge_host(forge, &host)?;
-            }
-            for field in ["method", "state"] {
-                if let Some(value) = req_str(body, field) {
-                    agents_core::forge::validate_forge_enum_field(field, &value)?;
-                }
-            }
-            if let Some(targets) = body.get("targets") {
-                let Some(targets) = targets.as_array() else {
-                    return Err("forge 'targets' must be an array".to_string());
-                };
-                if targets.is_empty() {
-                    return Err("forge 'targets' requires at least one entry".to_string());
-                }
-                if targets.len() > agents_core::forge_github::MAX_POLL_TARGETS {
-                    return Err(format!(
-                        "forge 'targets' exceeds {} entries",
-                        agents_core::forge_github::MAX_POLL_TARGETS
-                    ));
-                }
-                for raw in targets {
-                    let repo = raw
-                        .get("repo")
-                        .and_then(|v| v.as_str())
-                        .ok_or("forge poll targets need string 'repo'")?;
-                    agents_core::forge::validate_forge_repo(forge, repo)?;
-                    match raw.get("number").and_then(|v| v.as_u64()) {
-                        Some(n) if n > 0 => {}
-                        _ => return Err("forge poll target 'number' must be positive".into()),
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(message) = gate {
-            err(out, request_id, "invalid_request", &message);
-            return;
-        }
+    if let Err(message) = forge_rpc_gate(msg_type, body) {
+        err(out, request_id, "invalid_request", &message);
+        return;
     }
     // Attachment honesty: non-empty images/attachments on a
     // prompt-bearing request are refused before any receipt is
@@ -11946,6 +11957,62 @@ mod bounds_tests {
             &json!({ "cwd": 123 })
         )
         .is_ok());
+    }
+
+    #[test]
+    fn forge_rpc_gate_null_optional_fields_are_absent() {
+        // Every optional forge field as explicit null passes
+        // the gate exactly as if omitted (handlers then apply
+        // their absent defaults / requires-errors), on each
+        // provider surface that consumes it.
+        for msg_type in [
+            "forge.github.pull_request.merge.request",
+            "forge.gitlab.merge_request.merge.request",
+            "forge.gitea.pull_request.merge.request",
+            "forge.github.issue.create.request",
+            "forge.github.issue.close.request",
+        ] {
+            assert!(
+                forge_rpc_gate(
+                    msg_type,
+                    &json!({
+                        "repo": "owner/repo",
+                        "number": 1,
+                        "state": null,
+                        "host": null,
+                        "method": null,
+                        "title": null,
+                        "body": null,
+                        "comment": null,
+                        "deleteBranch": null,
+                        "squash": null,
+                    }),
+                )
+                .is_ok(),
+                "{msg_type}"
+            );
+        }
+        // Wrong-typed (non-null) optionals still refuse, a
+        // supplied `state` still refuses, and required `repo`
+        // stays strict.
+        for (field, value) in [
+            ("host", json!(123)),
+            ("method", json!(123)),
+            ("title", json!(123)),
+            ("body", json!(123)),
+            ("comment", json!(123)),
+            ("deleteBranch", json!("yes")),
+            ("squash", json!(1)),
+            ("state", json!("open")),
+            ("repo", json!(null)),
+        ] {
+            let mut body = json!({ "repo": "owner/repo", "number": 1 });
+            body[field] = value;
+            let err = forge_rpc_gate("forge.github.pull_request.merge.request", &body).unwrap_err();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        // Non-forge RPCs are untouched by the gate.
+        assert!(forge_rpc_gate("ping", &json!({ "host": 123 })).is_ok());
     }
 
     #[test]
