@@ -1308,11 +1308,83 @@ fn install_git_plugin(
     Ok(directory)
 }
 
+/// Synchronous validity of the plugin generation that issued
+/// one host callback. The runtime only dispatches a callback
+/// from the current, `Running` generation, but that check
+/// cannot cover awaits inside the host handler: the plugin
+/// may stop, crash, restart, or be replaced while the handler
+/// queues on its own locks. A handler that commits a side
+/// effect after an await must therefore recheck
+/// [`Self::is_current`] synchronously at its commit point —
+/// under whatever lock serializes the commit, with no await
+/// between the check and the effect — and refuse without
+/// consuming dedupe/rate budget or fanning anything out when
+/// it is stale. Once the check passes, the commit linearizes
+/// at that instant even if the generation ends immediately
+/// after.
+#[derive(Clone)]
+pub struct PluginGenerationValidity {
+    predicate: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl PluginGenerationValidity {
+    /// Wrap a validity predicate. The runtime builds these
+    /// from the issuing generation; embedders driving a
+    /// [`PluginHost`] directly (and tests) supply their own.
+    /// The predicate must be cheap, synchronous, and
+    /// monotonic: once it answers `false` for a generation it
+    /// must never answer `true` again.
+    pub fn from_predicate(predicate: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        PluginGenerationValidity {
+            predicate: Arc::new(predicate),
+        }
+    }
+
+    /// Validity bound to one spawn generation of `process`:
+    /// current only while that exact generation is still the
+    /// published one and still `Running` (a crash leaves the
+    /// generation number in place, so the running marker is
+    /// what invalidates it; stop/restart/replace bump the
+    /// generation itself).
+    fn for_process(process: &Arc<PluginProcess>, generation: u64) -> Self {
+        let process = process.clone();
+        Self::from_predicate(move || {
+            generation != 0
+                && process.generation.load(Ordering::SeqCst) == generation
+                && process.running_generation.load(Ordering::SeqCst) == generation
+        })
+    }
+
+    /// Whether the issuing generation is still current and
+    /// running. See the type docs for the commit discipline.
+    pub fn is_current(&self) -> bool {
+        (self.predicate)()
+    }
+}
+
+impl std::fmt::Debug for PluginGenerationValidity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginGenerationValidity")
+            .field("current", &self.is_current())
+            .finish()
+    }
+}
+
 /// Host services a plugin may call back into. Implementations must
-/// assume the permission check already passed.
+/// assume the permission check already passed. `validity` is
+/// the issuing generation's commit predicate (see
+/// [`PluginGenerationValidity`]): read-only handlers may
+/// ignore it, but a handler with a side effect that can queue
+/// behind an await must recheck it at the commit point.
 #[async_trait::async_trait]
 pub trait PluginHost: Send + Sync {
-    async fn handle(&self, plugin_id: &str, method: &str, params: Value) -> Result<Value>;
+    async fn handle(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        validity: PluginGenerationValidity,
+    ) -> Result<Value>;
 }
 
 fn host_method_permission(method: &str) -> Option<&'static str> {
@@ -1677,6 +1749,16 @@ struct PluginProcess {
     /// resolve the new generation's requests, call host
     /// methods, or mark it crashed when the pipe finally EOFs.
     generation: AtomicU64,
+    /// Generation currently published `Running`, or 0 when
+    /// none is. Mirrors `inner.status == Running` for the
+    /// synchronous [`PluginGenerationValidity`] check host
+    /// handlers run at their commit point, where taking the
+    /// async `inner` lock would reopen the await window the
+    /// check exists to close. Set under `inner` with the
+    /// `Running` publish; cleared on every transition out of
+    /// `Running` that does not bump `generation` (crash,
+    /// failed), and on stop/spawn publishes too.
+    running_generation: AtomicU64,
     /// Set by `shutdown_all`: auto-restart must never
     /// resurrect this registration. An explicit `restart`
     /// issued after the shutdown completed clears it.
@@ -1778,6 +1860,7 @@ impl PluginProcess {
         {
             let mut inner = self.inner.lock().await;
             inner.status = PluginStatus::Failed;
+            self.running_generation.store(0, Ordering::SeqCst);
             inner.last_error = Some(bounded_plugin_error(error));
         }
         self.log(format!("failed to start: {error}"));
@@ -1795,6 +1878,7 @@ impl PluginProcess {
                 if let Some(child) = inner.child.as_mut() {
                     if let Ok(Some(exit)) = child.try_wait() {
                         inner.status = PluginStatus::Crashed;
+                        self.running_generation.store(0, Ordering::SeqCst);
                         inner.last_error = Some(format!("plugin exited with {exit}"));
                         // Same teardown as the reader-EOF crash
                         // path: the reader may never EOF while
@@ -2095,6 +2179,7 @@ impl PluginManager {
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
+            running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(LogBuffer::default()),
@@ -2228,6 +2313,7 @@ impl PluginManager {
                         pending: StdMutex::new(HashMap::new()),
                         lifecycle: Mutex::new(()),
                         generation: AtomicU64::new(0),
+                        running_generation: AtomicU64::new(0),
                         terminal: AtomicBool::new(false),
                         write_poisoned_generation: AtomicU64::new(0),
                         logs: StdMutex::new(LogBuffer::default()),
@@ -2303,6 +2389,7 @@ impl PluginManager {
             let mut inner = process.inner.lock().await;
             inner.declarations = DeclaredSet::default();
             inner.status = PluginStatus::Stopped;
+            process.running_generation.store(0, Ordering::SeqCst);
         }
         // Resolve settings before spawning: a corrupt settings
         // file fails the start (visible `Failed` entry) instead of
@@ -2420,6 +2507,7 @@ impl PluginManager {
             let cleared_pending = process.drain_pending();
             inner.declarations = DeclaredSet::default();
             inner.status = PluginStatus::Stopped;
+            process.running_generation.store(0, Ordering::SeqCst);
             inner.last_error = None;
             (generation, cleared_pending)
         };
@@ -2714,6 +2802,9 @@ impl PluginManager {
         inner.last_known = Some(declared.clone());
         inner.declarations = declared;
         inner.status = PluginStatus::Running;
+        process
+            .running_generation
+            .store(generation, Ordering::SeqCst);
         // Disarm under the same `inner` hold that publishes
         // `Running`, with no await in between: cancellation
         // cannot land between the status and the disarm.
@@ -3466,9 +3557,15 @@ impl PluginManager {
 
     /// [`Self::tunnel_open`] behind the issuing session's
     /// authority epoch (see `check_authority`): an epoch
-    /// refusal means the open frame never reached the
-    /// plugin, so the reservation releases without the
-    /// detached close an abort needs.
+    /// refusal before the write means the open frame never
+    /// reached the plugin, so the reservation releases
+    /// without the detached close an abort needs. The epoch
+    /// is rechecked again after the plugin answers, before
+    /// the reservation is promoted to live: authority that
+    /// ended while the open was in flight must not hand out
+    /// a live exposure, and that refusal leaves the
+    /// reservation armed so the guard's detached close tears
+    /// down the exposure the plugin did open.
     pub async fn tunnel_open_gated(
         &self,
         plugin_id: &str,
@@ -3562,6 +3659,17 @@ impl PluginManager {
         };
         let stamped =
             Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)?;
+        // Recheck the issuing authority before promotion:
+        // the plugin has opened the exposure, but a session
+        // evicted/attenuated while the request was in flight
+        // must not receive it live. On refusal the
+        // reservation stays armed — returning here drops the
+        // guard, which releases the slot and sends the
+        // detached close for the plugin-side exposure.
+        // Deliberately not `release_without_close`: that is
+        // only for the pre-write refusal above, where the
+        // frame provably never reached the plugin.
+        check_authority(plugin_id, authority)?;
         // Promote the reservation to live. If it is gone, a
         // stop/restart/replace/shutdown cleared it while the
         // request was in flight: the owning generation is
@@ -4801,6 +4909,7 @@ impl PluginManager {
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
+            running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(logs),
@@ -5109,6 +5218,7 @@ impl Drop for InitializeAbortGuard {
                     return;
                 }
                 inner.status = PluginStatus::Failed;
+                process.running_generation.store(0, Ordering::SeqCst);
                 inner.last_error = Some(ERROR.to_string());
                 inner.declarations = DeclaredSet::default();
                 if inner.pid == self.pid {
@@ -6374,6 +6484,9 @@ async fn shutdown_process_inner_locked(
     if terminal {
         process.terminal.store(true, Ordering::SeqCst);
     }
+    // Invalidate host-callback validity before the bump, so
+    // no commit check can pass once teardown begins.
+    process.running_generation.store(0, Ordering::SeqCst);
     let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (mut child, pid, pending) = {
         let mut inner = process.inner.lock().await;
@@ -6518,6 +6631,7 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, kill_reaso
             || (inner.status == PluginStatus::Stopped && stdin_present)
         {
             inner.status = PluginStatus::Crashed;
+            process.running_generation.store(0, Ordering::SeqCst);
             if inner.last_error.is_none() {
                 inner.last_error = Some("plugin stdout closed".to_string());
             }
@@ -6882,7 +6996,15 @@ async fn handle_plugin_line(
                     if !generation_running(process, generation).await {
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"plugin generation superseded"}})
                     } else {
-                        match host.handle(&process.id, method, params).await {
+                        match host
+                            .handle(
+                                &process.id,
+                                method,
+                                params,
+                                PluginGenerationValidity::for_process(process, generation),
+                            )
+                            .await
+                        {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(e) => {
                                 let (code, message) = match &e {
@@ -7202,7 +7324,13 @@ for line in sys.stdin:
     struct StubHost;
     #[async_trait::async_trait]
     impl PluginHost for StubHost {
-        async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+        async fn handle(
+            &self,
+            _id: &str,
+            method: &str,
+            _p: Value,
+            _validity: PluginGenerationValidity,
+        ) -> Result<Value> {
             Ok(json!({"method": method, "agents": []}))
         }
     }
@@ -7251,7 +7379,13 @@ for line in sys.stdin:
     struct CountingHost(std::sync::atomic::AtomicUsize);
     #[async_trait::async_trait]
     impl PluginHost for CountingHost {
-        async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+        async fn handle(
+            &self,
+            _id: &str,
+            method: &str,
+            _p: Value,
+            _validity: PluginGenerationValidity,
+        ) -> Result<Value> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"method": method, "agents": []}))
         }
@@ -7389,6 +7523,78 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn gated_tunnel_open_epoch_bump_in_flight_refuses_promotion_and_closes_detached() {
+        // The epoch moves while the plugin is settling the
+        // open (it records the exposure, then sleeps): the
+        // promotion recheck must refuse with
+        // PermissionDenied instead of handing out a live
+        // exposure, the reservation must not stay tracked,
+        // and — unlike the pre-write refusal — the guard
+        // stays armed, so a detached close tears down the
+        // exposure the plugin did open.
+        use std::sync::atomic::AtomicU64;
+        let dir = write_plugin("tunnel-slow", &["daemon.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let snapshot = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        let opening = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .tunnel_open_gated(
+                        "test-plugin",
+                        "edge",
+                        tunnel_target(),
+                        &perms(&["daemon.read"]),
+                        Some(snapshot),
+                    )
+                    .await
+            })
+        };
+        // Wait until the plugin actually received the open
+        // (it sleeps 0.5s before answering), then evict.
+        let wait_started = Instant::now();
+        let exposure_id = loop {
+            if let Ok(text) = std::fs::read_to_string(dir.path().join("tunnel-opened")) {
+                if let Some(line) = text.lines().next() {
+                    break line.to_string();
+                }
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(10),
+                "plugin never received the open"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = opening.await.unwrap().unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert!(
+            manager.lock_exposures().is_empty(),
+            "refused promotion left the exposure tracked"
+        );
+        // The armed guard's detached close reached the plugin
+        // for exactly the exposure it opened.
+        wait_for_file_line(&dir.path().join("tunnel-closed"), &exposure_id).await;
+        // Slot and stream stay usable: a fresh-epoch open
+        // succeeds and promotes.
+        let fresh = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        manager
+            .tunnel_open_gated(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+                Some(fresh),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.lock_exposures().len(), 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn permission_denied_for_caller_and_ungranted_plugin() {
         let dir = write_plugin("echo", &["workspace.read"]);
         let manager = PluginManager::new(None, None);
@@ -7441,6 +7647,57 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(result["hostReply"]["error"]["code"], -32003);
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn host_callback_validity_tracks_generation_lifecycle() {
+        // The validity handle handed to the host is current
+        // for the issuing generation, goes stale when that
+        // generation is restarted away (the successor's own
+        // callback gets a fresh, current handle), and goes
+        // stale again at shutdown.
+        struct CapturingHost {
+            validity: StdMutex<Option<PluginGenerationValidity>>,
+        }
+        #[async_trait::async_trait]
+        impl PluginHost for CapturingHost {
+            async fn handle(
+                &self,
+                _id: &str,
+                method: &str,
+                _p: Value,
+                validity: PluginGenerationValidity,
+            ) -> Result<Value> {
+                *self.validity.lock().unwrap() = Some(validity);
+                Ok(json!({"method": method, "agents": []}))
+            }
+        }
+        let host = Arc::new(CapturingHost {
+            validity: StdMutex::new(None),
+        });
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(Some(host.clone()), None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        let first = host.validity.lock().unwrap().clone().unwrap();
+        assert!(first.is_current(), "issuing generation not current");
+        manager.restart("test-plugin").await.unwrap();
+        assert!(
+            !first.is_current(),
+            "restarted-away generation still current"
+        );
+        manager
+            .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
+            .await
+            .unwrap();
+        let second = host.validity.lock().unwrap().clone().unwrap();
+        assert!(second.is_current(), "successor generation not current");
+        assert!(!first.is_current(), "predecessor revived by successor");
+        manager.shutdown_all().await;
+        assert!(!second.is_current(), "generation current past shutdown");
     }
 
     #[tokio::test]
@@ -10141,6 +10398,7 @@ for line in sys.stdin:
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(1),
+            running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
             write_poisoned_generation: AtomicU64::new(0),
             logs: StdMutex::new(LogBuffer::default()),
@@ -10566,7 +10824,13 @@ for line in sys.stdin:
         struct SlowCountingHost(std::sync::atomic::AtomicUsize);
         #[async_trait::async_trait]
         impl PluginHost for SlowCountingHost {
-            async fn handle(&self, _id: &str, method: &str, _p: Value) -> Result<Value> {
+            async fn handle(
+                &self,
+                _id: &str,
+                method: &str,
+                _p: Value,
+                _validity: PluginGenerationValidity,
+            ) -> Result<Value> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Ok(json!({ "method": method, "agents": [] }))

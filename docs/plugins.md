@@ -493,13 +493,20 @@ Plugin → host requests (permission in parentheses):
 `host.notification.send` takes `{title, body?, level?, dedupeKey?}`
 (`level`: `info` | `warning` | `error`; `title` at most 256 bytes,
 `body` at most 4096 bytes, `dedupeKey` at most 256 bytes — oversized
-fields are `-32602`). The headless core has no OS
-notification surface: dispatch fans a `plugin.notification` frame
-out to admitted sessions holding `daemon.read` for UI consumers to
-render. A repeated `dedupeKey` from the same plugin inside 60s
-returns `status: "deduplicated"`; more than 30 sends per minute
-returns `status: "rate_limited"`; otherwise `status: "sent"` with
-the delivered session count.
+fields are `-32602`). The optional fields default only when absent
+or `null` (`body: ""`, `level: "info"`, no dedupe); a present
+wrong-typed value is `-32602`, never a silent default. The headless
+core has no OS notification surface: dispatch fans a
+`plugin.notification` frame out to admitted sessions holding
+`daemon.read` for UI consumers to render. A repeated `dedupeKey`
+from the same plugin inside 60s returns `status: "deduplicated"`;
+more than 30 sends per minute returns `status: "rate_limited"`;
+otherwise `status: "sent"` with the delivered session count. The
+send commits against the issuing plugin generation: if that
+generation stops, crashes, or is replaced while dispatch is
+queued, the call fails without consuming the dedupe key or a rate
+slot and nothing is fanned out, so a successor generation can
+re-send the same notification.
 
 An ungranted host method returns error `-32003`; an unknown method
 returns `-32601`. Host callbacks are rate-limited per plugin

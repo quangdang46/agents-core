@@ -5,7 +5,9 @@
 //! `DaemonPluginHost` (agent list, daemon info, notifications);
 //! settings go through the real store in a temp core home.
 
-use agents_plugins::{PluginError, PluginHost, PluginManager, PluginStatus, Result};
+use agents_plugins::{
+    PluginError, PluginGenerationValidity, PluginHost, PluginManager, PluginStatus, Result,
+};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -75,7 +77,13 @@ impl StubHost {
 
 #[async_trait::async_trait]
 impl PluginHost for StubHost {
-    async fn handle(&self, plugin_id: &str, method: &str, params: Value) -> Result<Value> {
+    async fn handle(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        _validity: PluginGenerationValidity,
+    ) -> Result<Value> {
         match method {
             "host.daemon.info" => Ok(json!({
                 "serverId": "test-server",
