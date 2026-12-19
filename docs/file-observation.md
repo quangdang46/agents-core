@@ -12,9 +12,15 @@
 > debounce, publish `workspace.git.status.update` only when the
 > snapshot changed, baseline not published (setup re-reads once the
 > watcher is installed, so a change during setup still publishes),
-> unsubscribe an awaited barrier on archive/stop (safe after root
-> removal); dropping without unsubscribe signals shutdown and the
-> loop joins the native watcher itself. Watch failure,
+> unsubscribe a bounded barrier on archive/replace/stop (safe after
+> root removal): teardown closes the observation's publish gate
+> synchronously, then waits at most 10s to join the task, so a
+> refresh stuck in hung git cannot hold the archive lane for the
+> sum of its subprocess timeouts and an abandoned task still
+> cannot publish (the loop and the forgeWeb waiter publish through
+> the gate, and the loop rechecks it after each long await);
+> dropping without unsubscribe closes the gate, signals shutdown,
+> and the loop joins the native watcher itself. Watch failure,
 > the watch cap, non-git roots, and non-Linux platforms degrade to
 > bounded polling (5s doubling to 60s while unchanged); a poll
 > that later sees a git repository retries the native watcher
@@ -31,7 +37,8 @@
 > checked during the walk and again before its reader installs;
 > unsubscribe or a newer attempt makes it stale, and a reader
 > installed in that race is joined before the unsubscribe
-> barrier resolves. Feature
+> barrier resolves (or, past the bounded wait, by the abandoned
+> task itself once it unwinds). Feature
 > `workspaceFileObservation`. Fully git-ignored directory roots
 > (`workspace_ignored_roots`, Git owns ignore evaluation via
 > `ls-files --directory`, so directories containing tracked files

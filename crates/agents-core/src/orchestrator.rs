@@ -1252,6 +1252,29 @@ impl WorkspaceLane {
 /// abandoned (its child is kill-on-drop / die-with-parent).
 const STOP_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Bounded observation teardown, shared by stop, observation
+/// replace, and workspace archive. The observer loop only selects
+/// on shutdown between refreshes, and a refresh is several
+/// sequential git subprocesses (each with its own timeout), so an
+/// unbounded join could hold the archive lane — blind to a queued
+/// undo's cancel — for minutes behind hung git. The gate closes
+/// synchronously inside `unsubscribe_bounded`, so abandoning the
+/// task past the deadline keeps the no-publish barrier; the task
+/// exits once the hung work returns.
+async fn unsubscribe_observation_bounded(
+    observation: crate::file_observer::WorkspaceObservation,
+    deadline: std::time::Duration,
+    context: &str,
+) {
+    let workspace_id = observation.workspace_id().to_string();
+    if !observation.unsubscribe_bounded(deadline).await {
+        eprintln!(
+            "warning: observation unsubscribe timed out during {context} \
+             for workspace {workspace_id}; abandoning task (publish gate closed)"
+        );
+    }
+}
+
 /// Concurrent startup-recovery provider runs (resume-on-startup
 /// turns + restored-queue dispatch), matching the schedule-run
 /// cap: a crash that left many agents `running` (or many queues
@@ -1411,15 +1434,47 @@ pub(crate) fn forge_web_republish_waiter(
     workspace_id: String,
     cwd: String,
 ) -> (String, crate::forge_web::ForgeWebWaiter) {
-    let waiter_id = workspace_id.clone();
+    forge_web_republish_waiter_gated(bus, workspace_id, cwd, None)
+}
+
+/// [`forge_web_republish_waiter`] for one file observation: the
+/// waiter registers under the observation's unique id (so a
+/// replacement's teardown cannot cancel it, or be cancelled by
+/// it) and its callback publishes through the observation's gate.
+/// A waiter registered by a refresh still in flight when teardown
+/// cancelled waiters — or one whose lookup settles after a bounded
+/// unsubscribe abandoned the observer task — therefore cannot
+/// publish past the barrier; the early gate check also skips the
+/// snapshot recompute for an already-removed observation.
+pub(crate) fn forge_web_republish_waiter_gated(
+    bus: EventBus,
+    workspace_id: String,
+    cwd: String,
+    gate: Option<(String, Arc<crate::file_observer::ObservationGate>)>,
+) -> (String, crate::forge_web::ForgeWebWaiter) {
+    let (waiter_id, gate) = match gate {
+        Some((waiter_id, gate)) => (waiter_id, Some(gate)),
+        None => (workspace_id.clone(), None),
+    };
     let callback: crate::forge_web::ForgeWebWaiter = Arc::new(move || {
+        if gate.as_ref().is_some_and(|gate| gate.is_removed()) {
+            return;
+        }
         if let Ok(status) =
             crate::workspace_git::workspace_git_status_for(Some(workspace_id.clone()), &cwd)
         {
-            bus.publish(CoreEvent::WorkspaceGitStatus {
+            let event = CoreEvent::WorkspaceGitStatus {
                 workspace_id: workspace_id.clone(),
                 status,
-            });
+            };
+            match &gate {
+                Some(gate) => {
+                    gate.publish(&bus, event);
+                }
+                None => {
+                    bus.publish(event);
+                }
+            }
         }
     });
     (waiter_id, callback)
@@ -5785,8 +5840,10 @@ impl AgentsCore {
 
     /// Stop body, run under the lifecycle lock in `Stopping`.
     async fn stop_locked(&self) -> Result<()> {
-        // Observation teardown is an awaited barrier: no workspace
-        // event can publish after stop resolves. Drained
+        // Observation teardown is a bounded barrier: the publish
+        // gate closes synchronously, so no workspace event can
+        // publish after stop resolves even if a task is abandoned
+        // behind hung git past the deadline. Drained
         // observations move to the pending stash and leave it
         // one at a time, so an aborted stop keeps the rest for
         // the resumed stop instead of dropping them unsignalled-
@@ -5806,12 +5863,7 @@ impl AgentsCore {
             let Some(observation) = self.inner.pending_stop_observations.lock().await.pop() else {
                 break;
             };
-            if tokio::time::timeout(STOP_TASK_DEADLINE, observation.unsubscribe())
-                .await
-                .is_err()
-            {
-                eprintln!("warning: observation unsubscribe timed out during stop");
-            }
+            unsubscribe_observation_bounded(observation, STOP_TASK_DEADLINE, "stop").await;
         }
         // Same stash discipline for sessions: drained into
         // `pending_stop_sessions`, closed from a snapshot, and
@@ -15500,7 +15552,14 @@ impl AgentsCore {
             .await
             .insert(workspace.workspace_id.clone(), observation);
         if let Some(previous) = previous {
-            previous.unsubscribe().await;
+            // Bounded, like stop: the previous task may be stuck
+            // in a hung-git refresh, and callers of this replace
+            // (create/restore/archive-rollback) must not wait out
+            // its subprocess timeouts. Its gate is already closed
+            // by the time the wait starts, so an abandoned previous
+            // task cannot publish over the replacement.
+            unsubscribe_observation_bounded(previous, STOP_TASK_DEADLINE, "observation replace")
+                .await;
         }
     }
 
@@ -16720,11 +16779,17 @@ impl AgentsCore {
                 return Err(e);
             }
         }
-        // Unsubscribe barrier: no observed-status event can
-        // publish after archive resolves.
+        // Unsubscribe barrier, bounded: the observation's publish
+        // gate closes synchronously, so no observed-status event
+        // can publish after archive resolves even if the observer
+        // task is abandoned behind hung git. The unbounded join
+        // held this lane — and the cancel check below, blind to a
+        // queued undo — for the sum of the refresh's subprocess
+        // timeouts; now the lane is held at most the deadline.
         let observation = self.inner.observations.lock().await.remove(workspace_id);
         if let Some(observation) = observation {
-            observation.unsubscribe().await;
+            unsubscribe_observation_bounded(observation, STOP_TASK_DEADLINE, "workspace archive")
+                .await;
         }
         if lane.cancel_requested(seq) {
             self.unarchive_stamped_agents(workspace_id).await?;
