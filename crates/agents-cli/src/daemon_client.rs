@@ -7,9 +7,11 @@
 //! restricted to loopback `ws://` — the credential must never be
 //! sent to a remote host.
 
+use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -18,6 +20,47 @@ use tokio_tungstenite::tungstenite::Message;
 /// legally send; tungstenite's defaults are smaller.
 fn daemon_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     agents_daemon::server::websocket_config()
+}
+
+/// Finite-stream update accumulation caps: count and retained
+/// bytes. Retained, not serialized: a dense update
+/// (`[0,0,…]`, two serialized bytes per element) pins a full
+/// `Value` slot per element, so serialized charging let
+/// updates far under the 64 MiB budget retain many times it
+/// over a long response timeout.
+const MAX_UPDATE_FRAMES: usize = 10_000;
+const MAX_UPDATE_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Charge one `.update` payload against the retained
+/// accumulation budget. The walk caps at the remaining
+/// budget, so refusing costs a bounded prefix walk. `None`
+/// = over budget.
+fn charge_update_retained(retained_bytes: usize, update: &Value) -> Option<usize> {
+    let remaining = MAX_UPDATE_RETAINED_BYTES.checked_sub(retained_bytes)?;
+    let charge = agents_core::retained_len_capped(update, remaining);
+    (charge <= remaining).then_some(retained_bytes + charge)
+}
+
+/// Parse one daemon text frame under the parse-expansion
+/// budget: the 100 MiB message cap alone let a number-dense
+/// frame expand into a `Value` tree many times its raw size
+/// before any accumulation charge ran. The guard returns
+/// with the frame and the caller holds it while the frame
+/// (or the payload taken out of it) is processed, so the
+/// charge releases when that tree drops — for a terminal
+/// payload, at handoff to the one-shot caller, whose single
+/// result was already bounded by this admission. Refusal is
+/// an error, never a parse-then-check.
+fn parse_daemon_frame(
+    text: &str,
+    budget: &Arc<ParseBudget>,
+) -> Result<(Value, ParseGuard), agents_core::AgentsError> {
+    let guard = budget
+        .try_acquire_json(text.as_bytes())
+        .ok_or_else(|| err("daemon frame exceeds the parse budget; refusing to parse it"))?;
+    let frame =
+        serde_json::from_str(text).map_err(|e| err(format!("daemon sent invalid JSON: {e}")))?;
+    Ok((frame, guard))
 }
 
 fn err(message: impl Into<String>) -> agents_core::AgentsError {
@@ -228,7 +271,10 @@ pub async fn call_daemon_gated_with_updates(
         if hello_frames > 100 {
             return Err(err("daemon sent too many frames before server_info"));
         }
-        let frame = next_frame(&mut ws, deadline, "daemon hello (server_info)", 10_000).await?;
+        // Guard held while the frame is inspected; it
+        // releases when the frame drops at the loop turn.
+        let (frame, _parse_guard) =
+            next_frame(&mut ws, deadline, "daemon hello (server_info)", 10_000).await?;
         if frame["type"] == "hello.rejected" {
             return Err(err(format!(
                 "daemon rejected the local credential (stale credential file?): {}",
@@ -257,7 +303,10 @@ pub async fn call_daemon_gated_with_updates(
         // not mean the daemon abandoned it. Say so — the outcome
         // is unknown and a blind retry of a mutation could apply
         // it twice.
-        let frame = next_frame(
+        // Guard held while the frame is processed below
+        // (update charged + retained, or terminal payload
+        // taken out); it releases when the frame drops.
+        let (mut frame, _parse_guard) = next_frame(
             &mut ws,
             deadline,
             &format!(
@@ -267,8 +316,14 @@ pub async fn call_daemon_gated_with_updates(
             response_timeout_secs.saturating_mul(1000),
         )
         .await?;
-        let inner = if frame["type"] == "session" {
-            frame["message"].clone()
+        // Take, never clone: cloning the inner message and
+        // then its payload pinned the same tree two and
+        // three times over before any retained charge ran.
+        let mut inner = if frame["type"] == "session" {
+            frame
+                .get_mut("message")
+                .map(Value::take)
+                .unwrap_or(Value::Null)
         } else {
             frame
         };
@@ -283,28 +338,36 @@ pub async fn call_daemon_gated_with_updates(
             )));
         }
         if inner["type"] == format!("{rpc}.update") {
-            let mut update = inner["payload"].clone();
+            let mut update = inner
+                .get_mut("payload")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
             strip_request_id(&mut update);
-            // Bound accumulation: a flooding daemon must not OOM
-            // the CLI over a long response timeout.
-            update_bytes = update_bytes.saturating_add(agents_core::serialized_len_capped(
-                &update,
-                64 * 1024 * 1024,
-            ));
-            if updates.len() >= 10_000 || update_bytes > 64 * 1024 * 1024 {
+            // Bound accumulation by retained size: a flooding
+            // daemon must not OOM the CLI over a long response
+            // timeout, dense updates included.
+            let charged = charge_update_retained(update_bytes, &update);
+            if updates.len() >= MAX_UPDATE_FRAMES || charged.is_none() {
                 return Err(err("daemon sent too many update frames"));
             }
+            update_bytes = charged.unwrap();
             updates.push(update);
             continue;
         }
         if inner["type"] == format!("{rpc}.response") {
-            let mut payload = inner["payload"].clone();
+            let mut payload = inner
+                .get_mut("payload")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
             strip_request_id(&mut payload);
             return Ok((payload, updates));
         }
     }
 }
 
+/// Next text frame, parsed under the shared parse budget
+/// (see [`parse_daemon_frame`]); the guard travels with the
+/// frame to the caller.
 async fn next_frame(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -312,7 +375,7 @@ async fn next_frame(
     deadline: tokio::time::Instant,
     operation: &str,
     waited_ms: u64,
-) -> Result<Value, agents_core::AgentsError> {
+) -> Result<(Value, ParseGuard), agents_core::AgentsError> {
     loop {
         let message = tokio::time::timeout_at(deadline, ws.next())
             .await
@@ -321,8 +384,10 @@ async fn next_frame(
             .map_err(|e| err(format!("daemon connection error: {e}")))?;
         match message {
             Message::Text(text) => {
-                return serde_json::from_str(&text)
-                    .map_err(|e| err(format!("daemon sent invalid JSON: {e}")));
+                return parse_daemon_frame(
+                    &text,
+                    &agents_core::parse_budget::shared_parse_budget(),
+                );
             }
             Message::Ping(payload) => {
                 let _ = ws.send(Message::Pong(payload)).await;
@@ -441,6 +506,58 @@ mod tests {
         let mut array = json!([{ "requestId": "row" }]);
         strip_request_id(&mut array);
         assert_eq!(array, json!([{ "requestId": "row" }]));
+    }
+
+    #[test]
+    fn update_accumulation_charges_dense_by_retained_not_serialized() {
+        // 10k zeros: ~20 KiB serialized, ~640 KiB retained.
+        // With 100 KiB of budget left the update must refuse —
+        // serialized charging admitted it.
+        let dense = Value::Array(vec![Value::from(0); 10_000]);
+        assert!(
+            agents_core::serialized_len_capped(&dense, usize::MAX) < 100 * 1024,
+            "serialized fits the remaining budget"
+        );
+        let retained = MAX_UPDATE_RETAINED_BYTES - 100 * 1024;
+        assert_eq!(charge_update_retained(retained, &dense), None);
+        // String-heavy updates charge near content size and
+        // still fit the same remaining budget.
+        let text = json!({ "text": "x".repeat(50 * 1024) });
+        let charged = charge_update_retained(retained, &text).expect("text update fits");
+        assert!(charged > retained + 50 * 1024, "{charged}");
+        assert!(charged <= MAX_UPDATE_RETAINED_BYTES, "{charged}");
+        // Already over budget refuses without walking.
+        assert_eq!(
+            charge_update_retained(MAX_UPDATE_RETAINED_BYTES + 1, &json!(0)),
+            None
+        );
+    }
+
+    #[test]
+    fn daemon_frame_parse_is_budget_guarded() {
+        // Number-dense frame: ~20 KiB raw, ~640 KiB estimated
+        // tree. A 256 KiB budget refuses it before parsing —
+        // the raw length alone would have admitted it.
+        let budget = ParseBudget::new(256 * 1024);
+        let dense = format!("[0{}]", ",0".repeat(9_999));
+        let err = parse_daemon_frame(&dense, &budget).unwrap_err();
+        assert!(err.to_string().contains("parse budget"), "{err}");
+        assert_eq!(budget.used_bytes(), 0, "refusal holds no charge");
+        // String-heavy frame of similar raw size charges near
+        // raw + content and parses; the guard holds the
+        // charge until the caller drops it with the frame.
+        let text = format!("{{\"text\":\"{}\"}}", "x".repeat(20 * 1024));
+        let (frame, guard) = parse_daemon_frame(&text, &budget).unwrap();
+        assert_eq!(frame["text"].as_str().unwrap().len(), 20 * 1024);
+        assert!(budget.used_bytes() > text.len(), "guard holds charge");
+        assert!(guard.charged_bytes() < 256 * 1024);
+        drop(guard);
+        drop(frame);
+        assert_eq!(budget.used_bytes(), 0, "guard releases on drop");
+        // Invalid JSON still errors as invalid, charge released.
+        let err = parse_daemon_frame("not json", &budget).unwrap_err();
+        assert!(err.to_string().contains("invalid JSON"), "{err}");
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]

@@ -29,9 +29,9 @@
 //! by the daemon inbound path, host-link readers, plugin
 //! stdout readers, provider stdio readers (JSON-RPC, Pi,
 //! Claude interactive, and one-shot CLIs), OpenCode serve
-//! HTTP/SSE payloads, the MCP stdio server, and forge CLI
-//! subprocess output, so expansion
-//! is bounded in total
+//! HTTP/SSE payloads, the MCP stdio server, forge CLI
+//! subprocess output, and the CLI daemon client's response
+//! frames, so expansion is bounded in total
 //! rather than per surface. Try-acquire only: past the cap the
 //! caller refuses (daemon close 1013 / `resource_limit`, host
 //! link dropped outcome-unknown, plugin / provider child
@@ -241,7 +241,8 @@ pub fn parse_json_budgeted(
 /// The one process-wide parse account shared by the daemon
 /// inbound path, host-link readers, plugin stdout readers,
 /// provider stdio readers (JSON-RPC, Pi, Claude, one-shot),
-/// OpenCode HTTP/SSE payloads, and the MCP stdio server.
+/// OpenCode HTTP/SSE payloads, the MCP stdio server, and the
+/// CLI daemon client's response frames.
 pub fn shared_parse_budget() -> Arc<ParseBudget> {
     static SHARED: OnceLock<Arc<ParseBudget>> = OnceLock::new();
     SHARED

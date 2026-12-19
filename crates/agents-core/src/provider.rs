@@ -1929,8 +1929,9 @@ pub fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usiz
 /// 24–32 B slot per element plus container capacity slack, so
 /// charging serialized length let node-dense payloads pin many
 /// times their byte budget in the timeline mirror, the event
-/// ring, and the turn channel. The charges mirror
-/// `parse_budget`'s node/container costs so every retained
+/// ring, the turn channel, MSP view backfill, and the CLI
+/// daemon client's update accumulation. The charges mirror
+/// `parse_budget`'s node/container costs, so every retained
 /// account in the core prices a node the same way. A counting
 /// serializer walks the value without allocating; traversal
 /// aborts once `cap` is exceeded (returns the `cap + 1`
@@ -1943,7 +1944,7 @@ pub fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usiz
 /// would allocate the payload this walk exists to avoid
 /// copying — charge such a type field by field instead
 /// (see `crate::timeline::approx_item_bytes_capped`).
-pub(crate) fn retained_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
+pub fn retained_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
     /// Per scalar/string node: the slot plus allocation slack.
     const NODE_BYTES: usize = 64;
     /// Per container (seq/map/struct/tuple) on top of children.
