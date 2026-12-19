@@ -906,6 +906,7 @@ impl TimelineStore {
                 return Err(corrupt_seq_error(agent_id, item.seq));
             }
         }
+        let root_existed = self.root.is_dir();
         agents_fs::ensure_private_dir(&self.root)?;
         let path = self.path_for(agent_id);
         use std::io::Write as _;
@@ -914,13 +915,29 @@ impl TimelineStore {
         // path must error, not block the append forever.
         let mut file = agents_fs::regular_file::open_private_regular_file_append(&path)?;
         let original_len = file.metadata()?.len();
+        // First append to a new (or still-empty) file: the
+        // directory entry itself is not durable until the
+        // parent directory is fsynced — `sync_data` alone
+        // can leave an acknowledged first row in a file
+        // that vanishes on power loss. A timeline root this
+        // append created needs its own parent synced for
+        // the same reason. Later appends only extend an
+        // already-durable entry, so they skip both.
+        let sync_parents = original_len == 0;
         let write_batch = |file: &mut std::fs::File| -> std::io::Result<()> {
             for item in items {
                 let mut line = serde_json::to_string(item).map_err(std::io::Error::other)?;
                 line.push('\n');
                 file.write_all(line.as_bytes())?;
             }
-            file.sync_data()
+            file.sync_data()?;
+            if sync_parents {
+                agents_fs::atomic_file::sync_parent_dir(&path)?;
+                if !root_existed {
+                    agents_fs::atomic_file::sync_parent_dir(&self.root)?;
+                }
+            }
+            Ok(())
         };
         if let Err(e) = write_batch(&mut file) {
             // Best-effort truncate back: the caller rolls the
@@ -1469,6 +1486,34 @@ mod tests {
         // Empty batch creates no file.
         store.append_batch("empty", &[]).unwrap();
         assert!(!store.path_for("empty").exists());
+    }
+
+    #[test]
+    fn jsonl_first_append_creates_timeline_dir_and_file() {
+        // First append into a home with no `timeline/` yet:
+        // it creates the root and the file and fsyncs both
+        // parent directories (not observable from userspace;
+        // this pins the create-and-load path it rides on),
+        // and a second append extends the same file.
+        let dir = tempfile::tempdir().unwrap();
+        let store = TimelineStore::new(dir.path());
+        assert!(!dir.path().join("timeline").exists());
+        let mut first = assistant("m1", "hi", "t1");
+        first.seq = 1;
+        store.append("a1", &first).unwrap();
+        assert!(store.path_for("a1").is_file());
+        let mut second = assistant("m2", "again", "t1");
+        second.seq = 2;
+        store.append("a1", &second).unwrap();
+        let rows = store.load("a1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].seq, 2);
+        // A pre-existing empty file (created by an append
+        // that crashed before writing) is a first append
+        // too: it fills in place.
+        std::fs::write(store.path_for("a2"), "").unwrap();
+        store.append("a2", &first).unwrap();
+        assert_eq!(store.load("a2").unwrap().len(), 1);
     }
 
     #[test]

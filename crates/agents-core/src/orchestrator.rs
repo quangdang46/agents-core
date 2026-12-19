@@ -5662,6 +5662,18 @@ impl AgentsCore {
     /// leaves the pending list only after its observe lands,
     /// so abandoning mid-drain (stop) keeps the remainder for
     /// the next flight.
+    ///
+    /// The pending entry is a snapshot from merge time: the
+    /// workspace may have been archived (or removed) since,
+    /// and observing the snapshot would resurrect a watcher
+    /// archive already tore down. The insert therefore runs
+    /// on the workspace's archive lane — the same lane
+    /// archive/restore hold across their record write and
+    /// observation teardown — and re-reads the registry
+    /// under it, skipping a workspace that is now missing
+    /// or archived. Either the drain lands first and the
+    /// queued archive removes its observation, or the
+    /// archive lands first and the re-read sees it.
     async fn drain_pending_observations(&self, generation: Option<u64>) {
         loop {
             if generation.is_some_and(|generation| !self.is_current_generation(generation)) {
@@ -5676,17 +5688,31 @@ impl AgentsCore {
                 .pending_observations
                 .first()
                 .cloned();
-            let Some(workspace) = next else {
+            let Some(pending) = next else {
                 return;
             };
-            self.observe_workspace(&workspace).await;
+            let lane = self.workspace_lane(&pending.workspace_id).await;
+            let _lane_guard = lane.lock.lock().await;
+            // Queued behind an archive across a stop: leave
+            // the entry pending for the next flight instead
+            // of observing into the torn-down epoch.
+            if generation.is_some_and(|generation| !self.is_current_generation(generation)) {
+                return;
+            }
+            let workspace_id = pending.workspace_id.clone();
+            let current = self
+                .workspace_read(move |workspaces| workspaces.get_workspace(&workspace_id).cloned())
+                .await;
+            if let Some(workspace) = current.filter(|workspace| !workspace.is_archived()) {
+                self.observe_workspace(&workspace).await;
+            }
             self.inner
                 .external_refresh
                 .state
                 .lock()
                 .expect("external refresh lock")
                 .pending_observations
-                .retain(|pending| pending.workspace_id != workspace.workspace_id);
+                .retain(|entry| entry.workspace_id != pending.workspace_id);
         }
     }
 
@@ -26921,6 +26947,93 @@ mod start_mode_tests {
         assert!(primary.snapshot(&created.id).is_none());
         primary.stop().await.unwrap();
         secondary.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_observation_drain_skips_archived_and_missing_workspaces() {
+        // A pending observation is a merge-time snapshot: if
+        // the workspace was archived (or removed) before the
+        // drain, observing the snapshot would resurrect the
+        // watcher archive tore down. The drain re-reads the
+        // registry on the archive lane and skips both; a
+        // still-active workspace is observed as before.
+        let home = tempfile::tempdir().unwrap();
+        let (core, _s, _t) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd, WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        assert!(core
+            .inner
+            .observations
+            .lock()
+            .await
+            .contains_key(&workspace.workspace_id));
+
+        let push_pending = |core: &AgentsCore, snapshot: Workspace| {
+            core.inner
+                .external_refresh
+                .state
+                .lock()
+                .unwrap()
+                .pending_observations
+                .push(snapshot);
+        };
+
+        // Archived after the snapshot was taken.
+        core.archive_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        assert!(core.inner.observations.lock().await.is_empty());
+        push_pending(&core, workspace.clone());
+        core.drain_pending_observations(None).await;
+        assert!(
+            core.inner.observations.lock().await.is_empty(),
+            "pending drain resurrected an archived workspace"
+        );
+
+        // Missing from the registry entirely.
+        let mut missing = workspace.clone();
+        missing.workspace_id = "missing-workspace".into();
+        push_pending(&core, missing);
+        core.drain_pending_observations(None).await;
+        assert!(
+            core.inner.observations.lock().await.is_empty(),
+            "pending drain observed a missing workspace"
+        );
+        assert!(core
+            .inner
+            .external_refresh
+            .state
+            .lock()
+            .unwrap()
+            .pending_observations
+            .is_empty());
+
+        // Still active: the drain observes it.
+        core.restore_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        let observation = core
+            .inner
+            .observations
+            .lock()
+            .await
+            .remove(&workspace.workspace_id)
+            .expect("restore observes");
+        observation.unsubscribe().await;
+        push_pending(&core, workspace.clone());
+        core.drain_pending_observations(None).await;
+        assert!(core
+            .inner
+            .observations
+            .lock()
+            .await
+            .contains_key(&workspace.workspace_id));
+        core.stop().await.unwrap();
     }
 
     /// Poll until `n` callers are waiting on the in-flight
