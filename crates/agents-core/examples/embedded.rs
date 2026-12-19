@@ -1,6 +1,7 @@
 //! Embedded (in-process) example: build a core, register the
 //! built-in providers with any `agents.providers` overrides from
-//! the home's `config.json`, run one mock agent, print its reply.
+//! the home's `config.json`, run one mock agent while subscribed
+//! to its events, print its reply and the stream-event count.
 //!
 //! Run it with:
 //!
@@ -13,6 +14,7 @@
 //!
 //! ```text
 //! Mock reply to: Say hello
+//! stream events: 4
 //! ```
 //!
 //! With no argument the example uses a throwaway home under the
@@ -29,8 +31,9 @@
 //! throwaway home is removed, so an error never leaks a running
 //! core or the temp home.
 
-use agents_core::{AgentSessionConfig, AgentsCore, CoreConfig};
+use agents_core::{AgentSessionConfig, AgentsCore, CoreConfig, CoreEvent};
 use std::path::PathBuf;
+use std::time::Duration;
 
 async fn run_example(core: &AgentsCore) -> agents_core::Result<()> {
     // The core starts with an empty provider registry. Register the
@@ -56,8 +59,36 @@ async fn run_example(core: &AgentsCore) -> agents_core::Result<()> {
             ..Default::default()
         })
         .await?;
-    let result = core.run_agent(&agent.id, "Say hello").await?;
+    // Subscribe before the turn starts: `subscribe_agent`
+    // filters the core event bus to this agent (a UI would
+    // spawn a task recv-ing for the agent's whole lifetime;
+    // `core.subscribe()` is the unfiltered form). Events are
+    // counted live alongside the run, then the queue is
+    // drained so events published just before the turn
+    // settled are not missed. A lagged receiver gets
+    // `Err(RecvError::Lagged)` instead of blocking the core —
+    // resync from `core.snapshot`/timeline on that.
+    let mut events = core.subscribe_agent(agent.id.clone());
+    let run = core.run_agent(&agent.id, "Say hello");
+    tokio::pin!(run);
+    let mut stream_events = 0usize;
+    let result = loop {
+        tokio::select! {
+            result = &mut run => break result?,
+            event = events.recv() => {
+                if matches!(event, Ok(CoreEvent::AgentStream { .. })) {
+                    stream_events += 1;
+                }
+            }
+        }
+    };
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(10), events.recv()).await {
+        if matches!(event, CoreEvent::AgentStream { .. }) {
+            stream_events += 1;
+        }
+    }
     println!("{}", result.final_text);
+    println!("stream events: {stream_events}");
     Ok(())
 }
 
