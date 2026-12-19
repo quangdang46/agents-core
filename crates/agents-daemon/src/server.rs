@@ -1052,6 +1052,7 @@ impl Daemon {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            eviction_lock: Arc::new(tokio::sync::Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: crate::rpc::GlobalOutbound::new(
                 crate::rpc::MAX_GLOBAL_OUTBOUND_QUEUED_BYTES,

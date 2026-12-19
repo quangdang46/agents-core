@@ -1192,6 +1192,21 @@ pub struct RpcContext {
     /// concurrent updates must not reload the registry from a
     /// stale read or classify against each other's snapshot.
     pub config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes auth eviction units against each other:
+    /// the 1s revalidation tick (auth-fact snapshot + evict)
+    /// and the detached credential/principal-revoke and
+    /// password-set units (commit + caller refresh + evict +
+    /// broadcast). Without it the tick could land between a
+    /// password commit and its eviction, evict the password
+    /// sessions itself, and the password response then
+    /// reported `disconnectedSessionCount: 0` for sessions it
+    /// did disconnect (the remove-count flake); a tick whose
+    /// snapshot predated the commit could likewise evict the
+    /// caller the commit had just refreshed to the new
+    /// epoch. Holders take registry/session locks inside, in
+    /// that order; nothing takes this lock while holding a
+    /// session or registry lock.
+    pub eviction_lock: Arc<tokio::sync::Mutex<()>>,
     /// Daemon-wide long-RPC admission (see
     /// `MAX_GLOBAL_LONG_RPCS`): one semaphore shared by every
     /// session/channel cloned from this context; the permit
@@ -1962,6 +1977,13 @@ pub(crate) async fn close_admitted_sessions(
 /// credential sessions: new admissions already fail closed on
 /// a corrupt store, mass-evict on transient IO is worse.
 pub(crate) async fn evict_revoked_sessions(ctx: &RpcContext) -> usize {
+    // Snapshot + evict as one unit against the detached
+    // auth-mutation units (see `RpcContext::eviction_lock`):
+    // the live-id set / epoch digest read below must not
+    // straddle a password/revoke commit, or this tick
+    // evicts sessions that unit was about to count (or the
+    // caller it just refreshed) on a stale snapshot.
+    let _eviction_guard = ctx.eviction_lock.lock().await;
     // Skip the store load entirely when no live session
     // carries a credential/principal id to revalidate and
     // none admitted by password (the common local-only
@@ -4118,6 +4140,9 @@ async fn handle_credential_revoke(
     let detached_out = out.clone();
     let detached_request_id = request_id.map(str::to_string);
     let outcome = run_detached_commit(move |gate| async move {
+        // Commit + evict under the eviction lock, against
+        // the revalidation tick (see `eviction_lock`).
+        let _eviction_guard = detached_ctx.eviction_lock.lock().await;
         let revoked = auth_store_blocking(&detached_ctx, {
             let credential_id = credential_id.clone();
             move |auth| auth.revoke_credential_gated(&credential_id, Some(&authority), Some(&gate))
@@ -4223,6 +4248,9 @@ async fn handle_principal_revoke(
     let detached_out = out.clone();
     let detached_request_id = request_id.map(str::to_string);
     let outcome = run_detached_commit(move |gate| async move {
+        // Commit + evict under the eviction lock, against
+        // the revalidation tick (see `eviction_lock`).
+        let _eviction_guard = detached_ctx.eviction_lock.lock().await;
         let revoked = auth_store_blocking(&detached_ctx, {
             let principal_id = principal_id.clone();
             move |auth| auth.revoke_principal_gated(&principal_id, Some(&authority), Some(&gate))
@@ -4464,6 +4492,14 @@ async fn handle_password_set(
     let detached_session = session.clone();
     let password_configured = new_password.is_some();
     let outcome = run_detached_commit(move |gate| async move {
+        // Commit + caller refresh + evict + broadcast under
+        // the eviction lock, against the revalidation tick
+        // (see `eviction_lock`): the tick must neither steal
+        // this unit's evictions (the reported
+        // `disconnectedSessionCount` then undercounts) nor
+        // evict the refreshed caller on its pre-commit
+        // snapshot.
+        let _eviction_guard = detached_ctx.eviction_lock.lock().await;
         auth_store_blocking(&detached_ctx, move |auth| {
             auth.set_password_hash_cas_gated(&password_epoch, hash, Some(&authority), Some(&gate))
         })
@@ -10847,6 +10883,7 @@ mod bounds_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -10919,6 +10956,7 @@ mod bounds_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -11047,6 +11085,7 @@ mod bounds_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -11212,6 +11251,7 @@ mod bounds_tests {
                     agents_core::forge_github::PollBudget::default(),
                 )),
                 config_update_lock: Arc::new(Mutex::new(())),
+                eviction_lock: Arc::new(Mutex::new(())),
                 global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
                 global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
                 global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -11329,6 +11369,24 @@ mod bounds_tests {
 
         // No rotation yet: the tick evicts nobody.
         assert_eq!(evict_revoked_sessions(&ctx).await, 0);
+
+        // The tick serializes on the eviction lock the
+        // detached password/revoke units hold across
+        // commit + evict: while it is held (a commit in
+        // flight) the tick cannot snapshot or evict, so it
+        // can neither steal that unit's evictions nor act
+        // on a pre-commit snapshot afterwards.
+        let eviction_guard = ctx.eviction_lock.lock().await;
+        let tick_ctx = ctx.clone();
+        let mut tick = tokio::spawn(async move { evict_revoked_sessions(&tick_ctx).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut tick)
+                .await
+                .is_err(),
+            "tick ran while the eviction lock was held"
+        );
+        drop(eviction_guard);
+        assert_eq!(tick.await.expect("tick task"), 0);
 
         // External rotation: a second manager on the same
         // home (the CLI) rewrites the store.
@@ -11499,6 +11557,7 @@ mod bounds_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -12175,6 +12234,7 @@ mod bounds_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(global_slots)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -13872,6 +13932,7 @@ mod hostlink_daemon_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -13958,6 +14019,7 @@ mod hostlink_daemon_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
@@ -14147,6 +14209,7 @@ mod hostlink_daemon_tests {
                 agents_core::forge_github::PollBudget::default(),
             )),
             config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
