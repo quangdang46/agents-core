@@ -5074,9 +5074,10 @@ impl PluginManager {
         }
     }
 
-    /// Claim one restart/reload commit point (see
-    /// [`Self::restart_gated`] and
-    /// [`Self::replace_registration_gated`]).
+    /// Claim one restart/reload/stop commit point (see
+    /// [`Self::restart_gated`],
+    /// [`Self::replace_registration_gated`], and
+    /// [`Self::stop_gated`]).
     fn claim_commit_guard(
         plugin: &str,
         guard: Option<&agents_core::CommitGuard>,
@@ -5314,8 +5315,39 @@ impl PluginManager {
     /// Stop one plugin terminally: no auto-respawn until an
     /// explicit restart revives it. Idempotent.
     pub async fn stop(&self, id: &str) -> Result<PluginInfo> {
+        self.stop_gated(id, None).await
+    }
+
+    /// [`Self::stop`] behind a commit guard (the daemon
+    /// `plugin.stop` path): the guard is claimed after
+    /// queueing on the lifecycle lock, before exposures are
+    /// cleared or the generation is stopped terminally — so
+    /// a session evicted/attenuated (epoch moved) or a
+    /// handler aborted before the claim (gate cancelled)
+    /// while the stop queued refuses with the running
+    /// generation untouched (not terminal, exposures and
+    /// child intact). Stop has no later commit point to
+    /// recheck: once claimed, the terminal stop is the
+    /// commit, and the daemon's detached gated unit lets it
+    /// run to completion even if the handler then aborts or
+    /// the epoch moves — including across
+    /// `shutdown_process_inner_locked`'s terminal store and
+    /// its `inner`-lock await, where aborting the stop
+    /// itself would strand the plugin terminal yet still
+    /// `Running` with a live child. Mirrors the
+    /// restart/reload claim placement.
+    pub async fn stop_gated(
+        &self,
+        id: &str,
+        commit_guard: Option<agents_core::CommitGuard>,
+    ) -> Result<PluginInfo> {
         let process = self.get(id).await?;
         let _lifecycle = process.lifecycle.lock().await;
+        // Commit point: nothing above touched the generation
+        // (terminal flag, exposures, child all still the
+        // running generation's), so a refusal here leaves it
+        // running as-is.
+        Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "stop")?;
         self.clear_exposures_for(&process.id);
         shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
         Ok(process.info().await)
@@ -12092,6 +12124,184 @@ for line in sys.stdin:
         assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
         assert_eq!(spawn_count(&dir), 2, "terminal stop auto-respawned");
         manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_stop_cancel_or_epoch_move_while_queued_leaves_generation_untouched() {
+        // Authority ending while the stop queues on the
+        // lifecycle lock — handler abort (gate cancelled) or
+        // eviction/attenuation (epoch moved) — refuses at the
+        // claim after the queue, before exposures are cleared
+        // or the generation is stopped: it keeps running (not
+        // terminal, same generation, live child, answering)
+        // instead of stopping under revoked authority. A
+        // current guard then stops it normally.
+        let dir = write_plugin("pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        manager.lock_exposures().insert(
+            "exp-stop".to_string(),
+            TunnelExposure {
+                plugin_id: "test-plugin".to_string(),
+                provider_id: "edge".to_string(),
+                live: true,
+                closing: None,
+            },
+        );
+        let process = manager.get("test-plugin").await.unwrap();
+        let generation = process.generation.load(Ordering::SeqCst);
+        let running_generation = process.running_generation.load(Ordering::SeqCst);
+        assert_ne!(running_generation, 0);
+        let epoch = Arc::new(AtomicU64::new(1));
+        for cancel in [true, false] {
+            let gate = agents_core::CommitGate::new();
+            let guard = agents_core::CommitGuard::new(
+                gate.clone(),
+                agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+            );
+            // Hold the lifecycle lock so the stop is queued
+            // behind it when the authority ends.
+            let lifecycle = process.lifecycle.lock().await;
+            let stop = {
+                let manager = manager.clone();
+                tokio::spawn(async move { manager.stop_gated("test-plugin", Some(guard)).await })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !process.terminal.load(Ordering::SeqCst),
+                "queued stop marked terminal before its claim"
+            );
+            if cancel {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(lifecycle);
+            let err = stop.await.unwrap().unwrap_err();
+            assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+            assert!(
+                !process.terminal.load(Ordering::SeqCst),
+                "refused stop left the generation terminal"
+            );
+            assert_eq!(process.generation.load(Ordering::SeqCst), generation);
+            assert_eq!(
+                process.running_generation.load(Ordering::SeqCst),
+                running_generation
+            );
+            assert!(
+                manager.lock_exposures().contains_key("exp-stop"),
+                "refused stop cleared exposures"
+            );
+            {
+                let inner = process.inner.lock().await;
+                assert_eq!(inner.status, PluginStatus::Running);
+                assert!(inner.child.is_some(), "refused stop took the child");
+                assert!(inner.pid.is_some(), "refused stop cleared the pid");
+            }
+            assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+            assert_eq!(spawn_count(&dir), 1, "refused stop respawned");
+            manager
+                .call_tool(
+                    "test-plugin",
+                    "echo",
+                    json!({}),
+                    &perms(&["workspace.read"]),
+                )
+                .await
+                .unwrap();
+        }
+
+        let current = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let info = manager
+            .stop_gated("test-plugin", Some(current))
+            .await
+            .unwrap();
+        assert_eq!(info.status, PluginStatus::Stopped);
+        assert!(process.terminal.load(Ordering::SeqCst));
+        assert!(manager.lock_exposures().is_empty());
+        assert_no_live_spawned_pids(&dir).await;
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_stop_cancel_or_epoch_move_after_claim_completes_terminal_stop() {
+        // The stranded window: the claimed stop stores
+        // `terminal` and then awaits the `inner` lock, with
+        // the generation still `Running` and its child live.
+        // A handler abort (gate cancel) or epoch move landing
+        // there must not strand that state — the detached
+        // gated unit (spawned here as the daemon spawns it)
+        // runs the stop to completion once `inner` frees:
+        // fully stopped, child reaped, no auto-respawn, never
+        // left terminal + `Running`.
+        for cancel in [true, false] {
+            let dir = write_plugin("pidfile", &["workspace.read"]);
+            let manager = Arc::new(PluginManager::new(None, None));
+            manager.start_plugin(dir.path(), None).await.unwrap();
+            let process = manager.get("test-plugin").await.unwrap();
+            let epoch = Arc::new(AtomicU64::new(1));
+            let gate = agents_core::CommitGate::new();
+            let guard = agents_core::CommitGuard::new(
+                gate.clone(),
+                agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+            );
+            // Hold `inner` so the claimed stop parks between
+            // the terminal store and taking the child out.
+            let inner = process.inner.lock().await;
+            assert_eq!(inner.status, PluginStatus::Running);
+            assert!(inner.child.is_some());
+            let stop = {
+                let manager = manager.clone();
+                tokio::spawn(async move { manager.stop_gated("test-plugin", Some(guard)).await })
+            };
+            // `terminal` is stored only after the claim (and
+            // the exposure clear), so observing it proves the
+            // stop claimed and is parked on `inner`.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !process.terminal.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "claimed stop never reached the terminal store"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(inner.status, PluginStatus::Running);
+            assert!(inner.child.is_some(), "parked stop lost its child");
+            if cancel {
+                gate.cancel_if_pending();
+            } else {
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(inner);
+            let info = stop.await.unwrap().unwrap();
+            assert_eq!(info.status, PluginStatus::Stopped);
+            assert!(process.terminal.load(Ordering::SeqCst));
+            assert_eq!(process.running_generation.load(Ordering::SeqCst), 0);
+            {
+                let inner = process.inner.lock().await;
+                assert_eq!(inner.status, PluginStatus::Stopped);
+                assert!(inner.child.is_none(), "completed stop left a child");
+                assert!(inner.pid.is_none(), "completed stop left a pid");
+            }
+            assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+            assert_eq!(spawn_count(&dir), 1);
+            assert_no_live_spawned_pids(&dir).await;
+            let err = manager
+                .call_tool(
+                    "test-plugin",
+                    "echo",
+                    json!({}),
+                    &perms(&["workspace.read"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+            assert_eq!(spawn_count(&dir), 1, "terminal stop auto-respawned");
+            manager.shutdown_all().await;
+        }
     }
 
     #[tokio::test]

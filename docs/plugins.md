@@ -773,6 +773,12 @@ typed `plugins_disabled` error (CLI exit `2`), never
 - `plugin.stop.request` stops one plugin terminally: no auto-respawn
   until an explicit `plugin.restart.request` revives it. Stop is
   idempotent and daemon-backed from the CLI (`agents plugin stop`).
+  It runs behind the same authority epoch as restart/reload: losing
+  `daemon.manage` (or disconnecting) while the stop queues on the
+  plugin's lifecycle lock refuses it (`permission_denied`) with the
+  generation still running untouched; once the stop claims, it runs
+  to completion detached, so a later disconnect cannot strand the
+  plugin terminal yet still running with a live child.
 - Plugin tools are operator-only: `plugin.tool.call.request`
   or `agents plugin call`. Agents do not call plugin tools.
 
