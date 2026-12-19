@@ -281,6 +281,13 @@ so it answers `-32601` like any unknown method. A handler for it
 in an existing plugin is harmless dead code; it is not a health
 check, and no liveness signal should be built on it.
 
+Every settled contribution result is capped at 1 MiB serialized,
+host stamps (`pluginId`, `sourceId`, `providerId`, `exposureId`,
+`sessionId`) included: tool, hook, usage report, tunnel
+status/open/close, worktree create/remove/restore, and provider
+status/catalog/session results past the cap fail with `-32000`
+and are not returned to the caller.
+
 `initialize` result:
 
 ```json
@@ -392,7 +399,15 @@ source yields an error entry and does not stop the others).
 Listing checks sources with bounded concurrency (8 at a
 time) under one 60s total deadline; a source still
 unfinished at the deadline yields a deadline error entry
-in its ordered slot. Listing respawns a crashed/failed
+in its ordered slot. A source whose report is over the
+1 MiB result cap is likewise an error entry and does not
+stop the others. Retained reports also share a 4 MiB
+aggregate retained-size budget (charged per report as
+checks complete, in completion order): a report that no
+longer fits becomes an error entry in its slot instead
+of growing the listing past the budget, so a listing
+never accumulates one near-cap report per source across
+every plugin. Listing respawns a crashed/failed
 plugin for its last-known sources — authorization against those declarations runs first,
 so an unauthorized caller triggers no spawn — and skips a
 stopped plugin instead of resurrecting it.
@@ -418,7 +433,12 @@ Closing sends `plugin.tunnel.close` with
 stamps `pluginId`/`providerId` (and `exposureId` on open/close).
 At most 64 exposures may be open across all plugins; an opening
 exposure reserves its slot before the plugin is asked and
-releases it if the open fails or the caller cancels it. Stopping, restarting, or
+releases it if the open fails or the caller cancels it. An
+open whose settled result is over the 1 MiB cap fails the
+same way: the exposure is not handed out and the host sends
+the plugin a detached close for it. A close whose result is
+over the cap also fails, but the exposure still settles as
+closed — the plugin did close it. Stopping, restarting, or
 reloading a plugin (and daemon shutdown) forgets its
 exposures: ids from the previous generation are no longer
 closable.
