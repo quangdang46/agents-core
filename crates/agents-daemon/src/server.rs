@@ -2327,20 +2327,37 @@ fn parse_notification_params(
     if title.len() > MAX_NOTIFICATION_TITLE_BYTES {
         return Err(invalid("'title' must be at most 256 bytes"));
     }
-    let body = params
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+    // Optional fields default only when absent or null: a
+    // present wrong-typed value is `-32602`, never a silent
+    // default (a numeric `body` used to fan out empty, a
+    // numeric `level` as info, a numeric `dedupeKey` with no
+    // dedupe at all).
+    let body = match params.get("body") {
+        None | Some(Value::Null) => "",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid("'body' must be a string"))?,
+    };
     if body.len() > MAX_NOTIFICATION_BODY_BYTES {
         return Err(invalid("'body' must be at most 4096 bytes"));
     }
-    let level = match params.get("level").and_then(|v| v.as_str()) {
-        None | Some("info") => "info",
-        Some("warning") => "warning",
-        Some("error") => "error",
-        Some(_) => return Err(invalid("'level' must be info, warning, or error")),
+    let level = match params.get("level") {
+        None | Some(Value::Null) => "info",
+        Some(value) => match value.as_str() {
+            Some("info") => "info",
+            Some("warning") => "warning",
+            Some("error") => "error",
+            _ => return Err(invalid("'level' must be info, warning, or error")),
+        },
     };
-    let dedupe_key = params.get("dedupeKey").and_then(|v| v.as_str());
+    let dedupe_key = match params.get("dedupeKey") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| invalid("'dedupeKey' must be a string"))?,
+        ),
+    };
     if dedupe_key.is_some_and(|key| key.len() > MAX_NOTIFICATION_DEDUPE_KEY_BYTES) {
         return Err(invalid("'dedupeKey' must be at most 256 bytes"));
     }
@@ -2366,6 +2383,7 @@ impl DaemonPluginHost {
         &self,
         plugin_id: &str,
         params: &Value,
+        validity: &agents_plugins::PluginGenerationValidity,
     ) -> agents_plugins::Result<Value> {
         let NotificationParams {
             title,
@@ -2373,9 +2391,54 @@ impl DaemonPluginHost {
             level,
             dedupe_key,
         } = parse_notification_params(plugin_id, params)?;
+        // Collect recipients first: the registry and session
+        // locks are the awaits a stop/restart/crash can land
+        // behind, and nothing may commit (dedupe, rate, or
+        // fan-out) for a generation that ended while this
+        // queued. Recipients are a snapshot — a session
+        // evicted after collection may still be sent the
+        // frame; its writer is already closing.
+        let handles: Vec<ConnHandle> = {
+            let conns = self.registry.lock().await;
+            conns.values().cloned().collect()
+        };
+        let mut recipients = Vec::new();
+        for handle in handles {
+            let session = handle.session.lock().await;
+            if session.authenticated && session.has_permission("daemon.read") {
+                recipients.push(handle.tx.clone());
+            }
+        }
+        // Build the frame before the commit point so nothing
+        // but the synchronous sends follows it.
+        let notification_id = format!("ntf_{}", Uuid::new_v4().simple());
+        let message = json!({
+            "type": "plugin.notification",
+            "payload": {
+                "notificationId": notification_id,
+                "pluginId": plugin_id,
+                "title": title,
+                "body": body,
+                "level": level,
+            }
+        });
+        let text: Utf8Bytes = serde_json::to_string(&message).unwrap_or_default().into();
+        // Commit point: validity, dedupe, and rate settle
+        // under one notifications-lock hold, validity first —
+        // a stale generation consumes no dedupe key and no
+        // rate slot, so the successor generation's identical
+        // send is not deduplicated or rate-limited by its
+        // predecessor. No await separates this check from
+        // the fan-out below.
         let now = std::time::Instant::now();
         {
             let mut state = self.notifications.lock().await;
+            if !validity.is_current() {
+                return Err(agents_plugins::PluginError::NotRunning {
+                    plugin: plugin_id.to_string(),
+                    message: "plugin generation superseded".to_string(),
+                });
+            }
             state
                 .dedupe
                 .retain(|_, at| now.duration_since(*at) < NOTIFICATION_DEDUPE_WINDOW);
@@ -2402,29 +2465,12 @@ impl DaemonPluginHost {
                 state.dedupe.insert((plugin_id.to_string(), key), now);
             }
         }
-        let notification_id = format!("ntf_{}", Uuid::new_v4().simple());
-        let message = json!({
-            "type": "plugin.notification",
-            "payload": {
-                "notificationId": notification_id,
-                "pluginId": plugin_id,
-                "title": title,
-                "body": body,
-                "level": level,
-            }
-        });
-        let text: Utf8Bytes = serde_json::to_string(&message).unwrap_or_default().into();
-        let handles: Vec<ConnHandle> = {
-            let conns = self.registry.lock().await;
-            conns.values().cloned().collect()
-        };
+        // Fan out synchronously: `Out::send` never awaits, so
+        // the commit above and every send are one
+        // uninterrupted step for this task.
         let mut delivered = 0usize;
-        for handle in handles {
-            let session = handle.session.lock().await;
-            if session.authenticated
-                && session.has_permission("daemon.read")
-                && handle.tx.send(Outbound::Text(text.clone())).is_ok()
-            {
+        for tx in recipients {
+            if tx.send(Outbound::Text(text.clone())).is_ok() {
                 delivered += 1;
             }
         }
@@ -2459,6 +2505,7 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
         _plugin_id: &str,
         method: &str,
         params: Value,
+        validity: agents_plugins::PluginGenerationValidity,
     ) -> agents_plugins::Result<Value> {
         match method {
             "host.daemon.info" => Ok(json!({
@@ -2477,7 +2524,10 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
                     .collect();
                 Ok(json!({ "agents": agents }))
             }
-            "host.notification.send" => self.dispatch_notification(_plugin_id, &params).await,
+            "host.notification.send" => {
+                self.dispatch_notification(_plugin_id, &params, &validity)
+                    .await
+            }
             other => Err(agents_plugins::PluginError::Rpc {
                 plugin: _plugin_id.to_string(),
                 code: -32601,
@@ -2848,6 +2898,149 @@ mod bind_policy_tests {
                 "{field}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn notification_optional_fields_default_only_when_absent_or_null() {
+        // Absent and explicit null both default.
+        for params in [
+            json!({ "title": "ok" }),
+            json!({ "title": "ok", "body": null, "level": null, "dedupeKey": null }),
+        ] {
+            let parsed = parse_notification_params("p", &params).unwrap();
+            assert_eq!(parsed.body, "");
+            assert_eq!(parsed.level, "info");
+            assert_eq!(parsed.dedupe_key, None);
+        }
+        let parsed = parse_notification_params(
+            "p",
+            &json!({ "title": "ok", "body": "b", "level": "warning", "dedupeKey": "k" }),
+        )
+        .unwrap();
+        assert_eq!(parsed.body, "b");
+        assert_eq!(parsed.level, "warning");
+        assert_eq!(parsed.dedupe_key.as_deref(), Some("k"));
+        // Present but wrong-typed is -32602 naming the field,
+        // never a silent default.
+        for (params, field) in [
+            (json!({ "title": "ok", "body": 42 }), "body"),
+            (json!({ "title": "ok", "body": true }), "body"),
+            (json!({ "title": "ok", "body": ["b"] }), "body"),
+            (json!({ "title": "ok", "level": 42 }), "level"),
+            (json!({ "title": "ok", "level": true }), "level"),
+            (json!({ "title": "ok", "level": "warn" }), "level"),
+            (json!({ "title": "ok", "dedupeKey": 42 }), "dedupeKey"),
+            (json!({ "title": "ok", "dedupeKey": false }), "dedupeKey"),
+            (
+                json!({ "title": "ok", "dedupeKey": { "k": 1 } }),
+                "dedupeKey",
+            ),
+        ] {
+            let err = parse_notification_params("p", &params).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    agents_plugins::PluginError::Rpc { code: -32602, ref message, .. }
+                        if message.contains(field)
+                ),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_stale_generation_commits_nothing() {
+        // The generation ends while dispatch queues behind a
+        // session lock collecting recipients: the commit
+        // check must refuse before dedupe/rate, fan nothing
+        // out, and leave the dedupe key + rate slot for the
+        // successor generation's identical send.
+        use std::sync::atomic::AtomicBool;
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let mut session_state = SessionState {
+            authenticated: true,
+            ..Default::default()
+        };
+        session_state.permissions.insert("daemon.read".to_string());
+        let session = Arc::new(Mutex::new(session_state));
+        let channel = Out::channel(64 * 1024);
+        let mut rx = channel.rx;
+        registry.lock().await.insert(
+            Uuid::new_v4(),
+            ConnHandle {
+                tx: channel.out,
+                session: session.clone(),
+            },
+        );
+        let host = Arc::new(DaemonPluginHost {
+            core,
+            server_id: "test-server".to_string(),
+            registry,
+            notifications: Mutex::new(NotificationState::default()),
+        });
+        let params = json!({ "title": "Build done", "dedupeKey": "build-1" });
+        let current = Arc::new(AtomicBool::new(true));
+        let validity = agents_plugins::PluginGenerationValidity::from_predicate({
+            let current = current.clone();
+            move || current.load(Ordering::SeqCst)
+        });
+        // Hold the session lock so recipient collection
+        // queues, then end the generation behind it.
+        let session_lock = session.lock().await;
+        let dispatch = {
+            let host = host.clone();
+            let params = params.clone();
+            tokio::spawn(async move {
+                host.dispatch_notification("notify-plugin", &params, &validity)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        current.store(false, Ordering::SeqCst);
+        drop(session_lock);
+        let err = dispatch.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, agents_plugins::PluginError::NotRunning { .. }),
+            "{err}"
+        );
+        assert!(rx.try_recv().is_err(), "stale generation fanned out");
+        {
+            let state = host.notifications.lock().await;
+            assert!(state.dedupe.is_empty(), "stale generation consumed dedupe");
+            assert!(
+                state
+                    .sends
+                    .get("notify-plugin")
+                    .is_none_or(|sends| sends.is_empty()),
+                "stale generation consumed a rate slot"
+            );
+        }
+        // The successor's identical send is neither
+        // deduplicated nor rate-limited by the stale attempt.
+        let validity = agents_plugins::PluginGenerationValidity::from_predicate(|| true);
+        let sent = host
+            .dispatch_notification("notify-plugin", &params, &validity)
+            .await
+            .unwrap();
+        assert_eq!(sent["status"], "sent");
+        assert_eq!(sent["delivered"], 1);
+        match rx.try_recv() {
+            Ok(Outbound::Text(text)) => {
+                assert!(text.contains("plugin.notification"), "{text}");
+                assert!(text.contains("Build done"), "{text}");
+            }
+            other => panic!("expected notification frame, got {other:?}"),
+        }
+        // And its dedupe key really committed: a repeat
+        // deduplicates and fans nothing out.
+        let again = host
+            .dispatch_notification("notify-plugin", &params, &validity)
+            .await
+            .unwrap();
+        assert_eq!(again["status"], "deduplicated");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
