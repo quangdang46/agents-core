@@ -1293,6 +1293,16 @@ impl AttemptLimiter {
             self.per_ip.lock().expect("limiter lock").remove(&ip);
         }
     }
+
+    /// Global consecutive-failure count, for tests proving a
+    /// path recorded (or did not record) a password attempt.
+    #[cfg(test)]
+    pub(crate) fn consecutive_failures(&self) -> u32 {
+        self.state
+            .lock()
+            .expect("limiter lock")
+            .consecutive_failures
+    }
 }
 
 impl Default for AttemptLimiter {

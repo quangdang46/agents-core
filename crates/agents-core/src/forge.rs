@@ -377,6 +377,59 @@ pub const MAX_FORGE_BODY_BYTES: usize = 64 * 1024;
 /// every legitimate value is a short lowercase word.
 pub const MAX_FORGE_HOST_BYTES: usize = 253;
 pub const MAX_FORGE_ENUM_BYTES: usize = 32;
+/// Checkout `cwd` cap (bytes): a path, not a payload. The
+/// same bound gates the daemon RPC field and every provider
+/// client's checkout, so no surface accepts a frame-sized
+/// directory that then rides into errors or subprocess setup.
+pub const MAX_FORGE_CHECKOUT_CWD_BYTES: usize = 4096;
+
+/// Validate a forge checkout `cwd` string from an untrusted
+/// caller: non-empty, at most
+/// [`MAX_FORGE_CHECKOUT_CWD_BYTES`] bytes, no NUL. The error
+/// never echoes the value.
+pub fn validate_forge_checkout_cwd(cwd: &str) -> Result<(), String> {
+    if cwd.is_empty() || cwd.len() > MAX_FORGE_CHECKOUT_CWD_BYTES || cwd.contains('\0') {
+        return Err(format!(
+            "forge 'cwd' must be a non-empty string of at most \
+             {MAX_FORGE_CHECKOUT_CWD_BYTES} bytes without NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a forge checkout directory for every provider
+/// client (GitHub/GitLab/Gitea share this gate): the
+/// [`validate_forge_checkout_cwd`] shape on the path bytes,
+/// plus an existing directory. A missing/non-directory `cwd`
+/// is an explicit error, never a fallback to the caller's own
+/// directory, and no error echoes the path.
+pub fn validate_forge_checkout_cwd_path(cwd: &std::path::Path) -> crate::Result<()> {
+    let os = cwd.as_os_str();
+    #[cfg(unix)]
+    let has_nul = {
+        use std::os::unix::ffi::OsStrExt;
+        os.as_bytes().contains(&0)
+    };
+    #[cfg(windows)]
+    let has_nul = {
+        use std::os::windows::ffi::OsStrExt;
+        os.encode_wide().any(|unit| unit == 0)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let has_nul = os.to_str().is_some_and(|s| s.contains('\0'));
+    if os.is_empty() || os.len() > MAX_FORGE_CHECKOUT_CWD_BYTES || has_nul {
+        return Err(crate::AgentsError::InvalidConfig(format!(
+            "forge 'cwd' must be a non-empty string of at most \
+             {MAX_FORGE_CHECKOUT_CWD_BYTES} bytes without NUL"
+        )));
+    }
+    if !cwd.is_dir() {
+        return Err(crate::AgentsError::Other(
+            "checkout cwd is not an existing directory".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Forge id safe to name in an error: only the known ids are
 /// echoed; a caller-invented segment (the daemon gate derives
@@ -842,6 +895,42 @@ mod tests {
             let err = validate_forge_enum_field(field, &long).unwrap_err();
             assert!(!err.contains(&long) && err.len() < 160, "{err}");
             assert!(validate_forge_enum_field(field, "a\nb").is_err());
+        }
+    }
+
+    #[test]
+    fn forge_checkout_cwd_gate_bounds_and_no_echo() {
+        assert_eq!(MAX_FORGE_CHECKOUT_CWD_BYTES, 4096);
+        assert!(validate_forge_checkout_cwd("/tmp/checkout").is_ok());
+        assert!(validate_forge_checkout_cwd(&"x".repeat(4096)).is_ok());
+        for bad in [
+            String::new(),
+            "x".repeat(4097),
+            "/tmp/a\0b".to_string(),
+            "\0".to_string(),
+        ] {
+            let err = validate_forge_checkout_cwd(&bad).unwrap_err();
+            assert!(err.contains("4096"), "{err}");
+            if !bad.is_empty() {
+                assert!(!err.contains(&bad), "cwd echoed: {err}");
+            }
+        }
+        // Path gate: same shape bounds plus an existing
+        // directory, and the missing-directory error does not
+        // echo the (caller-supplied) path either.
+        assert!(validate_forge_checkout_cwd_path(&std::env::temp_dir()).is_ok());
+        let marker = "agents-core-no-such-checkout-marker";
+        let missing = std::env::temp_dir().join(marker);
+        let err = validate_forge_checkout_cwd_path(&missing).unwrap_err();
+        assert!(!err.to_string().contains(marker), "cwd echoed: {err}");
+        for bad in [
+            std::path::PathBuf::new(),
+            std::path::PathBuf::from("x".repeat(4097)),
+            std::path::PathBuf::from("/tmp/a\0b"),
+        ] {
+            let err = validate_forge_checkout_cwd_path(&bad).unwrap_err();
+            assert_eq!(err.wire_code(), "invalid_request", "{err:?}");
+            assert!(err.to_string().len() < 160, "error unbounded: {err}");
         }
     }
 
