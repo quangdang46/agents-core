@@ -147,7 +147,7 @@ pub const MAX_POLL_TARGETS: usize = 50;
 /// every retained target. When the last observed `remaining`
 /// drops below `reserve`, polling stops until GitHub's reset
 /// time; it never degrades into per-target requests.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollBudget {
     pub reserve: u64,
     pub remaining: Option<u64>,
@@ -173,12 +173,31 @@ impl PollBudget {
         }
     }
 
+    /// Merge one observed rate-limit window. Only a complete
+    /// observation (both `remaining` and `reset_at_unix`)
+    /// merges: a partial one leaves the budget unchanged
+    /// instead of pairing one window's remaining with
+    /// another's reset. Within the same reset window the
+    /// lower remaining wins, so a concurrent wave's stale
+    /// snapshot cannot raise the budget back over the
+    /// reserve; a newer reset replaces the window; an older
+    /// reset is ignored outright.
     pub fn record(&mut self, remaining: Option<u64>, reset_at_unix: Option<i64>) {
-        if remaining.is_some() {
-            self.remaining = remaining;
-        }
-        if reset_at_unix.is_some() {
-            self.reset_at_unix = reset_at_unix;
+        let (Some(remaining), Some(reset_at_unix)) = (remaining, reset_at_unix) else {
+            return;
+        };
+        match self.reset_at_unix {
+            Some(current_reset) if reset_at_unix == current_reset => {
+                self.remaining = Some(match self.remaining {
+                    Some(current_remaining) => current_remaining.min(remaining),
+                    None => remaining,
+                });
+            }
+            Some(current_reset) if reset_at_unix < current_reset => {}
+            _ => {
+                self.remaining = Some(remaining);
+                self.reset_at_unix = Some(reset_at_unix);
+            }
         }
     }
 
@@ -887,12 +906,7 @@ impl GitHubClient {
     /// non-directory `cwd` is an explicit error, never a fallback
     /// to the daemon's own directory.
     pub fn checkout_pull_request(&self, repo: &str, number: u64, cwd: &Path) -> crate::Result<()> {
-        if !cwd.is_dir() {
-            return Err(crate::AgentsError::Other(format!(
-                "checkout cwd '{}' is not an existing directory",
-                cwd.display()
-            )));
-        }
+        crate::forge::validate_forge_checkout_cwd_path(cwd)?;
         let args = Self::checkout_pull_request_args(repo, number);
         // Target host: the pin when pinned, else the checkout's
         // origin host (`gh` infers it from the remote for an
@@ -1005,7 +1019,26 @@ mod tests {
             &vec!["pr", "checkout", "9", "--repo", "o/r"]
         );
         let missing = dir.join("agents-core-no-such-checkout-dir");
-        assert!(client.checkout_pull_request("o/r", 9, &missing).is_err());
+        let err = client
+            .checkout_pull_request("o/r", 9, &missing)
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("agents-core-no-such-checkout-dir"),
+            "cwd echoed: {err}"
+        );
+        // Shape gate (empty / over 4096 / NUL) refuses before
+        // the runner, without echoing the cwd.
+        let before = calls.lock().unwrap().len();
+        for bad in [
+            std::path::PathBuf::new(),
+            std::path::PathBuf::from("x".repeat(4097)),
+            std::path::PathBuf::from("/tmp/a\0b"),
+        ] {
+            let err = client.checkout_pull_request("o/r", 9, &bad).unwrap_err();
+            assert_eq!(err.wire_code(), "invalid_request", "{err:?}");
+            assert!(err.to_string().len() < 160, "error unbounded: {err}");
+        }
+        assert_eq!(calls.lock().unwrap().len(), before, "runner not called");
     }
 
     #[test]
@@ -1138,6 +1171,59 @@ mod tests {
         }
         // The cap itself is admitted.
         assert!(build_poll_query(&(1..=50).map(target).collect::<Vec<_>>()).is_ok());
+    }
+
+    #[test]
+    fn poll_budget_merge_observed_window_rules() {
+        let mut budget = PollBudget::default();
+        // Partial observations never merge, into an empty or
+        // an established budget alike.
+        budget.record(Some(10), None);
+        budget.record(None, Some(1_000));
+        budget.record(None, None);
+        assert_eq!(budget, PollBudget::default());
+        // First complete observation establishes the window.
+        budget.record(Some(500), Some(1_000));
+        assert_eq!(
+            (budget.remaining, budget.reset_at_unix),
+            (Some(500), Some(1_000))
+        );
+        // Same reset: the lower remaining wins, in either
+        // order — a stale snapshot cannot raise it back.
+        budget.record(Some(900), Some(1_000));
+        assert_eq!(budget.remaining, Some(500));
+        budget.record(Some(50), Some(1_000));
+        assert_eq!(budget.remaining, Some(50));
+        budget.record(Some(400), Some(1_000));
+        assert_eq!(budget.remaining, Some(50));
+        // Partial observations leave the established window
+        // untouched (no cross-window pairing).
+        budget.record(Some(9_999), None);
+        budget.record(None, Some(9_999));
+        assert_eq!(
+            (budget.remaining, budget.reset_at_unix),
+            (Some(50), Some(1_000))
+        );
+        // Older reset is ignored outright, however large its
+        // remaining.
+        budget.record(Some(9_999), Some(999));
+        assert_eq!(
+            (budget.remaining, budget.reset_at_unix),
+            (Some(50), Some(1_000))
+        );
+        // Newer reset replaces the window wholesale, even
+        // with a lower remaining.
+        budget.record(Some(10), Some(2_000));
+        assert_eq!(
+            (budget.remaining, budget.reset_at_unix),
+            (Some(10), Some(2_000))
+        );
+        // The previous window is now the older one.
+        budget.record(Some(9_999), Some(1_000));
+        assert_eq!(
+            (budget.remaining, budget.reset_at_unix),
+            (Some(10), Some(2_000))
+        );
     }
 
     #[test]

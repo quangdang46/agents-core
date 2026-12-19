@@ -1662,6 +1662,31 @@ fn req_str(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+/// Checkout `cwd` gate for every forge provider
+/// (`forge.<provider>.*.checkout.request`): when present it
+/// must be a string, non-empty, at most
+/// `MAX_FORGE_CHECKOUT_CWD_BYTES` bytes, with no NUL — the
+/// same bound the provider clients enforce on the path. A
+/// missing `cwd` is left to the checkout handler's
+/// requires-error; a wrong-typed or oversized one refuses
+/// here, before any forge CLI slot is taken, and the error
+/// never echoes the value. Non-checkout forge RPCs do not
+/// consume `cwd`, so it stays an ignored extra field there.
+fn forge_checkout_cwd_gate(msg_type: &str, body: &Value) -> Result<(), String> {
+    if !msg_type.starts_with("forge.") || !msg_type.ends_with(".checkout.request") {
+        return Ok(());
+    }
+    match body.get("cwd") {
+        None => Ok(()),
+        Some(value) => {
+            let cwd = value
+                .as_str()
+                .ok_or_else(|| "forge 'cwd' must be a string".to_string())?;
+            agents_core::forge::validate_forge_checkout_cwd(cwd)
+        }
+    }
+}
+
 /// One validated `agent.timeline.set_subscription` entry: the agent
 /// to attach and the client's cached cursor, if it has one.
 struct FreshnessSubscription {
@@ -3817,7 +3842,41 @@ async fn authenticate_credential_blocking(
     .await
     {
         Ok(result) => Some(result),
-        Err(_) => Some(Err(crate::auth::AuthError::InvalidCredential)),
+        // A join failure is a store-side failure, not proof
+        // the credential is invalid: mapping it to
+        // `InvalidCredential` let the bearer path fall
+        // through to a password verify (and its limiter
+        // record) on an internal error.
+        Err(_) => Some(Err(crate::auth::AuthError::Io(std::io::Error::other(
+            "credential auth task failed",
+        )))),
+    }
+}
+
+/// What a bearer value's credential attempt decides. Only
+/// `InvalidCredential` may fall through to the password
+/// verify: the bearer value might be the password. Every
+/// other outcome is terminal for this hello — throttling
+/// closes `THROTTLED` and a store/join/other error rejects —
+/// and neither records a password attempt for a verify that
+/// never legitimately ran.
+enum BearerCredentialStep {
+    Admit(crate::auth::Authenticated),
+    PasswordFallback,
+    Reject,
+    Throttled,
+}
+
+fn bearer_credential_step(
+    result: Option<Result<crate::auth::Authenticated, crate::auth::AuthError>>,
+) -> BearerCredentialStep {
+    match result {
+        Some(Ok(who)) => BearerCredentialStep::Admit(who),
+        Some(Err(crate::auth::AuthError::InvalidCredential)) => {
+            BearerCredentialStep::PasswordFallback
+        }
+        Some(Err(_)) => BearerCredentialStep::Reject,
+        None => BearerCredentialStep::Throttled,
     }
 }
 
@@ -4157,41 +4216,64 @@ async fn handle_hello(
                     session_permissions,
                 )
                 .await;
-            } else if let Some(Ok(who)) = authenticate_credential_blocking(ctx, token.clone()).await
+                return;
+            }
+            // Only an invalid credential falls through to the
+            // password verify (see `bearer_credential_step`):
+            // a throttled credential attempt closes THROTTLED
+            // and a store/join/other error rejects, neither
+            // recording a password attempt.
+            match bearer_credential_step(authenticate_credential_blocking(ctx, token.clone()).await)
             {
-                admit_credential_or_reject(ctx, session, out, &hello, who, session_permissions)
-                    .await;
-            } else {
-                match verify_password_limited(
-                    ctx,
-                    token,
-                    session_peer_ip(session).await,
-                    session_limiter_deadline(session).await,
-                )
-                .await
-                {
-                    Err(()) => {
-                        close_session(
-                            &ctx.registry,
-                            session,
-                            out,
-                            close_code::THROTTLED,
-                            "too many auth attempts",
-                        )
-                        .await
-                    }
-                    Ok((true, epoch_digest)) => {
-                        admit_and_greet(
-                            ctx,
-                            session,
-                            out,
-                            password_identity(epoch_digest),
-                            session_permissions,
-                        )
+                BearerCredentialStep::Admit(who) => {
+                    admit_credential_or_reject(ctx, session, out, &hello, who, session_permissions)
                         .await;
-                    }
-                    Ok((false, _)) => {
-                        reject_hello(ctx, session, out, &hello, "invalid_credential").await
+                }
+                BearerCredentialStep::Reject => {
+                    reject_hello(ctx, session, out, &hello, "invalid_credential").await;
+                }
+                BearerCredentialStep::Throttled => {
+                    close_session(
+                        &ctx.registry,
+                        session,
+                        out,
+                        close_code::THROTTLED,
+                        "too many auth attempts",
+                    )
+                    .await;
+                }
+                BearerCredentialStep::PasswordFallback => {
+                    match verify_password_limited(
+                        ctx,
+                        token,
+                        session_peer_ip(session).await,
+                        session_limiter_deadline(session).await,
+                    )
+                    .await
+                    {
+                        Err(()) => {
+                            close_session(
+                                &ctx.registry,
+                                session,
+                                out,
+                                close_code::THROTTLED,
+                                "too many auth attempts",
+                            )
+                            .await
+                        }
+                        Ok((true, epoch_digest)) => {
+                            admit_and_greet(
+                                ctx,
+                                session,
+                                out,
+                                password_identity(epoch_digest),
+                                session_permissions,
+                            )
+                            .await;
+                        }
+                        Ok((false, _)) => {
+                            reject_hello(ctx, session, out, &hello, "invalid_credential").await
+                        }
                     }
                 }
             }
@@ -5911,6 +5993,7 @@ async fn dispatch_admitted_inner(
                     }
                 }
             }
+            forge_checkout_cwd_gate(msg_type, body)?;
             if let Some(repo) = req_str(body, "repo") {
                 agents_core::forge::validate_forge_repo(forge, &repo)?;
             }
@@ -10089,12 +10172,24 @@ async fn dispatch_admitted_inner(
                     // GraphQL request past a stale snapshot;
                     // the forge concurrency caps bound that to
                     // a handful against the reserve.
-                    let mut local = budget.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let snapshot = budget.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut local = snapshot.clone();
                     let result = c.poll_pull_requests(&targets, &mut local, now_unix);
-                    budget
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record(local.remaining, local.reset_at_unix);
+                    // Merge observed only: an errored,
+                    // budget-exhausted, or partial-observation
+                    // wave leaves `local` equal to the snapshot,
+                    // and merging that stale snapshot back must
+                    // not touch the shared budget another wave
+                    // has since advanced. A complete observation
+                    // merges by `PollBudget::record`'s window
+                    // rules (same reset: min remaining; newer
+                    // replaces; older ignored).
+                    if local != snapshot {
+                        budget
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(local.remaining, local.reset_at_unix);
+                    }
                     result
                 },
             )
@@ -11294,6 +11389,234 @@ mod bounds_tests {
             debug.contains("<redacted>"),
             "redaction marker missing: {debug}"
         );
+    }
+
+    #[test]
+    fn bearer_credential_step_only_invalid_credential_falls_back() {
+        use crate::auth::AuthError;
+        assert!(matches!(
+            bearer_credential_step(Some(Ok(owner_identity("credential")))),
+            BearerCredentialStep::Admit(_)
+        ));
+        assert!(matches!(
+            bearer_credential_step(Some(Err(AuthError::InvalidCredential))),
+            BearerCredentialStep::PasswordFallback
+        ));
+        // Store/join (Io) and any other auth error reject:
+        // no password fallback, so no password-limiter record.
+        for err in [
+            AuthError::Io(std::io::Error::other("store boom")),
+            AuthError::Io(std::io::Error::other("credential auth task failed")),
+            AuthError::InvitationUsed,
+            AuthError::NotFound,
+        ] {
+            assert!(
+                matches!(
+                    bearer_credential_step(Some(Err(err))),
+                    BearerCredentialStep::Reject
+                ),
+                "non-invalid-credential error must reject"
+            );
+        }
+        assert!(matches!(
+            bearer_credential_step(None),
+            BearerCredentialStep::Throttled
+        ));
+    }
+
+    #[tokio::test]
+    async fn bearer_fallback_only_on_invalid_credential_end_to_end() {
+        fn make_ctx(home: &std::path::Path, auth: Arc<AuthManager>) -> RpcContext {
+            let hosts = Arc::new(agents_core::HostRegistry::new(home));
+            RpcContext {
+                core: AgentsCore::new(agents_core::CoreConfig::new(home.to_path_buf())),
+                server_id: "srv-test".to_string(),
+                hostname: "host-test".to_string(),
+                auth,
+                auth_required: true,
+                registry: Arc::new(Mutex::new(HashMap::new())),
+                plugins: Arc::new(agents_plugins::PluginManager::new(
+                    None,
+                    Some(home.to_path_buf()),
+                )),
+                skills: Arc::new(agents_core::SkillsController::new(
+                    home.to_path_buf(),
+                    home,
+                    &home.join("skills-source"),
+                )),
+                host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                    hosts.clone(),
+                    "srv-test".to_string(),
+                )),
+                hosts,
+                forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                    agents_core::forge_github::PollBudget::default(),
+                )),
+                config_update_lock: Arc::new(Mutex::new(())),
+                eviction_lock: Arc::new(Mutex::new(())),
+                global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+                global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+                global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            }
+        }
+        // Assembled fake, shaped `id.secret` so the credential
+        // attempt reaches the store, and also the env
+        // password: any erroneous password fallback admits
+        // and records a success (clearing seeded failures).
+        let token = format!(
+            "{}.{}",
+            ["fake", "id"].join("-"),
+            ["fake", "secret"].join("-")
+        );
+        async fn bearer_hello(
+            ctx: &RpcContext,
+            token: &str,
+        ) -> (Arc<Mutex<SessionState>>, OutChannel) {
+            let session = Arc::new(Mutex::new(SessionState {
+                pending_bearer: Some(token.to_string()),
+                ..Default::default()
+            }));
+            let channel = Out::channel(1 << 20);
+            handle_inbound(
+                ctx,
+                &session,
+                &channel.out,
+                &json!({ "type": "hello", "clientId": "bearer" }).to_string(),
+            )
+            .await;
+            (session, channel)
+        }
+        fn queued_close(channel: &mut OutChannel) -> Option<u16> {
+            let mut close = None;
+            while let Ok(frame) = channel.rx.try_recv() {
+                if let Outbound::Close(code, _) = frame {
+                    close = Some(code);
+                }
+            }
+            close
+        }
+
+        // InvalidCredential: falls back to the password and
+        // admits, recording the password success.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let auth = Arc::new(AuthManager::new(
+                home.path().to_path_buf(),
+                Some(token.clone()),
+            ));
+            auth.password_limiter.record_failure();
+            let ctx = make_ctx(home.path(), auth.clone());
+            let (session, _channel) = bearer_hello(&ctx, &token).await;
+            let s = session.lock().await;
+            assert!(s.authenticated, "bearer password fallback admits");
+            assert_eq!(s.auth_kind.as_deref(), Some("password"));
+            drop(s);
+            assert_eq!(auth.password_limiter.consecutive_failures(), 0);
+        }
+
+        // Throttled credential attempt (no slot): THROTTLED
+        // close, no admission, no password record — the
+        // seeded failure survives untouched.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let auth = Arc::new(AuthManager::new(
+                home.path().to_path_buf(),
+                Some(token.clone()),
+            ));
+            auth.password_limiter.record_failure();
+            let ctx = make_ctx(home.path(), auth.clone());
+            let mut permits = Vec::new();
+            while let Ok(permit) = auth.credential_slots.clone().try_acquire_owned() {
+                permits.push(permit);
+            }
+            assert!(!permits.is_empty());
+            let (session, mut channel) = bearer_hello(&ctx, &token).await;
+            assert!(
+                !session.lock().await.authenticated,
+                "throttled bearer must not fall back to password"
+            );
+            assert_eq!(queued_close(&mut channel), Some(close_code::THROTTLED));
+            assert_eq!(
+                auth.password_limiter.consecutive_failures(),
+                1,
+                "no password attempt recorded"
+            );
+            drop(permits);
+        }
+
+        // Store error (corrupt auth store): rejects, no
+        // admission, no password record.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let auth = Arc::new(AuthManager::new(
+                home.path().to_path_buf(),
+                Some(token.clone()),
+            ));
+            std::fs::write(auth.store_path(), "{not json").unwrap();
+            auth.password_limiter.record_failure();
+            let ctx = make_ctx(home.path(), auth.clone());
+            let (session, mut channel) = bearer_hello(&ctx, &token).await;
+            assert!(
+                !session.lock().await.authenticated,
+                "store-error bearer must not fall back to password"
+            );
+            assert_eq!(queued_close(&mut channel), Some(close_code::AUTH_FAILED));
+            assert_eq!(
+                auth.password_limiter.consecutive_failures(),
+                1,
+                "no password attempt recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn forge_checkout_cwd_gate_all_providers() {
+        let providers = [
+            "forge.github.pull_request.checkout.request",
+            "forge.gitlab.merge_request.checkout.request",
+            "forge.gitea.pull_request.checkout.request",
+        ];
+        for msg_type in providers {
+            // Valid, at-cap, and missing (handler's
+            // requires-error) pass the gate.
+            assert!(
+                forge_checkout_cwd_gate(msg_type, &json!({ "cwd": "/tmp/checkout" })).is_ok(),
+                "{msg_type}"
+            );
+            assert!(
+                forge_checkout_cwd_gate(msg_type, &json!({ "cwd": "x".repeat(4096) })).is_ok(),
+                "{msg_type}"
+            );
+            assert!(
+                forge_checkout_cwd_gate(msg_type, &json!({})).is_ok(),
+                "{msg_type}"
+            );
+            // Wrong type, empty, over cap, and NUL refuse,
+            // without echoing the value.
+            for cwd in [
+                json!(123),
+                json!(null),
+                json!(["/tmp"]),
+                json!(""),
+                json!("x".repeat(4097)),
+                json!("/tmp/a\0b"),
+            ] {
+                let err = forge_checkout_cwd_gate(msg_type, &json!({ "cwd": cwd })).unwrap_err();
+                assert!(err.contains("cwd"), "{msg_type}: {err}");
+                assert!(err.len() < 160, "{msg_type}: error unbounded: {err}");
+                assert!(
+                    !err.contains(&"x".repeat(100)),
+                    "{msg_type}: cwd echoed: {err}"
+                );
+            }
+        }
+        // Non-checkout forge RPCs do not consume `cwd`: it
+        // stays an ignored extra field there.
+        assert!(forge_checkout_cwd_gate(
+            "forge.github.pull_request.request",
+            &json!({ "cwd": 123 })
+        )
+        .is_ok());
     }
 
     #[test]

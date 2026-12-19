@@ -50,19 +50,58 @@ fn dotted_literals(source: &str) -> Vec<String> {
     out
 }
 
-/// The `.request` methods dispatch accepts: the string literals in
-/// `rpc.rs` ending in `.request` (match arms, plus the handful of
-/// comparison sites that repeat an arm name).
-fn dispatch_methods() -> BTreeSet<String> {
-    dotted_literals(&read("crates/agents-daemon/src/rpc.rs"))
+/// Whether a dotted literal is a dispatch method name rather
+/// than a suffix fragment used in a comparison (for example
+/// `msg_type.ends_with(".checkout.request")` in the forge
+/// checkout gate). A real method has a domain segment before
+/// the `.request` suffix and no empty segment: a leading dot,
+/// a doubled dot, or a dot directly before the suffix all
+/// mark a fragment, not a method. This also excludes the
+/// bare ".request" trim literal.
+fn is_dispatch_method(name: &str) -> bool {
+    name.strip_suffix(".request").is_some_and(|prefix| {
+        prefix.contains('.') && prefix.split('.').all(|segment| !segment.is_empty())
+    })
+}
+
+/// The `.request` methods in `source`: the string literals
+/// ending in `.request` that name a method (match arms, plus
+/// the handful of comparison sites that repeat an arm name).
+fn dispatch_methods_from(source: &str) -> BTreeSet<String> {
+    dotted_literals(source)
         .into_iter()
-        // A real method has a domain segment before the suffix;
-        // this also excludes the bare ".request" trim literal.
-        .filter(|name| {
-            name.strip_suffix(".request")
-                .is_some_and(|prefix| prefix.contains('.'))
-        })
+        .filter(|name| is_dispatch_method(name))
         .collect()
+}
+
+/// The `.request` methods dispatch accepts, from `rpc.rs`.
+fn dispatch_methods() -> BTreeSet<String> {
+    dispatch_methods_from(&read("crates/agents-daemon/src/rpc.rs"))
+}
+
+#[test]
+fn dispatch_methods_exclude_suffix_fragments() {
+    // Suffix fragments from `ends_with` / trim comparisons and
+    // other malformed names must not be counted as methods;
+    // counting ".checkout.request" once inflated the dispatch
+    // set to 103 against the index's 102.
+    let source = r#"
+        ".checkout.request"
+        ".request"
+        "forge..checkout.request"
+        "forge.github..request"
+        ".forge.github.pull_request.checkout.request"
+        "checkout.request"
+        "forge.github.pull_request.checkout.request"
+        "agent.create.request"
+    "#;
+    let expected: BTreeSet<String> = [
+        "agent.create.request".to_string(),
+        "forge.github.pull_request.checkout.request".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(dispatch_methods_from(source), expected);
 }
 
 /// Forwardable method -> canonical grant, parsed from the
@@ -607,7 +646,7 @@ fn dispatch_arms(source: &str) -> Vec<(Vec<String>, String)> {
             if header.contains("=>") {
                 let methods: Vec<String> = dotted_literals(&header)
                     .into_iter()
-                    .filter(|name| name.ends_with(".request"))
+                    .filter(|name| is_dispatch_method(name))
                     .collect();
                 if !methods.is_empty() {
                     arms.push((methods, i));

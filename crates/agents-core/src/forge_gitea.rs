@@ -511,12 +511,7 @@ impl GiteaClient {
     /// non-directory `cwd` is an explicit error, never a fallback
     /// to the daemon's own directory.
     pub fn checkout_pull_request(&self, repo: &str, index: u64, cwd: &Path) -> crate::Result<()> {
-        if !cwd.is_dir() {
-            return Err(crate::AgentsError::Other(format!(
-                "checkout cwd '{}' is not an existing directory",
-                cwd.display()
-            )));
-        }
+        crate::forge::validate_forge_checkout_cwd_path(cwd)?;
         let args = Self::checkout_pull_request_args(repo, index);
         (self.cwd_runner)(&args, cwd)?;
         Ok(())
@@ -639,7 +634,24 @@ mod tests {
             &vec!["pulls", "checkout", "5", "--repo", "o/r"]
         );
         let missing = dir.join("agents-core-no-such-checkout-dir");
-        assert!(client.checkout_pull_request("o/r", 5, &missing).is_err());
+        let err = client
+            .checkout_pull_request("o/r", 5, &missing)
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("agents-core-no-such-checkout-dir"),
+            "cwd echoed: {err}"
+        );
+        let before = calls.lock().unwrap().len();
+        for bad in [
+            std::path::PathBuf::new(),
+            std::path::PathBuf::from("x".repeat(4097)),
+            std::path::PathBuf::from("/tmp/a\0b"),
+        ] {
+            let err = client.checkout_pull_request("o/r", 5, &bad).unwrap_err();
+            assert_eq!(err.wire_code(), "invalid_request", "{err:?}");
+            assert!(err.to_string().len() < 160, "error unbounded: {err}");
+        }
+        assert_eq!(calls.lock().unwrap().len(), before, "runner not called");
     }
 
     #[test]
