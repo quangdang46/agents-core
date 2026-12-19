@@ -774,8 +774,8 @@ The matrix in detail:
   else `null`); a stale pid file for a known agent reports
   `interrupted: false, stalePidFile: true, pid: null`.
 - Child-spawning commands (`run`, `create`, `switch`, `fork`,
-  `rewind`, `forge`, `workspace`, `host`, `provider`,
-  `plugin`, `daemon`) ignore SIGPIPE: a provider/plugin/git/
+  `rewind`, `mode`, `model`, `forge`, `workspace`, `host`,
+  `provider`, `plugin`, `daemon`) ignore SIGPIPE: a provider/plugin/git/
   forge/ssh child that dies mid-write is an EPIPE error
   document (exit `1` under `--json`), never exit `141`.
   Read-only commands keep the default disposition, so

@@ -92,7 +92,7 @@ accordingly.
 
 ## Agent authentication
 
-The core wraps agent CLIs (Claude Code, Codex, OpenCode) but does not manage their authentication. Each agent provider handles its own credentials. The core never stores or transmits provider API keys. Agents run in your user context with your existing credentials.
+The core wraps agent CLIs (Claude Code, Codex, OpenCode, Pi, ACP agents); each provider handles its own login. Provider API keys still pass through the core when you configure them that way: known provider key variables in the daemon's environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and the rest of `PROVIDER_API_KEY_ENV_KEYS`) are inherited by provider children, a custom secret-looking name in the daemon's environment reaches one provider only through its `envPassThrough` list, and an explicit `agents.providers.<id>.env` entry is stored as written in `<home>/config.json` — the core writes that file mode `0600`, and the `daemon.config.get`/`update` views redact env values — and set on that provider's child. See [docs/custom-providers.md](docs/custom-providers.md) for the `env`/`envPassThrough` split. Daemon/operator secrets (the daemon password, forge tokens) are not inherited by provider children and are refused in `envPassThrough`; known provider keys are likewise not inherited by non-provider children (plugins, workspace scripts, git/forge CLIs). Agents run in your user context with your existing credentials, and can read `$AGENTS_CORE_HOME` directly (above), so a key in `config.json` is readable by any agent or script the daemon runs.
 
 ## Forge host trust
 

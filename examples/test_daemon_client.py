@@ -357,6 +357,23 @@ class CreatePromptTest(unittest.TestCase):
                 daemon_client.create_and_prompt(ws, "mock", "/repo", "hi", "req-1")
         self.assertIn("boom", str(caught.exception))
 
+    def test_canceled_turn_exits_130_after_printing(self):
+        result, _ws, lines = self.run_create(
+            [
+                self.created(),
+                self.ack("subscribe", "subscribe", {"subscribed": True}),
+                self.ack("prompt", "prompt", {"accepted": True}),
+                self.stream("turn_canceled"),
+            ]
+        )
+        self.assertEqual(result, 130)
+        kinds = [
+            line.get("payload", {}).get("event", {}).get("type")
+            for line in lines
+            if line.get("type") == "agent.stream.update"
+        ]
+        self.assertEqual(kinds, ["turn_canceled"])
+
     def test_create_rpc_error_raises(self):
         ws = FakeWebSocket(
             [

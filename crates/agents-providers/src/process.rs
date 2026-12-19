@@ -18,8 +18,10 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
 }
 
 /// Build the launch environment for a provider process: the host env plus
-/// the provider's configured overrides. Provider auth stays the provider's
-/// own business — the core never injects API keys.
+/// the provider's configured overrides. Known provider key variables are
+/// inherited and explicit `env` entries (API keys included) are set on the
+/// child; daemon/operator secrets are stripped from the inherited env
+/// first, so an explicit entry is the only way one reaches the child.
 pub fn launch_env(extra: &HashMap<String, String>) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     // Daemon/operator secrets are not inherited; an explicitly

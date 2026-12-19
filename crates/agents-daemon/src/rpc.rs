@@ -6561,6 +6561,20 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            // `initialPrompt` is not an agent.create field (the
+            // initial prompt is `prompt`): reject a non-null
+            // value instead of silently creating an agent whose
+            // prompt never runs. Null is absent, like every
+            // other optional field here.
+            if matches!(body.get("initialPrompt"), Some(v) if !v.is_null()) {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "agent.create does not accept 'initialPrompt'; use 'prompt' (omit it with 'idempotencyKey')",
+                );
+                return;
+            }
             // Full AgentSessionConfig parity: silently dropping
             // background/workspaceId/thinking/systemPrompt/
             // providerOptions/mcpServers made clients believe they
@@ -14233,6 +14247,67 @@ mod bounds_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_initial_prompt_field() {
+        // `initialPrompt` is not an agent.create field (the
+        // initial prompt is `prompt`; docs/hub.md once named
+        // it): a non-null value rejects before creation instead
+        // of silently dropping the turn, null counts as absent.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let session = create_prompt_session();
+        let mut channel = Out::channel(1 << 20);
+        for (request_id, initial, expect_error) in [
+            ("r-initial", json!("do it"), true),
+            ("r-initial-null", json!(null), false),
+        ] {
+            dispatch_admitted(
+                &ctx,
+                &session,
+                &channel.out,
+                "agent.create.request",
+                Some(request_id),
+                &json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                    "initialPrompt": initial,
+                }),
+            )
+            .await;
+            let frame = loop {
+                let frame =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv())
+                        .await
+                        .expect("create response in time")
+                        .expect("outbound channel open");
+                if let Outbound::Text(text) = frame {
+                    let value: Value = serde_json::from_str(&text).expect("JSON frame");
+                    if value["requestId"] == request_id {
+                        break value;
+                    }
+                }
+            };
+            if expect_error {
+                assert_eq!(frame["type"], "rpc_error", "{frame}");
+                assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
+                assert!(
+                    frame["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("'initialPrompt'") && m.contains("'prompt'")),
+                    "{frame}"
+                );
+                assert!(
+                    ctx.core.list_snapshots_async(true, true).await.is_empty(),
+                    "rejected create left a record behind"
+                );
+            } else {
+                assert_eq!(frame["type"], "agent.create.response", "{frame}");
+                assert_eq!(ctx.core.list_snapshots_async(true, true).await.len(), 1);
+            }
+        }
+        let _ = ctx.core.stop().await;
     }
 
     #[tokio::test]

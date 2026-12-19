@@ -3,9 +3,12 @@
 A provider is an adapter that runs one kind of coding agent behind the
 core's `AgentClient` / `AgentSession` traits
 (`crates/agents-core/src/provider.rs`). Adapters live in
-`crates/agents-providers`; the core never spawns a provider process
-itself and never manages provider API keys — providers handle their own
-authentication through their own CLI login.
+`crates/agents-providers`; `agents-core` never spawns a provider process
+itself — the adapters do. Providers handle their own login, and provider
+API keys reach the adapter's child through inherited known key variables,
+configured `env`, or `envPassThrough` (see
+[custom-providers.md](custom-providers.md) and
+[SECURITY.md](../SECURITY.md#agent-authentication)).
 
 User-facing configuration (profiles, custom binaries, ACP agents) is
 [custom-providers.md](custom-providers.md). This doc is for adding or

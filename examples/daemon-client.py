@@ -27,7 +27,8 @@ line. Adding ``--prompt TEXT`` subscribes to the new agent,
 sends ``agent.prompt.request``, prints the prompt
 acknowledgement, then prints the agent's fan-out events until
 the turn's terminal stream event (``turn_completed`` /
-``turn_failed`` / ``turn_canceled``); a failed turn exits 1.
+``turn_failed`` / ``turn_canceled``); a failed turn exits 1 and a
+canceled turn exits 130 (the CLI's canceled-turn code).
 ``--timeout`` bounds the whole exchange, so give a real
 provider more than the 10s default.
 
@@ -621,6 +622,8 @@ def create_and_prompt(ws, provider, cwd, prompt, request_id):
                 raise ClientError(
                     f"turn failed: {event.get('error', 'unknown error')}"
                 )
+            if kind == "turn_canceled":
+                return 130  # canceled turn, like the CLI
             return 0
 
 
