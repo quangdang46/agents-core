@@ -88,6 +88,22 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// not forwardable today; the exemption keeps this table
 /// aligned with the destination long-RPC set if it becomes
 /// forwardable.)
+/// The remaining forwardable destination long RPCs are
+/// exempt on the same alignment: the schedule mutations
+/// (`schedule.create`/`update`/`pause`/`resume`/`delete`)
+/// and `agent.detach` / `agent.attention.acknowledge` wait
+/// on a cross-process flock at the destination,
+/// `agent.mode.set` / `agent.model.set` apply to the
+/// provider and persist the record, `agent.skills.get_status`
+/// queues behind skills convergence work there, and
+/// `plugin.list` / `plugin.logs` queue behind plugin
+/// process state — on a busy destination that queueing can
+/// stack past 30s, and a timeout would invite a duplicate
+/// schedule create or a re-applied setting. The daemon
+/// drift-tests this table against its long-RPC set over
+/// every forwardable RPC ([`FORWARDED_RPC_PERMISSIONS`]),
+/// so a forwardable RPC cannot silently gain or lose the
+/// exemption when either side changes.
 /// Those calls are bounded by the link instead: the keepalive
 /// reader declares the link dead after `keepalive_timeout`
 /// without an inbound frame (pongs count, so a live destination
@@ -95,27 +111,50 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// pending call with outcome unknown; the writer deadline and
 /// explicit invalidation bound the rest. Every other forwarded
 /// RPC keeps the 30s deadline.
+pub const NO_CALL_DEADLINE_RPCS: &[&str] = &[
+    "agent.run",
+    "agent.queue.promote",
+    "agent.provider.switch",
+    "agent.fork",
+    "agent.timeline.rewind",
+    "workspace.archive",
+    "workspace.unarchive",
+    "workspace.recovery.restore",
+    "workspace.create",
+    "workspace.git.status",
+    "workspace.script.run",
+    "provider.list",
+    "agent.list",
+    "workspace.list",
+    "workspace.labels.list",
+    "agent.archive",
+    "agent.delete",
+    "agent.create",
+    // Flock-bound schedule mutations (`schedule.list` is a
+    // prompt read and keeps the deadline).
+    "schedule.create",
+    "schedule.update",
+    "schedule.pause",
+    "schedule.resume",
+    "schedule.delete",
+    // Record-flock / provider-apply agent settings.
+    "agent.detach",
+    "agent.attention.acknowledge",
+    "agent.mode.set",
+    "agent.model.set",
+    // Queue behind destination skills convergence / plugin
+    // process state (the `agent.skills.*` / `plugin.*`
+    // long-RPC classes there).
+    "agent.skills.get_status",
+    "plugin.list",
+    "plugin.logs",
+];
+
 fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
-    match rpc {
-        "agent.run"
-        | "agent.queue.promote"
-        | "agent.provider.switch"
-        | "agent.fork"
-        | "agent.timeline.rewind"
-        | "workspace.archive"
-        | "workspace.unarchive"
-        | "workspace.recovery.restore"
-        | "workspace.create"
-        | "workspace.git.status"
-        | "workspace.script.run"
-        | "provider.list"
-        | "agent.list"
-        | "workspace.list"
-        | "workspace.labels.list"
-        | "agent.archive"
-        | "agent.delete"
-        | "agent.create" => None,
-        _ => Some(prompt_deadline),
+    if NO_CALL_DEADLINE_RPCS.contains(&rpc) {
+        None
+    } else {
+        Some(prompt_deadline)
     }
 }
 /// Bounded outbound queue per link: a stalled destination must
@@ -525,54 +564,71 @@ impl ConnectError {
 /// `workspace.read|hub.execute` for `schedule.list`) do not widen
 /// forwarding — a routed schedule call needs `automation.manage`
 /// in both the caller session and the link principal
-/// (docs/permissions.md, docs/connected-hosts.md).
+/// (docs/permissions.md, docs/connected-hosts.md). The table is
+/// the single source [`forwarded_rpc_permission`] derives from,
+/// so the daemon can drift-test the deadline exemption
+/// ([`NO_CALL_DEADLINE_RPCS`]) against its long-RPC set over
+/// exactly this forwardable set.
+pub const FORWARDED_RPC_PERMISSIONS: &[(&str, &str)] = &[
+    ("agent.list", "workspace.read"),
+    ("agent.queue.list", "workspace.read"),
+    ("agent.logs", "workspace.read"),
+    ("workspace.list", "workspace.read"),
+    ("workspace.git.status", "workspace.read"),
+    ("workspace.recovery.inspect", "workspace.read"),
+    ("agent.create", "workspace.write"),
+    ("agent.run", "workspace.write"),
+    ("agent.prompt", "workspace.write"),
+    ("agent.stop", "workspace.write"),
+    ("agent.archive", "workspace.write"),
+    ("agent.delete", "workspace.write"),
+    ("agent.permission.respond", "workspace.write"),
+    ("agent.provider.switch", "workspace.write"),
+    ("agent.queue.withdraw", "workspace.write"),
+    ("agent.queue.promote", "workspace.write"),
+    ("agent.timeline.rewind", "workspace.write"),
+    ("agent.fork", "workspace.write"),
+    ("agent.detach", "workspace.write"),
+    ("agent.attention.acknowledge", "workspace.write"),
+    ("agent.mode.set", "workspace.write"),
+    ("agent.model.set", "workspace.write"),
+    ("workspace.create", "workspace.write"),
+    // Arbitrary script execution: workspace.write in caller
+    // and link alike, matching the destination gate (no
+    // hub.execute alternative there either).
+    ("workspace.script.run", "workspace.write"),
+    // Destination gates archive/unarchive/recovery on
+    // workspace.manage; forwarding on workspace.write let a
+    // write-only caller attempt (and a write+manage link
+    // principal silently supply) an operation the caller
+    // itself could not perform locally.
+    ("workspace.archive", "workspace.manage"),
+    ("workspace.unarchive", "workspace.manage"),
+    ("workspace.recovery.restore", "workspace.manage"),
+    ("schedule.list", "automation.manage"),
+    ("schedule.create", "automation.manage"),
+    ("schedule.update", "automation.manage"),
+    ("schedule.pause", "automation.manage"),
+    ("schedule.resume", "automation.manage"),
+    ("schedule.delete", "automation.manage"),
+    // provider.list is the destination's daemon.read catalog
+    // read (MCP list_providers); forwarding needs daemon.read
+    // in caller and link alike, like the other daemon.read
+    // reads here.
+    ("server.info", "daemon.read"),
+    ("plugin.list", "daemon.read"),
+    ("plugin.logs", "daemon.read"),
+    ("agent.skills.get_status", "daemon.read"),
+    ("provider.list", "daemon.read"),
+];
+
+/// Caller permission a forwarded RPC requires, from
+/// [`FORWARDED_RPC_PERMISSIONS`]; `None` = not forwardable.
 pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
-    match rpc {
-        "agent.list"
-        | "agent.queue.list"
-        | "agent.logs"
-        | "workspace.list"
-        | "workspace.git.status"
-        | "workspace.recovery.inspect" => Some("workspace.read"),
-        "agent.create"
-        | "agent.run"
-        | "agent.prompt"
-        | "agent.stop"
-        | "agent.archive"
-        | "agent.delete"
-        | "agent.permission.respond"
-        | "agent.provider.switch"
-        | "agent.queue.withdraw"
-        | "agent.queue.promote"
-        | "agent.timeline.rewind"
-        | "agent.fork"
-        | "agent.detach"
-        | "agent.attention.acknowledge"
-        | "agent.mode.set"
-        | "agent.model.set"
-        | "workspace.create"
-        // Arbitrary script execution: workspace.write in
-        // caller and link alike, matching the destination
-        // gate (no hub.execute alternative there either).
-        | "workspace.script.run" => Some("workspace.write"),
-        // Destination gates archive/unarchive/recovery on
-        // workspace.manage; forwarding on workspace.write let a
-        // write-only caller attempt (and a write+manage link
-        // principal silently supply) an operation the caller
-        // itself could not perform locally.
-        "workspace.archive" | "workspace.unarchive" | "workspace.recovery.restore" => {
-            Some("workspace.manage")
-        }
-        "schedule.list" | "schedule.create" | "schedule.update" | "schedule.pause"
-        | "schedule.resume" | "schedule.delete" => Some("automation.manage"),
-        // provider.list is the destination's daemon.read
-        // catalog read (MCP list_providers); forwarding needs
-        // daemon.read in caller and link alike, like the other
-        // daemon.read reads here.
-        "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status"
-        | "provider.list" => Some("daemon.read"),
-        _ => None,
-    }
+    FORWARDED_RPC_PERMISSIONS
+        .iter()
+        .find(|(name, _)| *name == rpc)
+        .map(|(_, permission)| *permission)
 }
 
 /// Validate a forwarded call's envelope fields before any
@@ -3551,18 +3607,59 @@ mod tests {
             "agent.archive",
             "agent.delete",
             "agent.create",
+            // Remaining forwardable destination long RPCs:
+            // flock-bound schedule mutations, record-flock /
+            // provider-apply agent settings, and reads that
+            // queue behind skills convergence / plugin
+            // process state. The daemon drift test pins this
+            // set to its long-RPC classification; this list
+            // pins the names themselves.
+            "schedule.create",
+            "schedule.update",
+            "schedule.pause",
+            "schedule.resume",
+            "schedule.delete",
+            "agent.detach",
+            "agent.attention.acknowledge",
+            "agent.mode.set",
+            "agent.model.set",
+            "agent.skills.get_status",
+            "plugin.list",
+            "plugin.logs",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
+        // Every other forwardable RPC is a prompt RPC at the
+        // destination and keeps the 30s deadline.
         for rpc in [
             "agent.prompt",
             "agent.stop",
+            "agent.queue.list",
+            "agent.queue.withdraw",
+            "agent.logs",
+            "agent.permission.respond",
             "workspace.recovery.inspect",
+            "schedule.list",
             "server.info",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), Some(CALL_TIMEOUT), "{rpc}");
         }
         assert_eq!(CALL_TIMEOUT, Duration::from_secs(30));
+        // Tables stay duplicate-free, and every exempt RPC
+        // is forwardable except the aligned labels.list.
+        let exempt: HashSet<&str> = NO_CALL_DEADLINE_RPCS.iter().copied().collect();
+        assert_eq!(exempt.len(), NO_CALL_DEADLINE_RPCS.len());
+        let forwardable: HashSet<&str> = FORWARDED_RPC_PERMISSIONS
+            .iter()
+            .map(|(rpc, _)| *rpc)
+            .collect();
+        assert_eq!(forwardable.len(), FORWARDED_RPC_PERMISSIONS.len());
+        for rpc in exempt {
+            assert!(
+                forwardable.contains(rpc) || rpc == "workspace.labels.list",
+                "{rpc} exempt but not forwardable"
+            );
+        }
     }
 
     #[derive(Clone, Copy, PartialEq)]
