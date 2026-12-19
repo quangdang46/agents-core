@@ -1949,12 +1949,12 @@ fn parse_freshness_subscriptions(body: &Value) -> Result<Vec<FreshnessSubscripti
 /// whose serialized form fits the 64 KiB record budget (same cap
 /// as plugin settings). Anything else is malformed, not a clear.
 fn req_metadata(body: &Value) -> Option<std::collections::HashMap<String, Value>> {
+    const MAX_METADATA_BYTES: usize = 64 * 1024;
     let obj = body.get("metadata")?.as_object()?;
-    if serde_json::to_string(obj)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
-        > 64 * 1024
-    {
+    // Counted with the capped writer, never serialized to
+    // measure: a metadata object on a large inbound frame
+    // must not allocate a second full copy just to refuse it.
+    if agents_core::serialized_len_capped(obj, MAX_METADATA_BYTES) > MAX_METADATA_BYTES {
         return None;
     }
     Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -6352,6 +6352,25 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
+            // Early serialized cap, before cloning the patch
+            // into the detached unit (and its config-update
+            // queue / flock wait): the store re-checks, this
+            // keeps a huge patch from being cloned and queued
+            // just to be refused there.
+            if agents_core::serialized_len_capped(patch, agents_core::MAX_CONFIG_PATCH_BYTES)
+                > agents_core::MAX_CONFIG_PATCH_BYTES
+            {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    &format!(
+                        "daemon.config.update patch exceeds {} byte limit",
+                        agents_core::MAX_CONFIG_PATCH_BYTES
+                    ),
+                );
+                return;
+            }
             // Patch + provider reload run detached behind a
             // commit gate + epoch snapshot claimed inside the
             // config flock: aborting/evicting this session
@@ -11624,6 +11643,29 @@ async fn dispatch_admitted_inner(
 #[cfg(test)]
 mod bounds_tests {
     use super::*;
+
+    #[test]
+    fn req_metadata_serialized_cap_boundary() {
+        // `{"k":""}` is 8 serialized bytes: exactly 64 KiB
+        // passes, one byte over refuses, huge refuses.
+        let at_cap = json!({ "metadata": { "k": "x".repeat(64 * 1024 - 8) } });
+        let metadata = req_metadata(&at_cap).expect("at-cap metadata passes");
+        assert_eq!(metadata["k"].as_str().unwrap().len(), 64 * 1024 - 8);
+        let over_cap = json!({ "metadata": { "k": "x".repeat(64 * 1024 - 7) } });
+        assert!(req_metadata(&over_cap).is_none(), "over-cap refused");
+        let huge = json!({ "metadata": { "k": "x".repeat(8 * 1024 * 1024) } });
+        assert!(req_metadata(&huge).is_none(), "huge refused");
+        assert!(req_metadata(&json!({})).is_none(), "missing refused");
+        assert!(
+            req_metadata(&json!({ "metadata": "nope" })).is_none(),
+            "non-object refused"
+        );
+        assert_eq!(
+            req_metadata(&json!({ "metadata": {} })).unwrap().len(),
+            0,
+            "empty object passes"
+        );
+    }
 
     #[test]
     fn session_state_debug_redacts_pending_bearer() {

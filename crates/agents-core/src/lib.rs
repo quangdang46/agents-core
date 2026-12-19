@@ -84,7 +84,7 @@ pub use config::{
     ProviderThinkingOption, RelaySettings, SkillsSettings, ToolPolicyConfig,
     MAX_CATALOG_REFRESH_TIMEOUT_MS, PROVIDER_OVERRIDE_KEYS,
 };
-pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
+pub use config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore, MAX_CONFIG_PATCH_BYTES};
 pub use error::{AgentsError, Result, INVALID_CONFIG_CLI_ALIAS};
 pub use events::{CoreEvent, EventBus, EventReceiver};
 pub use forge::{ForgeAdapterRegistration, ForgeRegistry};
