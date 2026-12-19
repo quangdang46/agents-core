@@ -2461,6 +2461,75 @@ impl DispatchingBatch {
     }
 }
 
+/// Dead-entry sweep threshold for [`WeakEntryMap`]: below this
+/// many entries a full sweep costs more (in lock hold time on
+/// every access) than the dead ids it would reclaim.
+const WEAK_ENTRY_SWEEP_THRESHOLD: usize = 64;
+
+/// Per-id `Weak` entries (`op_locks`, `timeline_locks`,
+/// `queue_persist_locks`, `queue_sync_gates`,
+/// `workspace_lanes`): the live entry for an id, minting one
+/// only when no holder/waiter (or, for a sync gate, detached
+/// permit) keeps the old one alive — exactly when minting
+/// cannot split the critical section.
+///
+/// The fast path touches only the requested id: a live entry is
+/// upgraded and returned, a dead one is replaced in place.
+/// Other ids' dead entries are reclaimed by a full sweep, but
+/// only amortized: a sweep runs when the map has grown to
+/// twice its post-sweep size (or past
+/// [`WEAK_ENTRY_SWEEP_THRESHOLD`]), or after as many accesses
+/// as there are entries — whichever comes first. Either trigger
+/// charges the O(n) sweep to O(n) accesses/inserts since the
+/// last one, so access stays O(1) amortized instead of scanning
+/// every id ever seen under the map lock on each lock
+/// acquisition. Entries between sweeps are bounded by the
+/// threshold or twice the count live at the last sweep,
+/// whichever is larger; a dead one holds only the id string
+/// and a `Weak`, never the lock itself.
+struct WeakEntryMap<T> {
+    entries: HashMap<String, Weak<T>>,
+    accesses_since_sweep: usize,
+    sweep_at_len: usize,
+}
+
+impl<T> WeakEntryMap<T> {
+    fn new() -> Self {
+        WeakEntryMap {
+            entries: HashMap::new(),
+            accesses_since_sweep: 0,
+            sweep_at_len: WEAK_ENTRY_SWEEP_THRESHOLD + 1,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_or_insert(&mut self, id: &str, make: impl FnOnce() -> Arc<T>) -> Arc<T> {
+        self.accesses_since_sweep = self.accesses_since_sweep.saturating_add(1);
+        if self.entries.len() >= self.sweep_at_len
+            || (self.entries.len() > WEAK_ENTRY_SWEEP_THRESHOLD
+                && self.accesses_since_sweep >= self.entries.len())
+        {
+            self.entries.retain(|_, entry| entry.strong_count() > 0);
+            self.accesses_since_sweep = 0;
+            self.sweep_at_len = self
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(WEAK_ENTRY_SWEEP_THRESHOLD + 1);
+        }
+        if let Some(entry) = self.entries.get(id).and_then(Weak::upgrade) {
+            return entry;
+        }
+        let entry = make();
+        self.entries.insert(id.to_string(), Arc::downgrade(&entry));
+        entry
+    }
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -2492,15 +2561,16 @@ struct Inner {
     /// seed scan, write+sync) without holding the global
     /// `projections` mutex across blocking IO, so one agent's
     /// slow disk no longer stalls every other agent's appends
-    /// and snapshots. Weak entries pruned on access, like
-    /// `op_locks`. Delete/discard/retire take the same lock
-    /// around their mirror+durable teardown/rebuild, so an
-    /// in-flight append cannot resurrect a removed timeline
-    /// or overwrite a rewound mirror. Lock order is always
+    /// and snapshots. Weak entries, swept amortized like
+    /// `op_locks` (see `WeakEntryMap`). Delete/discard/retire
+    /// take the same lock around their mirror+durable
+    /// teardown/rebuild, so an in-flight append cannot
+    /// resurrect a removed timeline or overwrite a rewound
+    /// mirror. Lock order is always
     /// `op_locks` (when held by the caller) → this → the
     /// brief `projections` lock; nothing acquires an op lock
     /// while holding this one.
-    timeline_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    timeline_locks: Mutex<WeakEntryMap<Mutex<()>>>,
     machines: Mutex<HashMap<String, ManagedAgent>>,
     sessions: Mutex<HashMap<String, Arc<dyn AgentSession>>>,
     /// Sessions a stop drained from `sessions` but has not
@@ -2548,11 +2618,11 @@ struct Inner {
     /// in-memory admit and the claim+persist, and the abort
     /// rollback cleanup takes the same lock, so the
     /// phase-aware guard semantics are per-agent exactly as
-    /// they were global. Weak entries pruned on access, like
-    /// `op_locks`: a fresh lock is minted only when no
+    /// they were global. Weak entries, swept amortized like
+    /// `op_locks` (see `WeakEntryMap`): a fresh lock is minted only when no
     /// holder/waiter remains, which is exactly when minting
     /// one cannot split the critical section.
-    queue_persist_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    queue_persist_locks: Mutex<WeakEntryMap<Mutex<()>>>,
     /// Per-agent one-permit gates for the durable queue sync
     /// itself. The permit is acquired before the snapshot and
     /// moved into the `spawn_blocking` closure, so it is
@@ -2570,7 +2640,7 @@ struct Inner {
     /// writes themselves). Lock order: the agent's
     /// `queue_persist_locks` entry -> its gate -> the sqlite
     /// store lock; nothing takes them in reverse.
-    queue_sync_gates: Mutex<HashMap<String, Weak<Semaphore>>>,
+    queue_sync_gates: Mutex<WeakEntryMap<Semaphore>>,
     /// Test seam (see `QueuePersistTestGate`): when installed,
     /// the next queue persist/claim sync blocks in its
     /// blocking closure until the test releases it.
@@ -2650,22 +2720,23 @@ struct Inner {
     /// queue drain, provider-switch execution) against archive /
     /// close / delete for the same agent, so a switch can never
     /// swap the record/session under a running turn or an archive
-    /// in flight. Weak entries, pruned on access: the lock lives
-    /// exactly as long as some caller holds it (holder or
-    /// waiter), so the map cannot grow one entry per agent id
-    /// ever dispatched. A fresh lock is only minted when no
-    /// holder/waiter remains, which is exactly when minting one
-    /// cannot split the critical section.
-    op_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// in flight. Weak entries, swept amortized (see
+    /// `WeakEntryMap`): the lock lives exactly as long as some
+    /// caller holds it (holder or waiter), so the map cannot
+    /// grow one entry per agent id ever dispatched. A fresh
+    /// lock is only minted when no holder/waiter remains,
+    /// which is exactly when minting one cannot split the
+    /// critical section.
+    op_locks: Mutex<WeakEntryMap<Mutex<()>>>,
     /// Per-workspace archive lane (docs/agent-lifecycle.md):
     /// archive and undo/restore for one workspace serialize in
     /// arrival order across every connection; an undo arriving
     /// while an archive runs aborts it at its next checkpoint.
-    /// Weak entries pruned on access, like `op_locks`: a lane
+    /// Weak entries, swept amortized like `op_locks`: a lane
     /// (and its arrival-seq state, only ever compared among
     /// concurrent holders) dies with its last holder instead of
     /// accumulating one entry per workspace id ever archived.
-    workspace_lanes: Mutex<HashMap<String, Weak<WorkspaceLane>>>,
+    workspace_lanes: Mutex<WeakEntryMap<WorkspaceLane>>,
     /// In-flight session creations per provider (see
     /// [`SessionCreationGuard`]).
     session_creations: Arc<std::sync::Mutex<HashMap<String, usize>>>,
@@ -3027,7 +3098,7 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
-                timeline_locks: Mutex::new(HashMap::new()),
+                timeline_locks: Mutex::new(WeakEntryMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 pending_stop_sessions: Mutex::new(Vec::new()),
@@ -3035,8 +3106,8 @@ impl AgentsCore {
                 session_clients: Mutex::new(HashMap::new()),
                 session_fingerprints: Mutex::new(HashMap::new()),
                 queues: Mutex::new(HashMap::new()),
-                queue_persist_locks: Mutex::new(HashMap::new()),
-                queue_sync_gates: Mutex::new(HashMap::new()),
+                queue_persist_locks: Mutex::new(WeakEntryMap::new()),
+                queue_sync_gates: Mutex::new(WeakEntryMap::new()),
                 #[cfg(test)]
                 queue_persist_test_gate: std::sync::Mutex::new(None),
                 queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3050,8 +3121,8 @@ impl AgentsCore {
                 #[cfg(test)]
                 fail_next_steer_receipt_transition: AtomicBool::new(false),
                 creation_lock: Mutex::new(()),
-                op_locks: Mutex::new(HashMap::new()),
-                workspace_lanes: Mutex::new(HashMap::new()),
+                op_locks: Mutex::new(WeakEntryMap::new()),
+                workspace_lanes: Mutex::new(WeakEntryMap::new()),
                 session_creations: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 pending_permissions: Mutex::new(HashMap::new()),
                 idle_collect_not_before: Mutex::new(HashMap::new()),
@@ -3920,27 +3991,16 @@ impl AgentsCore {
 
     /// One entry of a per-id Weak map (`op_locks`,
     /// `timeline_locks`, `queue_persist_locks`,
-    /// `queue_sync_gates`, `workspace_lanes`): the live entry
-    /// for `id`, minting one only when no holder/waiter (or,
-    /// for a sync gate, detached permit) keeps the old one
-    /// alive — exactly when minting cannot split the critical
-    /// section. Dead Weak entries are pruned on every access,
-    /// so the map holds only entries some caller currently
-    /// holds or waits on and cannot grow one entry per id
-    /// ever seen.
+    /// `queue_sync_gates`, `workspace_lanes`); see
+    /// [`WeakEntryMap`] for the identity invariant (mint only
+    /// when no holder/waiter/permit remains) and the amortized
+    /// dead-entry sweep.
     async fn weak_entry<T>(
-        map: &Mutex<HashMap<String, Weak<T>>>,
+        map: &Mutex<WeakEntryMap<T>>,
         id: &str,
         make: impl FnOnce() -> Arc<T>,
     ) -> Arc<T> {
-        let mut entries = map.lock().await;
-        entries.retain(|_, entry| entry.strong_count() > 0);
-        if let Some(entry) = entries.get(id).and_then(Weak::upgrade) {
-            return entry;
-        }
-        let entry = make();
-        entries.insert(id.to_string(), Arc::downgrade(&entry));
-        entry
+        map.lock().await.get_or_insert(id, make)
     }
 
     /// The per-agent operation lock (see `Inner::op_locks`).
@@ -22901,21 +22961,120 @@ mod start_mode_tests {
         stop.await.unwrap().unwrap();
     }
 
+    #[test]
+    fn weak_entry_map_fast_path_touches_only_the_requested_id() {
+        let mut map = WeakEntryMap::<Mutex<()>>::new();
+        let a = map.get_or_insert("a", || Arc::new(Mutex::new(())));
+        let same_a = map.get_or_insert("a", || Arc::new(Mutex::new(())));
+        assert!(Arc::ptr_eq(&a, &same_a), "live entry is shared");
+        let dead_a = Arc::downgrade(&a);
+        drop(a);
+        drop(same_a);
+        assert!(dead_a.upgrade().is_none());
+        // Below the sweep threshold, accessing another id does
+        // not scan/prune the dead entry; it lingers (bounded by
+        // the threshold) until an amortized sweep.
+        let b = map.get_or_insert("b", || Arc::new(Mutex::new(())));
+        assert_eq!(map.len(), 2, "no full sweep on the fast path");
+        // Re-accessing the dead id replaces only that entry and
+        // mints fresh, since no holder remained to split from.
+        let a2 = map.get_or_insert("a", || Arc::new(Mutex::new(())));
+        assert_eq!(map.len(), 2);
+        let same_b = map.get_or_insert("b", || Arc::new(Mutex::new(())));
+        assert!(Arc::ptr_eq(&b, &same_b), "other live entry untouched");
+        let same_a2 = map.get_or_insert("a", || Arc::new(Mutex::new(())));
+        assert!(Arc::ptr_eq(&a2, &same_a2));
+    }
+
+    #[test]
+    fn weak_entry_map_sweeps_dead_entries_past_threshold() {
+        let mut map = WeakEntryMap::<Mutex<()>>::new();
+        for i in 0..=WEAK_ENTRY_SWEEP_THRESHOLD {
+            drop(map.get_or_insert(&format!("dead-{i}"), || Arc::new(Mutex::new(()))));
+        }
+        assert_eq!(
+            map.len(),
+            WEAK_ENTRY_SWEEP_THRESHOLD + 1,
+            "dead entries bounded by the threshold before a sweep"
+        );
+        let live = map.get_or_insert("live", || Arc::new(Mutex::new(())));
+        assert_eq!(map.len(), 1, "sweep pruned every dead entry");
+        let same = map.get_or_insert("live", || Arc::new(Mutex::new(())));
+        assert!(Arc::ptr_eq(&live, &same), "sweep keeps live identity");
+    }
+
+    #[test]
+    fn weak_entry_map_access_sweep_reclaims_after_shrink() {
+        let mut map = WeakEntryMap::<Mutex<()>>::new();
+        let mut held: Vec<Arc<Mutex<()>>> = (0..100)
+            .map(|i| map.get_or_insert(&format!("id-{i}"), || Arc::new(Mutex::new(()))))
+            .collect();
+        let keep = held.remove(0);
+        drop(held);
+        // One access does not sweep the 99 dead entries...
+        let same = map.get_or_insert("id-0", || Arc::new(Mutex::new(())));
+        assert!(Arc::ptr_eq(&keep, &same));
+        assert_eq!(map.len(), 100, "no full sweep on every access");
+        // ...but as many accesses as entries amortizes one.
+        for _ in 0..100 {
+            let same = map.get_or_insert("id-0", || Arc::new(Mutex::new(())));
+            assert!(Arc::ptr_eq(&keep, &same), "identity survives the sweep");
+        }
+        assert_eq!(map.len(), 1, "access-amortized sweep pruned the dead");
+    }
+
+    #[test]
+    fn weak_entry_map_growth_sweep_bounds_dead_after_large_live_set() {
+        let mut map = WeakEntryMap::<Mutex<()>>::new();
+        let held: Vec<Arc<Mutex<()>>> = (0..100)
+            .map(|i| map.get_or_insert(&format!("id-{i}"), || Arc::new(Mutex::new(()))))
+            .collect();
+        drop(held);
+        // Insert-only workload: accesses and length grow
+        // together, so the access trigger alone would never
+        // fire; the growth trigger (twice the post-sweep size)
+        // must bound the map instead of accumulating forever.
+        let mut max_len = map.len();
+        for i in 0..200 {
+            drop(map.get_or_insert(&format!("new-{i}"), || Arc::new(Mutex::new(()))));
+            max_len = max_len.max(map.len());
+        }
+        assert!(
+            max_len <= 130,
+            "map stayed bounded while inserting dead ids, peaked at {max_len}"
+        );
+        assert!(
+            map.len() <= WEAK_ENTRY_SWEEP_THRESHOLD + 1,
+            "final len {}",
+            map.len()
+        );
+    }
+
     #[tokio::test]
-    async fn weak_per_id_maps_prune_dead_entries() {
+    async fn weak_per_id_maps_share_live_entries() {
         let home = tempfile::tempdir().unwrap();
         let (core, _sessions, _turns) = counting_core(home.path()).await;
-        // Same lock while a holder lives; pruned once dropped.
+        // Same lock while a holder lives. Once dropped, the
+        // dead entry lingers below the sweep threshold (see
+        // WeakEntryMap) and is replaced on re-access.
         let lock = core.agent_op_lock("agent-a").await;
         let same = core.agent_op_lock("agent-a").await;
         assert!(Arc::ptr_eq(&lock, &same), "live lock is shared");
+        let dead = Arc::downgrade(&lock);
         drop(lock);
         drop(same);
+        assert!(dead.upgrade().is_none());
         let _other = core.agent_op_lock("agent-b").await;
         assert_eq!(
             core.inner.op_locks.lock().await.len(),
-            1,
-            "dead op_lock entry pruned on access"
+            2,
+            "dead entry not swept below the threshold"
+        );
+        let _again = core.agent_op_lock("agent-a").await;
+        assert_eq!(
+            core.inner.op_locks.lock().await.len(),
+            2,
+            "re-access replaces the dead entry in place"
         );
         // Same for workspace lanes.
         let lane = core.workspace_lane("ws-a").await;
@@ -22924,15 +23083,11 @@ mod start_mode_tests {
         drop(lane);
         drop(same_lane);
         let _other_lane = core.workspace_lane("ws-b").await;
-        assert_eq!(
-            core.inner.workspace_lanes.lock().await.len(),
-            1,
-            "dead workspace lane entry pruned on access"
-        );
+        assert_eq!(core.inner.workspace_lanes.lock().await.len(), 2);
         // Same for the per-agent queue persist locks and sync
-        // gates: shared while held, distinct per agent, pruned
-        // once dead. A sync gate also stays shared while an
-        // owned permit (a detached sync) holds it.
+        // gates: shared while held, distinct per agent. A sync
+        // gate also stays shared while an owned permit (a
+        // detached sync) holds it.
         let persist = core.queue_persist_lock("agent-a").await;
         let same_persist = core.queue_persist_lock("agent-a").await;
         assert!(Arc::ptr_eq(&persist, &same_persist));
@@ -22942,7 +23097,7 @@ mod start_mode_tests {
         drop(same_persist);
         drop(other_persist);
         let _again = core.queue_persist_lock("agent-c").await;
-        assert_eq!(core.inner.queue_persist_locks.lock().await.len(), 1);
+        assert_eq!(core.inner.queue_persist_locks.lock().await.len(), 3);
         let gate = core.queue_sync_gate("agent-a").await;
         let permit = gate.clone().acquire_owned().await.unwrap();
         drop(gate);
@@ -22956,7 +23111,7 @@ mod start_mode_tests {
         assert_eq!(same_gate.available_permits(), 1);
         drop(same_gate);
         let _other_gate = core.queue_sync_gate("agent-b").await;
-        assert_eq!(core.inner.queue_sync_gates.lock().await.len(), 1);
+        assert_eq!(core.inner.queue_sync_gates.lock().await.len(), 2);
     }
 
     #[tokio::test]

@@ -141,7 +141,11 @@ struct RingShared {
 /// (the tokio broadcast error types are reused so call sites
 /// keep their lag handling), then resume at the oldest retained
 /// event. A receiver created now starts at the next published
-/// event, like `broadcast::Sender::subscribe`.
+/// event, like `broadcast::Sender::subscribe`. Publishing with
+/// no receivers advances the sequence without charging or
+/// retaining the event (and drops any ring left behind by the
+/// last receiver): a later subscriber neither replays it nor
+/// is told it lagged behind it.
 pub struct EventBus {
     shared: Arc<RingShared>,
 }
@@ -217,26 +221,59 @@ impl EventBus {
 
     /// Publish an event, evicting oldest events past the count or
     /// byte bound. Returns the number of receivers. Publishing
-    /// never blocks and never fails when nobody listens.
+    /// never blocks and never fails when nobody listens: with no
+    /// receivers the sequence still advances (so a subscriber
+    /// created later starts after this event, with no replay and
+    /// no lag report for it), but the event is neither charged
+    /// against the byte budget nor retained, and any ring the
+    /// last receiver left behind is dropped instead of pinning
+    /// its bytes until some future publish evicts them.
     pub fn publish(&self, event: CoreEvent) -> usize {
-        let bytes = event_bytes(&event);
-        let receivers = {
+        // Peek before charging: `event_bytes` walks the payload,
+        // which is wasted work when nobody can receive it. The
+        // receiver count is rechecked under the lock after
+        // charging, since the last receiver may drop meanwhile.
+        {
             let mut state = self.shared.state.lock().unwrap();
-            while !state.events.is_empty()
-                && (state.events.len() >= self.shared.capacity
-                    || state.queued_bytes.saturating_add(bytes) > self.shared.byte_budget)
-            {
-                if let Some((_, _, evicted)) = state.events.pop_front() {
-                    state.queued_bytes = state.queued_bytes.saturating_sub(evicted);
-                }
+            if state.receiver_count == 0 {
+                state.next_seq += 1;
+                let stale = std::mem::take(&mut state.events);
+                state.queued_bytes = 0;
+                drop(state);
+                drop(stale);
+                return 0;
             }
-            let seq = state.next_seq;
-            state.next_seq += 1;
-            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
-            state.events.push_back((seq, Arc::new(event), bytes));
-            state.receiver_count
+        }
+        let bytes = event_bytes(&event);
+        let (receivers, stale) = {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.receiver_count == 0 {
+                state.next_seq += 1;
+                let stale = std::mem::take(&mut state.events);
+                state.queued_bytes = 0;
+                (0, stale)
+            } else {
+                while !state.events.is_empty()
+                    && (state.events.len() >= self.shared.capacity
+                        || state.queued_bytes.saturating_add(bytes) > self.shared.byte_budget)
+                {
+                    if let Some((_, _, evicted)) = state.events.pop_front() {
+                        state.queued_bytes = state.queued_bytes.saturating_sub(evicted);
+                    }
+                }
+                let seq = state.next_seq;
+                state.next_seq += 1;
+                state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+                state.events.push_back((seq, Arc::new(event), bytes));
+                (state.receiver_count, VecDeque::new())
+            }
         };
-        self.shared.notify.notify_waiters();
+        // Dropped outside the lock: freeing a retained ring can
+        // deallocate large payloads.
+        drop(stale);
+        if receivers > 0 {
+            self.shared.notify.notify_waiters();
+        }
         receivers
     }
 
@@ -266,55 +303,73 @@ impl Drop for EventReceiver {
 }
 
 impl EventReceiver {
-    fn poll(&mut self) -> Result<Option<CoreEvent>, broadcast::error::RecvError> {
-        // Clone only the Arc under the lock; clone the
-        // (potentially large) event itself after dropping it so
-        // publishers/other receivers are not stalled behind it.
-        let found = {
-            let state = self.shared.state.lock().unwrap();
-            if let Some((oldest, _, _)) = state.events.front() {
-                if self.cursor < *oldest {
-                    let lagged = *oldest - self.cursor;
-                    self.cursor = *oldest;
-                    return Err(broadcast::error::RecvError::Lagged(lagged));
-                }
-                // Seqs are contiguous from `oldest` (publish
-                // assigns next_seq, eviction pops the front), so
-                // the cursor indexes directly instead of scanning
-                // the ring on every poll.
-                let index = usize::try_from(self.cursor - *oldest).unwrap_or(usize::MAX);
-                match state.events.get(index) {
-                    Some((seq, event, _)) if *seq == self.cursor => {
-                        let event = event.clone();
-                        self.cursor += 1;
-                        Some(event)
-                    }
-                    _ if state.sender_count == 0 => {
-                        return Err(broadcast::error::RecvError::Closed);
-                    }
-                    _ => None,
-                }
-            } else if state.sender_count == 0 {
-                return Err(broadcast::error::RecvError::Closed);
-            } else {
-                None
+    /// Poll for the next event as the ring's shared `Arc`, so a
+    /// caller that may discard it (see [`AgentSubscription`])
+    /// filters before paying for a deep clone of a potentially
+    /// large payload. The cursor advances only when an event
+    /// (or a lag report) is handed back.
+    fn poll_arc(&mut self) -> Result<Option<Arc<CoreEvent>>, broadcast::error::RecvError> {
+        let state = self.shared.state.lock().unwrap();
+        if let Some((oldest, _, _)) = state.events.front() {
+            if self.cursor < *oldest {
+                let lagged = *oldest - self.cursor;
+                self.cursor = *oldest;
+                return Err(broadcast::error::RecvError::Lagged(lagged));
             }
-        };
-        Ok(found.map(|event| (*event).clone()))
+            // Seqs are contiguous from `oldest` (publish assigns
+            // next_seq, eviction pops the front, and a
+            // no-receiver publish clears the ring), so the cursor
+            // indexes directly instead of scanning the ring on
+            // every poll.
+            let index = usize::try_from(self.cursor - *oldest).unwrap_or(usize::MAX);
+            match state.events.get(index) {
+                Some((seq, event, _)) if *seq == self.cursor => {
+                    let event = event.clone();
+                    self.cursor += 1;
+                    Ok(Some(event))
+                }
+                _ if state.sender_count == 0 => Err(broadcast::error::RecvError::Closed),
+                _ => Ok(None),
+            }
+        } else if self.cursor < state.next_seq {
+            // The ring was cleared past this cursor (a
+            // no-receiver publish after the last other receiver
+            // dropped cannot strand a live cursor this way, but
+            // report the gap as lag rather than waiting forever
+            // for a seq that will never be retained).
+            let lagged = state.next_seq - self.cursor;
+            self.cursor = state.next_seq;
+            Err(broadcast::error::RecvError::Lagged(lagged))
+        } else if state.sender_count == 0 {
+            Err(broadcast::error::RecvError::Closed)
+        } else {
+            Ok(None)
+        }
     }
 
-    pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {
+    fn poll(&mut self) -> Result<Option<CoreEvent>, broadcast::error::RecvError> {
+        // Clone the (potentially large) event itself after
+        // `poll_arc` has dropped the lock, so publishers/other
+        // receivers are not stalled behind it.
+        Ok(self.poll_arc()?.map(|event| (*event).clone()))
+    }
+
+    async fn recv_arc(&mut self) -> Result<Arc<CoreEvent>, broadcast::error::RecvError> {
         loop {
             let shared = self.shared.clone();
             let notified = shared.notify.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            match self.poll() {
+            match self.poll_arc() {
                 Ok(Some(event)) => return Ok(event),
                 Ok(None) => notified.await,
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {
+        Ok((*self.recv_arc().await?).clone())
     }
 
     pub fn try_recv(&mut self) -> Result<CoreEvent, broadcast::error::TryRecvError> {
@@ -355,9 +410,13 @@ pub struct AgentSubscription {
 impl AgentSubscription {
     pub async fn recv(&mut self) -> Result<CoreEvent, broadcast::error::RecvError> {
         loop {
-            let event = self.rx.recv().await?;
+            // Filter on the shared Arc: a non-matching event is
+            // discarded without the deep clone every other
+            // agent's subscription would otherwise pay for it.
+            // Lag/closed propagate unchanged.
+            let event = self.rx.recv_arc().await?;
             if event.agent_id() == Some(self.agent_id.as_str()) {
-                return Ok(event);
+                return Ok((*event).clone());
             }
         }
     }
@@ -407,6 +466,127 @@ mod tests {
             }),
             0
         );
+        assert_eq!(bus.queued_bytes(), 0, "no receiver: nothing retained");
+    }
+
+    #[tokio::test]
+    async fn publish_without_receivers_no_charge_no_replay_no_lag() {
+        let bus = EventBus::with_limits(1024, 250);
+        // Oversize for the budget, but with no receiver it is
+        // neither charged nor retained, however often published.
+        for _ in 0..3 {
+            assert_eq!(bus.publish(big_stream("a", 500)), 0);
+        }
+        assert_eq!(bus.queued_bytes(), 0);
+        // The sequence advanced past those events, so a later
+        // subscriber starts after them: no replay, and no lag
+        // report for events it never could have received.
+        let mut rx = bus.subscribe();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "after".into(),
+        });
+        assert_eq!(rx.recv().await.unwrap().agent_id(), Some("after"));
+    }
+
+    #[tokio::test]
+    async fn publish_after_last_receiver_drops_clears_retained_ring() {
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        bus.publish(big_stream("a", 500));
+        assert!(bus.queued_bytes() > 0);
+        drop(rx);
+        // Nobody can receive the retained ring now; the next
+        // publish drops it instead of pinning its bytes, and
+        // retains nothing of its own.
+        assert_eq!(bus.publish(big_stream("a", 500)), 0);
+        assert_eq!(bus.queued_bytes(), 0);
+        let mut rx = bus.subscribe();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "after".into(),
+        });
+        assert_eq!(rx.recv().await.unwrap().agent_id(), Some("after"));
+    }
+
+    #[test]
+    fn closed_without_replay_after_no_receiver_publish() {
+        let bus = EventBus::new();
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "before".into(),
+        });
+        let mut rx = bus.subscribe();
+        drop(bus);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn poll_arc_shares_the_retained_event() {
+        // Both receivers get the ring's Arc itself; the deep
+        // clone happens only in `poll`/`recv` (or, for an agent
+        // subscription, only after the filter matches).
+        let bus = EventBus::new();
+        let mut rx1 = bus.subscribe();
+        let mut rx2 = bus.subscribe();
+        bus.publish(big_stream("a", 500));
+        let first = rx1.poll_arc().unwrap().unwrap();
+        let second = rx2.poll_arc().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn agent_subscription_lag_then_resume_then_closed() {
+        let bus = EventBus::with_limits(2, EVENT_CHANNEL_BYTES_BUDGET);
+        let mut sub = bus.subscribe_agent("a1");
+        // Capacity 2: the third publish evicts the first, which
+        // the subscription had not read (matching or not, lag is
+        // reported, then it resumes at the oldest retained).
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "other".into(),
+        });
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "a1".into(),
+        });
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "a1".into(),
+        });
+        assert!(matches!(
+            sub.recv().await,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
+        assert_eq!(sub.recv().await.unwrap().agent_id(), Some("a1"));
+        assert_eq!(sub.recv().await.unwrap().agent_id(), Some("a1"));
+        drop(bus);
+        assert!(matches!(
+            sub.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn agent_subscription_closed_after_filtering_nonmatching() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe_agent("a1");
+        bus.publish(CoreEvent::AgentState {
+            agent_id: "other".into(),
+        });
+        drop(bus);
+        // The non-matching event is consumed by the filter and
+        // the close surfaces instead of waiting for a match
+        // that can no longer arrive.
+        assert!(matches!(
+            sub.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
     }
 
     fn big_stream(agent: &str, text_len: usize) -> CoreEvent {
