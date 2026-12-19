@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Minimal daemon client example: list agents / stream events.
+"""Minimal daemon client example: list agents, stream events,
+or create an agent and prompt it.
 
 Standard library only -- the WebSocket framing below is the whole
 client, so this file doubles as a readable sketch of the wire
@@ -19,6 +20,17 @@ they arrive. Streaming ends after ``--max-events`` events, when
 ``--timeout`` seconds have elapsed (exit 0), or on Ctrl-C
 (exit 130).
 
+With ``--create`` it instead sends ``agent.create.request``
+(``--provider``, default ``mock``; ``--cwd``, default the
+current directory) and prints the create payload as one JSON
+line. Adding ``--prompt TEXT`` subscribes to the new agent,
+sends ``agent.prompt.request``, prints the prompt
+acknowledgement, then prints the agent's fan-out events until
+the turn's terminal stream event (``turn_completed`` /
+``turn_failed`` / ``turn_canceled``); a failed turn exits 1.
+``--timeout`` bounds the whole exchange, so give a real
+provider more than the 10s default.
+
 Usage:
 
     # start a daemon first (scratch home/port shown; the defaults
@@ -28,6 +40,9 @@ Usage:
     # stream one agent's events (id from the list output above)
     python3 examples/daemon-client.py ws://127.0.0.1:6767 \\
         --home /tmp/agents-home --subscribe <agent-id> --timeout 60
+    # create a mock agent and prompt it (no provider CLI needed)
+    python3 examples/daemon-client.py ws://127.0.0.1:6767 \\
+        --home /tmp/agents-home --create --prompt "Say hello"
 
 The local credential is owner-equivalent, so -- like the CLI --
 this example refuses to send it to a non-loopback host. Remote
@@ -508,10 +523,112 @@ def subscribe_stream(ws, agent_id, max_events, request_id):
     return 0
 
 
+TERMINAL_STREAM_EVENTS = ("turn_completed", "turn_failed", "turn_canceled")
+
+
+def _await_response(ws, request_id, response_type, pending):
+    """Read until the response for ``request_id``; frames that
+    are not that response are appended to ``pending`` in
+    arrival order (events can race ahead of an ack)."""
+    while True:
+        inner = unwrap(recv_json(ws))
+        if not isinstance(inner, dict):
+            continue
+        if inner.get("requestId") == request_id:
+            if inner.get("type") == "rpc_error":
+                raise_for_rpc_error(inner)
+            if inner.get("type") == response_type:
+                return inner.get("payload")
+            continue
+        if len(pending) >= 1024:
+            raise ClientError("daemon sent over 1024 events before the ack")
+        pending.append(inner)
+
+
+def create_and_prompt(ws, provider, cwd, prompt, request_id):
+    """agent.create.request, then optionally subscribe +
+    agent.prompt.request and stream until the terminal event.
+
+    Prints the create payload, the subscribe ack, the prompt
+    ack, and each event for the agent as one JSON line each.
+    """
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "agent.create.request",
+                "requestId": f"{request_id}-create",
+                "provider": provider,
+                "cwd": cwd,
+            }
+        )
+    )
+    pending = []
+    payload = _await_response(
+        ws, f"{request_id}-create", "agent.create.response", pending
+    )
+    print_json_line(payload)
+    agent = payload.get("agent") if isinstance(payload, dict) else None
+    agent_id = agent.get("id") if isinstance(agent, dict) else None
+    if not agent_id:
+        raise ClientError("agent.create.response carried no agent id")
+    if prompt is None:
+        return 0
+    # Subscribe before prompting so no turn event is missed;
+    # events racing ahead of either ack are buffered, not lost.
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "agent.subscribe.request",
+                "requestId": f"{request_id}-subscribe",
+                "agentId": agent_id,
+            }
+        )
+    )
+    ack = _await_response(
+        ws, f"{request_id}-subscribe", "agent.subscribe.response", pending
+    )
+    print_json_line(ack)
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "agent.prompt.request",
+                "requestId": f"{request_id}-prompt",
+                "agentId": agent_id,
+                "prompt": prompt,
+            }
+        )
+    )
+    ack = _await_response(
+        ws, f"{request_id}-prompt", "agent.prompt.response", pending
+    )
+    print_json_line(ack)
+    while True:
+        inner = pending.pop(0) if pending else unwrap(recv_json(ws))
+        if not isinstance(inner, dict):
+            continue
+        event_payload = inner.get("payload")
+        if not isinstance(event_payload, dict):
+            continue
+        if event_payload.get("agentId") != agent_id:
+            continue  # another agent's fan-out, not this turn
+        print_json_line(inner)
+        event = event_payload.get("event")
+        kind = event.get("type") if isinstance(event, dict) else None
+        if inner.get("type") == "agent.stream.update" and kind in (
+            TERMINAL_STREAM_EVENTS
+        ):
+            if kind == "turn_failed":
+                raise ClientError(
+                    f"turn failed: {event.get('error', 'unknown error')}"
+                )
+            return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="List agents from a running agents-core daemon, "
-        "or stream one agent's events with --subscribe."
+        "stream one agent's events with --subscribe, or create "
+        "an agent (and prompt it) with --create."
     )
     parser.add_argument(
         "url",
@@ -532,6 +649,32 @@ def main(argv=None):
         default=None,
         help="stream fan-out events for this agent instead of "
         "listing agents (ack first, then one JSON line per event)",
+    )
+    parser.add_argument(
+        "--create",
+        action="store_true",
+        help="create an agent instead of listing (prints the "
+        "create payload as one JSON line)",
+    )
+    parser.add_argument(
+        "--provider",
+        default=None,
+        metavar="ID",
+        help="with --create, provider id (default mock)",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        metavar="DIR",
+        help="with --create, agent working directory "
+        "(default: current directory)",
+    )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        metavar="TEXT",
+        help="with --create, prompt the new agent and stream "
+        "its events until the turn settles",
     )
     parser.add_argument(
         "--max-events",
@@ -573,6 +716,17 @@ def main(argv=None):
             parser.error("--max-events requires --subscribe")
         if args.max_events <= 0:
             parser.error("--max-events must be a positive integer")
+    if args.create and args.subscribe is not None:
+        parser.error("--create and --subscribe are mutually exclusive")
+    for flag, value in (
+        ("--provider", args.provider),
+        ("--cwd", args.cwd),
+        ("--prompt", args.prompt),
+    ):
+        if value is not None and not args.create:
+            parser.error(f"{flag} requires --create")
+        if value is not None and not value.strip():
+            parser.error(f"{flag} must not be blank")
 
     # Home resolution mirrors the core exactly
     # (`resolve_home` above); a refusal is a usage error
@@ -624,6 +778,14 @@ def main(argv=None):
                     break
 
             request_id = f"daemon-client-example-{os.getpid()}"
+            if args.create:
+                return create_and_prompt(
+                    ws,
+                    args.provider or "mock",
+                    args.cwd or os.getcwd(),
+                    args.prompt,
+                    request_id,
+                )
             if args.subscribe is not None:
                 return subscribe_stream(
                     ws, args.subscribe, args.max_events, request_id

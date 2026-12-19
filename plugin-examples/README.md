@@ -21,6 +21,13 @@ the `id`, and it is yours.
 | [tunnel-ssh](tunnel-ssh/) | Tunnel provider: local TCP forward, or `ssh -N -L` when configured | publish/reach a TCP target |
 | [notify-shell](notify-shell/) | POSIX sh, no jq, sequential host call | prove any language works |
 
+> **Docker image:** every example except `notify-shell` runs under
+> `python3`, which the stock agents-core image does not contain
+> (see [docs/docker.md](../docs/docker.md)). In a container they
+> fail to start until you use a derived image with `python3`
+> installed and the plugin copied in; on a host with `python3` on
+> `PATH` they run as written.
+
 ## Enable one
 
 Plugins are off until enabled in `$AGENTS_CORE_HOME/config.json`

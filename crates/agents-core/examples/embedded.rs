@@ -18,7 +18,13 @@
 //! ```
 //!
 //! With no argument the example uses a throwaway home under the
-//! system temp directory and removes it afterwards. Pass a home
+//! system temp directory and removes it afterwards. The throwaway
+//! name carries a random suffix and is created exclusively
+//! (`create_dir`, retrying on collision), never derived from the
+//! pid alone: a crashed earlier run's leftover home must not be
+//! silently reused by a later process that happens to get the
+//! same pid, and a predictable `/tmp` path must not be
+//! pre-plantable as a symlink. Pass a home
 //! directory to keep the state (agent record, timeline, config):
 //!
 //! ```text
@@ -92,17 +98,51 @@ async fn run_example(core: &AgentsCore) -> agents_core::Result<()> {
     Ok(())
 }
 
+/// Create a fresh throwaway home: random suffix, exclusive
+/// `create_dir`, retry on collision. Pid-only naming reused a
+/// crashed run's stale home whenever the pid was recycled (and
+/// was predictable enough to pre-plant in a shared `/tmp`).
+fn throwaway_home() -> std::io::Result<PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    // xorshift64* seeded from the clock and pid: example-grade
+    // randomness is enough — exclusivity, not secrecy, is the
+    // guarantee (create_dir fails if the name already exists).
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut state = if seed == 0 {
+        0x2545_F491_4F6C_DD1D
+    } else {
+        seed
+    };
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for _ in 0..64 {
+        let candidate =
+            std::env::temp_dir().join(format!("agents-core-embedded-example-{:016x}", next()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique throwaway home",
+    ))
+}
+
 #[tokio::main]
 async fn main() -> agents_core::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (home, throwaway) = match args.as_slice() {
-        [] => (
-            std::env::temp_dir().join(format!(
-                "agents-core-embedded-example-{}",
-                std::process::id()
-            )),
-            true,
-        ),
+        [] => (throwaway_home()?, true),
         [home] => (PathBuf::from(home), false),
         _ => {
             eprintln!("usage: embedded [home]");

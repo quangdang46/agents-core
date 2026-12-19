@@ -9944,6 +9944,26 @@ mod cli_doc_tests {
         let plugins = include_str!("../../../docs/plugins.md");
         assert!(plugins.contains("reload needs the daemon"));
 
+        // Loop 56 CI/docs honesty: docs drift tests must be
+        // triggered by any docs change, and the corrected
+        // glossary/docker/schedule/OpenCode claims stay.
+        let rust_yml = include_str!("../../../.github/workflows/rust.yml");
+        assert_eq!(rust_yml.matches("- \"docs/**\"").count(), 2);
+        let glossary = include_str!("../../../docs/glossary.md");
+        assert!(!glossary.contains("source.kind"));
+        assert!(glossary.contains("`workspace.create.request` `kind` field"));
+        assert!(glossary.contains("`package.json` `scripts`"));
+        assert!(glossary.contains("no supervised **Service** concept"));
+        let docker = include_str!("../../../docs/docker.md");
+        assert!(docker.contains("`python3` is not in the image"));
+        let plugin_readme = include_str!("../../../plugin-examples/README.md");
+        assert!(plugin_readme.contains("does not contain"));
+        let data_model = include_str!("../../../docs/data-model.md");
+        assert!(data_model.contains("`expiresAt` is legacy-only"));
+        assert!(data_model.contains("the `target` is fixed at creation"));
+        assert!(custom.contains("Not wired in the Rust build yet"));
+        assert!(!custom.contains("installs its bridge package"));
+
         let providers_lib = include_str!("../../agents-providers/src/lib.rs");
         assert!(providers_lib.contains("opencode-acp"));
         assert!(providers_lib.contains("registered unproven"));

@@ -641,7 +641,7 @@ One file per schedule. ID is 8 hex characters.
 | `nextRunAt` | `string?` (ISO 8601)                  | Next scheduled execution         |
 | `lastRunAt` | `string?` (ISO 8601)                  | Last execution time              |
 | `pausedAt`  | `string?` (ISO 8601)                  | When paused                      |
-| `expiresAt` | `string?` (ISO 8601)                  | Auto-expire time                 |
+| `expiresAt` | `string?` (ISO 8601)                  | Legacy auto-expire time (see below) |
 | `maxRuns`   | `number?`                             | Max executions before completing |
 | `totalRuns` | `number`                              | Durable execution count, including runs trimmed from `runs`; `maxRuns` compares against this, not the history length |
 | `runs`      | `ScheduleRun[]`                       | Execution history (newest 50 kept; a due tick skips while a run of the same schedule is executing)                |
@@ -655,7 +655,15 @@ on a completed schedule reactivates it when a next run can still land
 at or before `expiresAt` (back to `paused` if it was paused before it
 completed); reactivation and cadence changes reset the timing baseline
 to the update instant, like resume, so neither fires immediately off a
-stale `lastRunAt`. An update with no field set is refused
+stale `lastRunAt`. `expiresAt` is legacy-only: no create or
+update surface sets it
+(new schedules persist without it), but a record that already
+carries one is honored — no next run lands after it, and a
+completed schedule only reactivates when a run can still land at
+or before it. Likewise the `target` is fixed at creation: schedule
+update carries only `name`, `prompt`, `cadence`, and `maxRuns`
+(plus the cadence `timezone` retime), so retargeting a schedule
+means deleting and recreating it. An update with no field set is refused
 (`invalid_request`) in the core, so CLI, daemon RPC, and MCP
 all refuse the empty no-op instead of bumping `updatedAt` on a
 change that never happened. Records written before `totalRuns` existed load it
