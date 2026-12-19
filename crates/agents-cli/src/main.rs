@@ -10289,6 +10289,15 @@ mod cli_doc_tests {
         assert!(connected.contains("the 25 `serverId` tools"));
         assert!(connected.contains("The 25 tools marked `serverId`"));
         assert!(!connected.contains("23 `serverId` tools"));
+        // Loop 59: the forwarded-call deadline exemption list
+        // in connected-hosts.md matches host-link
+        // `call_timeout` (list reads + agent create/archive/
+        // delete are long RPCs, labels.list exempt though not
+        // forwardable today).
+        assert!(connected
+            .contains("`agent.list` and `workspace.list`, which refresh external state on"));
+        assert!(connected.contains("`agent.create`, `agent.archive`, and `agent.delete`, which do"));
+        assert!(connected.contains("`workspace.labels.list` is exempt in the deadline table"));
 
         let readme = include_str!("../../../README.md");
         assert!(readme.contains("With `--create` it instead"));
