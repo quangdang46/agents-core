@@ -182,8 +182,9 @@ See [connected-hosts.md](connected-hosts.md) for routing semantics
 `{readOnlyHint: true, destructiveHint: false}` (the tool only
 lists/reads), `destructive` means
 `{readOnlyHint: false, destructiveHint: true}` (delete,
-truncate, interrupt, archive, arbitrary script, or granting a
-permission), and `—` means both hints are `false` (a plain
+truncate, interrupt — including `promote_queued_message`,
+which can cut the running turn — archive, arbitrary script,
+or granting a permission), and `—` means both hints are `false` (a plain
 mutation). Both hints are always explicit booleans, including
 for custom catalog tools (neither hint by default). Hints are
 advisory client metadata, never an authorization decision:
@@ -198,6 +199,7 @@ schema, and fails if the table's tool set, required arguments,
 <!-- mcp-tools:begin -->
 | Tool | Required | `serverId` | Annotations |
 | --- | --- | --- | --- |
+| `agent_logs` | `agentId` | yes | read-only |
 | `archive_agent` | `agentId` | yes | destructive |
 | `cancel_agent` | `agentId` | yes | destructive |
 | `create_agent` | `provider`, `cwd` | yes | — |
@@ -207,7 +209,7 @@ schema, and fails if the table's tool set, required arguments,
 | `list_agents` | — | yes | read-only |
 | `list_hosts` | — | no | read-only |
 | `list_workspaces` | — | yes | read-only |
-| `promote_queued_message` | `agentId`, `messageId` | yes | — |
+| `promote_queued_message` | `agentId`, `messageId` | yes | destructive |
 | `respond_to_permission` | `agentId`, `requestId`, `behavior` | no | destructive |
 | `rewind_agent` | `agentId`, `messageId` | yes | destructive |
 | `run_script` | `workspaceId`, `script` | no | destructive |
@@ -265,6 +267,32 @@ Notes on individual tools:
 - `list_workspaces` accepts `includeArchived` and
   `includeBackground` (both excluded by default), local and
   routed alike.
+- `agent_logs` reads one timeline page (daemon `agent.logs`,
+  routed with `serverId`): `limit` defaults to 200 and must
+  be `1..=1000` (the CLI/RPC bound, refused rather than
+  clamped), `direction` is `tail`/`after`/`before` — a
+  `cursor` (`{seq, epoch?, retirementCount?}` from a
+  previous page) alone defaults to `after`, `after`/`before`
+  require it, and `tail` refuses it — and `wholeTurns`
+  extends the page to turn boundaries. The result is the
+  `agent.logs` payload (`items`/`rows`/`retirements`,
+  `epoch`, `reset`/`staleCursor`/`gap`, `window`,
+  `hasOlder`/`hasNewer`, `startSeq`/`endSeq`,
+  `retirementCount`) with the same keys local and routed;
+  an unknown agent is `agent_not_found`, never an empty page.
+- List rows are enriched, with identical keys local and
+  routed (a field an older destination omits fills null or
+  its typed default): `list_agents` rows are the core agent
+  wire projection (workspace, model/mode, parent, background,
+  attention/error, timestamps, pending permissions, children
+  — the daemon `agent.list` / CLI `--json` shape),
+  `list_workspaces` rows are the redacted workspace record
+  (`id` aliases `workspaceId`; kind, display name/title,
+  branch/worktree fields, labels/metadata, pinned/archived
+  timestamps), and `schedule_list` rows are the redacted
+  schedule record minus run history (name, cadence, target,
+  next/last/paused/expires timestamps, `maxRuns`,
+  `totalRuns`).
 - `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
   discovery surface for `serverId` values.
 - `run_script` runs a named `package.json` script in a workspace

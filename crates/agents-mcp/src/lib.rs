@@ -970,6 +970,7 @@ impl CoreToolExecutor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoutedTool {
     ListAgents,
+    AgentLogs,
     CreateAgent,
     CancelAgent,
     ArchiveAgent,
@@ -995,6 +996,7 @@ impl RoutedTool {
     #[cfg(test)]
     const ALL: &[RoutedTool] = &[
         RoutedTool::ListAgents,
+        RoutedTool::AgentLogs,
         RoutedTool::CreateAgent,
         RoutedTool::CancelAgent,
         RoutedTool::ArchiveAgent,
@@ -1019,6 +1021,7 @@ impl RoutedTool {
     fn from_name(name: &str) -> Option<RoutedTool> {
         Some(match name {
             "list_agents" => RoutedTool::ListAgents,
+            "agent_logs" => RoutedTool::AgentLogs,
             "create_agent" => RoutedTool::CreateAgent,
             "cancel_agent" => RoutedTool::CancelAgent,
             "archive_agent" => RoutedTool::ArchiveAgent,
@@ -1046,6 +1049,7 @@ impl RoutedTool {
     fn name(self) -> &'static str {
         match self {
             RoutedTool::ListAgents => "list_agents",
+            RoutedTool::AgentLogs => "agent_logs",
             RoutedTool::CreateAgent => "create_agent",
             RoutedTool::CancelAgent => "cancel_agent",
             RoutedTool::ArchiveAgent => "archive_agent",
@@ -1067,6 +1071,245 @@ impl RoutedTool {
             RoutedTool::ScheduleUpdate => "schedule_update",
         }
     }
+}
+
+/// Enriched list-row key sets, shared by the local executor
+/// and the routed normalizer so both paths answer the same
+/// keys (older destinations that omit a field fill null, or
+/// the typed default the local wire guarantees). Agent rows
+/// are the core `agent_wire_json` projection (daemon
+/// `agent.list` / CLI `--json` parity); workspace rows are
+/// the redacted workspace record plus the legacy `id` alias
+/// of `workspaceId` (the derived `forgeWeb` descriptor field
+/// stays daemon-list-only, so a local list never shells out
+/// to git per workspace); schedule rows are the redacted
+/// schedule record minus run history (`runs` can be large
+/// and is not list data) and unknown-field extras.
+const AGENT_ROW_KEYS: &[&str] = &[
+    "id",
+    "provider",
+    "cwd",
+    "workspaceId",
+    "title",
+    "labels",
+    "metadata",
+    "status",
+    "createdAt",
+    "updatedAt",
+    "lastActivityAt",
+    "requiresAttention",
+    "attentionReason",
+    "lastError",
+    "lastErrorCode",
+    "archivedAt",
+    "autoArchive",
+    "background",
+    "model",
+    "modeId",
+    "parentAgentId",
+    "providerOptions",
+    "pendingPermissions",
+    "children",
+];
+const WORKSPACE_ROW_KEYS: &[&str] = &[
+    "id",
+    "workspaceId",
+    "projectId",
+    "cwd",
+    "kind",
+    "displayName",
+    "title",
+    "branch",
+    "worktreeRoot",
+    "baseBranch",
+    "isAgentsOwnedWorktree",
+    "mainRepoRoot",
+    "createdAt",
+    "updatedAt",
+    "archivedAt",
+    "labels",
+    "metadata",
+    "pinnedAt",
+    "background",
+    "parentWorkspaceId",
+];
+const SCHEDULE_ROW_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "prompt",
+    "cadence",
+    "target",
+    "status",
+    "createdAt",
+    "updatedAt",
+    "nextRunAt",
+    "lastRunAt",
+    "pausedAt",
+    "expiresAt",
+    "maxRuns",
+    "totalRuns",
+];
+
+fn project_row(row: &Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        out.insert(
+            (*key).to_string(),
+            row.get(*key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    Value::Object(out)
+}
+
+fn agent_row_json(row: &Value) -> Value {
+    let mut out = project_row(row, AGENT_ROW_KEYS);
+    // Typed defaults the local wire always carries; an older
+    // destination omitting them reads as the empty value,
+    // not null.
+    for (key, default) in [
+        ("labels", json!({})),
+        ("metadata", json!({})),
+        ("background", json!(false)),
+        ("pendingPermissions", json!(0)),
+        ("children", json!(0)),
+    ] {
+        if out[key].is_null() {
+            out[key] = default;
+        }
+    }
+    out
+}
+
+fn workspace_row_json(row: &Value) -> Value {
+    let mut out = project_row(row, WORKSPACE_ROW_KEYS);
+    // `id` is the legacy alias; either spelling fills both.
+    let id = out["workspaceId"]
+        .as_str()
+        .or_else(|| out["id"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    out["id"] = json!(id);
+    out["workspaceId"] = json!(id);
+    if out["metadata"].is_null() {
+        out["metadata"] = json!({});
+    }
+    if out["isAgentsOwnedWorktree"].is_null() {
+        out["isAgentsOwnedWorktree"] = json!(false);
+    }
+    out
+}
+
+fn schedule_row_json(row: &Value) -> Value {
+    project_row(row, SCHEDULE_ROW_KEYS)
+}
+
+/// Normalized `agent_logs` fetch parameters, shared by the
+/// local executor and `serverId` routing (daemon
+/// `agent.logs` params): `limit` defaults to the fetch page
+/// (200, 1..=1000 — CLI/RPC bound, never clamped),
+/// `direction` defaults to `after` with a cursor and `tail`
+/// without one (RPC parity), explicit-null cursor subfields
+/// are absent (stripped, so the store completes
+/// epoch/retirementCount from the current head instead of
+/// reading a null epoch as stale).
+fn agent_logs_params(args: &Value) -> Result<Value, ToolCallError> {
+    let cursor = match args.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(obj)) => {
+            let mut cursor = serde_json::Map::new();
+            for field in ["seq", "epoch", "retirementCount"] {
+                if let Some(value) = obj.get(field).filter(|v| !v.is_null()) {
+                    cursor.insert(field.to_string(), value.clone());
+                }
+            }
+            Some(Value::Object(cursor))
+        }
+        Some(_) => return Err(ToolCallError("'cursor' must be an object".to_string())),
+    };
+    // Defense in depth behind validate_tool_args: an unknown
+    // direction must never reach the store, whose fallback
+    // arms would reinterpret it as a different page.
+    let direction = match args.get("direction") {
+        None | Some(Value::Null) if cursor.is_some() => "after",
+        None | Some(Value::Null) => "tail",
+        Some(Value::String(direction))
+            if ["tail", "after", "before"].contains(&direction.as_str()) =>
+        {
+            // Leak-free &'static str for the three spellings.
+            match direction.as_str() {
+                "after" => "after",
+                "before" => "before",
+                _ => "tail",
+            }
+        }
+        Some(_) => {
+            return Err(ToolCallError(
+                "'direction' must be tail, after, or before".to_string(),
+            ))
+        }
+    };
+    let whole_turns = match args.get("wholeTurns") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(ToolCallError("'wholeTurns' must be a boolean".to_string())),
+    };
+    let limit =
+        opt_u64_arg(args, "limit")?.unwrap_or(agents_core::timeline::DEFAULT_FETCH_PAGE as u64);
+    if limit == 0 || limit > agents_core::timeline::MAX_FETCH_PAGE as u64 {
+        return Err(ToolCallError(format!(
+            "'limit' must be between 1 and {}",
+            agents_core::timeline::MAX_FETCH_PAGE
+        )));
+    }
+    let mut params = json!({
+        "agentId": required_arg(args, "agentId")?,
+        "direction": direction,
+        "limit": limit,
+        "wholeTurns": whole_turns,
+    });
+    if let Some(cursor) = cursor {
+        params["cursor"] = cursor;
+    }
+    Ok(params)
+}
+
+/// `agent_logs` result key set: the daemon `agent.logs`
+/// payload, projected identically local and routed (the
+/// JSONL fallback and older destinations omit
+/// `epoch`/`retirementCount`, which fill null; transport
+/// keys such as `requestId` never leak).
+const AGENT_LOGS_KEYS: &[&str] = &[
+    "agentId",
+    "items",
+    "rows",
+    "retirements",
+    "epoch",
+    "direction",
+    "reset",
+    "staleCursor",
+    "gap",
+    "window",
+    "hasOlder",
+    "hasNewer",
+    "startSeq",
+    "endSeq",
+    "retirementCount",
+];
+
+fn agent_logs_result(agent_id: &str, page: &Value) -> Value {
+    let mut out = project_row(page, AGENT_LOGS_KEYS);
+    out["agentId"] = json!(page["agentId"].as_str().unwrap_or(agent_id));
+    for key in ["items", "rows", "retirements"] {
+        if !out[key].is_array() {
+            out[key] = json!([]);
+        }
+    }
+    for key in ["reset", "staleCursor", "gap", "hasOlder", "hasNewer"] {
+        if !out[key].is_boolean() {
+            out[key] = json!(false);
+        }
+    }
+    out
 }
 
 /// Normalize a destination payload to the local tool result
@@ -1105,15 +1348,14 @@ fn normalize_routed_result(
     };
     match tool {
         RoutedTool::ListAgents => json!({
-            "agents": rows("agents", &|row| json!({
-                "id": row["id"],
-                "provider": row["provider"],
-                "cwd": row["cwd"],
-                "title": row["title"],
-                "status": row["status"],
-            })),
+            "agents": rows("agents", &agent_row_json),
             "serverId": server_id,
         }),
+        RoutedTool::AgentLogs => {
+            let mut out = agent_logs_result(&agent_id(), &payload);
+            out["serverId"] = json!(server_id);
+            out
+        }
         RoutedTool::CreateAgent => {
             let mut out = json!({
                 "agentId": agent_id(),
@@ -1224,13 +1466,7 @@ fn normalize_routed_result(
             "serverId": server_id,
         }),
         RoutedTool::ListWorkspaces => json!({
-            "workspaces": rows("workspaces", &|row| json!({
-                "id": row["workspaceId"].as_str().or_else(|| row["id"].as_str()).unwrap_or_default(),
-                "projectId": row["projectId"],
-                "cwd": row["cwd"],
-                "background": row["background"],
-                "parentWorkspaceId": row["parentWorkspaceId"],
-            })),
+            "workspaces": rows("workspaces", &workspace_row_json),
             "serverId": server_id,
         }),
         RoutedTool::WorkspaceStatus => {
@@ -1255,11 +1491,7 @@ fn normalize_routed_result(
             "serverId": server_id,
         }),
         RoutedTool::ScheduleList => json!({
-            "schedules": rows("schedules", &|row| json!({
-                "id": row["id"],
-                "prompt": row["prompt"],
-                "status": row["status"],
-            })),
+            "schedules": rows("schedules", &schedule_row_json),
             "serverId": server_id,
         }),
         RoutedTool::ScheduleCreate => json!({
@@ -1380,6 +1612,9 @@ fn routed_params_with_resolved_cadence(
                 "includeBackground": args.get("includeBackground").and_then(|v| v.as_bool()).unwrap_or(false),
             }),
         ),
+        // Remote logs forward agent.logs (workspace.read at
+        // the destination, already host-link allowlisted).
+        "agent_logs" => ("agent.logs", agent_logs_params(args)?),
         "create_agent" => {
             let mut params = json!({
                 "provider": required_arg(args, "provider")?,
@@ -1743,6 +1978,7 @@ fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallErr
 const KNOWN_TOOLS: &[&str] = &[
     "create_agent",
     "list_agents",
+    "agent_logs",
     "send_agent_message",
     "cancel_agent",
     "archive_agent",
@@ -2008,6 +2244,87 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                 "tool 'create_workspace' argument 'refName' is required for action 'checkout'/'checkout-branch'"
                     .to_string(),
             ));
+        }
+    }
+    if name == "agent_logs" {
+        // Fetch shape matching CLI `agents logs` / daemon
+        // `agent.logs`: limit bound is the schema minimum/
+        // maximum (generic check below); direction/cursor
+        // conditionals and the cursor subfields are here, as
+        // -32602, never an executor isError or a silently
+        // reinterpreted page. `after`/`before` need the
+        // cursor they page from; `tail` with a cursor is
+        // contradictory (the store would read a stale epoch
+        // into a reset flag on a tail page); a cursor alone
+        // defaults to `after` (RPC parity).
+        if let Some(agent_id) = obj.get("agentId").and_then(|v| v.as_str()) {
+            if agent_id.len() > 256 {
+                return Err(ToolCallError(
+                    "tool 'agent_logs' argument 'agentId' must be 1..=256 bytes".to_string(),
+                ));
+            }
+        }
+        match obj.get("direction").and_then(|v| v.as_str()) {
+            Some("after" | "before") if !present("cursor") => {
+                return Err(ToolCallError(
+                    "tool 'agent_logs' argument 'cursor' is required for direction 'after'/'before'"
+                        .to_string(),
+                ));
+            }
+            Some("tail") if present("cursor") => {
+                return Err(ToolCallError(
+                    "tool 'agent_logs' argument 'cursor' cannot accompany direction 'tail'"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(cursor) = obj.get("cursor").filter(|v| !v.is_null()) {
+            let Some(cursor) = cursor.as_object() else {
+                return Err(ToolCallError(
+                    "tool 'agent_logs' argument 'cursor' must be an object".to_string(),
+                ));
+            };
+            for key in cursor.keys() {
+                if !["seq", "epoch", "retirementCount"].contains(&key.as_str()) {
+                    return Err(ToolCallError(format!(
+                        "tool 'agent_logs' argument 'cursor' does not accept field '{key}'"
+                    )));
+                }
+            }
+            // seq is required and integer >= 0 (RPC cursor
+            // rule; CLI --after-seq >= 1 is the flag spelling
+            // of after-with-cursor, seq 0 pages from the
+            // start like the RPC).
+            let seq_ok = cursor
+                .get("seq")
+                .is_some_and(|v| v.as_i64().is_some_and(|seq| seq >= 0));
+            if !seq_ok {
+                return Err(ToolCallError(
+                    "tool 'agent_logs' argument 'cursor.seq' is required and must be an integer >= 0"
+                        .to_string(),
+                ));
+            }
+            match cursor.get("epoch") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(epoch)) if !epoch.trim().is_empty() && epoch.len() <= 256 => {}
+                _ => {
+                    return Err(ToolCallError(
+                        "tool 'agent_logs' argument 'cursor.epoch' must be a non-empty string of at most 256 bytes"
+                            .to_string(),
+                    ));
+                }
+            }
+            match cursor.get("retirementCount") {
+                None | Some(Value::Null) => {}
+                Some(v) if v.as_i64().is_some_and(|n| n >= 0) => {}
+                _ => {
+                    return Err(ToolCallError(
+                        "tool 'agent_logs' argument 'cursor.retirementCount' must be an integer >= 0"
+                            .to_string(),
+                    ));
+                }
+            }
         }
     }
     if let Some(notify) = obj.get("notifyAgentId").filter(|v| !v.is_null()) {
@@ -2360,17 +2677,25 @@ impl ToolExecutor for CoreToolExecutor {
                     )
                     .await
                     .iter()
-                    .map(|s| {
-                        json!({
-                            "id": s.record.id,
-                            "provider": s.record.provider,
-                            "cwd": s.record.cwd,
-                            "title": s.record.title,
-                            "status": format!("{:?}", s.record.last_status).to_lowercase(),
-                        })
-                    })
+                    .map(agents_core::agent_wire_json)
                     .collect();
                 Ok(json!({ "agents": agents }))
+            }
+            "agent_logs" => {
+                let agent_id = required_arg(&args, "agentId")?.to_string();
+                // Unknown agent is agent_not_found, never an
+                // empty page (daemon agent.logs parity).
+                if self.core.snapshot_async(&agent_id).await.is_none() {
+                    return Err(ToolCallError::from(
+                        agents_core::AgentsError::AgentNotFound(agent_id),
+                    ));
+                }
+                let mut options = agent_logs_params(&args)?;
+                if let Some(options) = options.as_object_mut() {
+                    options.remove("agentId");
+                }
+                let page = self.core.fetch_timeline_wire(&agent_id, options).await;
+                Ok(agent_logs_result(&agent_id, &page))
             }
             "create_agent" => {
                 // Blank initial prompt rejects before creation,
@@ -2890,7 +3215,7 @@ impl ToolExecutor for CoreToolExecutor {
                     .list_workspaces_filtered(include_archived, include_background)
                     .await
                     .iter()
-                    .map(|w| json!({ "id": w.workspace_id, "projectId": w.project_id, "cwd": w.cwd, "background": w.background, "parentWorkspaceId": w.parent_workspace_id }))
+                    .map(|w| workspace_row_json(&agents_core::workspace_wire_json(w)))
                     .collect();
                 Ok(json!({ "workspaces": workspaces }))
             }
@@ -2920,7 +3245,14 @@ impl ToolExecutor for CoreToolExecutor {
                     .list_schedules()
                     .await
                     .iter()
-                    .map(|s| json!({ "id": s.id, "prompt": s.prompt, "status": s.status }))
+                    .map(|s| {
+                        let mut wire = agents_core::schedule_wire_json(s);
+                        // Effective count (legacy records seed
+                        // from retained history), not the raw
+                        // stored counter.
+                        wire["totalRuns"] = json!(s.run_count());
+                        schedule_row_json(&wire)
+                    })
                     .collect();
                 Ok(json!({ "schedules": schedules }))
             }
@@ -3233,6 +3565,38 @@ pub fn tool_input_schema(name: &str) -> Value {
             }),
             &[],
         ),
+        "agent_logs" => {
+            let mut schema = object(
+                json!({
+                    "agentId": { "type": "string", "description": "Agent whose timeline to read (from list_agents)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": agents_core::timeline::MAX_FETCH_PAGE, "description": "Page size, default 200, 1..=1000 (CLI/RPC bound; larger is refused, never clamped)" },
+                    "direction": { "type": "string", "enum": ["tail", "after", "before"], "description": "tail = most recent page (default without cursor); after/before page from cursor; a cursor alone defaults to after" },
+                    "cursor": { "type": "object", "description": "Page cursor from a previous agent_logs page: {seq, epoch?, retirementCount?}; required for after/before, refused with tail", "properties": {
+                        "seq": { "type": "integer", "minimum": 0 },
+                        "epoch": { "type": ["string", "null"], "description": "Timeline epoch from the previous page; a stale epoch answers reset:true with a tail page" },
+                        "retirementCount": { "type": ["integer", "null"], "minimum": 0 }
+                    }, "required": ["seq"], "additionalProperties": false },
+                    "wholeTurns": { "type": "boolean", "description": "Extend the page to whole-turn boundaries (daemon agent.logs parity)" },
+                    "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+                }),
+                &["agentId"],
+            );
+            schema["allOf"] = json!([
+                { "if": {
+                      "properties": { "direction": { "enum": ["after", "before"] } },
+                      "required": ["direction"]
+                  },
+                  "then": present("cursor") },
+                { "not": {
+                      "properties": {
+                          "direction": { "const": "tail" },
+                          "cursor": { "not": { "type": "null" } }
+                      },
+                      "required": ["direction", "cursor"]
+                  } }
+            ]);
+            schema
+        }
         "list_workspaces" => object(
             json!({
                 "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
@@ -4741,6 +5105,7 @@ mod tests {
         let bases: Vec<(&str, Value)> = vec![
             ("create_agent", json!({ "provider": "mock", "cwd": "/tmp" })),
             ("list_agents", json!({})),
+            ("agent_logs", json!({ "agentId": "a" })),
             (
                 "send_agent_message",
                 json!({ "agentId": "a", "message": "hi" }),
@@ -5392,6 +5757,7 @@ mod tests {
         for expected in [
             "create_agent",
             "list_agents",
+            "agent_logs",
             "send_agent_message",
             "cancel_agent",
             "archive_agent",
@@ -7415,6 +7781,232 @@ mod tests {
         assert!(params["name"].is_null(), "{params}");
     }
 
+    #[tokio::test]
+    async fn agent_logs_local_validator_routed_and_enriched_list_rows() {
+        // Schema: limit/direction/cursor matching CLI/RPC.
+        let schema = tool_input_schema("agent_logs");
+        assert_eq!(schema["required"], json!(["agentId"]));
+        assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+        assert_eq!(schema["properties"]["limit"]["maximum"], 1000);
+        assert_eq!(
+            schema["properties"]["direction"]["enum"],
+            json!(["tail", "after", "before", null])
+        );
+        assert_eq!(schema["properties"]["cursor"]["required"], json!(["seq"]));
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
+        // Validator (-32602 surface): every malformed fetch
+        // shape refuses before the executor.
+        for bad in [
+            json!({}),
+            json!({ "agentId": "a", "limit": 0 }),
+            json!({ "agentId": "a", "limit": 1001 }),
+            json!({ "agentId": "a", "limit": 1.5 }),
+            json!({ "agentId": "a", "direction": "sideways" }),
+            json!({ "agentId": "a", "direction": "after" }),
+            json!({ "agentId": "a", "direction": "before", "cursor": null }),
+            json!({ "agentId": "a", "direction": "tail", "cursor": { "seq": 1 } }),
+            json!({ "agentId": "a", "cursor": { "epoch": "e" } }),
+            json!({ "agentId": "a", "cursor": { "seq": -1 } }),
+            json!({ "agentId": "a", "cursor": { "seq": 1.5 } }),
+            json!({ "agentId": "a", "cursor": { "seq": 1, "epoch": " " } }),
+            json!({ "agentId": "a", "cursor": { "seq": 1, "retirementCount": -1 } }),
+            json!({ "agentId": "a", "cursor": { "seq": 1, "bogus": 1 } }),
+            json!({ "agentId": "a", "cursor": "1" }),
+            json!({ "agentId": "x".repeat(257) }),
+            json!({ "agentId": "a", "afterSeq": 1 }),
+        ] {
+            assert!(validate_tool_args("agent_logs", &bad).is_err(), "{bad}");
+        }
+        for good in [
+            json!({ "agentId": "a" }),
+            json!({ "agentId": "a", "limit": null, "direction": null, "cursor": null, "wholeTurns": null, "serverId": null }),
+            json!({ "agentId": "a", "limit": 1000, "direction": "tail" }),
+            json!({ "agentId": "a", "cursor": { "seq": 0 } }),
+            json!({ "agentId": "a", "direction": "before", "cursor": { "seq": 9, "epoch": null, "retirementCount": null } }),
+        ] {
+            assert!(validate_tool_args("agent_logs", &good).is_ok(), "{good}");
+        }
+        // Routed mapping: agent.logs with normalized params —
+        // cursor alone defaults to after, null cursor
+        // subfields are stripped, limit defaults to 200.
+        let (rpc, params) = routed_params(
+            "agent_logs",
+            &json!({ "agentId": "a1", "cursor": { "seq": 3, "epoch": null }, "serverId": "dest" }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "agent.logs");
+        assert_eq!(params["direction"], "after");
+        assert_eq!(params["limit"], 200);
+        assert_eq!(params["wholeTurns"], false);
+        assert_eq!(params["cursor"], json!({ "seq": 3 }));
+        assert!(params.get("serverId").is_none(), "{params}");
+        let (_, params) = routed_params("agent_logs", &json!({ "agentId": "a1" })).unwrap();
+        assert_eq!(params["direction"], "tail");
+        assert!(params.get("cursor").is_none(), "{params}");
+        // Annotations: agent_logs read-only, promote
+        // destructive (it can interrupt the running turn).
+        let tools = mock_server().list_tools();
+        let annotations = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} in catalog"))["annotations"]
+                .clone()
+        };
+        assert_eq!(
+            annotations("agent_logs"),
+            json!({ "readOnlyHint": true, "destructiveHint": false })
+        );
+        assert_eq!(
+            annotations("promote_queued_message"),
+            json!({ "readOnlyHint": false, "destructiveHint": true })
+        );
+
+        // Local execution over a real mock turn.
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+        let created = executor
+            .call("create_agent", json!({ "provider": "mock", "cwd": cwd }))
+            .await
+            .unwrap();
+        let agent_id = created["agentId"].as_str().unwrap().to_string();
+        core.run_agent(&agent_id, "hello logs").await.unwrap();
+
+        let page = executor
+            .call("agent_logs", json!({ "agentId": agent_id }))
+            .await
+            .unwrap();
+        let mut log_keys: Vec<&str> = AGENT_LOGS_KEYS.to_vec();
+        log_keys.sort_unstable();
+        let mut page_keys: Vec<&str> = page
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        page_keys.sort_unstable();
+        assert_eq!(page_keys, log_keys, "{page}");
+        assert_eq!(page["agentId"], agent_id);
+        assert_eq!(page["direction"], "tail");
+        assert!(
+            !page["items"].as_array().unwrap().is_empty(),
+            "tail page carries the turn: {page}"
+        );
+        assert_eq!(
+            page["items"].as_array().unwrap().len(),
+            page["rows"].as_array().unwrap().len()
+        );
+        // Paging: after seq 0 with limit 1, before a far seq.
+        let after = executor
+            .call(
+                "agent_logs",
+                json!({ "agentId": agent_id, "direction": "after",
+                        "cursor": { "seq": 0 }, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after["direction"], "after");
+        assert_eq!(after["items"].as_array().unwrap().len(), 1, "{after}");
+        let before = executor
+            .call(
+                "agent_logs",
+                json!({ "agentId": agent_id, "cursor": { "seq": 0 }, "limit": 1,
+                        "wholeTurns": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before["direction"], "after", "cursor alone: {before}");
+        // Unknown agent: agent_not_found, never an empty page.
+        let err = executor
+            .call("agent_logs", json!({ "agentId": "no-such-agent" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("agent_not_found:"), "{}", err.0);
+        // Unknown host routes (no local fallback).
+        let err = executor
+            .call(
+                "agent_logs",
+                json!({ "agentId": agent_id, "serverId": "no-such-host" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
+
+        // Enriched local list rows carry the routed key sets.
+        let listed = executor.call("list_agents", json!({})).await.unwrap();
+        let row = &listed["agents"][0];
+        let mut row_keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        row_keys.sort_unstable();
+        let mut agent_keys: Vec<&str> = AGENT_ROW_KEYS.to_vec();
+        agent_keys.sort_unstable();
+        assert_eq!(row_keys, agent_keys, "{row}");
+        assert_eq!(row["id"], agent_id);
+        assert_eq!(row["background"], false);
+        assert!(row["createdAt"].is_string(), "{row}");
+
+        executor
+            .call("create_workspace", json!({ "cwd": cwd }))
+            .await
+            .unwrap();
+        let listed = executor.call("list_workspaces", json!({})).await.unwrap();
+        let row = &listed["workspaces"][0];
+        let mut row_keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        row_keys.sort_unstable();
+        let mut workspace_keys: Vec<&str> = WORKSPACE_ROW_KEYS.to_vec();
+        workspace_keys.sort_unstable();
+        assert_eq!(row_keys, workspace_keys, "{row}");
+        assert_eq!(row["id"], row["workspaceId"]);
+        assert!(row["kind"].is_string(), "{row}");
+        assert!(row["displayName"].is_string(), "{row}");
+        assert!(row.get("forgeWeb").is_none(), "{row}");
+
+        executor
+            .call(
+                "schedule_create",
+                json!({ "prompt": "ping", "everyMs": 60000, "name": "nightly",
+                        "maxRuns": 3, "agentId": agent_id }),
+            )
+            .await
+            .unwrap();
+        let listed = executor.call("schedule_list", json!({})).await.unwrap();
+        let row = &listed["schedules"][0];
+        let mut row_keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        row_keys.sort_unstable();
+        let mut schedule_keys: Vec<&str> = SCHEDULE_ROW_KEYS.to_vec();
+        schedule_keys.sort_unstable();
+        assert_eq!(row_keys, schedule_keys, "{row}");
+        assert_eq!(row["name"], "nightly");
+        assert_eq!(row["cadence"]["everyMs"], 60000);
+        assert_eq!(row["maxRuns"], 3);
+        assert_eq!(row["totalRuns"], 0);
+        assert!(row["nextRunAt"].is_string(), "{row}");
+        assert!(row.get("runs").is_none(), "{row}");
+        core.stop().await.unwrap();
+    }
+
     /// Routed result key sets are the local key sets plus
     /// `serverId` for every routed tool: destination payloads
     /// below carry `requestId` and daemon-only extras, none of
@@ -7446,6 +8038,37 @@ mod tests {
                     "title": "t", "status": "idle", "labels": {},
                 }]}),
                 &["agents", "serverId"],
+            ),
+            (
+                RoutedTool::AgentLogs,
+                json!({ "agentId": "a1", "limit": 5 }),
+                json!({
+                    "requestId": "r", "agentId": "a1", "items": [], "rows": [],
+                    "retirements": [], "epoch": "e1", "direction": "tail",
+                    "reset": false, "staleCursor": false, "gap": false,
+                    "window": { "minSeq": 0, "maxSeq": 0, "nextSeq": 1 },
+                    "hasOlder": false, "hasNewer": false,
+                    "startSeq": null, "endSeq": null, "retirementCount": 0,
+                    "activeSegmentStartSeq": 0,
+                }),
+                &[
+                    "agentId",
+                    "direction",
+                    "endSeq",
+                    "epoch",
+                    "gap",
+                    "hasNewer",
+                    "hasOlder",
+                    "items",
+                    "reset",
+                    "retirementCount",
+                    "retirements",
+                    "rows",
+                    "serverId",
+                    "staleCursor",
+                    "startSeq",
+                    "window",
+                ],
             ),
             (
                 RoutedTool::CreateAgent,
@@ -7693,38 +8316,72 @@ mod tests {
             json!({ "agents": [{
                 "id": "a1", "provider": "mock", "cwd": "/tmp", "title": null,
                 "status": "idle", "labels": {}, "providerOptions": {},
+                "workspaceId": "w1", "model": "m1", "modeId": "plan",
+                "background": true, "parentAgentId": "p1",
+                "pendingPermissions": 2, "children": 3,
+                "createdAt": "2026-01-01T00:00:00Z", "daemonOnly": true,
             }]}),
             "dest",
             None,
             &json!({}),
         );
-        assert_eq!(
-            keys(&agents["agents"][0]),
-            ["cwd", "id", "provider", "status", "title"]
-        );
+        // Enriched row: the full agent wire projection, same
+        // keys as the local list_agents row; daemon-only
+        // extras dropped, omitted fields filled.
+        let mut agent_keys: Vec<&str> = AGENT_ROW_KEYS.to_vec();
+        agent_keys.sort_unstable();
+        assert_eq!(keys(&agents["agents"][0]), agent_keys);
+        assert_eq!(agents["agents"][0]["workspaceId"], "w1");
+        assert_eq!(agents["agents"][0]["model"], "m1");
+        assert_eq!(agents["agents"][0]["background"], true);
+        assert_eq!(agents["agents"][0]["pendingPermissions"], 2);
+        assert_eq!(agents["agents"][0]["children"], 3);
+        assert!(agents["agents"][0]["updatedAt"].is_null());
+        assert!(agents["agents"][0].get("daemonOnly").is_none());
         let workspaces = normalize_routed_result(
             RoutedTool::ListWorkspaces,
             json!({ "workspaces": [{
                 "workspaceId": "w1", "projectId": "p1", "cwd": "/tmp",
-                "kind": "directory",
+                "kind": "worktree", "displayName": "tmp", "title": "T",
+                "branch": "feat", "labels": ["x"], "metadata": {},
+                "createdAt": "2026-01-01T00:00:00Z",
+                "forgeWeb": { "url": "https://example.invalid" },
             }]}),
             "dest",
             None,
             &json!({}),
         );
-        assert_eq!(
-            keys(&workspaces["workspaces"][0]),
-            ["background", "cwd", "id", "parentWorkspaceId", "projectId"]
-        );
+        let mut workspace_keys: Vec<&str> = WORKSPACE_ROW_KEYS.to_vec();
+        workspace_keys.sort_unstable();
+        assert_eq!(keys(&workspaces["workspaces"][0]), workspace_keys);
         assert_eq!(workspaces["workspaces"][0]["id"], "w1");
+        assert_eq!(workspaces["workspaces"][0]["workspaceId"], "w1");
+        assert_eq!(workspaces["workspaces"][0]["kind"], "worktree");
+        assert_eq!(workspaces["workspaces"][0]["branch"], "feat");
+        // forgeWeb is a daemon descriptor derivation, not an
+        // MCP row field on either path.
+        assert!(workspaces["workspaces"][0].get("forgeWeb").is_none());
         let schedules = normalize_routed_result(
             RoutedTool::ScheduleList,
-            json!({ "schedules": [{ "id": "s1", "prompt": "hi", "status": "active", "target": {} }] }),
+            json!({ "schedules": [{
+                "id": "s1", "name": "nightly", "prompt": "hi", "status": "active",
+                "cadence": { "type": "every", "everyMs": 60000 },
+                "target": { "type": "agent", "agentId": "a1" },
+                "nextRunAt": "2026-01-01T01:00:00Z", "maxRuns": 3,
+                "totalRuns": 1, "runs": [{ "id": "r1" }],
+            }] }),
             "dest",
             None,
             &json!({}),
         );
-        assert_eq!(keys(&schedules["schedules"][0]), ["id", "prompt", "status"]);
+        let mut schedule_keys: Vec<&str> = SCHEDULE_ROW_KEYS.to_vec();
+        schedule_keys.sort_unstable();
+        assert_eq!(keys(&schedules["schedules"][0]), schedule_keys);
+        assert_eq!(schedules["schedules"][0]["name"], "nightly");
+        assert_eq!(schedules["schedules"][0]["cadence"]["everyMs"], 60000);
+        assert_eq!(schedules["schedules"][0]["totalRuns"], 1);
+        // Run history is not list data.
+        assert!(schedules["schedules"][0].get("runs").is_none());
     }
 
     /// Drift test for docs/mcp.md: the marker table must list

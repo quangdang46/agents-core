@@ -12,7 +12,7 @@
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
-> the 20 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
+> the 21 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
 > forward the mapped allowlisted RPC to the host whose identity was
 > pinned by `host.probe` (discover ids with `list_hosts`); an
 > unknown id errors, never falls back to local. For
@@ -149,8 +149,8 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 
 ## Delegating agents
 
-Agent MCP discovers destination IDs with `list_hosts`. The 20 tools marked `serverId`
-in [mcp.md](mcp.md) — agent create/list/cancel/archive/prompt/switch/queue/rewind/fork,
+Agent MCP discovers destination IDs with `list_hosts`. The 21 tools marked `serverId`
+in [mcp.md](mcp.md) — agent create/list/logs/cancel/archive/prompt/switch/queue/rewind/fork,
 workspace create/list/status, and the six schedule tools — accept `serverId`; omission
 selects the calling daemon. Remote `create_agent` requires `provider` and a `cwd` on the
 destination (`model`/`modeId` are optional and take destination defaults; `workspaceId`,
