@@ -79,6 +79,7 @@ tokio-tungstenite = "0.30"
 # required for Utc::now and pulls the timezone db crate).
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
 # preserve_order explicitly: leaf crates hardcode it, and the
 # workspace consumers must not depend on feature unification for

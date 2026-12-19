@@ -5196,3 +5196,201 @@ fn config_and_settings_route_through_daemon_and_fail_closed() {
         "fail-closed config update wrote nothing"
     );
 }
+
+/// Loop 56 CLI status/routing: `status` reports the daemon
+/// (flock + trusted discovery), workspace pin/unpin and label
+/// mutations route through a real daemon preserving the bare
+/// local JSON shapes, `daemon stop` identity-verifies and
+/// stops it, and completion/aliases/examples are on the help
+/// surface. Unix only for the stop signal path.
+#[cfg(unix)]
+#[test]
+fn status_daemon_pin_labels_routed_and_daemon_stop() {
+    let home = TempHome::new();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let doc = |out: &Output| -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not one JSON doc: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    };
+    // Local first: workspace + status with no daemon.
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "create", work.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", doc(&out));
+    let ws = doc(&out)["workspaceId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "status"]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(
+        doc(&out)["daemon"],
+        serde_json::json!({"running": false, "listen": null}),
+        "{}",
+        doc(&out)
+    );
+    let out = agents(home.path(), &["status"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("daemon:    not running"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Daemon stop with no daemon: reported no-op, exit 0.
+    let out = agents(home.path(), &["--json", "daemon", "stop"]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(
+        doc(&out),
+        serde_json::json!({"stopped": false, "running": false, "pid": null, "listen": null})
+    );
+
+    // Completion + aliases + examples on the surface.
+    for shell in ["bash", "zsh", "fish"] {
+        let out = agents(home.path(), &["completion", shell]);
+        assert!(out.status.success(), "{shell}");
+        let script = String::from_utf8_lossy(&out.stdout);
+        assert!(script.contains("agents"), "{shell}");
+        assert!(script.contains("workspace"), "{shell}");
+    }
+    let out = agents(home.path(), &["completion", "tcsh"]);
+    assert_eq!(out.status.code(), Some(2));
+    for args in [
+        vec!["--help"],
+        vec!["workspace", "--help"],
+        vec!["daemon", "--help"],
+        vec!["workspace", "labels", "--help"],
+    ] {
+        let out = agents(home.path(), &args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Examples:"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let out = agents(home.path(), &["--json", "list"]);
+    assert!(out.status.success(), "list alias: {}", doc(&out));
+    let out = agents(home.path(), &["--json", "workspace", "list"]);
+    assert!(out.status.success(), "workspace list alias");
+
+    // Real daemon: status names it, pin/labels route to it.
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let port = url.rsplit(':').next().unwrap().to_string();
+    let routed = |args: &[&str]| agents(home.path(), args);
+    let out = routed(&["--json", "status"]);
+    let status = doc(&out);
+    assert_eq!(
+        status["daemon"],
+        serde_json::json!({"running": true, "listen": format!("127.0.0.1:{port}")}),
+        "{status}"
+    );
+    let out = routed(&["status"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains(&format!("daemon:    running (127.0.0.1:{port})")),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Pin/unpin routed: bare workspace shape, pinnedAt flips.
+    let out = routed(&["--json", "workspace", "pin", &ws]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(doc(&out)["workspaceId"], ws, "{}", doc(&out));
+    assert!(doc(&out)["pinnedAt"].is_string(), "{}", doc(&out));
+    assert!(
+        doc(&out).get("workspace").is_none(),
+        "bare shape: {}",
+        doc(&out)
+    );
+    // Label catalog mutations routed: bare label shape.
+    let out = routed(&[
+        "--json",
+        "workspace",
+        "labels",
+        "create",
+        "bug",
+        "--color",
+        "red",
+    ]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(
+        doc(&out),
+        serde_json::json!({"name": "bug", "color": "red"}),
+        "{}",
+        doc(&out)
+    );
+    let out = routed(&[
+        "--json",
+        "workspace",
+        "labels",
+        "update",
+        "bug",
+        "--new-name",
+        "defect",
+    ]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(doc(&out)["name"], "defect", "{}", doc(&out));
+    // Assignment routed: bare workspace with the label.
+    let out = routed(&["--json", "workspace", "labels", "set", &ws, "defect"]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(
+        doc(&out)["labels"],
+        serde_json::json!(["defect"]),
+        "{}",
+        doc(&out)
+    );
+    // Unknown label delete routed: exit 3, typed code.
+    let out = routed(&["--json", "workspace", "labels", "delete", "nope"]);
+    assert_eq!(out.status.code(), Some(3), "{}", doc(&out));
+    assert_eq!(
+        doc(&out)["code"],
+        "workspace_label_not_found",
+        "{}",
+        doc(&out)
+    );
+    // Delete routed strips the assignment.
+    let out = routed(&["--json", "workspace", "labels", "delete", "defect"]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(doc(&out)["name"], "defect", "{}", doc(&out));
+    let out = routed(&["--json", "workspace", "unpin", &ws]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(
+        doc(&out)["pinnedAt"],
+        serde_json::Value::Null,
+        "{}",
+        doc(&out)
+    );
+
+    // Identity-verified stop: process exits, status flips.
+    let out = routed(&["--json", "daemon", "stop"]);
+    assert!(out.status.success(), "{}", doc(&out));
+    assert_eq!(doc(&out)["stopped"], true, "{}", doc(&out));
+    assert_eq!(doc(&out)["running"], false, "{}", doc(&out));
+    assert_eq!(
+        doc(&out)["listen"],
+        format!("127.0.0.1:{port}"),
+        "{}",
+        doc(&out)
+    );
+    let exited = daemon.wait().unwrap();
+    assert!(exited.success(), "daemon exit: {exited}");
+    let out = agents(home.path(), &["--json", "status"]);
+    assert_eq!(
+        doc(&out)["daemon"],
+        serde_json::json!({"running": false, "listen": null}),
+        "{}",
+        doc(&out)
+    );
+    // The routed mutations persisted.
+    let out = agents(home.path(), &["--json", "workspace", "ls"]);
+    assert!(out.status.success());
+    assert_eq!(
+        doc(&out)[0]["pinnedAt"],
+        serde_json::Value::Null,
+        "{}",
+        doc(&out)
+    );
+}
