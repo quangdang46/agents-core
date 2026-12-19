@@ -212,6 +212,103 @@ fn enumerated_flag_typos_are_usage_errors_without_side_effects() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
 }
 
+/// Loop 55 CLI parity: `--kind localCheckout` (RPC/MCP
+/// spelling) creates a workspace, `host ls --json` carries
+/// the additive daemon-parity `selfServerId` (stable, the
+/// persisted identity; human output unchanged; a corrupt
+/// server-id then fails closed exit 2), and `skills --help`
+/// states the flock serialization instead of the stale
+/// do-not-run-concurrently warning.
+#[test]
+fn workspace_kind_alias_host_ls_self_id_and_skills_help() {
+    let home = TempHome::new();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "workspace",
+            "create",
+            work.to_str().unwrap(),
+            "--kind",
+            "localCheckout",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(ws["workspaceId"].is_string(), "{ws}");
+
+    // Env override removed: the persisted identity is what
+    // must be reported, whatever the test runner exports.
+    let host_ls = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["--json", "host", "ls"])
+            .env_remove("AGENTS_CORE_SERVER_ID")
+            .env_remove("PASEO_SERVER_ID")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let doc = host_ls();
+    assert_eq!(doc["hosts"], serde_json::json!([]), "{doc}");
+    let self_id = doc["selfServerId"].as_str().unwrap().to_string();
+    assert!(!self_id.is_empty(), "{doc}");
+    assert_eq!(host_ls()["selfServerId"], self_id.as_str());
+    let persisted = std::fs::read_to_string(home.path().join("server-id")).unwrap();
+    assert_eq!(persisted.trim(), self_id);
+    // Human output carries no selfServerId row.
+    let out = agents(home.path(), &["host", "ls"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "no hosts registered"
+    );
+
+    let out = agents(home.path(), &["skills", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("AGENTS_SKILLS_SOURCE"), "{help}");
+    assert!(help.contains("`skills.lock` flock serializes"), "{help}");
+    assert!(!help.contains("do not run concurrently"), "{help}");
+
+    // Corrupt identity: `host ls --json` fails closed (exit
+    // 2), never prints a fabricated selfServerId.
+    std::fs::write(home.path().join("server-id"), "bad id with spaces\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["--json", "host", "ls"])
+        .env_remove("AGENTS_CORE_SERVER_ID")
+        .env_remove("PASEO_SERVER_ID")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("selfServerId"));
+}
+
 #[test]
 fn corrupt_config_fails_instead_of_defaulting() {
     let home = TempHome::new();

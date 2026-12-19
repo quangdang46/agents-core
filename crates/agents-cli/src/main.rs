@@ -389,8 +389,9 @@ enum Commands {
     Host(HostCommands),
     /// Skills selection commands (same controller as the daemon
     /// `agent.skills.*` RPCs; source `$AGENTS_SKILLS_SOURCE` or
-    /// `<home>/skills-source`). Runs in this process: do not run
-    /// concurrently with a daemon reconcile on the same home.
+    /// `<home>/skills-source`). Runs in this process; the
+    /// `skills.lock` flock serializes it against a daemon
+    /// reconcile on the same home.
     #[command(subcommand, arg_required_else_help = true)]
     Skills(SkillsCommands),
     /// Forge commands (parity with daemon `forge.*` RPCs; the
@@ -1145,8 +1146,9 @@ enum WorkspaceCommands {
         /// Workspace path (existing directory / checkout).
         path: String,
         /// Workspace kind (default local_checkout, matching
-        /// MCP/RPC omission; directory stays explicit).
-        #[arg(long, default_value = "local_checkout", value_parser = ["directory", "worktree", "local_checkout"])]
+        /// MCP/RPC omission; `localCheckout` is the RPC/MCP
+        /// spelling alias; directory stays explicit).
+        #[arg(long, default_value = "local_checkout", value_parser = ["directory", "worktree", "local_checkout", "localCheckout"])]
         kind: String,
         /// Native worktree: new branch slug (kind=worktree cuts a
         /// core-owned git worktree under <home>/worktrees).
@@ -1155,9 +1157,11 @@ enum WorkspaceCommands {
         /// Base ref (branch-off) or existing branch (checkout).
         #[arg(long)]
         ref_name: Option<String>,
-        /// Native worktree action (default branch-off); only
-        /// valid with --kind worktree and --slug.
-        #[arg(long, value_parser = ["branch-off", "checkout"])]
+        /// Native worktree action (default branch-off;
+        /// `checkout-branch` is the RPC/MCP alias of
+        /// `checkout`); only valid with --kind worktree and
+        /// --slug.
+        #[arg(long, value_parser = ["branch-off", "checkout", "checkout-branch"])]
         action: Option<String>,
         /// Idempotency key (1..=256 bytes): retrying with the
         /// same key and arguments returns the same workspace
@@ -4337,7 +4341,17 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 HostCommands::Ls => {
                     let hosts = registry.list()?;
                     if json_mode {
-                        print_json(true, &serde_json::json!({ "hosts": hosts }));
+                        // Daemon `host.list` parity: additive
+                        // `selfServerId` beside `hosts` (human
+                        // output unchanged). Fail closed on a
+                        // corrupt server-id / invalid
+                        // AGENTS_CORE_SERVER_ID, like local
+                        // `host probe` — never a fabricated id.
+                        let self_server_id = agents_core::load_or_create_server_id(&home)?;
+                        print_json(
+                            true,
+                            &serde_json::json!({ "hosts": hosts, "selfServerId": self_server_id }),
+                        );
                     } else if hosts.is_empty() {
                         outln!("no hosts registered");
                     } else {
@@ -8067,6 +8081,48 @@ mod cli_taxonomy_tests {
     }
 
     #[test]
+    fn workspace_create_rpc_aliases_parse() {
+        // RPC/MCP spellings the handler already normalized
+        // (`checkout-branch` -> `checkout`, `localCheckout` ->
+        // LocalCheckout) must reach it: clap used to reject
+        // both before dispatch, leaving those branches dead.
+        let cli = Cli::try_parse_from([
+            "agents",
+            "workspace",
+            "create",
+            "/tmp/ws",
+            "--kind",
+            "localCheckout",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workspace(WorkspaceCommands::Create { kind, .. }))
+                if kind == "localCheckout"
+        ));
+        let cli = Cli::try_parse_from([
+            "agents",
+            "workspace",
+            "create",
+            "/tmp/ws",
+            "--kind",
+            "worktree",
+            "--slug",
+            "feat-x",
+            "--action",
+            "checkout-branch",
+            "--ref-name",
+            "main",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workspace(WorkspaceCommands::Create { action, .. }))
+                if action.as_deref() == Some("checkout-branch")
+        ));
+    }
+
+    #[test]
     fn routed_plugin_payload_unwraps_like_local() {
         // call/settings/tunnel unwrap to exactly what the
         // local manager path prints; no wrapper keys survive.
@@ -8366,23 +8422,17 @@ mod cli_doc_tests {
         let architecture = include_str!("../../../docs/architecture.md");
         assert!(architecture.contains("provider ls|catalog|doctor"));
         assert!(architecture.contains("workspace labels ls"));
-        // Routing summary must name every routed group cli.md
-        // marks daemon-if-it-holds-home / daemon-required, plus
-        // the discovery file; `workspace status` routes, it is
-        // not a plain read-only command.
+        // Routing prose lives in cli.md#routing only;
+        // architecture.md links there instead of restating the
+        // per-command classes (the restatement drifted).
         assert!(!architecture.contains("workspace ls|inspect|status"));
+        assert!(architecture.contains("[cli.md](cli.md#routing)"));
         for needle in [
-            "`workspace status`",
-            "`daemon password set|clear`",
-            "`host probe|update`",
-            "`plugin call|ls`",
-            "list|promote|withdraw",
-            "`permission respond`",
-            "`plugin logs|reload|restart|stop`",
-            "`plugin tunnel",
-            "<home>/daemon-listen.json",
+            "Daemon-if-it-holds-home commands route",
+            "Daemon-required commands act on state",
+            "`plugin tunnel\nstatus|open|close`",
         ] {
-            assert!(architecture.contains(needle), "architecture: {needle}");
+            assert!(!architecture.contains(needle), "architecture: {needle}");
         }
 
         // Deliberate CLI gaps stay documented in cli.md:
@@ -8402,6 +8452,13 @@ mod cli_doc_tests {
             "a corrupt `server-id` / invalid `AGENTS_CORE_SERVER_ID`",
             "an OS bind",
             "forge` and `agents forge <name>` print forge help and exit",
+            // Loop 55 CLI parity: workspace-create RPC aliases,
+            // host ls selfServerId, skills source + flock.
+            "`--kind localCheckout`",
+            "`--action checkout-branch`",
+            "`host ls --json` prints `{hosts, selfServerId}`",
+            "`$AGENTS_SKILLS_SOURCE`",
+            "`skills.lock` flock serializes",
         ] {
             assert!(cli.contains(needle), "cli.md: {needle}");
         }
