@@ -1072,7 +1072,15 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
 /// too: `credential.<context>.helper` on fetch,
 /// `filter.<name>.clean`/`smudge`/`process` on checkout/status,
 /// `merge.<name>.driver` on merge, and
-/// `diff.<name>.textconv`/`command` on diff. A subsection may
+/// `diff.<name>.textconv`/`command` on diff. Fetch-shape keys
+/// are refused too: a non-canonical `remote.<name>.fetch`
+/// refspec (see `is_canonical_remote_fetch`), `mirror`/`prune`/
+/// `tagOpt` change which refs the pinned fetch writes or
+/// deletes, `submodule.<name>.fetchRecurseSubmodules` recurses
+/// into submodule remotes, and partial-clone state
+/// (`extensions.partialClone`, `remote.<name>.promisor`/
+/// `partialCloneFilter`) makes later fetches pull missing
+/// objects from a promisor remote on demand. A subsection may
 /// itself contain dots (`credential.https://host.helper`), so
 /// the check is prefix + non-empty middle + suffix, never a
 /// fixed segment count. Global operator config is untouched;
@@ -1103,15 +1111,49 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
         ".sslkey",
         ".sslcapath",
         ".followredirects",
+        // CRL substitution and public-key pinning re-anchor TLS
+        // trust for the fetch just like the CA keys above.
+        ".sslcrlfile",
+        ".pinnedpubkey",
     ];
+    // `http.proxySSL*` (proxySSLCert/Key/CAInfo/CAPath/Verify,
+    // proxySSLCertPasswordProtected): the final key segment
+    // starts with `proxyssl`, bare (`http.proxysslverify`) or
+    // per-URL (`http.<url>.proxysslcert`). A segment that merely
+    // contains it (`http.proxysslverify.evil`) is some other key
+    // git does not read for the proxy, so it stays allowed.
+    let http_proxy_ssl = ["http.", "https."].iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.rsplit('.')
+                .next()
+                .is_some_and(|last| last.starts_with("proxyssl"))
+        })
+    });
     subsection("url.", &[".insteadof", ".pushinsteadof"])
         || subsection("credential.", &[".helper"])
         || subsection("filter.", &[".clean", ".smudge", ".process"])
         || subsection("merge.", &[".driver"])
         || subsection("diff.", &[".textconv", ".command"])
         // Remote transport programs/proxy execute or reroute on
-        // fetch even when the origin URL itself is pinned.
-        || subsection("remote.", &[".uploadpack", ".receivepack", ".proxy"])
+        // fetch even when the origin URL itself is pinned, and
+        // the fetch-shape / partial-clone keys reshape which
+        // refs and objects that fetch pulls.
+        || subsection(
+            "remote.",
+            &[
+                ".uploadpack",
+                ".receivepack",
+                ".proxy",
+                ".fetch",
+                ".mirror",
+                ".prune",
+                ".tagopt",
+                ".promisor",
+                ".partialclonefilter",
+            ],
+        )
+        || subsection("submodule.", &[".fetchrecursesubmodules"])
+        || http_proxy_ssl
         || subsection("http.", &http_keys)
         || subsection("https.", &http_keys)
         || subsection("protocol.", &[".allow"])
@@ -1124,6 +1166,10 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
                 // worktreeConfig makes git read config.worktree,
                 // smuggling every key above past this local scan.
                 | "extensions.worktreeconfig"
+                // Partial-clone extension state (with the remote
+                // promisor keys above) defers object fetches to
+                // a promisor remote.
+                | "extensions.partialclone"
                 | "core.worktree"
                 | "fetch.recursesubmodules"
                 | "submodule.recurse"
@@ -1137,6 +1183,8 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
                 | "http.sslkey"
                 | "http.sslcapath"
                 | "http.followredirects"
+                | "http.sslcrlfile"
+                | "http.pinnedpubkey"
                 | "https.sslverify"
                 | "https.proxy"
                 | "https.extraheader"
@@ -1146,9 +1194,34 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
                 | "https.sslkey"
                 | "https.sslcapath"
                 | "https.followredirects"
+                | "https.sslcrlfile"
+                | "https.pinnedpubkey"
         )
         || lower.starts_with("fetch.fsck.")
         || subsection("includeif.", &[".path"])
+}
+
+/// The one `remote.<name>.fetch` value a plain clone writes
+/// itself, and the only one an existing checkout may keep:
+/// every remote branch maps to its same-named remote-tracking
+/// ref. Any other refspec can write fetched refs over
+/// `refs/remotes/origin/HEAD` or a pinned branch/tag, drop the
+/// force flag so updates silently stall, or fetch refs outside
+/// `refs/heads/` entirely. The remote name is case-sensitive,
+/// so the canonical value must spell it exactly as the key
+/// does; section/key case (`Remote.origin.Fetch`) does not
+/// matter to git and does not matter here.
+fn is_canonical_remote_fetch(key: &str, value: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let Some(name) = lower
+        .strip_prefix("remote.")
+        .and_then(|rest| rest.strip_suffix(".fetch"))
+        .filter(|name| !name.is_empty())
+        .map(|_| &key["remote.".len()..key.len() - ".fetch".len()])
+    else {
+        return false;
+    };
+    value == format!("+refs/heads/*:refs/remotes/{name}/*")
 }
 
 fn reject_local_git_config_redirects(
@@ -1162,14 +1235,35 @@ fn reject_local_git_config_redirects(
         cancel,
     )?;
     for key in keys.lines().map(str::trim) {
-        if is_local_git_config_redirect_key(key) {
-            return Err(install_error(
-                plugin_id,
-                format!(
-                    "installed plugin checkout .git/config sets '{key}', which can redirect                      the pinned origin or execute on fetch; refusing to update it"
-                ),
-            ));
+        if !is_local_git_config_redirect_key(key) {
+            continue;
         }
+        // `remote.<name>.fetch` is the one denied key git clone
+        // writes itself, so it is value-checked instead of
+        // refused outright: every value must be the canonical
+        // clone refspec. A value-less key yields no lines and
+        // refuses (fail closed), as does a second, non-canonical
+        // refspec beside the canonical one.
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("remote.") && lower.ends_with(".fetch") {
+            let values = run_git(
+                plugin_id,
+                &["-C", checkout, "config", "--local", "--get-all", key],
+                cancel,
+            )?;
+            let mut lines = values.lines().map(str::trim).peekable();
+            if lines.peek().is_some() && lines.all(|value| is_canonical_remote_fetch(key, value)) {
+                continue;
+            }
+        }
+        return Err(install_error(
+            plugin_id,
+            format!(
+                "installed plugin checkout .git/config sets '{key}', which can \
+                 redirect the pinned origin or execute on fetch; refusing to \
+                 update it"
+            ),
+        ));
     }
     Ok(())
 }
@@ -9236,6 +9330,31 @@ for line in sys.stdin:
         let updated = resolve_plugin_source(home.path(), "test-plugin", &unpinned).unwrap();
         assert!(updated.join("marker.txt").exists());
 
+        // The canonical clone refspec above is kept, but a
+        // tampered `remote.origin.fetch` in the installed
+        // checkout refuses the next update before any fetch;
+        // restoring the canonical value resolves again.
+        let checkout = home.path().join("plugin-installs/test-plugin");
+        git(
+            &checkout,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/HEAD",
+            ],
+        );
+        let err = resolve_plugin_source(home.path(), "test-plugin", &unpinned).unwrap_err();
+        assert!(err.to_string().contains("remote.origin.fetch"), "{err}");
+        git(
+            &checkout,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        resolve_plugin_source(home.path(), "test-plugin", &unpinned).unwrap();
+
         // Validation: option-injection url, escaping subdir, and a
         // changed origin are explicit errors, never a silent reset.
         let mut bad = entry.clone();
@@ -11940,6 +12059,19 @@ for line in sys.stdin:
             "remote.origin.uploadPack",
             "remote.evil.receivePack",
             "remote.origin.proxy",
+            // Fetch-shape and partial-clone keys (the canonical
+            // clone `fetch` value is value-checked separately
+            // below; by name it is denied).
+            "remote.origin.fetch",
+            "remote.evil.fetch",
+            "remote.origin.mirror",
+            "remote.origin.prune",
+            "remote.origin.tagOpt",
+            "remote.origin.promisor",
+            "remote.origin.partialCloneFilter",
+            "extensions.partialClone",
+            "submodule.mine.fetchRecurseSubmodules",
+            "submodule.my.sub.fetchRecurseSubmodules",
             "http.sslVerify",
             "http.https://evil.example.sslVerify",
             "http.proxy",
@@ -11959,6 +12091,22 @@ for line in sys.stdin:
             "http.https://evil.example.sslKey",
             "https.https://evil.example.sslCAPath",
             "https.https://evil.example.followRedirects",
+            "http.sslCRLFile",
+            "https.sslCRLFile",
+            "http.pinnedPubkey",
+            "https.pinnedPubkey",
+            "http.https://evil.example.sslCRLFile",
+            "https.https://evil.example.pinnedPubkey",
+            // proxySSL* family, bare and per-URL.
+            "http.proxySSLCert",
+            "http.proxySSLKey",
+            "http.proxySSLCertPasswordProtected",
+            "http.proxySSLCainfo",
+            "http.proxySSLCAPath",
+            "http.proxySSLVerify",
+            "https.proxySSLVerify",
+            "http.https://evil.example.proxySSLCert",
+            "https.https://evil.example.proxySSLVerify",
             "core.worktree",
             "fetch.recurseSubmodules",
             "submodule.recurse",
@@ -11981,13 +12129,54 @@ for line in sys.stdin:
             // Empty subsection is not a subsection form.
             "filter..clean",
             "merge..driver",
-            "remote.origin.url",
-            "remote.origin.fetch",
             "protocol.version",
+            // proxyssl as a non-final segment is not a key git
+            // reads for the proxy.
+            "http.proxysslverify.evil",
+            "http.evilproxysslverify",
+            "submodule.mine.url",
+            "submodule.mine.update",
+            "extensions.objectFormat",
             "fetch.prune",
             "core.repositoryformatversion",
         ] {
             assert!(!is_local_git_config_redirect_key(key), "{key}");
+        }
+        // Only the exact refspec a plain clone writes is kept;
+        // anything else (no force flag, a remapped target, a
+        // single branch, another remote's namespace) refuses.
+        // The existing-checkout update above exercises the
+        // canonical value end to end through a real clone.
+        assert!(is_canonical_remote_fetch(
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*"
+        ));
+        assert!(is_canonical_remote_fetch(
+            "Remote.origin.Fetch",
+            "+refs/heads/*:refs/remotes/origin/*"
+        ));
+        assert!(is_canonical_remote_fetch(
+            "remote.my.remote.fetch",
+            "+refs/heads/*:refs/remotes/my.remote/*"
+        ));
+        for (key, value) in [
+            ("remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*"),
+            (
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/HEAD",
+            ),
+            (
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ),
+            ("remote.origin.fetch", "+refs/*:refs/remotes/origin/*"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/evil/*"),
+            ("remote.Origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("remote..fetch", "+refs/heads/*:refs/remotes//*"),
+            ("remote.origin.url", "+refs/heads/*:refs/remotes/origin/*"),
+            ("remote.origin.fetch", ""),
+        ] {
+            assert!(!is_canonical_remote_fetch(key, value), "{key}={value}");
         }
     }
 
