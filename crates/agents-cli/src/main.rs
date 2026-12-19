@@ -6992,6 +6992,15 @@ mod cli_taxonomy_tests {
             "plugin.worktree.restore",
         ] {
             assert_eq!(plugin_routed_timeout_secs(rpc), 600, "{rpc}");
+            // The manager's long answer deadline plus a
+            // respawn and both write stages fits inside it,
+            // so the daemon's typed plugin timeout settles
+            // these calls, not a premature CLI deadline.
+            assert!(
+                std::time::Duration::from_secs(plugin_routed_timeout_secs(rpc))
+                    > agents_plugins::PLUGIN_RESPAWN_LONG_REQUEST_WORST_CASE,
+                "{rpc}"
+            );
         }
         for rpc in [
             "plugin.list",

@@ -223,7 +223,10 @@ Forwarded-call deadlines are per RPC. Prompt RPCs time out after 30s with outcom
 Long RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
 `agent.fork`, and `agent.timeline.rewind`, whose responses wait for a turn to settle, plus
 `workspace.archive`, `workspace.unarchive`, and `workspace.recovery.restore`, which cascade
-into agent teardown and git worktree removal/recreation — have
+into agent teardown and git worktree removal/recreation, `workspace.create`, which may cut
+a native or plugin-managed worktree, and `workspace.git.status`, whose destination git
+subprocesses can outlive 30s on a large repository (the CLI allows it 60s routed, and
+600s for `workspace.create`) — have
 no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome

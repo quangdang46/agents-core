@@ -54,19 +54,26 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// long RPCs — `agent.run`, `agent.queue.promote`, and
 /// `agent.provider.switch` answer when the dispatched turn settles,
 /// `agent.fork` and `agent.timeline.rewind` may first have to
-/// interrupt/settle a running turn, and `workspace.archive`,
+/// interrupt/settle a running turn, `workspace.archive`,
 /// `workspace.unarchive`, and `workspace.recovery.restore` cascade
 /// into agent teardown, git worktree removal/recreation, and
-/// native unarchive hooks (the CLI already allows these 600s
-/// routed to a local daemon) — so a fixed 30s deadline would
-/// report `outcome unknown` for a call that is still healthily in
-/// flight and invite a duplicate retry. Those calls are bounded by
-/// the link instead: the keepalive reader declares the link dead
-/// after `keepalive_timeout` without an inbound frame (pongs count,
-/// so a live destination with a long turn keeps answering), drops
-/// it, and fails every pending call with outcome unknown; the
-/// writer deadline and explicit invalidation bound the rest. Every
-/// other forwarded RPC keeps the 30s deadline.
+/// native unarchive hooks, and `workspace.create` may cut a
+/// native or plugin-managed worktree (the CLI already allows
+/// these 600s routed to a local daemon) — so a fixed 30s deadline
+/// would report `outcome unknown` for a call that is still
+/// healthily in flight and invite a duplicate retry.
+/// `workspace.git.status` is exempt for the same reason at a
+/// smaller scale: the destination runs several git subprocesses
+/// (each bounded at 30s there) and the CLI allows the routed
+/// call 60s, so a 30s link deadline cut off healthy snapshots
+/// of large repositories; the caller's own deadline bounds it.
+/// Those calls are bounded by the link instead: the keepalive
+/// reader declares the link dead after `keepalive_timeout`
+/// without an inbound frame (pongs count, so a live destination
+/// with a long turn keeps answering), drops it, and fails every
+/// pending call with outcome unknown; the writer deadline and
+/// explicit invalidation bound the rest. Every other forwarded
+/// RPC keeps the 30s deadline.
 fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
     match rpc {
         "agent.run"
@@ -76,7 +83,9 @@ fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
         | "agent.timeline.rewind"
         | "workspace.archive"
         | "workspace.unarchive"
-        | "workspace.recovery.restore" => None,
+        | "workspace.recovery.restore"
+        | "workspace.create"
+        | "workspace.git.status" => None,
         _ => Some(prompt_deadline),
     }
 }
@@ -225,8 +234,18 @@ fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConf
 /// Reconnect + keepalive tuning for one physical link. Defaults:
 /// 4 connect attempts with 250ms→5s capped exponential backoff, a
 /// ping every 30s, and the link is declared dead after 90s without
-/// any inbound frame.
-#[derive(Debug, Clone, Copy)]
+/// any inbound frame. Fields are public for construction, but
+/// every policy is clamped by [`ReconnectPolicy::normalized`]
+/// before use (`with_policy`, and `backoff_for_retry` itself):
+/// an unclamped policy could retry effectively forever behind
+/// the connect gate, sleep for years between attempts, panic
+/// the keepalive task (`tokio::time::interval` refuses a zero
+/// period), flood pings, declare every link dead on arrival
+/// (zero timeout), never declare one dead (an unbounded
+/// timeout is what long forwarded calls rely on to fail), or
+/// kill idle links before the first ping could be sent
+/// (interval at or past the timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     pub max_attempts: u32,
     pub initial_backoff: Duration,
@@ -248,13 +267,47 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// Clamp every field into the range the link machinery can
+    /// honour: 1..=10 attempts, backoff within 10ms..=60s with
+    /// the cap at least the initial delay, keepalive timeout
+    /// within 500ms..=300s, and a ping interval within
+    /// 10ms..=120s and at most half the timeout, so an idle
+    /// link always gets pinged (and can pong) before it is
+    /// declared dead. In-range policies pass through unchanged.
+    pub fn normalized(self) -> Self {
+        let initial_backoff = self
+            .initial_backoff
+            .clamp(Duration::from_millis(10), Duration::from_secs(60));
+        let max_backoff = self
+            .max_backoff
+            .clamp(initial_backoff, Duration::from_secs(60));
+        let keepalive_timeout = self
+            .keepalive_timeout
+            .clamp(Duration::from_millis(500), Duration::from_secs(300));
+        let keepalive_interval = self
+            .keepalive_interval
+            .clamp(Duration::from_millis(10), Duration::from_secs(120))
+            .min(keepalive_timeout / 2);
+        ReconnectPolicy {
+            max_attempts: self.max_attempts.clamp(1, 10),
+            initial_backoff,
+            max_backoff,
+            keepalive_interval,
+            keepalive_timeout,
+        }
+    }
+
     /// Delay before retry number `retry` (0 = first retry): initial
-    /// backoff doubled per retry, capped at `max_backoff`.
+    /// backoff doubled per retry, capped at `max_backoff`. The
+    /// policy is normalized first, so even a directly
+    /// constructed extreme policy yields a bounded delay.
     pub fn backoff_for_retry(&self, retry: u32) -> Duration {
+        let policy = self.normalized();
         let factor = 1u32.checked_shl(retry.min(16)).unwrap_or(u32::MAX);
-        self.initial_backoff
+        policy
+            .initial_backoff
             .saturating_mul(factor)
-            .min(self.max_backoff)
+            .min(policy.max_backoff)
     }
 }
 
@@ -931,12 +984,45 @@ impl Drop for PendingGuard {
 
 const MAX_LINK_CHANNELS: usize = 48;
 
+/// How long `kill_transport` waits to reap the group-killed
+/// transport leader before giving up on the reap.
+const TRANSPORT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reap `child`, bounded: a leader stuck in uninterruptible
+/// sleep (or otherwise never exiting despite the group
+/// SIGKILL) must not wedge link close / connect cleanup
+/// behind an unbounded `wait`. On timeout the caller drops
+/// the child, handing the reap to tokio's orphan queue
+/// (`kill_on_drop` is set at spawn). Returns whether the
+/// child was reaped.
+async fn reap_transport_child(child: &mut tokio::process::Child, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, child.wait()).await.is_ok()
+}
+
+/// Send the hello frame, bounded by the connect deadline: a
+/// destination (or ssh pipe) that completed the WebSocket
+/// handshake but stopped reading must not wedge the connect
+/// — and every caller queued behind the connect gate —
+/// behind an unbounded write. The `server_info` wait that
+/// follows has always been bounded; the write was not.
+async fn send_hello<S>(write: &mut S, hello: String, timeout: Duration) -> Result<(), ConnectError>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, write.send(Message::Text(hello.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ConnectError::Retryable(format!("host hello failed: {e}"))),
+        Err(_) => Err(ConnectError::Retryable("host hello timed out".to_string())),
+    }
+}
+
 async fn kill_transport(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
     if let Some(mut child) = child.lock().await.take() {
         // Group kill: ssh may have spawned a ProxyCommand
         // grandchild; killing only the leader orphans it.
         agents_core::subprocess::kill_tokio_child_group(&mut child);
-        let _ = child.wait().await;
+        reap_transport_child(&mut child, TRANSPORT_REAP_TIMEOUT).await;
     }
 }
 
@@ -1071,7 +1157,7 @@ impl HostLinkManager {
             self_server_id,
             links: StdMutex::new(HashMap::new()),
             connect_gates: StdMutex::new(HashMap::new()),
-            policy,
+            policy: policy.normalized(),
             ssh_program: "ssh".to_string(),
             transport_budget_limit:
                 agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
@@ -1335,10 +1421,7 @@ impl HostLinkManager {
             "capabilities": ["agent_active_turn_behaviors", "background_agents", "evolvable_hello_rejection"],
             "auth": auth,
         });
-        write
-            .send(Message::Text(hello.to_string().into()))
-            .await
-            .map_err(|e| ConnectError::Retryable(format!("host hello failed: {e}")))?;
+        send_hello(&mut write, hello.to_string(), CONNECT_TIMEOUT).await?;
         // Wait for server_info (session-wrapped) or rejection/close.
         let info = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let mut pre_hello_frames: u32 = 0;
@@ -2652,6 +2735,121 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_policy_is_clamped_before_use() {
+        // Defaults and in-range policies pass through unchanged.
+        assert_eq!(
+            ReconnectPolicy::default().normalized(),
+            ReconnectPolicy::default()
+        );
+        let fast = ReconnectPolicy {
+            max_attempts: 4,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            keepalive_interval: Duration::from_millis(20),
+            keepalive_timeout: Duration::from_secs(5),
+        };
+        assert_eq!(fast.normalized(), fast);
+
+        // Zeroes: no retry-forever, no zero-period interval
+        // panic, no link dead on arrival, no busy backoff.
+        let zeroed = ReconnectPolicy {
+            max_attempts: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            keepalive_interval: Duration::ZERO,
+            keepalive_timeout: Duration::ZERO,
+        }
+        .normalized();
+        assert_eq!(zeroed.max_attempts, 1);
+        assert_eq!(zeroed.initial_backoff, Duration::from_millis(10));
+        assert_eq!(zeroed.max_backoff, Duration::from_millis(10));
+        assert_eq!(zeroed.keepalive_interval, Duration::from_millis(10));
+        assert_eq!(zeroed.keepalive_timeout, Duration::from_millis(500));
+        assert_eq!(zeroed.backoff_for_retry(0), Duration::from_millis(10));
+
+        // Extremes: attempts, sleeps, and dead-detection are
+        // all bounded, and the ping interval stays at most
+        // half the timeout so an idle link is pinged before
+        // it is declared dead.
+        let extreme = ReconnectPolicy {
+            max_attempts: u32::MAX,
+            initial_backoff: Duration::from_secs(86_400),
+            max_backoff: Duration::from_secs(86_400),
+            keepalive_interval: Duration::from_secs(86_400),
+            keepalive_timeout: Duration::from_secs(86_400),
+        }
+        .normalized();
+        assert_eq!(extreme.max_attempts, 10);
+        assert_eq!(extreme.initial_backoff, Duration::from_secs(60));
+        assert_eq!(extreme.max_backoff, Duration::from_secs(60));
+        assert_eq!(extreme.keepalive_timeout, Duration::from_secs(300));
+        assert!(extreme.keepalive_interval <= extreme.keepalive_timeout / 2);
+        assert_eq!(extreme.backoff_for_retry(30), Duration::from_secs(60));
+
+        // Inconsistent: cap below initial, interval past the
+        // timeout. The cap rises to the initial delay and the
+        // interval drops to half the timeout.
+        let inconsistent = ReconnectPolicy {
+            max_attempts: 4,
+            initial_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_millis(50),
+            keepalive_interval: Duration::from_secs(30),
+            keepalive_timeout: Duration::from_secs(5),
+        }
+        .normalized();
+        assert_eq!(inconsistent.max_backoff, Duration::from_secs(2));
+        assert_eq!(inconsistent.keepalive_interval, Duration::from_millis(2500));
+
+        // `with_policy` stores the clamped policy, not the raw
+        // one the caller handed in.
+        let home = tempfile::tempdir().unwrap();
+        let links = HostLinkManager::with_policy(
+            Arc::new(HostRegistry::new(home.path())),
+            "self-server".to_string(),
+            ReconnectPolicy {
+                max_attempts: 0,
+                keepalive_interval: Duration::ZERO,
+                keepalive_timeout: Duration::ZERO,
+                ..ReconnectPolicy::default()
+            },
+        );
+        assert_eq!(links.policy.max_attempts, 1);
+        assert_eq!(links.policy.keepalive_interval, Duration::from_millis(10));
+        assert_eq!(links.policy.keepalive_timeout, Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn hello_write_is_bounded_by_connect_deadline() {
+        // A sink that never becomes ready (destination stopped
+        // reading after the handshake) settles as a retryable
+        // hello timeout instead of wedging the connect.
+        let mut pending = futures_util::sink::unfold((), |(), _msg: Message| {
+            std::future::pending::<Result<(), String>>()
+        });
+        let err = send_hello(
+            &mut pending,
+            "{\"type\":\"hello\"}".to_string(),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Retryable(ref m) if m.contains("hello timed out")),
+            "unexpected: {}",
+            err.message()
+        );
+        // A ready sink still sends.
+        let mut drain = futures_util::sink::drain();
+        assert!(send_hello(
+            &mut drain,
+            "{\"type\":\"hello\"}".to_string(),
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok());
+    }
+
+    #[test]
     fn long_rpcs_have_no_call_deadline() {
         for rpc in [
             "agent.run",
@@ -2662,6 +2860,11 @@ mod tests {
             "workspace.archive",
             "workspace.unarchive",
             "workspace.recovery.restore",
+            // Worktree-cutting create (CLI allows 600s) and
+            // git status (CLI allows 60s; destination git
+            // subprocesses are each bounded at 30s there).
+            "workspace.create",
+            "workspace.git.status",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
@@ -2670,7 +2873,7 @@ mod tests {
             "agent.prompt",
             "agent.create",
             "agent.stop",
-            "workspace.create",
+            "workspace.list",
             "workspace.recovery.inspect",
             "server.info",
         ] {
@@ -3406,6 +3609,16 @@ pump(sock, sys.stdout.buffer)
             .await
             .unwrap();
         assert_eq!(result["agents"], json!([]));
+        // Workspace create (worktree work, CLI allows 600s)
+        // and git status (CLI allows 60s) are likewise exempt
+        // from the 30s prompt deadline.
+        for rpc in ["workspace.create", "workspace.git.status"] {
+            let result = links
+                .call(&registration_id, rpc, json!({}), &caller, "local")
+                .await
+                .unwrap();
+            assert_eq!(result["agents"], json!([]), "{rpc}");
+        }
         links.disconnect_all().await;
     }
 
@@ -4047,5 +4260,37 @@ pump(sock, sys.stdout.buffer)
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(dead, "grandchild {grandchild_pid} orphaned");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transport_reap_is_bounded() {
+        // A leader that does not exit (here: simply never
+        // killed, standing in for one stuck past SIGKILL)
+        // must not wedge the reap: it gives up at the
+        // deadline and reports not-reaped, and the caller
+        // drops the child to tokio's orphan queue.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            !reap_transport_child(&mut child, Duration::from_millis(50)).await,
+            "live child reported reaped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reap outlived its deadline: {:?}",
+            started.elapsed()
+        );
+        // Once killed, the same reap settles promptly.
+        agents_core::subprocess::kill_tokio_child_group(&mut child);
+        assert!(reap_transport_child(&mut child, TRANSPORT_REAP_TIMEOUT).await);
     }
 }
