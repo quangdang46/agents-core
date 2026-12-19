@@ -118,6 +118,37 @@ fn native_worktree_branch_off_and_checkout_conflict() {
     let err: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(err["code"], "unknown_branch");
 
+    // `checkout-branch` is the RPC/MCP alias of `checkout`:
+    // an existing, unchecked-out branch checks out under it.
+    git(&repo, &["branch", "feat-existing"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_agents"))
+        .arg("--home")
+        .arg(&home)
+        .arg("--json")
+        .args([
+            "workspace",
+            "create",
+            repo.to_str().unwrap(),
+            "--kind",
+            "worktree",
+            "--slug",
+            "feat-existing-ws",
+            "--action",
+            "checkout-branch",
+            "--ref-name",
+            "feat-existing",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let alias_ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(alias_ws["branch"], "feat-existing", "{alias_ws}");
+
     // Invalid slug creates nothing.
     let out = Command::new(env!("CARGO_BIN_EXE_agents"))
         .arg("--home")

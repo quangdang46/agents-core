@@ -222,7 +222,21 @@ parity). `workspace create` accepts `--background`,
 project rooted at the path), and `--idempotency-key <key>`
 (1..=256 bytes; a retry with the same key and arguments
 returns the same workspace, a different payload conflicts),
-local and routed alike.
+local and routed alike. `--kind localCheckout` is the
+RPC/MCP spelling alias of `local_checkout`, and
+`--action checkout-branch` is the RPC/MCP alias of
+`checkout` (with `--kind worktree --slug --ref-name`).
+
+`host ls --json` prints `{hosts, selfServerId}` (daemon
+`host.list` parity; `selfServerId` is this home's server
+identity, additive beside `hosts`); human `host ls` is
+unchanged. `skills status|select|reconcile|uninstall|
+import-legacy` run in-process against the same controller
+as the daemon `agent.skills.*` RPCs, with the skills source
+at `$AGENTS_SKILLS_SOURCE` or `<home>/skills-source`; the
+`skills.lock` flock serializes them against a daemon
+reconcile on the same home.
+
 `logs --after-seq <seq>` pages forward and
 `logs --before-seq <seq>` pages backward (daemon `agent.logs`
 direction parity; the two conflict). `--after-seq` must be at
@@ -602,7 +616,8 @@ The matrix in detail:
   `--home` or home env
   value, and a corrupt `server-id` / invalid
   `AGENTS_CORE_SERVER_ID` on the local `host probe` path
-  (fail closed, never an empty identity). A relative
+  and on `host ls --json` (fail closed, never an empty or
+  fabricated identity). A relative
   `worktrees.root` in config.json resolves against the core
   home; blank/tilde roots are invalid config.
 - Daemon startup (`agents daemon start`, which execs
