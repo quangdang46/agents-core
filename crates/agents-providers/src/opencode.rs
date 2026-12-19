@@ -1724,9 +1724,9 @@ impl OpenCodeClient {
             http: Mutex::new(http),
             server: self.server.clone(),
             cwd: config.cwd.clone(),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(self.effective_model(config)),
@@ -2000,13 +2000,13 @@ pub struct OpenCodeSession {
     http: Mutex<OpenCodeHttp>,
     server: Option<std::sync::Arc<OpenCodeServer>>,
     cwd: String,
-    cancelled: AtomicBool,
-    closed: AtomicBool,
+    cancelled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     /// Server death observed mid-turn (event stream ended /
     /// connection failed): the cached http endpoint (port +
     /// per-spawn password) is stale, so the orchestrator must
     /// evict and respawn instead of reusing this session.
-    dead: AtomicBool,
+    dead: Arc<AtomicBool>,
     active: AtomicBool,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
@@ -2082,6 +2082,98 @@ fn cumulative_suffix(
         None
     } else {
         Some(suffix)
+    }
+}
+
+/// Bounded serve abort shared by interrupt/close and the
+/// run-abandon guard: an unanswered/failed abort means the
+/// serve is wedged, so kill and reap its child group instead
+/// of leaving it running the aborted turn unseen (the next
+/// turn respawns serve). A fixed operator server is not ours
+/// to kill; the abort request is all that reaches it.
+async fn abort_turn_bounded(
+    http: OpenCodeHttp,
+    session_id: String,
+    server: Option<Arc<OpenCodeServer>>,
+    dead: Arc<AtomicBool>,
+) {
+    let aborted = http
+        .request(
+            "POST",
+            &session_path(&session_id, "/abort"),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .map(|(status, _, _)| (200..300).contains(&status))
+        .unwrap_or(false);
+    if !aborted {
+        dead.store(true, Ordering::SeqCst);
+        if let Some(server) = server {
+            server.kill_child().await;
+        }
+    }
+}
+
+/// Abandon-posture guard for one `run` turn, armed once the
+/// SSE reader task spawns (the prompt is only sent after
+/// that). Dropping the turn future — task abort, caller
+/// timeout — used to detach the reader (leaked blocked in
+/// `next_event` on a silent stream, holding the socket) and
+/// leave the session looking reusable while serve kept
+/// running the unseen turn, its stale `session.idle` free to
+/// settle the next turn. Armed drop aborts the reader,
+/// marks the session dead + closed, clears pending
+/// permissions, and sends the bounded serve abort detached
+/// (Drop cannot await it). Normal exit disarms.
+struct OpenCodeRunGuard {
+    reader: Option<tokio::task::JoinHandle<()>>,
+    armed: bool,
+    cancelled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
+    pending_permissions: Arc<Mutex<Vec<AgentPermissionRequest>>>,
+    http: OpenCodeHttp,
+    session_id: String,
+    server: Option<Arc<OpenCodeServer>>,
+}
+
+impl OpenCodeRunGuard {
+    /// Stop the reader at turn end; the guard stays armed
+    /// until the turn result is settled, so an abort during
+    /// the stale-permission rejects still marks dead.
+    fn abort_reader(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.abort_reader();
+    }
+}
+
+impl Drop for OpenCodeRunGuard {
+    fn drop(&mut self) {
+        self.abort_reader();
+        if !self.armed {
+            return;
+        }
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.closed.store(true, Ordering::SeqCst);
+        self.dead.store(true, Ordering::SeqCst);
+        self.pending_permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let http = self.http.clone();
+            let session_id = self.session_id.clone();
+            let server = self.server.clone();
+            let dead = self.dead.clone();
+            handle.spawn(abort_turn_bounded(http, session_id, server, dead));
+        }
     }
 }
 
@@ -2190,23 +2282,13 @@ impl OpenCodeSession {
     /// and reap its child group instead of leaving it running
     /// the aborted turn unseen (next turn respawns serve).
     async fn abort_turn_bounded(&self, session_id: &str) {
-        let aborted = self
-            .http()
-            .request(
-                "POST",
-                &session_path(session_id, "/abort"),
-                None,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .map(|(status, _, _)| (200..300).contains(&status))
-            .unwrap_or(false);
-        if !aborted {
-            self.dead.store(true, Ordering::SeqCst);
-            if let Some(server) = &self.server {
-                server.kill_child().await;
-            }
-        }
+        abort_turn_bounded(
+            self.http(),
+            session_id.to_string(),
+            self.server.clone(),
+            self.dead.clone(),
+        )
+        .await;
     }
 
     /// Reply `once` to one permission request; true on a 2xx.
@@ -2811,6 +2893,20 @@ impl AgentSession for OpenCodeSession {
         });
         let session_id = self.session_id();
         let http = self.http();
+        // Abandon guard owns the reader from here: aborting
+        // this future must not detach it or leave the session
+        // reusable behind a live serve turn (see guard docs).
+        let mut run_guard = OpenCodeRunGuard {
+            reader: Some(reader),
+            armed: true,
+            cancelled: self.cancelled.clone(),
+            closed: self.closed.clone(),
+            dead: self.dead.clone(),
+            pending_permissions: self.pending_permissions.clone(),
+            http: http.clone(),
+            session_id: session_id.clone(),
+            server: self.server.clone(),
+        };
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
@@ -2962,7 +3058,7 @@ impl AgentSession for OpenCodeSession {
         }
         // Reader would otherwise leak blocked in next_event on
         // a silent stream after cancel/idle exits.
-        reader.abort();
+        run_guard.abort_reader();
         self.active.store(false, Ordering::SeqCst);
         // Turn over: stale pending permissions clear (rejected
         // best-effort) so they cannot veto idle collection or
@@ -2992,14 +3088,14 @@ impl AgentSession for OpenCodeSession {
                 )
                 .await;
         }
-        if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
+        let result = if self.cancelled.load(Ordering::SeqCst) && outcome.is_err() {
             // Interrupt settles canceled, not as a provider error.
             let _ = events.send(AgentStreamEvent::TurnCanceled {
                 provider: self.provider_id.clone(),
                 reason: "cancelled".into(),
                 turn_id: Some(turn_id),
             });
-            return Ok(AgentRunResult {
+            Ok(AgentRunResult {
                 session_id: session_id.clone(),
                 final_text,
                 usage,
@@ -3007,36 +3103,41 @@ impl AgentSession for OpenCodeSession {
                 canceled: true,
                 error: None,
                 code: None,
-            });
-        }
-        match outcome {
-            Ok(()) => {
-                let _ = events.send(AgentStreamEvent::TurnCompleted {
-                    provider: self.provider_id.clone(),
-                    usage: usage.clone(),
-                    turn_id: Some(turn_id),
-                    metrics: None,
-                });
-                Ok(AgentRunResult {
-                    session_id: session_id.clone(),
-                    final_text,
-                    usage,
-                    timeline: Vec::new(),
-                    canceled: false,
-                    error: None,
-                    code: None,
-                })
+            })
+        } else {
+            match outcome {
+                Ok(()) => {
+                    let _ = events.send(AgentStreamEvent::TurnCompleted {
+                        provider: self.provider_id.clone(),
+                        usage: usage.clone(),
+                        turn_id: Some(turn_id),
+                        metrics: None,
+                    });
+                    Ok(AgentRunResult {
+                        session_id: session_id.clone(),
+                        final_text,
+                        usage,
+                        timeline: Vec::new(),
+                        canceled: false,
+                        error: None,
+                        code: None,
+                    })
+                }
+                Err(e) => {
+                    let _ = events.send(AgentStreamEvent::TurnFailed {
+                        provider: self.provider_id.clone(),
+                        error: e.to_string(),
+                        code: None,
+                        turn_id: Some(turn_id),
+                    });
+                    Err(e)
+                }
             }
-            Err(e) => {
-                let _ = events.send(AgentStreamEvent::TurnFailed {
-                    provider: self.provider_id.clone(),
-                    error: e.to_string(),
-                    code: None,
-                    turn_id: Some(turn_id),
-                });
-                Err(e)
-            }
-        }
+        };
+        // Settled normally: the abandon guard must not mark
+        // the session dead or send a serve abort.
+        run_guard.disarm();
+        result
     }
 
     async fn start_turn(&self, _prompt: &str) -> Result<String> {
@@ -3199,7 +3300,10 @@ impl AgentSession for OpenCodeSession {
     /// child sessions alone do not veto — they are history
     /// once the execution settles.
     fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::SeqCst)
+        // Closed is dead for reuse even when serve is healthy:
+        // run refuses a closed session, so the orchestrator
+        // must evict/resume instead of handing it back.
+        self.dead.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst)
     }
 
     fn is_turn_active(&self) -> bool {
@@ -3302,9 +3406,9 @@ mod tests {
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", 1)),
             server: None,
             cwd: "/tmp".into(),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
@@ -3370,9 +3474,9 @@ mod tests {
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
             server: None,
             cwd: "/tmp".into(),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(true),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
@@ -3448,9 +3552,9 @@ mod tests {
             http: Mutex::new(OpenCodeHttp::new("127.0.0.1", port)),
             server: None,
             cwd: "/tmp".into(),
-            cancelled: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(active),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
@@ -4671,6 +4775,119 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             "abort sent: {:?}",
             paths.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn abort_run_aborts_reader_marks_dead_and_aborts_serve_turn() {
+        // Aborting the turn future detached the SSE reader
+        // (leaked on a silent stream) and left the session
+        // reusable while serve ran the unseen turn. The run
+        // guard aborts the reader, marks dead+closed, clears
+        // pending permissions, and sends the bounded abort.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = paths.clone();
+        let event_closed = std::sync::Arc::new(AtomicBool::new(false));
+        let event_closed_task = event_closed.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let paths = paths_task.clone();
+                let event_closed = event_closed_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    paths.lock().unwrap().push(path.clone());
+                    if path == "/event" {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"type\":\"server.connected\",\"properties\":{}}\n\n")
+                            .await;
+                        // Silent stream: only the reader abort
+                        // (socket close) ends this read.
+                        let mut buf = [0u8; 64];
+                        while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+                        event_closed.store(true, Ordering::SeqCst);
+                    } else if path.contains("/abort") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else {
+                        // /message hangs: turn still running.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        let session = Arc::new(test_session(port, "build", false));
+        session
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .push(AgentPermissionRequest {
+                id: "perm-1".into(),
+                provider: "opencode".into(),
+                name: "Bash".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            });
+        assert!(!session.is_dead());
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
+        // Wait until the prompt is on the wire (reader armed).
+        for _ in 0..100 {
+            if paths.lock().unwrap().iter().any(|p| p.contains("/message")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/message")),
+            "prompt never sent: {:?}",
+            paths.lock().unwrap()
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(session.is_dead(), "aborted session not marked dead");
+        assert!(session.closed.load(Ordering::SeqCst));
+        assert!(!session.is_turn_active());
+        assert!(session.get_pending_permissions().is_empty());
+        // Detached bounded abort reaches serve; reader socket
+        // closes instead of leaking on the silent stream.
+        for _ in 0..100 {
+            if paths.lock().unwrap().iter().any(|p| p.contains("/abort"))
+                && event_closed.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
+            "serve abort not sent: {:?}",
+            paths.lock().unwrap()
+        );
+        assert!(event_closed.load(Ordering::SeqCst), "SSE reader leaked");
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = session.run("again", &tx).await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn is_dead_includes_closed() {
+        let session = test_session(1, "build", false);
+        assert!(!session.is_dead());
+        session.closed.store(true, Ordering::SeqCst);
+        assert!(session.is_dead(), "closed session must read dead");
+        assert!(!session.dead.load(Ordering::SeqCst));
     }
 
     #[test]

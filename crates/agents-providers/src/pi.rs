@@ -1770,7 +1770,12 @@ impl AgentSession for PiSession {
     }
 
     fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::SeqCst) || self.transport.is_closed()
+        // Closed is dead for reuse even before the transport
+        // reader observes the shutdown kill: run refuses a
+        // closed session, so evict/resume instead of reuse.
+        self.closed.load(Ordering::SeqCst)
+            || self.dead.load(Ordering::SeqCst)
+            || self.transport.is_closed()
     }
 
     fn is_turn_active(&self) -> bool {
@@ -3233,6 +3238,47 @@ for line in sys.stdin:
             .unwrap_err();
         assert!(err.to_string().contains("poisoned"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn is_dead_includes_closed() {
+        // Closed alone (transport reader has not observed the
+        // shutdown yet) must read dead: run refuses a closed
+        // session, so reuse would hand back a brick.
+        let (transport, events) = PiTransport::spawn(
+            "pi",
+            std::path::Path::new("/bin/cat"),
+            &[],
+            "/tmp",
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let session = PiSession {
+            provider_id: "pi".into(),
+            transport,
+            events: Arc::new(Mutex::new(Some(events))),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            dead: Arc::new(AtomicBool::new(false)),
+            turn_counter: AtomicU64::new(0),
+            model: Mutex::new(None),
+            default_model: None,
+            thinking_option_id: None,
+            synthetic_model: false,
+            modes: crate::cli::builtin_modes("pi"),
+            session_id: Mutex::new(Some("ses_1".into())),
+            persistence: Mutex::new(None),
+            rpc_timeout: Duration::from_secs(30),
+            abort_grace: Duration::from_secs(5),
+        };
+        assert!(!session.is_dead());
+        session.closed.store(true, Ordering::SeqCst);
+        assert!(session.is_dead(), "closed session must read dead");
+        assert!(!session.dead.load(Ordering::SeqCst));
+        assert!(!session.transport.is_closed());
+        session.transport.kill_child();
     }
 
     #[tokio::test]
