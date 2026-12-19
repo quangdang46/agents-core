@@ -312,27 +312,102 @@ pub const MAX_MIRROR_BYTES: usize = 32 * 1024 * 1024;
 /// for an evicted agent.
 pub const MAX_TOTAL_MIRROR_BYTES: usize = 256 * 1024 * 1024;
 
-/// Cheap approximate in-memory size of one row: text payloads
-/// plus serialized tool input/output. Exactness does not
-/// matter, only that the mirror total stays bounded.
+/// Approximate retained size of one row, charged per node
+/// (see `crate::provider::retained_len_capped`): every field
+/// counts, and a dense tool input/output `Value` charges its
+/// node slots, not its two-bytes-per-element serialized form.
+/// Exactness does not matter, only that the mirror total
+/// stays bounded by what the rows actually pin. Fields are
+/// charged one by one instead of serializing the item:
+/// `kind` is `#[serde(flatten)]`, and serde's flatten
+/// buffering would clone the payload into a `Content` tree
+/// just to measure it.
 fn approx_item_bytes(item: &TimelineItem) -> usize {
-    let payload = match &item.kind {
-        TimelineKind::UserMessage { text, .. }
-        | TimelineKind::AssistantMessage { text, .. }
-        | TimelineKind::Reasoning { text }
-        | TimelineKind::System { text }
-        | TimelineKind::Error { text } => text.len(),
-        TimelineKind::ToolCall { input, error, .. } => {
-            input.as_ref().map_or(0, |v| {
-                crate::provider::serialized_len_capped(v, MAX_MIRROR_BYTES)
-            }) + error.as_ref().map_or(0, String::len)
-        }
-        TimelineKind::ToolResult { output, .. } => output.as_ref().map_or(0, |v| {
-            crate::provider::serialized_len_capped(v, MAX_MIRROR_BYTES)
-        }),
-        _ => 0,
+    approx_item_bytes_capped(item, MAX_MIRROR_BYTES)
+}
+
+/// [`approx_item_bytes`] with an explicit cap (the event
+/// ring and turn channel charge a timeline item against
+/// their own, larger budget): returns the `cap + 1`
+/// sentinel once the charge passes `cap`.
+pub(crate) fn approx_item_bytes_capped(item: &TimelineItem, cap: usize) -> usize {
+    use crate::provider::retained_len_capped;
+    // Item + kind containers, the seq node, then each field.
+    let mut total: usize = 128 + 128 + 64;
+    let mut add = |bytes: usize| {
+        total = total.saturating_add(bytes);
+        total <= cap
     };
-    payload + 256
+    if !add(retained_len_capped(&item.timestamp, cap))
+        || !add(retained_len_capped(&item.turn_id, cap))
+    {
+        return cap.saturating_add(1);
+    }
+    let within = match &item.kind {
+        TimelineKind::UserMessage {
+            message_id,
+            text,
+            batch_id,
+        } => {
+            add(retained_len_capped(message_id, cap))
+                && add(retained_len_capped(text, cap))
+                && add(retained_len_capped(batch_id, cap))
+        }
+        TimelineKind::AssistantMessage { message_id, text } => {
+            add(retained_len_capped(message_id, cap)) && add(retained_len_capped(text, cap))
+        }
+        TimelineKind::Reasoning { text }
+        | TimelineKind::System { text }
+        | TimelineKind::Error { text } => add(retained_len_capped(text, cap)),
+        TimelineKind::ToolCall {
+            call_id,
+            name,
+            input,
+            status,
+            error,
+        } => {
+            add(retained_len_capped(call_id, cap))
+                && add(retained_len_capped(name, cap))
+                && add(retained_len_capped(input, cap))
+                && add(retained_len_capped(status, cap))
+                && add(retained_len_capped(error, cap))
+        }
+        TimelineKind::ToolResult {
+            call_id,
+            output,
+            status,
+        } => {
+            add(retained_len_capped(call_id, cap))
+                && add(retained_len_capped(output, cap))
+                && add(retained_len_capped(status, cap))
+        }
+        TimelineKind::PermissionRequest { request_id, name } => {
+            add(retained_len_capped(request_id, cap)) && add(retained_len_capped(name, cap))
+        }
+        TimelineKind::TurnMetrics { metrics } => add(retained_len_capped(metrics, cap)),
+        TimelineKind::ProviderSwitch {
+            from_provider,
+            to_provider,
+            from_model,
+            to_model,
+            from_session_id,
+            to_session_id,
+            context,
+        } => {
+            add(retained_len_capped(from_provider, cap))
+                && add(retained_len_capped(to_provider, cap))
+                && add(retained_len_capped(from_model, cap))
+                && add(retained_len_capped(to_model, cap))
+                && add(retained_len_capped(from_session_id, cap))
+                && add(retained_len_capped(to_session_id, cap))
+                && add(retained_len_capped(context, cap))
+        }
+    };
+    if within {
+        total
+    } else {
+        cap.saturating_add(1)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1558,6 +1633,61 @@ mod tests {
         let p = TimelineProjection::from_stored_rows(rows);
         assert_eq!(p.rows().len(), MAX_MIRROR_ROWS);
         assert_eq!(p.rows().last().unwrap().seq, MAX_MIRROR_ROWS as u64 + 10);
+    }
+
+    #[test]
+    fn approx_item_bytes_charges_dense_value_per_node() {
+        // A tool input of 10k zeros serializes to ~20 KiB
+        // (inside the 64 KiB tool budget) but retains ~640 KiB
+        // of node slots; the mirror must charge the retained
+        // size or dense rows pin far past MAX_MIRROR_BYTES.
+        let item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::ToolCall {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                input: Some(Value::Array(vec![Value::from(0); 10_000])),
+                status: None,
+                error: None,
+            },
+        );
+        assert!(crate::provider::serialized_len_capped(&item, usize::MAX) < 64 * 1024);
+        assert!(approx_item_bytes(&item) >= 10_000 * 64);
+        // Kinds the old estimator charged as a flat 256 now
+        // charge their real fields: metrics and provider
+        // switch context included.
+        let metrics = TimelineItem::new(
+            None,
+            TimelineKind::TurnMetrics {
+                metrics: Some(
+                    (0..100)
+                        .map(|_| crate::agent::AgentMetric {
+                            label: "l".into(),
+                            value: "v".into(),
+                            tooltip: None,
+                        })
+                        .collect(),
+                ),
+            },
+        );
+        assert!(approx_item_bytes(&metrics) >= 100 * 256);
+        let switch = TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: "a".into(),
+                to_provider: "b".into(),
+                from_model: None,
+                to_model: None,
+                from_session_id: None,
+                to_session_id: None,
+                context: Some(Value::Array(vec![Value::Null; 1_000])),
+            },
+        );
+        assert!(approx_item_bytes(&switch) >= 1_000 * 64);
+        // The projection total carries the dense charge.
+        let mut p = TimelineProjection::new();
+        p.append(item);
+        assert!(p.retained_bytes() >= 10_000 * 64);
     }
 
     #[test]

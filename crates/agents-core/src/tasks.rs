@@ -231,9 +231,16 @@ pub struct QueuedMessage {
 }
 
 fn serialized_message_bytes(message: &QueuedMessage) -> usize {
-    serde_json::to_vec(message)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX / 2)
+    // Capped counting measure, exact at or under the queue
+    // byte cap (the descriptor's cached total and the
+    // admission check need the exact figure there) and the
+    // `cap + 1` sentinel past it: serialize-to-measure
+    // allocated a full copy of a message that may be far
+    // over the cap just to refuse it. A restored
+    // grandfathered over-cap row therefore charges the
+    // sentinel — already over the cap, so admission still
+    // refuses and only the reported total understates.
+    crate::provider::serialized_len_capped(message, MAX_QUEUE_BYTES)
 }
 
 fn serialize_arc_str<S>(text: &Arc<str>, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -1330,11 +1337,16 @@ mod tests {
         );
         assert_eq!(q.len(), 2);
         // A single message over the whole cap is refused too.
+        // Its descriptor measure is the capped sentinel, not
+        // an exact full-serialize length.
+        let big = msg_of_serialized_len("big", MAX_QUEUE_BYTES + 1);
+        assert_eq!(serialized_message_bytes(&big), MAX_QUEUE_BYTES + 1);
         let mut q2 = MessageQueue::new();
-        assert!(q2
-            .admit(msg_of_serialized_len("big", MAX_QUEUE_BYTES + 1))
-            .is_err());
+        assert!(q2.admit(big).is_err());
         assert!(q2.is_empty());
+        // At the cap the measure stays exact.
+        let exact = msg_of_serialized_len("exact", MAX_QUEUE_BYTES);
+        assert_eq!(serialized_message_bytes(&exact), MAX_QUEUE_BYTES);
     }
 
     #[test]

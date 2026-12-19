@@ -607,8 +607,8 @@ fn extra_over_cap(extra: &serde_json::Map<String, serde_json::Value>) -> bool {
             serde_json::Value::Number(_) => 24,
             serde_json::Value::String(s) => s.len() + 2,
             serde_json::Value::Array(items) => {
-                // Brackets charge 2 even when empty (like
-                // `value_serialized_len`): empty containers
+                // Brackets charge 2 even when empty:
+                // empty containers
                 // charged 0, so thousands of `[]`/`{}` passed
                 // the extra cap while serializing far past it.
                 *budget = budget.saturating_sub(2);
