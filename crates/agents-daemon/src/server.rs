@@ -1905,7 +1905,7 @@ async fn serve_connection(
     // forever. The guard releases queued/in-flight budget
     // reservations however the task ends.
     let write_progress = sink.bytes_written.clone();
-    let mut writer = tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         let mut queue = WriterQueueGuard {
             out: writer_out,
             rx,
@@ -2089,6 +2089,39 @@ async fn serve_connection(
         }
     }
 
+    finish_connection(writer, &registry, conn_id, &session, tx).await;
+    let _ = addr;
+    Ok(())
+}
+
+/// Tear down one physical connection after its reader loop
+/// ends (disconnect, close frame, overflow, timeout): end the
+/// session's authority and unregister it — and every virtual
+/// channel admitted on it — BEFORE waiting for the writer to
+/// flush. The flush wait is bounded at 2s, and eviction behind
+/// it left a disconnected session authenticated with its long
+/// RPCs running (and fan-out targeting its scopes) for that
+/// whole window. Queued text and the close frame still flush
+/// afterwards: eviction aborts long RPCs and clears grants, it
+/// does not touch the outbound queue. Eviction takes the
+/// channel map with it (a close path may already have evicted
+/// and unregistered them), so the ids to unregister come
+/// from the eviction itself.
+async fn finish_connection(
+    mut writer: tokio::task::JoinHandle<()>,
+    registry: &SessionRegistry,
+    conn_id: Uuid,
+    session: &Arc<Mutex<SessionState>>,
+    tx: Out,
+) {
+    let channel_ids = crate::rpc::evict_session_state(session).await;
+    {
+        let mut conns = registry.lock().await;
+        conns.remove(&conn_id);
+        for channel_id in channel_ids {
+            conns.remove(&channel_id);
+        }
+    }
     drop(tx);
     // Let the writer flush queued text + the close frame before aborting.
     if tokio::time::timeout(Duration::from_secs(2), &mut writer)
@@ -2098,24 +2131,6 @@ async fn serve_connection(
         writer.abort();
         let _ = writer.await;
     }
-    // Release any virtual channels admitted on this physical link
-    // so fan-out never targets a dead socket's scopes, and end
-    // every scope's authority: in-flight long RPCs abort
-    // instead of completing mutations for a disconnected
-    // session (same as revocation/channel close).
-    // Eviction takes the channel map with it (a close path
-    // may already have evicted + unregistered them), so the
-    // ids to unregister come from the eviction itself.
-    let channel_ids = crate::rpc::evict_session_state(&session).await;
-    {
-        let mut conns = registry.lock().await;
-        conns.remove(&conn_id);
-        for channel_id in channel_ids {
-            conns.remove(&channel_id);
-        }
-    }
-    let _ = addr;
-    Ok(())
 }
 
 /// Plugin notification dispatcher state: per-plugin dedupe keys and
@@ -2942,6 +2957,128 @@ mod bind_policy_tests {
             channel.queued.load(std::sync::atomic::Ordering::SeqCst),
             2 * MIN_OUTBOUND_FRAME_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_evicts_before_writer_flush() {
+        // The writer flush wait is bounded at 2s; eviction
+        // behind it left a disconnected session authenticated
+        // with long RPCs running for that window. With the
+        // writer blocked, eviction + unregister (physical and
+        // virtual channel) must complete first, and the queued
+        // close frame must still flush once the writer runs.
+        use std::sync::atomic::AtomicBool;
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let conn_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
+        let long_rpc_dropped = Arc::new(AtomicBool::new(false));
+        let long_rpc = {
+            let flag = DropFlag(long_rpc_dropped.clone());
+            tokio::spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            })
+        };
+        let channel_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            virtual_channel: true,
+            ..Default::default()
+        }));
+        let channel = Out::channel(4096);
+        let mut session_state = SessionState {
+            authenticated: true,
+            long_rpc_tasks: vec![long_rpc.abort_handle()],
+            ..Default::default()
+        };
+        session_state.permissions.insert("daemon.read".to_string());
+        session_state.channels.insert(
+            "chan".to_string(),
+            crate::rpc::VirtualChannel {
+                session: channel_session.clone(),
+                registry_id: channel_id,
+                out: channel.out.clone(),
+            },
+        );
+        let session = Arc::new(Mutex::new(session_state));
+        {
+            let mut conns = registry.lock().await;
+            conns.insert(
+                conn_id,
+                ConnHandle {
+                    tx: channel.out.clone(),
+                    session: session.clone(),
+                },
+            );
+            conns.insert(
+                channel_id,
+                ConnHandle {
+                    tx: channel.out.clone(),
+                    session: channel_session.clone(),
+                },
+            );
+        }
+        // Close frame queued behind the blocked writer.
+        assert!(channel
+            .out
+            .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
+            .is_ok());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let flushed = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let flushed = flushed.clone();
+            let mut rx = channel.rx;
+            tokio::spawn(async move {
+                let _ = release_rx.await;
+                if matches!(rx.recv().await, Some(Outbound::Close(..))) {
+                    flushed.store(true, Ordering::SeqCst);
+                }
+            })
+        };
+        let finish = tokio::spawn({
+            let registry = registry.clone();
+            let session = session.clone();
+            async move {
+                finish_connection(writer, &registry, conn_id, &session, channel.out).await;
+            }
+        });
+        // Eviction lands while the writer is still blocked.
+        for _ in 0..200 {
+            if session.lock().await.closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let state = session.lock().await;
+            assert!(state.closed && !state.authenticated && state.permissions.is_empty());
+        }
+        assert!(channel_session.lock().await.closed);
+        assert!(registry.lock().await.is_empty());
+        for _ in 0..200 {
+            if long_rpc_dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            long_rpc_dropped.load(Ordering::SeqCst),
+            "long RPC must abort before the flush, not after it"
+        );
+        assert!(!finish.is_finished(), "writer flush still blocked");
+        assert!(!flushed.load(Ordering::SeqCst));
+        // Release the writer: the queued close still flushes.
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(flushed.load(Ordering::SeqCst));
     }
 }
 

@@ -2800,10 +2800,13 @@ fn wrap_channel_frame(channel_id: &str, text: &str) -> String {
 /// frame, the physical queue refusing, or every sender dropping
 /// — the channel is removed from the physical session's channel
 /// map (only if it is still this incarnation) and from the
-/// session registry, its queued reservations are released, and
-/// later sends refuse. Without that, fan-out kept targeting a
-/// dead channel's queue and the next envelope reused a session
-/// whose forwarder was gone. A budget overflow also reports
+/// session registry, its authority is evicted (grants cleared,
+/// in-flight long RPCs aborted — unregistering alone left the
+/// session authenticated for any holder of its `Arc`), its
+/// queued reservations are released, and later sends refuse.
+/// Without that, fan-out kept targeting a dead channel's queue
+/// and the next envelope reused a session whose forwarder was
+/// gone. A budget overflow also reports
 /// `{closed:true, reason:"outbound_budget"}` on the physical
 /// socket (best effort, after the drain frees headroom) so the
 /// peer re-admits instead of waiting on a silent channel.
@@ -2811,6 +2814,7 @@ fn spawn_channel_forwarder(
     channel: OutChannel,
     physical_out: Out,
     physical_session: Arc<Mutex<SessionState>>,
+    channel_session: Arc<Mutex<SessionState>>,
     registry: SessionRegistry,
     channel_id: String,
     registry_id: Uuid,
@@ -2884,9 +2888,15 @@ fn spawn_channel_forwarder(
         // then unregister so fan-out/dispatch stop targeting
         // this channel. The map entry is removed only when it
         // still names this incarnation: an explicit close may
-        // already have re-admitted the same channelId.
+        // already have re-admitted the same channelId. Eviction
+        // is incarnation-checked the same way — when the map no
+        // longer names this channel, the path that removed it
+        // (explicit close, grant/source change, attenuation,
+        // physical eviction, failed registration) already
+        // evicted this session, and the entry now present is a
+        // different incarnation whose authority must not end.
         channel_state.mark_overflowed();
-        {
+        let evict_channel = {
             let mut physical = physical_session.lock().await;
             if physical
                 .channels
@@ -2894,7 +2904,13 @@ fn spawn_channel_forwarder(
                 .is_some_and(|channel| channel.registry_id == registry_id)
             {
                 physical.channels.remove(&channel_id);
+                true
+            } else {
+                false
             }
+        };
+        if evict_channel {
+            evict_session_state(&channel_session).await;
         }
         registry.lock().await.remove(&registry_id);
         // Release reservations for frames still queued; sends
@@ -3252,6 +3268,7 @@ async fn handle_channel_envelope(
                 channel,
                 out.clone(),
                 session.clone(),
+                virtual_session.clone(),
                 ctx.registry.clone(),
                 channel_id.clone(),
                 registry_id,
@@ -14284,15 +14301,20 @@ mod hostlink_daemon_tests {
         let mut handles = Vec::new();
         let mut senders = Vec::new();
         let mut registry_ids = Vec::new();
+        let mut virtual_sessions = Vec::new();
         for channel_id in ["chan1", "chan2"] {
             let channel = physical_out.channel_sharing_budget();
             let channel_tx = channel.out.clone();
             let registry_id = Uuid::new_v4();
-            let virtual_session = Arc::new(Mutex::new(SessionState {
+            let mut virtual_state = SessionState {
                 authenticated: true,
                 virtual_channel: true,
                 ..Default::default()
-            }));
+            };
+            virtual_state
+                .permissions
+                .insert(PERM_WORKSPACE_READ.to_string());
+            let virtual_session = Arc::new(Mutex::new(virtual_state));
             physical_session.lock().await.channels.insert(
                 channel_id.to_string(),
                 VirtualChannel {
@@ -14305,19 +14327,21 @@ mod hostlink_daemon_tests {
                 registry_id,
                 ConnHandle {
                     tx: channel_tx.clone(),
-                    session: virtual_session,
+                    session: virtual_session.clone(),
                 },
             );
             handles.push(spawn_channel_forwarder(
                 channel,
                 physical_out.clone(),
                 physical_session.clone(),
+                virtual_session.clone(),
                 registry.clone(),
                 channel_id.to_string(),
                 registry_id,
             ));
             senders.push(channel_tx);
             registry_ids.push(registry_id);
+            virtual_sessions.push(virtual_session);
         }
         let (chan1, chan2) = (&senders[0], &senders[1]);
 
@@ -14346,6 +14370,20 @@ mod hostlink_daemon_tests {
         assert!(physical_session.lock().await.channels.contains_key("chan2"));
         assert!(!registry.lock().await.contains_key(&registry_ids[0]));
         assert!(registry.lock().await.contains_key(&registry_ids[1]));
+        // Exit also evicts the channel's authority, not just
+        // its registrations: a holder of the session `Arc`
+        // (in-flight dispatch) must not keep exercising its
+        // grants. The sibling stays admitted.
+        {
+            let dead = virtual_sessions[0].lock().await;
+            assert!(dead.closed && !dead.authenticated && dead.permissions.is_empty());
+            assert_eq!(dead.admission_generation, 1);
+        }
+        {
+            let sibling = virtual_sessions[1].lock().await;
+            assert!(!sibling.closed && sibling.authenticated && !sibling.permissions.is_empty());
+            assert_eq!(sibling.admission_generation, 0);
+        }
         // Later sends to the dead channel refuse instead of
         // counting into an undrained queue.
         assert!(chan1.send(Outbound::Text("z".into())).is_err());
@@ -14428,13 +14466,14 @@ mod hostlink_daemon_tests {
             registry_id,
             ConnHandle {
                 tx: channel_tx.clone(),
-                session: virtual_session,
+                session: virtual_session.clone(),
             },
         );
         let handle = spawn_channel_forwarder(
             channel,
             physical_out,
             physical_session.clone(),
+            virtual_session.clone(),
             registry.clone(),
             "chan".to_string(),
             registry_id,
@@ -14460,6 +14499,117 @@ mod hostlink_daemon_tests {
             .unwrap();
         assert!(physical_session.lock().await.channels.is_empty());
         assert!(registry.lock().await.is_empty());
+        // The close-frame exit evicts authority too.
+        let dead = virtual_session.lock().await;
+        assert!(dead.closed && !dead.authenticated);
+        assert_eq!(dead.admission_generation, 1);
+    }
+
+    #[tokio::test]
+    async fn forwarder_exit_after_readmission_evicts_neither_incarnation() {
+        // Explicit close evicted the old incarnation and the
+        // same channelId re-admitted before the old forwarder
+        // exited: its exit must not evict the new session (or
+        // unregister it), nor evict the old one a second time.
+        let physical = Out::channel(4096);
+        let physical_out = physical.out.clone();
+        let mut physical_rx = physical.rx;
+        let physical_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let channel = physical_out.channel_sharing_budget();
+        let channel_tx = channel.out.clone();
+        let old_registry_id = Uuid::new_v4();
+        let old_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            virtual_channel: true,
+            ..Default::default()
+        }));
+        physical_session.lock().await.channels.insert(
+            "chan".to_string(),
+            VirtualChannel {
+                session: old_session.clone(),
+                registry_id: old_registry_id,
+                out: channel_tx.clone(),
+            },
+        );
+        registry.lock().await.insert(
+            old_registry_id,
+            ConnHandle {
+                tx: channel_tx.clone(),
+                session: old_session.clone(),
+            },
+        );
+        let handle = spawn_channel_forwarder(
+            channel,
+            physical_out.clone(),
+            physical_session.clone(),
+            old_session.clone(),
+            registry.clone(),
+            "chan".to_string(),
+            old_registry_id,
+        );
+        // Explicit close + re-admission, as
+        // `handle_channel_envelope` performs them.
+        let removed = physical_session
+            .lock()
+            .await
+            .channels
+            .remove("chan")
+            .unwrap();
+        evict_session_state(&removed.session).await;
+        registry.lock().await.remove(&old_registry_id);
+        let new_registry_id = Uuid::new_v4();
+        let new_session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            virtual_channel: true,
+            ..Default::default()
+        }));
+        let new_channel = physical_out.channel_sharing_budget();
+        physical_session.lock().await.channels.insert(
+            "chan".to_string(),
+            VirtualChannel {
+                session: new_session.clone(),
+                registry_id: new_registry_id,
+                out: new_channel.out.clone(),
+            },
+        );
+        registry.lock().await.insert(
+            new_registry_id,
+            ConnHandle {
+                tx: new_channel.out.clone(),
+                session: new_session.clone(),
+            },
+        );
+        // The old forwarder now exits on its close frame.
+        assert!(channel_tx
+            .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
+            .is_ok());
+        let _ = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        // New incarnation untouched; old evicted exactly once
+        // (by the explicit close, generation 1 — not again).
+        {
+            let physical = physical_session.lock().await;
+            assert_eq!(
+                physical.channels.get("chan").map(|c| c.registry_id),
+                Some(new_registry_id)
+            );
+        }
+        assert!(registry.lock().await.contains_key(&new_registry_id));
+        let new_state = new_session.lock().await;
+        assert!(!new_state.closed && new_state.authenticated);
+        assert_eq!(new_state.admission_generation, 0);
+        drop(new_state);
+        assert_eq!(old_session.lock().await.admission_generation, 1);
     }
 
     #[test]
