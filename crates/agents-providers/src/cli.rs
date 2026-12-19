@@ -245,9 +245,10 @@ pub(crate) fn builtin_modes(base_id: &str) -> Vec<AgentMode> {
 pub struct CliProviderClient {
     spec: ProviderSpec,
     capabilities: AgentCapabilityFlags,
-    /// Resolved at construction; re-resolved while `None`
-    /// (installed since) at is_available/create/resume.
-    binary_path: Mutex<Option<PathBuf>>,
+    /// Resolved at construction; re-resolved while missing
+    /// (installed since; bare-name misses negative-cached
+    /// briefly) at is_available/create/resume.
+    binary_path: crate::common::BinarySlot,
 }
 
 /// Single capability constructor from the spec: client and
@@ -312,12 +313,12 @@ impl CliProviderClient {
         if spec.modes.is_empty() {
             spec.modes = builtin_modes(spec.base_id);
         }
-        let binary_path = find_binary(&spec.binary);
+        let binary_path = crate::common::BinarySlot::new(find_binary(&spec.binary), &spec.binary);
         let capabilities = cli_capabilities(&spec);
         CliProviderClient {
             spec,
             capabilities,
-            binary_path: Mutex::new(binary_path),
+            binary_path,
         }
     }
 

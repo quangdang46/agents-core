@@ -4442,6 +4442,36 @@ impl PluginManager {
         .await
     }
 
+    /// Whether any currently-running plugin would receive
+    /// `hook` (declared it and holds the `workspace.read`
+    /// grant) and the manager would accept the dispatch.
+    /// Fan-out callers use this to skip building an enriched
+    /// hook payload (an agent snapshot) when no plugin can
+    /// receive it; the check is a point-in-time snapshot, so
+    /// a plugin starting a moment later may still get the
+    /// hook with a minimal payload — hooks are notifications,
+    /// not a delivery guarantee.
+    pub async fn has_hook_recipient(&self, hook: &str) -> bool {
+        if self.shutdown_active.load(Ordering::SeqCst) > 0
+            || self.hook_worker_closed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        for process in processes {
+            if !process.granted.contains(HOOK_REQUIRED_PERMISSION) {
+                continue;
+            }
+            let inner = process.inner.lock().await;
+            if inner.status == PluginStatus::Running
+                && inner.declarations.hooks.iter().any(|h| h == hook)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Queue a lifecycle hook on the bounded worker without
     /// awaiting any plugin: event fan-out to clients is never
     /// delayed by a slow hook. Returns `true` when queued.
@@ -9553,6 +9583,32 @@ for line in sys.stdin:
         // Manager stays reusable: restart revives dispatch.
         manager.restart("test-plugin").await.unwrap();
         assert!(manager.dispatch_hook("agent.state", json!({"agentId": "a1"})));
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn has_hook_recipient_tracks_declaration_grant_and_shutdown() {
+        // No plugins: no recipient for any hook.
+        let manager = PluginManager::new(None, None);
+        assert!(!manager.has_hook_recipient("agent.state").await);
+        // The echo fixture declares `agent.state` only.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        assert!(manager.has_hook_recipient("agent.state").await);
+        assert!(!manager.has_hook_recipient("agent.attention").await);
+        // Shutdown draining: dispatch would refuse, so no
+        // recipient is reported (fan-out skips the snapshot).
+        manager.shutdown_active.fetch_add(1, Ordering::SeqCst);
+        assert!(!manager.has_hook_recipient("agent.state").await);
+        manager.shutdown_active.fetch_sub(1, Ordering::SeqCst);
+        manager.shutdown_all().await;
+        assert!(!manager.has_hook_recipient("agent.state").await);
+        // Declared but not granted `workspace.read`: skipped,
+        // matching emit/dispatch delivery.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), Some(&[])).await.unwrap();
+        assert!(!manager.has_hook_recipient("agent.state").await);
         manager.shutdown_all().await;
     }
 

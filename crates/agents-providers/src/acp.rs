@@ -833,9 +833,10 @@ fn acp_capabilities(
 pub struct AcpClient {
     spec: AcpSpec,
     capabilities: AgentCapabilityFlags,
-    /// Resolved at construction; re-resolved while `None`
-    /// (installed since) at is_available/create/resume.
-    binary_path: Mutex<Option<PathBuf>>,
+    /// Resolved at construction; re-resolved while missing
+    /// (installed since; bare-name misses negative-cached
+    /// briefly) at is_available/create/resume.
+    binary_path: crate::common::BinarySlot,
     /// Last real catalog learned from a session's `configOptions`;
     /// `fetch_catalog` serves it once known, synthetic before that.
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
@@ -863,11 +864,12 @@ impl AcpClient {
     }
 
     pub fn new(spec: AcpSpec) -> Self {
-        let binary_path = crate::process::find_binary(&spec.binary);
+        let binary_path =
+            crate::common::BinarySlot::new(crate::process::find_binary(&spec.binary), &spec.binary);
         AcpClient {
             spec,
             capabilities: acp_capabilities(false, None, None, false),
-            binary_path: Mutex::new(binary_path),
+            binary_path,
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
             learned_mcp_transports: Arc::new(Mutex::new(None)),
@@ -1010,7 +1012,7 @@ impl AcpClient {
         AcpClient {
             spec,
             capabilities: acp_capabilities(false, None, None, false),
-            binary_path: Mutex::new(Some(binary_path)),
+            binary_path: crate::common::BinarySlot::resolved(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
             learned_mcp_transports: Arc::new(Mutex::new(None)),

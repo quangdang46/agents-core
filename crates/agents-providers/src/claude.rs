@@ -1313,9 +1313,10 @@ pub struct ClaudeClient {
     /// it so reader-death is reachable without a huge line).
     line_cap: usize,
     id: String,
-    /// Resolved at construction; re-resolved while `None`
-    /// (installed since) at is_available/create/resume.
-    binary: Mutex<Option<PathBuf>>,
+    /// Resolved at construction; re-resolved while missing
+    /// (installed since; bare-name misses negative-cached
+    /// briefly) at is_available/create/resume.
+    binary: crate::common::BinarySlot,
     binary_name: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -1332,7 +1333,10 @@ impl ClaudeClient {
             parse_budget: agents_core::parse_budget::shared_parse_budget(),
             line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: spec.id.to_string(),
-            binary: Mutex::new(crate::process::find_binary(&spec.binary)),
+            binary: crate::common::BinarySlot::new(
+                crate::process::find_binary(&spec.binary),
+                &spec.binary,
+            ),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
@@ -1354,7 +1358,7 @@ impl ClaudeClient {
             line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: "claude".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
-            binary: Mutex::new(Some(binary)),
+            binary: crate::common::BinarySlot::resolved(binary),
             args,
             env: HashMap::new(),
             models: Vec::new(),

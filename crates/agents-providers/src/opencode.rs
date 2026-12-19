@@ -83,7 +83,6 @@ use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1647,7 +1646,7 @@ pub struct OpenCodeClient {
 /// instead of orphaning it.
 pub struct OpenCodeServer {
     id: String,
-    binary: Mutex<Option<PathBuf>>,
+    binary: crate::common::BinarySlot,
     binary_name: String,
     extra_args: Vec<String>,
     env: HashMap<String, String>,
@@ -1690,20 +1689,16 @@ impl OpenCodeServer {
             *guard = None; // server died; respawn below
         }
         // Re-resolve the binary when it was missing at
-        // registration (installed since) instead of caching
-        // the None forever.
-        let binary = {
-            let mut slot = self.binary.lock().unwrap();
-            if slot.is_none() {
-                *slot = crate::process::find_binary(&self.binary_name);
-            }
-            slot.clone().ok_or_else(|| {
+        // registration (installed since; a bare-name miss is
+        // negative-cached briefly — see `common::BinarySlot`)
+        // instead of caching the miss forever.
+        let binary =
+            crate::common::resolve_binary(&self.binary, &self.binary_name).ok_or_else(|| {
                 AgentsError::ProviderUnavailable(format!(
                     "provider '{}' CLI binary '{}' not found on PATH",
                     self.id, self.binary_name
                 ))
-            })?
-        };
+            })?;
         let spawned = spawn_server_with_env_and_declared(
             &binary,
             cwd,
@@ -1720,7 +1715,7 @@ impl OpenCodeServer {
                 let fresh = crate::process::find_binary(&self.binary_name);
                 match fresh {
                     Some(fresh) if fresh != binary => {
-                        *self.binary.lock().unwrap() = Some(fresh.clone());
+                        self.binary.set(fresh.clone());
                         spawn_server_with_env_and_declared(
                             &fresh,
                             cwd,
@@ -1810,11 +1805,7 @@ impl OpenCodeServer {
     }
 
     fn binary_available(&self) -> bool {
-        let mut slot = self.binary.lock().unwrap();
-        if slot.is_none() {
-            *slot = crate::process::find_binary(&self.binary_name);
-        }
-        slot.is_some()
+        crate::common::resolve_binary(&self.binary, &self.binary_name).is_some()
     }
 }
 
@@ -1851,7 +1842,10 @@ impl OpenCodeClient {
             },
             server: Some(std::sync::Arc::new(OpenCodeServer {
                 id: spec.id.to_string(),
-                binary: Mutex::new(crate::process::find_binary(&spec.binary)),
+                binary: crate::common::BinarySlot::new(
+                    crate::process::find_binary(&spec.binary),
+                    &spec.binary,
+                ),
                 binary_name: spec.binary.to_string(),
                 extra_args: spec.extra_args.clone(),
                 env: spec.env.clone(),
@@ -5616,7 +5610,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         session.first_progress_timeout = Duration::from_millis(300);
         session.server = Some(std::sync::Arc::new(OpenCodeServer {
             id: "opencode".into(),
-            binary: Mutex::new(None),
+            binary: crate::common::BinarySlot::default(),
             binary_name: "opencode".into(),
             extra_args: Vec::new(),
             env: HashMap::new(),
