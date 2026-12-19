@@ -37,10 +37,27 @@ fn git_output(cwd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = run_git(cwd, args, std::time::Duration::from_secs(30), &[])?;
+    if output.status.success() && !output.stdout_truncated {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+/// One bounded read-only git invocation. `None` is a spawn /
+/// timeout / limiter failure: git never answered, which
+/// callers must not confuse with git answering "no".
+fn run_git(
+    cwd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    extra_env: &[(&str, &str)],
+) -> Option<crate::subprocess::BoundedOutput> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut cmd = crate::subprocess::BoundedCommand::new("git", &args);
     cmd.cwd = Some(PathBuf::from(cwd));
-    cmd.timeout = std::time::Duration::from_secs(30);
+    cmd.timeout = timeout;
     // Porcelain/ls-files on a huge repo: generous cap, but bounded;
     // truncation is an explicit failure (None), never a silently
     // under-counted snapshot.
@@ -55,12 +72,10 @@ fn git_output_bytes(cwd: &str, args: &[&str]) -> Option<Vec<u8>> {
             }
         }
     }
-    let output = crate::subprocess::run_bounded(cmd).ok()?;
-    if output.status.success() && !output.stdout_truncated {
-        Some(output.stdout)
-    } else {
-        None
+    for (key, value) in extra_env {
+        cmd.env_set.push((key.to_string(), value.to_string()));
     }
+    crate::subprocess::run_bounded(cmd).ok()
 }
 
 /// Absolute roots of fully git-ignored directories under `cwd`
@@ -143,6 +158,36 @@ const MAX_ORIGIN_CACHE_URL_BYTES: usize = 8192;
 /// Config files larger than this are not scanned for
 /// `include` directives; their origin is simply not cached.
 const MAX_ORIGIN_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Cap for the `.git` pointer / `commondir` files that locate
+/// the repository config; anything larger is not a pointer.
+const MAX_GIT_POINTER_BYTES: u64 = 64 * 1024;
+
+/// System gitconfig locations for the install prefixes git is
+/// commonly built under. The system config is
+/// `$(prefix)/etc/gitconfig` unless the build overrides the
+/// sysconfdir (distro builds use `/etc`), so fingerprinting
+/// only `/etc/gitconfig` would miss an `insteadOf` rewrite
+/// living in e.g. a Homebrew or `/usr/local` install — the
+/// cached origin would survive its edit. Every candidate is
+/// fingerprinted (absent counts, so creation also misses);
+/// fingerprinting a candidate this git does not read only
+/// costs an occasional extra fetch. The prefix derived from
+/// `git --exec-path` (see [`system_gitconfig_paths`]) covers
+/// prefixes outside this list.
+const SYSTEM_GITCONFIG_CANDIDATES: &[&str] = &[
+    "/etc/gitconfig",
+    "/usr/etc/gitconfig",
+    "/usr/local/etc/gitconfig",
+    "/opt/homebrew/etc/gitconfig",
+    "/opt/local/etc/gitconfig",
+    "/home/linuxbrew/.linuxbrew/etc/gitconfig",
+    "/usr/local/git/etc/gitconfig",
+    "/opt/git/etc/gitconfig",
+    "/Library/Developer/CommandLineTools/usr/etc/gitconfig",
+    "/Applications/Xcode.app/Contents/Developer/usr/etc/gitconfig",
+    "/run/current-system/sw/etc/gitconfig",
+    "/snap/git/current/etc/gitconfig",
+];
 
 /// Stat identity of one git config file: length, mtime, and
 /// birth time, plus device/inode/ctime on Unix, so a
@@ -199,8 +244,12 @@ fn config_stat(path: &Path) -> Option<ConfigStat> {
 /// pointer / `commondir` files that locate them, and the
 /// global + system configs (`insteadOf` rewrites live
 /// there). `None` (do not cache) when the cwd cannot be
-/// canonicalized or the home directory git would read the
-/// global config from cannot be determined.
+/// canonicalized, the home / XDG directory git would read
+/// the global config from cannot be determined or is
+/// relative (a relative `HOME`/`XDG_CONFIG_HOME` resolves
+/// against the git child's cwd, not this process's, so the
+/// fingerprinted path would name a different file than the
+/// one git reads).
 fn git_config_fingerprint(cwd: &str) -> Option<GitConfigFingerprint> {
     // Without a home we cannot name the global files git
     // would read, so do not cache.
@@ -219,7 +268,91 @@ fn git_config_fingerprint(cwd: &str) -> Option<GitConfigFingerprint> {
     git_config_fingerprint_with(cwd, &home, &xdg)
 }
 
+/// System gitconfig paths to fingerprint, resolved once
+/// per process (the daemon's `PATH` and git install do not
+/// move under it): the known-prefix candidates, the prefix
+/// of the resolved git binary (`<prefix>/bin/git`, plus the
+/// Git-for-Windows `<root>/mingw64/etc` layout), and —
+/// when git answers it — the prefix from `git --exec-path`
+/// (`<prefix>/libexec/git-core` or `<prefix>/lib/git-core`),
+/// which names the install even when `PATH` reaches it
+/// through a symlink directory. A failed probe (a git
+/// wrapper without `--exec-path`, a saturated limiter) is
+/// not a refusal: the candidates plus binary prefix still
+/// name every common install, and refusing would disable
+/// the cache outright on such hosts while spawning a
+/// doomed probe per lookup. The probe outcome is pinned
+/// either way, so it spawns at most once.
+fn system_gitconfig_paths() -> &'static [PathBuf] {
+    static PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let git_binary = crate::subprocess::resolve_trusted_program("git");
+        let exec_prefix = run_git(
+            "/",
+            &["--exec-path"],
+            std::time::Duration::from_secs(5),
+            &[],
+        )
+        .filter(|output| output.status.success() && !output.stdout_truncated)
+        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        // A relative exec path resolves against the child's
+        // cwd; it names no stable prefix.
+        .filter(|exec_path| exec_path.is_absolute())
+        .and_then(|exec_path| {
+            exec_path
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        });
+        system_gitconfig_paths_for(git_binary.as_deref(), exec_prefix.as_deref())
+    })
+}
+
+/// Candidate system gitconfigs for one git binary /
+/// exec-path prefix; see [`system_gitconfig_paths`].
+fn system_gitconfig_paths_for(
+    git_binary: Option<&Path>,
+    exec_prefix: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = SYSTEM_GITCONFIG_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let mut push = |path: PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    // `<prefix>/bin/git` (also `<root>/cmd/git.exe`, whose
+    // system config lives under `mingw64/`).
+    if let Some(prefix) = git_binary.and_then(Path::parent).and_then(Path::parent) {
+        push(prefix.join("etc").join("gitconfig"));
+        push(prefix.join("mingw64").join("etc").join("gitconfig"));
+    }
+    if let Some(prefix) = exec_prefix {
+        push(prefix.join("etc").join("gitconfig"));
+    }
+    paths
+}
+
 fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<GitConfigFingerprint> {
+    // Refuse relative home/XDG before probing anything:
+    // the paths below would not name the files git reads.
+    if !home.is_absolute() || !xdg.is_absolute() {
+        return None;
+    }
+    git_config_fingerprint_with_system(cwd, home, xdg, system_gitconfig_paths())
+}
+
+fn git_config_fingerprint_with_system(
+    cwd: &str,
+    home: &Path,
+    xdg: &Path,
+    system_configs: &[PathBuf],
+) -> Option<GitConfigFingerprint> {
+    if !home.is_absolute() || !xdg.is_absolute() {
+        return None;
+    }
     let start = std::fs::canonicalize(cwd).ok()?;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -246,10 +379,10 @@ fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<Git
             // The pointer file's own stat joins the
             // fingerprint: retargeting it must miss.
             push(marker.clone());
-            if std::fs::metadata(&marker).is_ok_and(|meta| meta.len() > 64 * 1024) {
-                return None;
-            }
-            let text = std::fs::read_to_string(&marker).ok()?;
+            // Capped regular-file read: a pointer swapped
+            // for a FIFO / `/dev/zero` after the `is_file`
+            // check must refuse fast, never block or slurp.
+            let text = crate::read_to_string_capped(&marker, MAX_GIT_POINTER_BYTES).ok()?;
             let target = text.trim().strip_prefix("gitdir:")?.trim();
             if target.is_empty() {
                 return None;
@@ -280,12 +413,15 @@ fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<Git
     }
     if let Some(git_dir) = git_dir {
         let commondir_file = git_dir.join("commondir");
-        let common_dir = if commondir_file.is_file() {
+        // Any `commondir` presence counts, not only a regular
+        // file: a FIFO / device / dangling symlink there is
+        // something git's answer depends on in ways this
+        // fingerprint does not name, so the capped
+        // regular-file read below refuses caching instead of
+        // silently fingerprinting the wrong config.
+        let common_dir = if commondir_file.symlink_metadata().is_ok() {
             push(commondir_file.clone());
-            if std::fs::metadata(&commondir_file).is_ok_and(|meta| meta.len() > 64 * 1024) {
-                return None;
-            }
-            let text = std::fs::read_to_string(&commondir_file).ok()?;
+            let text = crate::read_to_string_capped(&commondir_file, MAX_GIT_POINTER_BYTES).ok()?;
             let target = PathBuf::from(text.trim());
             if target.as_os_str().is_empty() {
                 return None;
@@ -305,7 +441,9 @@ fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<Git
     // Global + system configs (`insteadOf` rewrites).
     push(home.join(".gitconfig"));
     push(xdg.join("git").join("config"));
-    push(PathBuf::from("/etc/gitconfig"));
+    for system_config in system_configs {
+        push(system_config.clone());
+    }
     Some(
         paths
             .into_iter()
@@ -322,13 +460,17 @@ fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<Git
 /// are not in the fingerprint, so such origins are never
 /// cached. An existing config that cannot be read or is
 /// oversized also refuses caching rather than guessing.
+/// The read is capped and regular-file-only: a config (or
+/// pointer/`commondir`) swapped for a FIFO or `/dev/zero`
+/// after fingerprinting — both stat as length 0 — must
+/// refuse fast instead of blocking or reading forever.
 fn git_config_has_include(fingerprint: &[(PathBuf, Option<ConfigStat>)]) -> bool {
     for (path, stat) in fingerprint {
         let Some(stat) = stat else { continue };
         if stat.len > MAX_ORIGIN_CONFIG_BYTES {
             return true;
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(text) = crate::read_to_string_capped(path, MAX_ORIGIN_CONFIG_BYTES) else {
             return true;
         };
         for line in text.lines() {
@@ -375,6 +517,9 @@ fn origin_cache_env_bypass() -> bool {
         "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
+        // Redirects which git install answers, so the
+        // fingerprinted system config may not be its.
+        "GIT_EXEC_PATH",
     ];
     VARS.iter().any(|var| std::env::var_os(var).is_some())
         || std::env::vars_os().any(|(key, _)| {
@@ -383,26 +528,108 @@ fn origin_cache_env_bypass() -> bool {
         })
 }
 
-/// A URL carrying userinfo (`https://token@host/…`,
-/// `https://user:pass@host/…`) is a credential: never retain
-/// it in the cache (the forgeWeb cache likewise strips and
-/// hashes credential-bearing remotes). SSH `git@host` forms
-/// have no `://` authority and cache normally.
-fn origin_url_cacheable(url: &Option<String>) -> bool {
-    match url {
-        None => true,
-        Some(url) => {
-            if url.len() > MAX_ORIGIN_CACHE_URL_BYTES {
-                return false;
-            }
-            match url.split_once("://") {
-                Some((_, rest)) => {
-                    let authority = rest.split('/').next().unwrap_or_default();
-                    !authority.contains('@')
-                }
+/// A URL that may carry a credential is never retained in
+/// the cache (the forgeWeb cache likewise strips and hashes
+/// credential-bearing remotes):
+/// - userinfo in a `://` authority (`https://token@host/…`,
+///   `https://user:pass@host/…`);
+/// - any query or fragment (`…/repo.git?access_token=…`,
+///   `…/repo.git#token=…`) — a remote URL has no legitimate
+///   need for either, and both are where tokens get parked;
+/// - a password in scp-like syntax (`user:pass@host:path`),
+///   which has no `://` authority to inspect. Plain
+///   `git@host:path` carries no password and caches normally.
+///
+/// Refusing is always safe: the URL is still returned, it is
+/// just fetched fresh next time.
+fn origin_url_cacheable(url: &str) -> bool {
+    if url.len() > MAX_ORIGIN_CACHE_URL_BYTES || url.contains(['?', '#']) {
+        return false;
+    }
+    match url.split_once("://") {
+        Some((_, rest)) => {
+            let authority = rest.split('/').next().unwrap_or_default();
+            !authority.contains('@')
+        }
+        None => {
+            // scp-like `[user[:pass]@]host:path`: a colon
+            // before the first `@` is a password (a password
+            // may itself contain `/`, so no path exemption).
+            // A local path containing both is over-refused,
+            // which only costs a fresh fetch.
+            match url.find('@') {
+                Some(at) => !url[..at].contains(':'),
                 None => true,
             }
         }
+    }
+}
+
+/// Outcome of one `git remote get-url origin` fetch. The
+/// distinction that matters for caching: git definitively
+/// answering "there is no origin here" may be negative-cached
+/// under the config fingerprint (adding an origin changes
+/// the config, so the entry misses), while a transient git
+/// failure — spawn/timeout/limiter refusal, truncation, a
+/// corrupt or locked config, dubious ownership — must never
+/// be negative-cached: nothing in the fingerprint changes
+/// when it clears, so the `None` would pin until some
+/// unrelated config edit.
+enum OriginFetch {
+    Url(String),
+    /// Non-git directory, or a repository with no `origin`.
+    Absent,
+    /// Git did not definitively answer; retry next lookup.
+    Failed,
+}
+
+impl OriginFetch {
+    fn into_url(self) -> Option<String> {
+        match self {
+            OriginFetch::Url(url) => Some(url),
+            OriginFetch::Absent | OriginFetch::Failed => None,
+        }
+    }
+}
+
+/// Fetch `origin` for `cwd`, classifying the answer for
+/// [`origin_url_cached`]. `LC_ALL=C` pins git's diagnostics
+/// to the spellings classified here; an unrecognized failure
+/// is `Failed` (uncached), never guessed as absent.
+fn fetch_origin_url(cwd: &str) -> OriginFetch {
+    // The git child keeps no secret env (`keep_secret_keys`
+    // stays empty): reading a remote URL is local, and the
+    // forgeWeb lookup this feeds must not inherit the
+    // operator's forge tokens into a remote-derived host.
+    let Some(output) = run_git(
+        cwd,
+        &["remote", "get-url", "origin"],
+        std::time::Duration::from_secs(30),
+        &[("LC_ALL", "C"), ("LANGUAGE", "C")],
+    ) else {
+        return OriginFetch::Failed;
+    };
+    if output.stdout_truncated {
+        return OriginFetch::Failed;
+    }
+    if output.status.success() {
+        let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return if url.is_empty() {
+            // An explicitly empty `remote.origin.url`:
+            // definitively no usable origin, and setting one
+            // changes the fingerprinted config.
+            OriginFetch::Absent
+        } else {
+            OriginFetch::Url(url)
+        };
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if (output.status.code() == Some(2) && stderr.contains("No such remote 'origin'"))
+        || stderr.contains("fatal: not a git repository")
+    {
+        OriginFetch::Absent
+    } else {
+        OriginFetch::Failed
     }
 }
 
@@ -423,13 +650,13 @@ fn origin_url_cached(
     cwd: &str,
     allow_cache: bool,
     fingerprint_of: impl Fn(&str) -> Option<GitConfigFingerprint>,
-    fetch: impl FnOnce() -> Option<String>,
+    fetch: impl FnOnce() -> OriginFetch,
 ) -> Option<String> {
     if !allow_cache || cwd.len() > MAX_ORIGIN_CACHE_CWD_BYTES {
-        return fetch();
+        return fetch().into_url();
     }
     let Some(fingerprint) = fingerprint_of(cwd) else {
-        return fetch();
+        return fetch().into_url();
     };
     {
         let cache = cache.lock().expect("origin cache lock");
@@ -439,12 +666,23 @@ fn origin_url_cached(
             }
         }
     }
-    let url = fetch();
+    // A transient failure is never stored and never evicts:
+    // an entry a concurrent lookup just stored under this
+    // (or a newer) fingerprint is a definitive answer our
+    // failure says nothing against.
+    let (url, cacheable) = match fetch() {
+        OriginFetch::Url(url) => {
+            let cacheable = origin_url_cacheable(&url);
+            (Some(url), cacheable)
+        }
+        OriginFetch::Absent => (None, true),
+        OriginFetch::Failed => return None,
+    };
     // Store only if the config still fingerprints the same
     // after the fetch (a mid-fetch edit must not pin the new
     // answer under the old fingerprint), carries no
     // credential, and pulls in no included config.
-    let store = origin_url_cacheable(&url)
+    let store = cacheable
         && !git_config_has_include(&fingerprint)
         && fingerprint_of(cwd).as_ref() == Some(&fingerprint);
     let mut cache = cache.lock().expect("origin cache lock");
@@ -455,7 +693,16 @@ fn origin_url_cached(
         cache
             .entries
             .insert(cwd.to_string(), (fingerprint, url.clone()));
-    } else {
+    } else if cache
+        .entries
+        .get(cwd)
+        .is_some_and(|(cached, _)| *cached == fingerprint)
+    {
+        // Evict only the entry this fetch actually
+        // superseded: a concurrent lookup may already have
+        // stored a newer fingerprint's answer, which this
+        // refusal (credential, include, mid-fetch edit) must
+        // not throw away.
         cache.entries.remove(cwd);
     }
     url
@@ -482,13 +729,7 @@ pub fn origin_remote_url(cwd: &str) -> Option<String> {
         cwd,
         !origin_cache_env_bypass(),
         git_config_fingerprint,
-        || {
-            // The git child keeps no secret env (`keep_secret_keys`
-            // stays empty): reading a remote URL is local, and the
-            // forgeWeb lookup this feeds must not inherit the
-            // operator's forge tokens into a remote-derived host.
-            git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
-        },
+        || fetch_origin_url(cwd),
     )
 }
 
@@ -740,7 +981,7 @@ mod tests {
             |cwd| git_config_fingerprint_with(cwd, home, &home.join(".config")),
             || {
                 fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+                fetch_origin_url(cwd)
             },
         )
     }
@@ -887,7 +1128,7 @@ mod tests {
                 |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
                 || {
                     fetches.fetch_add(1, Ordering::SeqCst);
-                    Some("git@github.com:me/one.git".to_string())
+                    OriginFetch::Url("git@github.com:me/one.git".to_string())
                 },
             );
             assert_eq!(url.as_deref(), Some("git@github.com:me/one.git"));
@@ -912,7 +1153,7 @@ mod tests {
                 |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
                 || {
                     secret_fetches.fetch_add(1, Ordering::SeqCst);
-                    Some("https://token@github.com/me/repo.git".to_string())
+                    OriginFetch::Url("https://token@github.com/me/repo.git".to_string())
                 },
             );
             assert_eq!(url.as_deref(), Some("https://token@github.com/me/repo.git"));
@@ -923,6 +1164,346 @@ mod tests {
             "credential URL not cached"
         );
         assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn origin_url_cacheable_refuses_credential_shapes() {
+        for url in [
+            "https://token@github.com/me/repo.git",
+            "https://user:pass@github.com/me/repo.git",
+            "https://github.com/me/repo.git?access_token=secret",
+            "https://github.com/me/repo.git?token=secret#frag",
+            "https://github.com/me/repo.git#access_token=secret",
+            "user:pass@github.com:me/repo.git",
+            "user:pa/ss@github.com:me/repo.git",
+            "git@github.com:me/repo.git?token=secret",
+        ] {
+            assert!(!origin_url_cacheable(url), "{url} must not cache");
+        }
+        for url in [
+            "git@github.com:me/repo.git",
+            "github.com:me/repo.git",
+            "https://github.com/me/repo.git",
+            "ssh://github.com/me/repo.git",
+            "/srv/repos/me.git",
+            "../relative/repo.git",
+        ] {
+            assert!(origin_url_cacheable(url), "{url} caches normally");
+        }
+    }
+
+    #[test]
+    fn origin_cache_never_negative_caches_transient_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let cache = Mutex::new(OriginCache::default());
+        let fetches = AtomicUsize::new(0);
+        // First fetch fails transiently, then git answers:
+        // the failure must not pin a negative entry.
+        for expected in [None, Some("git@github.com:me/one.git")] {
+            let url = origin_url_cached(
+                &cache,
+                &cwd,
+                true,
+                |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+                || match fetches.fetch_add(1, Ordering::SeqCst) {
+                    0 => OriginFetch::Failed,
+                    _ => OriginFetch::Url("git@github.com:me/one.git".to_string()),
+                },
+            );
+            assert_eq!(url.as_deref(), expected);
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "failure refetched");
+        // The definitive answer then caches as usual.
+        let url = origin_url_cached(
+            &cache,
+            &cwd,
+            true,
+            |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+            || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                OriginFetch::Failed
+            },
+        );
+        assert_eq!(url.as_deref(), Some("git@github.com:me/one.git"));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "third read is a hit");
+    }
+
+    #[test]
+    fn fetch_origin_url_distinguishes_absent_from_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        assert!(
+            matches!(fetch_origin_url(&cwd), OriginFetch::Absent),
+            "non-git dir is definitively absent"
+        );
+        git(dir.path(), &["init", "-b", "main"]);
+        assert!(
+            matches!(fetch_origin_url(&cwd), OriginFetch::Absent),
+            "repo without origin is definitively absent"
+        );
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:me/one.git"],
+        );
+        assert!(matches!(
+            fetch_origin_url(&cwd),
+            OriginFetch::Url(url) if url == "git@github.com:me/one.git"
+        ));
+        // A corrupt config is a git failure, not "no origin":
+        // repairing it must not wait on a fingerprint change
+        // the negative entry would have pinned.
+        std::fs::write(dir.path().join(".git/config"), "[broken\n").unwrap();
+        assert!(
+            matches!(fetch_origin_url(&cwd), OriginFetch::Failed),
+            "corrupt config is a transient-class failure"
+        );
+    }
+
+    #[test]
+    fn fingerprint_refuses_relative_home_xdg_and_tracks_system_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let xdg = home.path().join(".config");
+        assert!(
+            git_config_fingerprint_with(&cwd, Path::new("relative-home"), &xdg).is_none(),
+            "relative HOME refuses caching"
+        );
+        assert!(
+            git_config_fingerprint_with(&cwd, home.path(), Path::new("relative-xdg")).is_none(),
+            "relative XDG_CONFIG_HOME refuses caching"
+        );
+        // A system config under a non-/etc prefix is
+        // fingerprinted: its creation changes the fingerprint,
+        // and an include inside it refuses caching.
+        let system = home.path().join("prefix/etc/gitconfig");
+        let before = git_config_fingerprint_with_system(
+            &cwd,
+            home.path(),
+            &xdg,
+            std::slice::from_ref(&system),
+        )
+        .unwrap();
+        assert!(before
+            .iter()
+            .any(|(path, stat)| path == &system && stat.is_none()));
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, "[include]\n\tpath = extra.gitconfig\n").unwrap();
+        let after = git_config_fingerprint_with_system(
+            &cwd,
+            home.path(),
+            &xdg,
+            std::slice::from_ref(&system),
+        )
+        .unwrap();
+        assert_ne!(before, after, "system config creation misses");
+        assert!(git_config_has_include(&after), "system include refuses");
+        // The shipped candidate list names the common
+        // alternate prefixes, not only /etc.
+        for candidate in [
+            "/etc/gitconfig",
+            "/usr/local/etc/gitconfig",
+            "/opt/homebrew/etc/gitconfig",
+        ] {
+            assert!(
+                SYSTEM_GITCONFIG_CANDIDATES.contains(&candidate),
+                "{candidate} fingerprinted"
+            );
+        }
+    }
+
+    #[test]
+    fn system_gitconfig_paths_cover_binary_and_exec_prefixes() {
+        // A custom install prefix outside the candidate list
+        // is named from the binary layout and from
+        // `--exec-path`; a wrapper git that cannot answer
+        // the probe still leaves the binary prefix (and the
+        // candidates) fingerprinted instead of no cache.
+        let paths = system_gitconfig_paths_for(
+            Some(Path::new("/home/u/git-install/bin/git")),
+            Some(Path::new("/opt/custom-git")),
+        );
+        assert!(paths.contains(&PathBuf::from("/home/u/git-install/etc/gitconfig")));
+        assert!(paths.contains(&PathBuf::from("/opt/custom-git/etc/gitconfig")));
+        assert!(paths.contains(&PathBuf::from("/etc/gitconfig")));
+        let wrapper = system_gitconfig_paths_for(Some(Path::new("/usr/bin/git")), None);
+        assert!(wrapper.contains(&PathBuf::from("/usr/etc/gitconfig")));
+        // Git for Windows: `cmd/git.exe` at the install root,
+        // system config under `mingw64/etc`.
+        let windows =
+            system_gitconfig_paths_for(Some(Path::new("C:/Program Files/Git/cmd/git.exe")), None);
+        assert!(
+            windows
+                .iter()
+                .any(|path| path.ends_with("mingw64/etc/gitconfig")),
+            "{windows:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_and_include_scan_refuse_fifo_and_devzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let xdg = home.path().join(".config");
+        let mkfifo = |path: &Path| {
+            let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        };
+
+        // Include scan over a FIFO / /dev/zero config refuses
+        // fast (both stat as length 0, so the size pre-check
+        // alone would wave them into a blocking read).
+        let fifo = dir.path().join("fifo-config");
+        mkfifo(&fifo);
+        assert!(git_config_has_include(&[(
+            fifo.clone(),
+            config_stat(&fifo)
+        )]));
+        let devzero = dir.path().join("devzero-config");
+        std::os::unix::fs::symlink("/dev/zero", &devzero).unwrap();
+        assert!(git_config_has_include(&[(
+            devzero.clone(),
+            config_stat(&devzero)
+        )]));
+
+        // A FIFO commondir refuses caching instead of being
+        // ignored as "no commondir"; same for /dev/zero.
+        let commondir = dir.path().join(".git/commondir");
+        mkfifo(&commondir);
+        assert!(
+            git_config_fingerprint_with_system(&cwd, home.path(), &xdg, &[]).is_none(),
+            "FIFO commondir refuses"
+        );
+        std::fs::remove_file(&commondir).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &commondir).unwrap();
+        assert!(
+            git_config_fingerprint_with_system(&cwd, home.path(), &xdg, &[]).is_none(),
+            "/dev/zero commondir refuses"
+        );
+        std::fs::remove_file(&commondir).unwrap();
+
+        // A `.git` pointer that is a FIFO / /dev/zero symlink
+        // refuses; a regular pointer file still resolves.
+        let other = tempfile::tempdir().unwrap();
+        let other_cwd = other.path().to_string_lossy().into_owned();
+        mkfifo(&other.path().join(".git"));
+        assert!(
+            git_config_fingerprint_with_system(&other_cwd, home.path(), &xdg, &[]).is_none(),
+            "FIFO .git pointer refuses"
+        );
+        std::fs::remove_file(other.path().join(".git")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", other.path().join(".git")).unwrap();
+        assert!(
+            git_config_fingerprint_with_system(&other_cwd, home.path(), &xdg, &[]).is_none(),
+            "/dev/zero .git pointer refuses"
+        );
+        std::fs::remove_file(other.path().join(".git")).unwrap();
+        std::fs::write(
+            other.path().join(".git"),
+            format!("gitdir: {}\n", dir.path().join(".git").display()),
+        )
+        .unwrap();
+        let fingerprint =
+            git_config_fingerprint_with_system(&other_cwd, home.path(), &xdg, &[]).unwrap();
+        assert!(
+            fingerprint
+                .iter()
+                .any(|(path, _)| path == &dir.path().join(".git/config")),
+            "regular pointer resolves to the shared config"
+        );
+    }
+
+    #[test]
+    fn origin_cache_refusal_removes_only_matching_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let fingerprint =
+            git_config_fingerprint_with(&cwd, home.path(), &home.path().join(".config")).unwrap();
+        let cache = Mutex::new(OriginCache::default());
+
+        // A concurrent lookup stores a newer fingerprint's
+        // answer while this fetch runs; this fetch's refusal
+        // (credential URL) must not evict it.
+        let url = origin_url_cached(
+            &cache,
+            &cwd,
+            true,
+            |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+            || {
+                cache.lock().unwrap().entries.insert(
+                    cwd.clone(),
+                    (Vec::new(), Some("git@github.com:me/newer.git".to_string())),
+                );
+                OriginFetch::Url("https://github.com/me/repo.git?token=secret".to_string())
+            },
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://github.com/me/repo.git?token=secret")
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .entries
+                .get(&cwd)
+                .map(|(_, url)| url.clone()),
+            Some(Some("git@github.com:me/newer.git".to_string())),
+            "newer entry survives a refusal"
+        );
+
+        // An entry under this fetch's own fingerprint is the
+        // one the refusal supersedes, so it is evicted. A
+        // transient failure, by contrast, evicts nothing.
+        cache.lock().unwrap().entries.clear();
+        let matching = fingerprint.clone();
+        let url = origin_url_cached(
+            &cache,
+            &cwd,
+            true,
+            |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+            || {
+                cache.lock().unwrap().entries.insert(
+                    cwd.clone(),
+                    (matching, Some("git@github.com:me/one.git".to_string())),
+                );
+                OriginFetch::Failed
+            },
+        );
+        assert_eq!(url, None);
+        assert!(
+            cache.lock().unwrap().entries.contains_key(&cwd),
+            "transient failure evicts nothing"
+        );
+        cache.lock().unwrap().entries.clear();
+        let matching = fingerprint.clone();
+        let _ = origin_url_cached(
+            &cache,
+            &cwd,
+            true,
+            |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+            || {
+                cache.lock().unwrap().entries.insert(
+                    cwd.clone(),
+                    (matching, Some("git@github.com:me/one.git".to_string())),
+                );
+                OriginFetch::Url("user:pass@github.com:me/repo.git".to_string())
+            },
+        );
+        assert!(
+            cache.lock().unwrap().entries.is_empty(),
+            "matching entry evicted by refusal"
+        );
     }
 
     #[test]
@@ -950,7 +1531,7 @@ mod tests {
                 |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
                 || {
                     fetches.fetch_add(1, Ordering::SeqCst);
-                    Some("git@github.com:me/one.git".to_string())
+                    OriginFetch::Url("git@github.com:me/one.git".to_string())
                 },
             );
             assert!(cache.lock().unwrap().entries.len() <= MAX_ORIGIN_CACHE_ENTRIES);
