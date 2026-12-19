@@ -2564,12 +2564,56 @@ impl PluginManager {
     /// Takes effect on the plugin's next `host.settings.get` and
     /// next initialize; a running plugin is not force-restarted.
     pub async fn set_settings(&self, plugin_id: &str, settings: Value) -> Result<Value> {
+        self.set_settings_gated(plugin_id, settings, None).await
+    }
+
+    /// [`Self::set_settings`] with the issuing session's
+    /// authority epoch rechecked inside the blocking write
+    /// closure, immediately before the settings file is
+    /// replaced (via `PluginSettingsStore::set_async_if`):
+    /// eviction/attenuation while the write sat in the
+    /// blocking queue — abort cannot recall a started
+    /// `spawn_blocking` closure — must not land the replace
+    /// under revoked authority. Checking the epoch only
+    /// before queueing would leave exactly that window.
+    /// `None` is the unguarded local/CLI path.
+    pub async fn set_settings_gated(
+        &self,
+        plugin_id: &str,
+        settings: Value,
+        epoch: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         let _process = self.get(plugin_id).await?;
         let store = self.settings.as_ref().ok_or_else(|| PluginError::Io {
             plugin: plugin_id.to_string(),
             message: "plugin settings storage unavailable (no core home)".to_string(),
         })?;
-        store.set_async(plugin_id, settings.clone()).await?;
+        match epoch {
+            None => store.set_async(plugin_id, settings.clone()).await?,
+            Some(epoch) => {
+                // `set_async_if` reports a refused predicate
+                // as NotRunning (its host-callback shape);
+                // record the refusal so it surfaces as the
+                // permission denial it is on this path.
+                let refused = Arc::new(AtomicBool::new(false));
+                let refused_in_closure = refused.clone();
+                let result = store
+                    .set_async_if(plugin_id, settings.clone(), move || {
+                        let current = epoch.is_current();
+                        refused_in_closure.store(!current, Ordering::SeqCst);
+                        current
+                    })
+                    .await;
+                if refused.load(Ordering::SeqCst) {
+                    return Err(PluginError::PermissionDenied {
+                        plugin: plugin_id.to_string(),
+                        message: "session authority changed before the mutation committed"
+                            .to_string(),
+                    });
+                }
+                result?;
+            }
+        }
         Ok(settings)
     }
 
@@ -6558,6 +6602,39 @@ for line in sys.stdin:
             .await
             .is_err());
         assert!(manager.settings("unknown-plugin").await.is_err());
+
+        // Gated operator replace: an epoch that moved before
+        // the write closure runs (eviction/attenuation while
+        // queued on the blocking pool) refuses as a
+        // permission denial and leaves the file untouched;
+        // a current epoch commits.
+        let epoch_counter = Arc::new(AtomicU64::new(0));
+        let stale = agents_core::AuthorityEpochSnapshot::capture(epoch_counter.clone());
+        epoch_counter.fetch_add(1, Ordering::SeqCst);
+        let err = manager
+            .set_settings_gated("test-plugin", json!({"theme": "revoked"}), Some(stale))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "solarized",
+            "stale-epoch settings.set landed"
+        );
+        manager
+            .set_settings_gated(
+                "test-plugin",
+                json!({"theme": "gated"}),
+                Some(agents_core::AuthorityEpochSnapshot::capture(
+                    epoch_counter.clone(),
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "gated"
+        );
         manager.shutdown_all().await;
 
         // Without daemon.manage the plugin cannot write settings.

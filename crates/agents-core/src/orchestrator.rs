@@ -13818,11 +13818,29 @@ impl AgentsCore {
     /// (`notifyOnFinish` on MCP create/send). Absent label means
     /// notify (the default); explicit true clears the opt-out.
     pub async fn set_notify_on_finish(&self, id: &str, notify: bool) -> Result<AgentRecord> {
+        self.set_notify_on_finish_gated(id, notify, None).await
+    }
+
+    /// [`Self::set_notify_on_finish`] with a commit guard
+    /// claimed inside the per-record flock (see
+    /// `AgentRegistry::save_gated`): the daemon's
+    /// `agent.run`/`agent.prompt` persist, so eviction/
+    /// attenuation/abort while queued on the flock changes
+    /// the label neither in memory nor on disk
+    /// (clone-mutate-save) instead of landing under revoked
+    /// authority before the turn it was meant to settle.
+    pub async fn set_notify_on_finish_gated(
+        &self,
+        id: &str,
+        notify: bool,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
         self.require_writable("set_notify_on_finish")?;
         let owned_id = id.to_string();
-        self.registry_blocking(move |registry| {
-            let record = registry
-                .get_mut(&owned_id)
+        self.registry_blocking_gated(guard, move |registry, guard| {
+            let mut record = registry
+                .get(&owned_id)
+                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             if notify {
                 label_remove_both(&mut record.labels, "notify-on-finish");
@@ -13830,9 +13848,8 @@ impl AgentsCore {
                 label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
             }
             record.touch();
-            let snapshot = record.clone();
-            registry.save(&snapshot)?;
-            Ok(snapshot)
+            registry.save_gated(&record, guard)?;
+            Ok(record)
         })
         .await
     }
@@ -18506,6 +18523,74 @@ mod idle_collection_tests {
         assert_eq!(
             core.snapshot(&record.id).unwrap().record.requires_attention,
             Some(true)
+        );
+
+        // Notify-on-finish persist (agent.run/agent.prompt),
+        // evicted during the record flock: the opt-out label
+        // lands neither in memory nor on disk.
+        let held = hold_record_flock(&record_path);
+        let task = {
+            let (core, id, g) = (core.clone(), record.id.clone(), guard(&epoch));
+            tokio::spawn(async move { core.set_notify_on_finish_gated(&id, false, g).await })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(
+            !core
+                .snapshot(&record.id)
+                .unwrap()
+                .record
+                .labels
+                .contains_key("agents.notify-on-finish"),
+            "evicted notifyOnFinish persist committed in memory"
+        );
+        assert!(
+            !std::fs::read_to_string(&record_path)
+                .unwrap()
+                .contains("notify-on-finish"),
+            "evicted notifyOnFinish persist committed on disk"
+        );
+        // Handler aborted during the flock: same refusal.
+        let held = hold_record_flock(&record_path);
+        let gate = CommitGate::new();
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            tokio::spawn(async move { core.set_notify_on_finish_gated(&id, false, g).await })
+        };
+        wait_queued().await;
+        gate.cancel_if_pending();
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(!core
+            .snapshot(&record.id)
+            .unwrap()
+            .record
+            .labels
+            .contains_key("agents.notify-on-finish"));
+        // Positive control: current epoch persists the opt-out.
+        core.set_notify_on_finish_gated(&record.id, false, guard(&epoch))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.snapshot(&record.id)
+                .unwrap()
+                .record
+                .labels
+                .get("agents.notify-on-finish")
+                .map(String::as_str),
+            Some("false")
         );
 
         // Mode/model with an epoch that moved before the

@@ -309,6 +309,11 @@ impl CommitAuthority {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn epoch_is_current(&self) -> bool {
+        self.epoch.is_current()
+    }
+
     fn check(&self, store: &AuthStore) -> AuthResult<()> {
         if !self.epoch.is_current() {
             return Err(AuthError::AuthorityChanged);
@@ -1630,13 +1635,19 @@ impl AuthManager {
     }
 
     /// `with_store_guarded` plus a [`CommitGate`] claimed
-    /// inside the closure, after the flock is held and the
-    /// authority rechecked, immediately before the mutation:
-    /// a handler aborted while this call queued on the flock
-    /// (its drop cancelled the gate) commits nothing — no
-    /// invitation minted, no code consumed, no password
-    /// rotated without its eviction. Once claimed, the
-    /// caller's detached unit owns the post-commit steps.
+    /// inside the closure, after the flock is held and
+    /// immediately before the mutation: a handler aborted
+    /// while this call queued on the flock (its drop
+    /// cancelled the gate) commits nothing — no invitation
+    /// minted, no code consumed, no password rotated
+    /// without its eviction. The gate claims first and the
+    /// authority (epoch + store rows) rechecks after it,
+    /// matching `CommitGuard::claim`: an eviction landing
+    /// between the authority check and the claim would
+    /// otherwise commit under revoked authority, while an
+    /// eviction after the recheck linearizes after this
+    /// commit. Once claimed, the caller's detached unit
+    /// owns the post-commit steps.
     fn with_store_gated<T>(
         &self,
         authority: Option<&CommitAuthority>,
@@ -1656,13 +1667,13 @@ impl AuthManager {
                 check_store_version(store, &self.store_path())?;
                 check_store_unique_ids(store, &self.store_path())?;
                 check_store_caps(store, &self.store_path())?;
-                if let Some(authority) = authority {
-                    authority.check(store)?;
-                }
                 if let Some(gate) = gate {
                     if !gate.claim() {
                         return Err(AuthError::AuthorityChanged);
                     }
+                }
+                if let Some(authority) = authority {
+                    authority.check(store)?;
                 }
                 let result = f(store)?;
                 // A mutation must not persist a duplicate id
@@ -3687,6 +3698,60 @@ mod tests {
             .read_store(|s| s.password_hash.clone())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn gated_store_claims_gate_before_authority_epoch_recheck() {
+        // Ordering regression: the gate must claim before
+        // the authority epoch recheck (as CommitGuard does).
+        // Checking authority first left a window where an
+        // eviction between the check and the claim still
+        // committed. Observable here: with a stale epoch the
+        // commit refuses, nothing persists, and the gate is
+        // already claimed (a second claim fails) — under the
+        // old order the refusal left the gate pending, so
+        // the second claim would have succeeded.
+        let (auth, _home) = manager();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let authority = CommitAuthority::new(
+            None,
+            None,
+            vec![PERM_ACCESS_MANAGE.to_string()],
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let gate = CommitGate::new();
+        let result = auth.with_store_gated(Some(&authority), Some(&gate), |store| {
+            store.password_hash = Some("must-not-persist".to_string());
+            Ok(((), true))
+        });
+        assert!(matches!(result, Err(AuthError::AuthorityChanged)));
+        assert!(
+            !gate.claim(),
+            "gate was not claimed before the epoch recheck refused"
+        );
+        assert!(auth
+            .read_store(|s| s.password_hash.clone())
+            .unwrap()
+            .is_none());
+
+        // Positive control: current epoch + pending gate commits.
+        let authority = CommitAuthority::new(
+            None,
+            None,
+            vec![PERM_ACCESS_MANAGE.to_string()],
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let gate = CommitGate::new();
+        auth.with_store_gated(Some(&authority), Some(&gate), |store| {
+            store.password_hash = Some("hash".to_string());
+            Ok(((), true))
+        })
+        .unwrap();
+        assert_eq!(
+            auth.read_store(|s| s.password_hash.clone()).unwrap(),
+            Some("hash".to_string())
+        );
     }
 
     #[test]
