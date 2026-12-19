@@ -92,10 +92,11 @@ fn key_segments(key: &str) -> Vec<String> {
 /// names (`otp`, `totp`, `hotp`, `otpCode`, `totpSecret`)
 /// match by prefix/suffix. `tokenCount`/`maxTokens` (usage)
 /// and `credentialId` (identifier) do not match. The short
-/// words `pass`/`pin` match by segment, not suffix:
-/// `dbPass`/`userPin`/`pinCode` are secrets, `compass`,
-/// `bypass`, `envPassThrough`, `spin`, and `pinnedAt` are
-/// not. `auth`
+/// words `pass`/`pin`/`seed` match by segment, not suffix:
+/// `dbPass`/`userPin`/`pinCode`/`walletSeed` are secrets,
+/// `compass`, `bypass`, `envPassThrough`, `spin`,
+/// `pinnedAt`, and `seedCount` are not; a bare `pass`,
+/// `pin`, or `seed` key is a secret exactly. `auth`
 /// matches exactly only: `authKind` (a kind tag) and `author`
 /// (a name) are not secrets, while a bare `auth` value is a
 /// credential blob (`"auth": "Bearer …"`, a basic-auth
@@ -118,18 +119,18 @@ pub fn is_secret_key(original_key: &str) -> bool {
         return true;
     }
     // Segment-position short words (see `key_segments`):
-    // a trailing `pass`/`pin` segment, a leading `pin`
-    // segment (`pinCode`), or a bare `pin`. The raw key is
-    // needed here — `normalized` has already erased the
-    // segment boundaries.
+    // a trailing `pass`/`pin`/`seed` segment, a leading
+    // `pin` segment (`pinCode`), or a bare `pass`/`pin`/
+    // `seed`. The raw key is needed here — `normalized` has
+    // already erased the segment boundaries.
     let segments = key_segments(original_key);
     if segments
         .last()
-        .is_some_and(|last| last == "pass" || last == "pin")
+        .is_some_and(|last| matches!(last.as_str(), "pass" | "pin" | "seed"))
         && segments.len() > 1
         || segments.first().is_some_and(|first| first == "pin")
             && segments.get(1).is_some_and(|second| second == "code")
-        || key == "pin"
+        || matches!(key.as_str(), "pass" | "pin" | "seed")
     {
         return true;
     }
@@ -421,6 +422,160 @@ fn flag_value_len(value: &str) -> usize {
     }
 }
 
+/// Length of the whitespace run at the start of `text`.
+/// Newlines count only where a value may sit on the line
+/// after its separator (pretty-printed JSON/YAML, wrapped
+/// headers); elsewhere a newline ends the value.
+fn whitespace_len(text: &str, allow_newline: bool) -> usize {
+    text.char_indices()
+        .take_while(|(_, c)| matches!(c, ' ' | '\t') || allow_newline && matches!(c, '\r' | '\n'))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0)
+}
+
+/// Whether `value` (found after a newline following a
+/// separator) is really the next key, not this key's value:
+/// `password:` with an empty value followed by
+/// `username: bob`, or `API_KEY=` followed by the next
+/// `NEXT=visible` env assignment. Eating the next key as
+/// the secret would mangle harmless fields; a genuine
+/// value on the next line (quoted, or a bare scalar that
+/// is not key-shaped) does not match.
+fn looks_like_env_assignment(value: &str) -> bool {
+    let name_len = value
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+        .map(|(idx, c)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    name_len > 0
+        && value[..name_len]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && value[name_len..].starts_with('=')
+}
+
+fn looks_like_next_key(value: &str, separator: char) -> bool {
+    if separator == '=' && looks_like_env_assignment(value) {
+        return true;
+    }
+    let (quote, name_start) = match value.chars().next() {
+        Some(q @ ('"' | '\'')) => (Some(q), q.len_utf8()),
+        _ => (None, 0),
+    };
+    let name_rest = &value[name_start..];
+    let name_len = name_rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if name_len == 0 {
+        return false;
+    }
+    let mut cursor = name_start + name_len;
+    if let Some(q) = quote {
+        if value[cursor..].starts_with(q) {
+            cursor += q.len_utf8();
+        } else {
+            return false;
+        }
+    }
+    let after_name = &value[cursor..];
+    let after_ws = &after_name[whitespace_len(after_name, false)..];
+    after_ws
+        .strip_prefix(':')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']))
+}
+
+/// Length of an auth-scheme credential at the start of
+/// `value`: `Bearer`/`Basic` (any case), a whitespace run
+/// of any length (double spaces and tabs included, plus a
+/// header-fold newline), and the token. `None` when the
+/// scheme word stands alone or the next line is another
+/// header, so the caller falls back to plain value
+/// redaction instead of eating the following field.
+fn auth_scheme_value_len(value: &str) -> Option<usize> {
+    for scheme in ["bearer", "basic"] {
+        let Some(head) = value.get(..scheme.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(scheme) {
+            continue;
+        }
+        let after_scheme = &value[scheme.len()..];
+        let ws = whitespace_len(after_scheme, true);
+        if ws == 0 {
+            return None;
+        }
+        let token = &after_scheme[ws..];
+        if after_scheme[..ws].contains(['\r', '\n']) && looks_like_next_key(token, ':') {
+            return None;
+        }
+        let token_len = flag_value_len(token);
+        if token_len == 0 {
+            return None;
+        }
+        return Some(scheme.len() + ws + token_len);
+    }
+    None
+}
+
+/// Redact every pair in a `Cookie:`/`Set-Cookie:` header
+/// value, not just the first: `session=…; csrf=…` keeps
+/// both names and replaces both values, bare attributes
+/// (`HttpOnly`, `Secure`, `Partitioned`) stay, and any
+/// other bare segment is treated as a token. The header
+/// value runs to the end of the line (or a closing
+/// quote/brace), so a following header on the next line
+/// is untouched. Returns the redacted text and the number
+/// of bytes consumed from `value`.
+fn redact_cookie_header_value(value: &str) -> (String, usize) {
+    let consumed = value
+        .find(['\n', '\r', '"', '\'', '`', '}', ']', '<'])
+        .unwrap_or(value.len());
+    let header = &value[..consumed];
+    let mut out = String::with_capacity(header.len());
+    for (index, segment) in header.split(';').enumerate() {
+        if index > 0 {
+            out.push(';');
+        }
+        let leading = whitespace_len(segment, false);
+        let rest = &segment[leading..];
+        let trimmed = rest.trim_end_matches([' ', '\t']);
+        let trailing = &rest[trimmed.len()..];
+        match trimmed.split_once('=') {
+            Some((name, _))
+                if !name.trim().is_empty()
+                    && !name
+                        .trim()
+                        .contains(|c: char| c.is_whitespace() || c == ':') =>
+            {
+                out.push_str(&segment[..leading]);
+                out.push_str(name);
+                out.push('=');
+                out.push_str(REDACTED);
+                out.push_str(trailing);
+            }
+            _ if trimmed.is_empty()
+                || ["httponly", "secure", "partitioned"]
+                    .iter()
+                    .any(|attr| trimmed.eq_ignore_ascii_case(attr)) =>
+            {
+                out.push_str(segment);
+            }
+            _ => {
+                out.push_str(&segment[..leading]);
+                out.push_str(REDACTED);
+                out.push_str(trailing);
+            }
+        }
+    }
+    (out, consumed)
+}
+
 /// Redact credential-shaped substrings inside free text
 /// (error messages, stderr, log lines): `Bearer <token>`
 /// (any case), `sk-`/`sk_`-style API keys, and secret flag
@@ -452,22 +607,33 @@ pub fn redact_secret_text(text: &str) -> String {
             let flag = &rest[..2 + name_len];
             if name_len > 0 && is_secret_flag(flag) {
                 let after = &rest[flag.len()..];
-                if let Some(value) = after.strip_prefix('=') {
-                    let value_len = flag_value_len(value);
-                    if value_len > 0 {
-                        out.push_str(flag);
-                        out.push('=');
-                        out.push_str(REDACTED);
-                        i += flag.len() + 1 + value_len;
-                        continue;
+                if let Some(after_eq) = after.strip_prefix('=') {
+                    // The value may sit on the line after
+                    // `--flag=` (wrapped command lines).
+                    let ws_len = whitespace_len(after_eq, true);
+                    let value = &after_eq[ws_len..];
+                    let next_field = ws_len > 0 && looks_like_env_assignment(value)
+                        || after_eq[..ws_len].contains(['\r', '\n'])
+                            && (value.starts_with("--") || looks_like_next_key(value, '='));
+                    if !next_field {
+                        let value_len = flag_value_len(value);
+                        if value_len > 0 {
+                            out.push_str(&rest[..flag.len() + 1 + ws_len]);
+                            out.push_str(REDACTED);
+                            i += flag.len() + 1 + ws_len + value_len;
+                            continue;
+                        }
                     }
-                } else if after.starts_with([' ', '\t']) {
-                    let ws_len = after.len() - after.trim_start_matches([' ', '\t']).len();
+                } else if after.starts_with([' ', '\t', '\r', '\n']) {
+                    let ws_len = whitespace_len(after, true);
                     let value = &after[ws_len..];
                     // Another flag (or end of text) means this
                     // flag carried no value; never eat the next
-                    // flag as if it were the secret.
-                    if !value.is_empty() && !value.starts_with("--") {
+                    // flag as if it were the secret. A key on
+                    // the next line is likewise not the value.
+                    let next_field =
+                        after[..ws_len].contains(['\r', '\n']) && looks_like_next_key(value, '=');
+                    if !value.is_empty() && !value.starts_with("--") && !next_field {
                         let value_len = flag_value_len(value);
                         if value_len > 0 {
                             out.push_str(&rest[..flag.len() + ws_len]);
@@ -537,50 +703,66 @@ pub fn redact_secret_text(text: &str) -> String {
                     }
                     if cursor != usize::MAX {
                         let after_name = &rest[cursor..];
-                        let ws =
-                            after_name.len() - after_name.trim_start_matches([' ', '\t']).len();
+                        // Whitespace around the separator may
+                        // include a newline: pretty-printed
+                        // JSON/YAML puts the value on the line
+                        // after `:`/`=`.
+                        let ws = whitespace_len(after_name, true);
                         let after_ws = &after_name[ws..];
                         if after_ws.starts_with([':', '=']) {
+                            let separator = after_ws.as_bytes()[0] as char;
                             let after_sep = &after_ws[1..];
-                            let ws2 =
-                                after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+                            let ws2 = whitespace_len(after_sep, true);
                             let value = &after_sep[ws2..];
-                            // `Authorization: Bearer <token>`:
-                            // consume scheme + token, not just
-                            // the scheme word.
-                            let lower = value.get(..7).map(|head| head.to_ascii_lowercase());
-                            let value_len = if matches!(
-                                lower.as_deref(),
-                                Some("bearer ") | Some("bearer\t") | Some("basic  ")
-                            ) || value
-                                .get(..6)
-                                .is_some_and(|h| h.eq_ignore_ascii_case("basic "))
-                            {
-                                let scheme_len =
-                                    if lower.as_deref().is_some_and(|h| h.starts_with("bearer")) {
-                                        7
-                                    } else {
-                                        6
-                                    };
-                                scheme_len + flag_value_len(&value[scheme_len..])
-                            } else {
-                                flag_value_len(value)
-                            };
-                            if value_len > 0 {
+                            // An empty value followed by the
+                            // next key on the next line is not
+                            // a secret value; leave both fields
+                            // for their own evaluation.
+                            let next_field =
+                                separator == '=' && ws2 > 0 && looks_like_env_assignment(value)
+                                    || after_sep[..ws2].contains(['\r', '\n'])
+                                        && looks_like_next_key(value, separator);
+                            if !next_field {
                                 let head_len = cursor + ws + 1 + ws2;
-                                out.push_str(&rest[..head_len]);
-                                // Keep surrounding quotes on a
-                                // quoted value.
-                                if value.starts_with(['"', '\'']) {
-                                    let q = &value[..1];
-                                    out.push_str(q);
-                                    out.push_str(REDACTED);
-                                    out.push_str(q);
-                                } else {
-                                    out.push_str(REDACTED);
+                                // `Cookie:`/`Set-Cookie:` header:
+                                // every `name=value` pair in the
+                                // value is a credential, not
+                                // just the first. A quoted value
+                                // is consumed whole below.
+                                let name = &name_rest[..name_len];
+                                if separator == ':'
+                                    && matches!(normalized(name).as_str(), "cookie" | "setcookie")
+                                    && !value.starts_with(['"', '\''])
+                                {
+                                    let (redacted, consumed) = redact_cookie_header_value(value);
+                                    if consumed > 0 && !value[..consumed].trim().is_empty() {
+                                        out.push_str(&rest[..head_len]);
+                                        out.push_str(&redacted);
+                                        i += head_len + consumed;
+                                        continue;
+                                    }
                                 }
-                                i += head_len + value_len;
-                                continue;
+                                // `Authorization: Bearer  <token>`:
+                                // consume scheme, its whitespace
+                                // run, and the token, not just
+                                // the scheme word.
+                                let value_len = auth_scheme_value_len(value)
+                                    .unwrap_or_else(|| flag_value_len(value));
+                                if value_len > 0 {
+                                    out.push_str(&rest[..head_len]);
+                                    // Keep surrounding quotes on a
+                                    // quoted value.
+                                    if value.starts_with(['"', '\'']) {
+                                        let q = &value[..1];
+                                        out.push_str(q);
+                                        out.push_str(REDACTED);
+                                        out.push_str(q);
+                                    } else {
+                                        out.push_str(REDACTED);
+                                    }
+                                    i += head_len + value_len;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -601,57 +783,81 @@ pub fn redact_secret_text(text: &str) -> String {
                     || normalized(name).contains("secret")
                     || normalized(name).contains("password")
                 {
-                    let value = &rest[name_len + 1..];
-                    let value_len = flag_value_len(value);
-                    if value_len > 0 {
-                        out.push_str(name);
-                        out.push('=');
+                    // The value may sit on the line after
+                    // `NAME=`; the next env assignment on
+                    // that line is not the value.
+                    let after_eq = &rest[name_len + 1..];
+                    let ws_len = whitespace_len(after_eq, true);
+                    let value = &after_eq[ws_len..];
+                    let next_field = ws_len > 0 && looks_like_env_assignment(value)
+                        || after_eq[..ws_len].contains(['\r', '\n'])
+                            && looks_like_next_key(value, '=');
+                    if !next_field {
+                        let value_len = flag_value_len(value);
+                        if value_len > 0 {
+                            out.push_str(&rest[..name_len + 1 + ws_len]);
+                            out.push_str(REDACTED);
+                            i += name_len + 1 + ws_len + value_len;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Basic <base64> credentials: scheme, a
+            // space/tab run of any length (double spaces
+            // included), then the token.
+            if rest
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("basic"))
+            {
+                let after_scheme = &rest[5..];
+                let ws_len = whitespace_len(after_scheme, false);
+                if ws_len > 0 {
+                    let after = &after_scheme[ws_len..];
+                    let token_len = after
+                        .char_indices()
+                        .take_while(|(_, c)| {
+                            c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
+                        })
+                        .map(|(idx, c)| idx + c.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    if token_len >= 8 {
+                        out.push_str(&rest[..5 + ws_len]);
                         out.push_str(REDACTED);
-                        i += name_len + 1 + value_len;
+                        i += 5 + ws_len + token_len;
                         continue;
                     }
                 }
             }
-            // Basic <base64> credentials.
-            let lower6 = rest.get(..6).map(|s| s.to_ascii_lowercase());
-            if lower6.as_deref() == Some("basic ") || lower6.as_deref() == Some("basic\t") {
-                let after = &rest[6..];
-                let token_len = after
-                    .char_indices()
-                    .take_while(|(_, c)| {
-                        c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')
-                    })
-                    .map(|(idx, c)| idx + c.len_utf8())
-                    .last()
-                    .unwrap_or(0);
-                if token_len >= 8 {
-                    out.push_str(&rest[..6]);
-                    out.push_str(REDACTED);
-                    i += 6 + token_len;
-                    continue;
-                }
-            }
         }
-        let lower_rest = rest.get(..7).map(|s| s.to_ascii_lowercase());
-        // Bearer <token>: word boundary before, whitespace, token.
-        if lower_rest.as_deref() == Some("bearer ") || lower_rest.as_deref() == Some("bearer\t") {
+        // Bearer <token>: word boundary before, a space/tab
+        // run of any length, then the token.
+        if rest
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("bearer"))
+        {
             let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
             if boundary {
-                let after = &rest[7..];
-                let token_len = after
-                    .char_indices()
-                    .take_while(|(_, c)| {
-                        c.is_ascii_alphanumeric()
-                            || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
-                    })
-                    .map(|(idx, c)| idx + c.len_utf8())
-                    .last()
-                    .unwrap_or(0);
-                if token_len >= 4 {
-                    out.push_str(&rest[..7]);
-                    out.push_str(REDACTED);
-                    i += 7 + token_len;
-                    continue;
+                let after_scheme = &rest[6..];
+                let ws_len = whitespace_len(after_scheme, false);
+                if ws_len > 0 {
+                    let after = &after_scheme[ws_len..];
+                    let token_len = after
+                        .char_indices()
+                        .take_while(|(_, c)| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+                        })
+                        .map(|(idx, c)| idx + c.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    if token_len >= 4 {
+                        out.push_str(&rest[..6 + ws_len]);
+                        out.push_str(REDACTED);
+                        i += 6 + ws_len + token_len;
+                        continue;
+                    }
                 }
             }
         }
@@ -1061,5 +1267,92 @@ mod tests {
         assert!(!is_secret_key("envPassThrough"));
         assert!(!is_secret_key("pinnedAt"));
         assert!(!is_secret_key("spin"));
+    }
+
+    #[test]
+    fn double_space_cookie_pairs_newline_and_bare_pass_seed_redacted() {
+        // Assembled fake marker, as above: no secret-shaped
+        // literal sits in source.
+        let fake = concat!("PLA", "NTED");
+        for input in [
+            // Double-space / mixed-whitespace auth schemes,
+            // standalone and after `Authorization:`.
+            format!("Bearer  {fake}-BEARER failed"),
+            format!("bearer \t {fake}-BEARER2 failed"),
+            format!("Basic  {fake}BASIC123== failed"),
+            format!("basic\t\t{fake}BASIC456== failed"),
+            format!("Authorization: Bearer  {fake}-AUTHBEARER failed"),
+            format!("Authorization: Basic  {fake}AUTHBASIC123== failed"),
+            format!("Authorization:\n  Bearer  {fake}-FOLDED failed"),
+            // Every cookie pair, not just the first.
+            format!("Cookie: session={fake}-A; csrf={fake}-B; theme={fake}-C"),
+            format!(
+                "Set-Cookie: session={fake}-D; Path=/; HttpOnly; csrf={fake}-E\nX-Next: visible"
+            ),
+            format!("cookie: {fake}-BARE; other={fake}-F"),
+            // Value on the line after the separator.
+            format!("{{\"apiKey\":\n  \"{fake}-JSONNL\"}}"),
+            format!("password:\n  {fake}-YAMLNL"),
+            format!("apiKey=\n{fake}-EQNL"),
+            format!("Cookie:\n  session={fake}-G; csrf={fake}-H"),
+            format!("cli --token\n{fake}-FLAGNL --verbose"),
+            format!("cli --token=\n{fake}-FLAGEQNL --verbose"),
+            format!("MY_SECRET_VALUE=\n{fake}-ENVNL"),
+            // Bare `pass`/`seed` keys and flags.
+            format!("pass: {fake}-PASS seed={fake}-SEED"),
+            format!("cli --pass {fake}-PASSFLAG --seed={fake}-SEEDFLAG"),
+            format!("PASS={fake}-PASSENV SEED={fake}-SEEDENV"),
+        ] {
+            let out = redact_free_text(&input);
+            assert!(!out.contains(fake), "{input} -> {out}");
+        }
+        // Standalone scheme shape survives; an
+        // `Authorization:` value redacts whole, as before.
+        // The header after a cookie line is untouched.
+        let out = redact_free_text(&format!("Bearer  {fake}-A Basic  {fake}BASIC123=="));
+        assert!(out.contains("Bearer  [redacted]"), "{out}");
+        assert!(out.contains("Basic  [redacted]"), "{out}");
+        let out = redact_free_text(&format!("Authorization: Bearer  {fake}-A failed"));
+        assert_eq!(out, "Authorization: [redacted] failed");
+        let out = redact_free_text(&format!(
+            "Set-Cookie: session={fake}-A; Path=/; HttpOnly; csrf={fake}-B\nX-Next: visible"
+        ));
+        assert!(out.contains("session=[redacted]"), "{out}");
+        assert!(out.contains("csrf=[redacted]"), "{out}");
+        assert!(out.contains("HttpOnly"), "{out}");
+        assert!(out.contains("X-Next: visible"), "{out}");
+        // An empty value does not eat the next field.
+        assert_eq!(
+            redact_free_text("password:\nusername: bob"),
+            "password:\nusername: bob"
+        );
+        assert_eq!(
+            redact_free_text("apiKey=\nNEXT=visible"),
+            "apiKey=\nNEXT=visible"
+        );
+        assert_eq!(
+            redact_free_text("cli --token\n--verbose"),
+            "cli --token\n--verbose"
+        );
+        // Bare pass/seed in JSON; lookalikes survive.
+        let mut value = json!({
+            "pass": format!("{fake}-JSONPASS"),
+            "seed": format!("{fake}-JSONSEED"),
+            "walletSeed": format!("{fake}-WALLETSEED"),
+            "passage": "visible-passage",
+            "seedling": "visible-seedling",
+            "seedCount": 12
+        });
+        redact_secret_values(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains(fake), "secret leaked: {text}");
+        assert_eq!(value["passage"], "visible-passage");
+        assert_eq!(value["seedling"], "visible-seedling");
+        assert_eq!(value["seedCount"], 12);
+        assert!(is_secret_key("pass"));
+        assert!(is_secret_key("seed"));
+        assert!(is_secret_key("walletSeed"));
+        assert!(!is_secret_key("passage"));
+        assert!(!is_secret_key("seedCount"));
     }
 }
