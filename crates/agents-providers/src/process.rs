@@ -72,16 +72,36 @@ pub fn configure_provider_child(cmd: &mut Command) {
     agents_core::subprocess::die_with_parent(cmd);
 }
 
+/// Kill a whole process group by its leader pid (Unix).
+/// For callers that captured the pid before the leader was
+/// reaped (`child.id()` is `None` after `wait`/`try_wait`):
+/// grandchildren left in the group are still reachable by
+/// pgid, and the kill must land immediately after the reap
+/// so the pgid cannot have been reused by an unrelated
+/// group (a group with live members cannot be reused at
+/// all). No-op elsewhere.
+pub(crate) fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: pid is our spawned child and group leader
+        // (configure_provider_child); negative pid targets
+        // its group. Pid 0 / past pid_t would target our own
+        // or a wrapped group, so refuse those.
+        if pid != 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Kill the child's whole process group (Unix), falling back to
 /// the leader alone elsewhere.
 pub fn kill_child_group(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
     if let Some(pid) = child.id() {
-        // SAFETY: pid is our spawned child and group leader
-        // (configure_provider_child); negative pid targets its group.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+        kill_process_group(pid);
     }
     let _ = child.start_kill();
 }
@@ -430,6 +450,27 @@ pub async fn run_one_shot(
     .await
 }
 
+/// Post-exit stdout drain bounds. Once the leader exits,
+/// queued/in-flight stdout lines are drained until EOF or
+/// a short idle with an empty queue (a grandchild holding
+/// stdout may never EOF) — but the drain is bounded in
+/// total time and bytes: past either bound the turn fails
+/// and the group is killed instead of silently dropping
+/// the queued backlog and reporting the leader's exit 0 as
+/// success. The byte bound sits above the incoming
+/// channel's 64 MiB queue plus a pipe buffer, so a backlog
+/// the leader legitimately wrote before exiting always
+/// drains; only a grandchild still producing past it (or a
+/// consumer too slow for the deadline) trips the failure.
+const POST_EXIT_DRAIN_IDLE: std::time::Duration = std::time::Duration::from_millis(200);
+const POST_EXIT_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const POST_EXIT_DRAIN_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Grace for the prompt writer to report EPIPE after the
+/// leader exits successfully: a writer still blocked past
+/// it never delivered the whole prompt (a grandchild holds
+/// stdin), which must not read as success either.
+const PROMPT_WRITER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_one_shot_with_exit_grace(
     binary: &Path,
@@ -440,6 +481,36 @@ async fn run_one_shot_with_exit_grace(
     cancelled: &std::sync::atomic::AtomicBool,
     exit_grace: std::time::Duration,
     parse_budget: std::sync::Arc<agents_core::parse_budget::ParseBudget>,
+    on_line: impl FnMut(String),
+) -> Result<std::process::ExitStatus, AgentsError> {
+    run_one_shot_inner(
+        binary,
+        args,
+        cwd,
+        env,
+        prompt,
+        cancelled,
+        exit_grace,
+        parse_budget,
+        POST_EXIT_DRAIN_DEADLINE,
+        POST_EXIT_DRAIN_MAX_BYTES,
+        on_line,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_shot_inner(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    prompt: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+    exit_grace: std::time::Duration,
+    parse_budget: std::sync::Arc<agents_core::parse_budget::ParseBudget>,
+    post_exit_drain_deadline: std::time::Duration,
+    post_exit_drain_max_bytes: usize,
     mut on_line: impl FnMut(String),
 ) -> Result<std::process::ExitStatus, AgentsError> {
     let child = spawn_retrying_etxtbsy(|| {
@@ -464,19 +535,35 @@ async fn run_one_shot_with_exit_grace(
     // writer/reader/stderr tasks instead of detaching them.
     // `disarm_kill` runs once the child is waited on.
     let mut guard = SpawnGuard::new(child);
+    // Captured before any wait: after the leader is reaped
+    // `child.id()` is gone, but a post-exit drain failure
+    // still has to group-kill the grandchildren producing
+    // the backlog.
+    let child_pid = guard.child_mut().id();
     let (mut stderr_tail, stderr_shared) = drain_child_stderr(guard.child_mut());
     guard.track(&stderr_tail);
     // Writer task, concurrent with the stdout reader below: a
     // prompt larger than the pipe buffer deadlocked against a
     // child flooding stdout before consuming stdin, and cancel
-    // was unreachable while the inline write blocked. EPIPE on
-    // early child exit stays non-fatal, as before.
-    let writer = guard.child_mut().stdin.take().map(|mut stdin| {
+    // was unreachable while the inline write blocked. The
+    // write result is kept, not discarded: EPIPE (child
+    // closed stdin / exited before consuming the prompt)
+    // surfaces after the exit wait instead of letting an
+    // exit-0 child that never received the prompt report
+    // fake success. Shutdown after a whole write is EOF
+    // signalling only, so its error stays non-fatal.
+    let prompt_nonempty = !prompt.is_empty();
+    let mut writer = guard.child_mut().stdin.take().map(|mut stdin| {
         let prompt = prompt.to_owned();
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt as _;
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+            match stdin.write_all(prompt.as_bytes()).await {
+                Ok(()) => {
+                    let _ = stdin.shutdown().await;
+                    None
+                }
+                Err(e) => Some(e),
+            }
         })
     });
     if let Some(writer) = &writer {
@@ -534,16 +621,40 @@ async fn run_one_shot_with_exit_grace(
         });
         guard.track(&reader_task);
         let mut child_exited_at: Option<tokio::time::Instant> = None;
+        let mut last_line_at = tokio::time::Instant::now();
+        let mut post_exit_bytes: usize = 0;
         loop {
             // Child exited but a grandchild inherits stdout:
-            // EOF may never come. Drain briefly for in-flight
-            // lines, then stop instead of hanging on the
-            // grandchild's lifetime.
+            // EOF may never come. Drain the queued/in-flight
+            // backlog until EOF or a short idle with an empty
+            // queue, bounded in total time and bytes (see
+            // POST_EXIT_DRAIN_*): the old fixed 200ms cutoff
+            // dropped whatever was still queued behind a slow
+            // `on_line` and then reported exit 0 as success.
             if child_exited_at.is_none() && matches!(guard.child_mut().try_wait(), Ok(Some(_))) {
-                child_exited_at = Some(tokio::time::Instant::now());
+                let now = tokio::time::Instant::now();
+                child_exited_at = Some(now);
+                last_line_at = now;
             }
             if let Some(exited_at) = child_exited_at {
-                if exited_at.elapsed() > std::time::Duration::from_millis(200) {
+                if exited_at.elapsed() > post_exit_drain_deadline
+                    || post_exit_bytes > post_exit_drain_max_bytes
+                {
+                    if let Some(writer) = &writer {
+                        writer.abort();
+                    }
+                    if let Some(pid) = child_pid {
+                        kill_process_group(pid);
+                    }
+                    let _ = guard.child_mut().wait().await;
+                    guard.disarm_kill();
+                    stderr_tail.abort();
+                    return Err(AgentsError::provider(
+                        binary.to_string_lossy(),
+                        "provider stdout backlog after exit exceeded the bounded drain; killed",
+                    ));
+                }
+                if rx.is_empty() && last_line_at.elapsed() > POST_EXIT_DRAIN_IDLE {
                     break;
                 }
             }
@@ -566,7 +677,16 @@ async fn run_one_shot_with_exit_grace(
                 Err(_) => continue,
             };
             match read {
-                OneShotLine::Line(line, _parse_guard) => on_line(line),
+                OneShotLine::Line(line, _parse_guard) => {
+                    if child_exited_at.is_some() {
+                        // +1 for the newline: an empty-line
+                        // flood still charges the byte bound.
+                        post_exit_bytes =
+                            post_exit_bytes.saturating_add(line.len().saturating_add(1));
+                    }
+                    last_line_at = tokio::time::Instant::now();
+                    on_line(line);
+                }
                 OneShotLine::ParseRefused => {
                     if let Some(writer) = &writer {
                         writer.abort();
@@ -612,12 +732,11 @@ async fn run_one_shot_with_exit_grace(
             }
         }
     }
-    // Never await the writer: a child that closed stdout but
-    // stopped reading stdin would hang the wait. Aborting drops
-    // stdin (EOF) deterministically.
-    if let Some(writer) = &writer {
-        writer.abort();
-    }
+    // Do not await the writer yet: a child that closed
+    // stdout but stopped reading stdin would hang the exit
+    // wait. Its result is checked boundedly once the exit
+    // status is known (below); abort paths above and in the
+    // exit wait drop stdin deterministically.
     // Bounded exit wait: stdout EOF (or an invalid stdout
     // line) does not mean the child exited — it may wedge or
     // keep running, and cancel must still be honoured here.
@@ -662,6 +781,42 @@ async fn run_one_shot_with_exit_grace(
     // group-kill a possibly-reused pgid. Tracked tasks still
     // abort on drop, including an abort during the tail wait.
     guard.disarm_kill();
+    if status.success() && prompt_nonempty {
+        // The prompt must have landed whole: a writer error
+        // (EPIPE — stdin closed before the prompt was
+        // consumed) or a writer still blocked past the grace
+        // (grandchild holding stdin) means the exit-0 child
+        // never received it, however clean its stdout looked.
+        // A failed exit keeps its own error surface below, so
+        // the expected EPIPE there is not double-reported.
+        let write_error = match writer.take() {
+            Some(mut writer) => {
+                match tokio::time::timeout(PROMPT_WRITER_GRACE, &mut writer).await {
+                    Ok(joined) => joined.ok().flatten(),
+                    Err(_) => {
+                        writer.abort();
+                        Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "prompt write did not complete after provider exit",
+                        ))
+                    }
+                }
+            }
+            None => Some(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "provider stdin unavailable",
+            )),
+        };
+        if let Some(e) = write_error {
+            stderr_tail.abort();
+            return Err(AgentsError::provider(
+                binary.to_string_lossy(),
+                format!("failed to deliver prompt to provider stdin: {e}"),
+            ));
+        }
+    } else if let Some(writer) = &writer {
+        writer.abort();
+    }
     if !status.success() {
         // Bounded tail wait: a grandchild inheriting stderr
         // keeps the pipe open after the child exits; awaiting
@@ -1302,6 +1457,128 @@ mod tests {
         .expect("invalid utf-8 stderr flood deadlocked")
         .unwrap_err();
         assert!(err.to_string().contains("real-error"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_shot_post_exit_backlog_drained_not_dropped() {
+        // Leader exits with a queued backlog behind a slow
+        // consumer and a grandchild holding stdout (no EOF):
+        // the old 200ms cutoff dropped the queue and reported
+        // exit 0. The bounded drain must deliver every line.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let mut lines = Vec::new();
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &[
+                    "-c".to_string(),
+                    "(sleep 5) & python3 -c 'for i in range(200): print(i, flush=True)'; exit 0"
+                        .to_string(),
+                ],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                |line| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    lines.push(line);
+                },
+            ),
+        )
+        .await
+        .expect("post-exit drain hung")
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(lines.len(), 200, "queued backlog dropped after exit");
+        assert_eq!(lines.last().map(String::as_str), Some("199"));
+    }
+
+    #[tokio::test]
+    async fn one_shot_post_exit_flood_past_drain_bound_fails_and_kills_group() {
+        // A grandchild still producing past the bounded drain
+        // fails the turn and is group-killed, instead of the
+        // backlog being dropped behind a fake success.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let script = format!(
+            "(python3 -c \"for i in range(1000000): print('x'*100, flush=True)\"; touch {}) & exit 0",
+            marker.display()
+        );
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot_inner(
+                &sh,
+                &["-c".to_string(), script],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                "",
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Duration::from_secs(5),
+                agents_core::parse_budget::shared_parse_budget(),
+                std::time::Duration::from_secs(5),
+                1024,
+                |_| {},
+            ),
+        )
+        .await
+        .expect("post-exit flood hung")
+        .unwrap_err();
+        assert!(err.to_string().contains("bounded drain"), "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!marker.exists(), "flooding grandchild survived drain kill");
+    }
+
+    #[tokio::test]
+    async fn one_shot_prompt_writer_epipe_surfaces_not_fake_success() {
+        // Child exits 0 without reading stdin: a prompt past
+        // the pipe buffer EPIPEs in the writer, and that must
+        // fail the turn even though stdout/exit look clean.
+        let sh = find_binary("sh").expect("sh on PATH");
+        let prompt = "x".repeat(300_000);
+        let mut lines = Vec::new();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &["-c".to_string(), "echo done; exit 0".to_string()],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                &prompt,
+                &std::sync::atomic::AtomicBool::new(false),
+                |line| lines.push(line),
+            ),
+        )
+        .await
+        .expect("writer EPIPE path hung")
+        .unwrap_err();
+        assert_eq!(lines, vec!["done"]);
+        assert!(
+            err.to_string().contains("failed to deliver prompt"),
+            "{err}"
+        );
+        // Grandchild holding stdin: writer still blocked after
+        // the leader exits 0 — also not a delivered prompt.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_one_shot(
+                &sh,
+                &["-c".to_string(), "(sleep 5) & exit 0".to_string()],
+                Path::new("/tmp"),
+                &HashMap::new(),
+                &prompt,
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("blocked writer path hung")
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to deliver prompt"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

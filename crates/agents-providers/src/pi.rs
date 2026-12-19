@@ -293,9 +293,16 @@ impl PiTransport {
         // never the transport itself.
         let pending = transport.pending.clone();
         let closed = transport.closed.clone();
+        let provider_id = transport.provider_id.clone();
+        // Set by the reader when the malformed-line threshold
+        // trips, so pending waiters fail with that reason
+        // instead of a generic process-ended.
+        let malformed_exceeded = Arc::new(AtomicBool::new(false));
+        let reader_malformed = malformed_exceeded.clone();
         let child_weak: Weak<Mutex<Option<Child>>> = Arc::downgrade(&transport._child);
         tokio::spawn(async move {
             let mut reader_io = BufReader::new(stdout);
+            let mut malformed = crate::common::MalformedLineTracker::default();
             loop {
                 match agents_core::line_reader::read_line_bounded(
                     &mut reader_io,
@@ -317,7 +324,19 @@ impl PiTransport {
                             kill_weak_child(&child_weak);
                             break;
                         };
-                        if !handle_pi_line(&pending, &events_tx, &line, parse_guard).await {
+                        if !handle_pi_line(
+                            &pending,
+                            &events_tx,
+                            &line,
+                            parse_guard,
+                            &mut malformed,
+                            &provider_id,
+                        )
+                        .await
+                        {
+                            if malformed.exceeded() {
+                                reader_malformed.store(true, Ordering::SeqCst);
+                            }
                             kill_weak_child(&child_weak);
                             break;
                         }
@@ -341,9 +360,17 @@ impl PiTransport {
                 }
             }
             closed.store(true, Ordering::SeqCst);
+            let ended = if malformed_exceeded.load(Ordering::SeqCst) {
+                format!(
+                    "Pi process ended: {} consecutive malformed stdout lines",
+                    crate::common::MAX_CONSECUTIVE_MALFORMED_LINES
+                )
+            } else {
+                "Pi process ended".to_string()
+            };
             let mut pending = pending.lock().unwrap();
             for (_, (_, tx)) in pending.drain() {
-                let _ = tx.send(Err("Pi process ended".to_string()));
+                let _ = tx.send(Err(ended.clone()));
             }
         });
         Ok((transport, events_rx))
@@ -374,16 +401,27 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
 /// is already charged to the parse budget (`guard`), which
 /// travels with the event / response `data`; `data` moves out
 /// of the parsed object by value instead of cloning. Returns
-/// false when the events receiver is gone.
+/// false when the events receiver is gone or the malformed
+/// threshold tripped. Malformed lines (unparseable, or not a
+/// JSON object — no Pi frame is a scalar/array) are counted
+/// in `malformed`: tolerated below the consecutive threshold
+/// (banner noise), fatal at it, instead of being discarded
+/// uncounted forever while pending requests hang.
 async fn handle_pi_line(
     pending: &PiPending,
     events_tx: &crate::transport_channel::ByteBoundedSender<PiEvent>,
     line: &str,
     guard: ParseGuard,
+    malformed: &mut crate::common::MalformedLineTracker,
+    provider_id: &str,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return true;
+        return !malformed.record_malformed(provider_id);
     };
+    if !value.is_object() {
+        return !malformed.record_malformed(provider_id);
+    }
+    malformed.record_valid();
     if value.get("type").and_then(|t| t.as_str()) == Some("response") {
         if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
             let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
@@ -522,9 +560,21 @@ impl PiTransport {
             guard.take()
         };
         if let Some(child) = child.as_mut() {
+            // Capture the pgid before the wait reaps the
+            // leader (`child.id()` is None afterwards).
+            let pid = child.id();
             if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
                 crate::process::kill_child_group(child);
                 let _ = timeout(Duration::from_secs(5), child.wait()).await;
+            }
+            // Graceful leader exit is not group exit: tool
+            // grandchildren Pi spawned stay in its process
+            // group and were orphaned in the workspace when
+            // shutdown only killed on deadline expiry.
+            // Group-kill immediately after the reap (a group
+            // with live members cannot have its pgid reused).
+            if let Some(pid) = pid {
+                crate::process::kill_process_group(pid);
             }
         }
     }
@@ -3237,6 +3287,77 @@ for line in sys.stdin:
             .await
             .unwrap_err();
         assert!(err.to_string().contains("poisoned"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_group_kills_grandchildren() {
+        // Leader exits cleanly on stdin EOF while a tool
+        // grandchild stays in its process group: shutdown
+        // must group-kill after the reap, not orphan it.
+        let dir = std::env::temp_dir().join(format!("agents-pi-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("grandchild-survived");
+        let script = crate::write_mock_script(
+            &dir,
+            "graceful.sh",
+            &format!(
+                "#!/bin/sh\n(sleep 1; touch {}) &\ncat >/dev/null\n",
+                marker.display()
+            ),
+        );
+        let (transport, _events) = PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        transport.shutdown().await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "grandchild survived graceful shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_flood_fails_pending_at_threshold() {
+        // Below-threshold banner lines are tolerated and the
+        // request still resolves; a consecutive flood past
+        // the threshold kills the child and fails pending
+        // with the malformed reason instead of hanging.
+        let dir = std::env::temp_dir().join(format!("agents-pi-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let banner = crate::write_mock_script(
+            &dir,
+            "banner.py",
+            "#!/usr/bin/env python3\nimport sys, json\nfor i in range(50): print('banner', flush=True)\nfor line in sys.stdin:\n    msg=json.loads(line)\n    print(json.dumps({'type':'response','id':msg['id'],'success':True,'data':{'ok':True}}), flush=True)\n",
+        );
+        let (transport, _events) = PiTransport::spawn("pi", &banner, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        let result = transport
+            .request(json!({ "type": "get_state" }), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        transport.kill_child();
+
+        let flood = crate::write_mock_script(
+            &dir,
+            "flood.py",
+            "#!/usr/bin/env python3\nimport sys, time\nfor line in sys.stdin:\n    for i in range(500): print('garbage', flush=True)\n    time.sleep(30)\n",
+        );
+        let (transport, _events) = PiTransport::spawn("pi", &flood, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request(json!({ "type": "get_state" }), None),
+        )
+        .await
+        .expect("malformed flood must fail pending, not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err}");
+        assert!(transport.is_closed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

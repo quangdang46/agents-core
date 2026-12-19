@@ -31,6 +31,59 @@ pub(crate) fn timeline_event(
     }
 }
 
+/// Consecutive malformed stdout lines tolerated from one
+/// provider child before the transport is treated as broken.
+/// Occasional banner/warning lines interleaved with valid
+/// protocol frames stay tolerated (a valid frame resets the
+/// streak); an unbroken flood is a wedged or wrong-protocol
+/// child, and silently discarding it forever left pending
+/// requests / turns hanging while the reader burned CPU.
+pub(crate) const MAX_CONSECUTIVE_MALFORMED_LINES: u64 = 100;
+
+/// Counter for malformed provider stdout lines (unparseable
+/// JSON, or a JSON value that cannot be a protocol frame).
+/// The warning logs once per tracker (per child / mapper),
+/// at the threshold, and never echoes line content — a
+/// malformed line can carry secrets.
+#[derive(Debug, Default)]
+pub(crate) struct MalformedLineTracker {
+    consecutive: u64,
+    total: u64,
+    logged: bool,
+}
+
+impl MalformedLineTracker {
+    /// Record one malformed line; returns true once the
+    /// consecutive threshold is reached (caller kills /
+    /// fails the transport instead of discarding forever).
+    pub(crate) fn record_malformed(&mut self, label: &str) -> bool {
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        if self.exceeded() && !self.logged {
+            self.logged = true;
+            eprintln!(
+                "warning: {label} emitted {} consecutive malformed stdout lines ({} total); treating the provider process as broken",
+                self.consecutive, self.total
+            );
+        }
+        self.exceeded()
+    }
+
+    /// A valid protocol frame ends the streak; the total
+    /// keeps counting for the life of the tracker.
+    pub(crate) fn record_valid(&mut self) {
+        self.consecutive = 0;
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.consecutive >= MAX_CONSECUTIVE_MALFORMED_LINES
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
+}
+
 /// Mint the next turn id. `prefix` is the base provider prefix,
 /// which for custom-provider sessions deliberately differs from
 /// the session's provider id.
