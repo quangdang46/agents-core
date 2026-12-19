@@ -90,6 +90,13 @@ reader, so one slow call does not head-of-line block `ping`,
 reads, or sibling virtual channels on the same connection:
 `forge.*`, `plugin.*`, `agent.skills.*`, `provider.list`,
 `usage.list_reports`, `host.call`, `host.probe`,
+`agent.list`, `workspace.list`, `workspace.labels.list`
+(each refreshes external state — merging records a
+secondary process created/changed/deleted — and
+`workspace.list` additionally derives `forgeWeb` per
+workspace; concurrent refreshes single-flight in the core,
+sharing one fingerprint + merge instead of serially
+re-fingerprinting per waiter),
 `workspace.git.status`, `workspace.script.run` (answers when
 the script settles under its 120s bound), `workspace.create`,
 `workspace.archive`,
@@ -149,7 +156,12 @@ initial turn like any other spawned RPC.
 Responses may therefore arrive out of order; correlate by
 `requestId`. A pipelined call is **not** ordered behind a
 spawned one: await the first response before sending a
-dependent call (`agent.create` before `agent.run` on the new
+dependent call (a list read pipelined behind or before a
+mutation — or another list — is not ordered against it, so
+await `agent.list`/`workspace.list`/`workspace.labels.list`
+when a following call must reflect exactly that snapshot,
+and await a mutation before a list that must reflect it;
+`agent.create` before `agent.run` on the new
 agent, `workspace.create` before `agent.create` naming its
 `workspaceId`, `agent.archive`/`agent.delete` and
 `workspace.archive`/`workspace.unarchive`/

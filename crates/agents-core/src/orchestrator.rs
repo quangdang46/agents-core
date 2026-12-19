@@ -3161,11 +3161,23 @@ struct Inner {
     /// wait. The generation counts publishes, letting a
     /// reader tell one committed state from the next.
     workspace_snapshot: Arc<std::sync::RwLock<WorkspaceSnapshotSlot>>,
-    /// Coalesces `refresh_external_state` and remembers the
-    /// last disk fingerprint it merged, so repeated
-    /// agent/workspace list reads stat the registry files
-    /// instead of re-reading and re-parsing every record.
-    external_refresh: Mutex<Option<u64>>,
+    /// Single-flight `refresh_external_state` state (see
+    /// [`ExternalRefresh`]): remembers the last disk
+    /// fingerprint merged, so repeated agent/workspace list
+    /// reads stat the registry files instead of re-reading
+    /// and re-parsing every record, and concurrent reads
+    /// share one flight instead of serially re-fingerprinting.
+    external_refresh: Arc<ExternalRefresh>,
+    /// Test seam: when installed, the next external-refresh
+    /// flight blocks on this semaphore before fingerprinting,
+    /// so a test can hold a burst of callers inside one
+    /// flight deterministically.
+    #[cfg(test)]
+    external_refresh_test_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
+    /// Test seam: fingerprint walks actually performed by
+    /// refresh flights (a coalesced burst counts once).
+    #[cfg(test)]
+    external_refresh_fingerprints: Arc<AtomicU64>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
     /// Per-schedule-id in-process locks (`WeakEntryMap` like
@@ -3420,6 +3432,120 @@ fn registry_settle_turn(
     }
 }
 
+/// Single-flight state for `refresh_external_state`.
+///
+/// At most one flight (fingerprint + merge) runs at a time,
+/// on its own spawned task: concurrent callers join the
+/// in-flight flight and share its result instead of queueing
+/// on a mutex and each re-running the stat fingerprint (and,
+/// on a changed disk, potentially re-merging) serially after
+/// the leader. The flight is deliberately detached from any
+/// one caller: aborting/evicting the caller that happened to
+/// start it (list RPCs are abort-registered long RPCs) must
+/// not cancel the merge the other waiters are sharing, nor
+/// strand its publish/prune/observe steps half-done. The
+/// merge is daemon-internal read-visibility work, not a
+/// caller-scoped mutation; an aborted caller simply never
+/// receives its list response. A flight admitted under a
+/// start generation that a stop supersedes abandons its
+/// publish/observe steps instead of landing them after stop.
+#[derive(Default)]
+struct ExternalRefresh {
+    state: std::sync::Mutex<ExternalRefreshState>,
+}
+
+#[derive(Default)]
+struct ExternalRefreshState {
+    /// Fingerprint of the last successful merge.
+    last_fingerprint: Option<u64>,
+    /// The running flight, if any; joiners share it.
+    in_flight: Option<Arc<ExternalRefreshFlight>>,
+    /// Callers currently waiting on the flight (the flight
+    /// task itself is not counted).
+    waiters: usize,
+    /// Newly merged workspaces not yet file-observed.
+    /// Recorded inside the workspace-merge blocking closure,
+    /// so a flight that abandons (stop) or a caller abort
+    /// cannot lose them: the next flight drains the list
+    /// even when its fingerprint is unchanged. Deduped by
+    /// workspace id, so it is bounded by the registry size.
+    pending_observations: Vec<Workspace>,
+}
+
+struct ExternalRefreshFlight {
+    done: tokio::sync::Notify,
+    completed: AtomicBool,
+}
+
+impl ExternalRefreshFlight {
+    fn new() -> Self {
+        ExternalRefreshFlight {
+            done: tokio::sync::Notify::new(),
+            completed: AtomicBool::new(false),
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            // Register interest before checking completion, so
+            // a completion landing between the check and the
+            // await still wakes this waiter.
+            let _ = notified.as_mut().enable();
+            if self.completed.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Completes a flight on drop (normal return, abandon, or
+/// panic): clears the in-flight slot if it still holds this
+/// flight and wakes every waiter to share the outcome.
+struct ExternalRefreshFlightGuard {
+    refresh: Arc<ExternalRefresh>,
+    flight: Arc<ExternalRefreshFlight>,
+}
+
+impl Drop for ExternalRefreshFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.refresh.state.lock().expect("external refresh lock");
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            {
+                state.in_flight = None;
+            }
+        }
+        self.flight.completed.store(true, Ordering::SeqCst);
+        self.flight.done.notify_waiters();
+    }
+}
+
+/// Counts one caller waiting on a flight; the count is
+/// released on drop, including when the waiter is aborted.
+struct ExternalRefreshWaiter {
+    refresh: Arc<ExternalRefresh>,
+}
+
+impl ExternalRefreshWaiter {
+    fn new(refresh: Arc<ExternalRefresh>) -> Self {
+        refresh.state.lock().expect("external refresh lock").waiters += 1;
+        ExternalRefreshWaiter { refresh }
+    }
+}
+
+impl Drop for ExternalRefreshWaiter {
+    fn drop(&mut self) {
+        let mut state = self.refresh.state.lock().expect("external refresh lock");
+        state.waiters = state.waiters.saturating_sub(1);
+    }
+}
+
 /// Stat-only fingerprint of the on-disk registries
 /// `refresh_external_state` merges: agent record files under
 /// `agents/` (one level of project dirs) plus the workspace
@@ -3629,7 +3755,11 @@ impl AgentsCore {
                     snapshot: Arc::new(WorkspaceSnapshot::default()),
                     generation: 0,
                 })),
-                external_refresh: Mutex::new(None),
+                external_refresh: Arc::new(ExternalRefresh::default()),
+                #[cfg(test)]
+                external_refresh_test_gate: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                external_refresh_fingerprints: Arc::new(AtomicU64::new(0)),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
                 schedule_locks: Mutex::new(WeakEntryMap::new()),
@@ -5300,39 +5430,120 @@ impl AgentsCore {
         if !matches!(self.start_mode(), Some(StartMode::Primary)) {
             return;
         }
-        // Coalesce concurrent refreshes (list reads arrive in
-        // bursts) without queueing behind an in-flight one:
-        // when another refresh holds the lock, this call
-        // returns at once and its caller serves the last
-        // committed state; the in-flight refresh publishes
-        // its merge when it lands, and the next uncontended
-        // refresh picks up anything it missed. Refresh is a
-        // freshness pass, never a correctness gate — own
-        // writes are already in memory before their futures
-        // resolve — so skipping under contention cannot lose
-        // a write. When uncontended, skip the merge entirely
-        // when no registry file changed since the last
-        // successful pass. The fingerprint is stat-only (path
-        // + shared stat mix) over the agent record files and
-        // the workspace registry files, computed before
-        // merging: a change landing mid-merge changes the
-        // next fingerprint, so it is picked up by the
-        // following read instead of being marked merged. No
-        // time-based throttle: an external create is visible
-        // on the very next uncontended list.
-        let Ok(mut last_fingerprint) = self.inner.external_refresh.try_lock() else {
-            return;
+        // Single-flight with bounded callers (see
+        // `ExternalRefresh`): the first caller of a burst
+        // claims the flight, spawns it detached, and waits
+        // for it; concurrent callers return at once and serve
+        // the last committed state instead of queueing behind
+        // a parked merge (refresh is a freshness pass, never
+        // a correctness gate). Claim and spawn are one
+        // synchronous segment
+        // (no await between), so an abort cannot strand a
+        // claimed-but-unspawned flight. A caller arriving
+        // after the flight completes claims a fresh flight and
+        // re-fingerprints, so an external create is visible on
+        // the very next list (no time-based throttle); a
+        // change landing mid-flight is likewise picked up by
+        // the following read, because the fingerprint is
+        // computed before merging.
+        let (flight, spawn) = {
+            let mut state = self
+                .inner
+                .external_refresh
+                .state
+                .lock()
+                .expect("external refresh lock");
+            match &state.in_flight {
+                Some(flight) => (flight.clone(), false),
+                None => {
+                    let flight = Arc::new(ExternalRefreshFlight::new());
+                    state.in_flight = Some(flight.clone());
+                    (flight, true)
+                }
+            }
         };
+        if !spawn {
+            return;
+        }
+        {
+            let core = self.clone();
+            let flight = flight.clone();
+            let generation = self.current_generation();
+            tokio::spawn(async move {
+                core.run_external_refresh_flight(flight, generation).await;
+            });
+        }
+        let _waiter = ExternalRefreshWaiter::new(self.inner.external_refresh.clone());
+        flight.wait().await;
+    }
+
+    /// One external-refresh flight (see
+    /// [`Self::refresh_external_state`]): fingerprint, merge,
+    /// publish/prune, observe. Runs detached from any caller;
+    /// `generation` is the start epoch that admitted it — a
+    /// stop superseding it abandons the publish/observe/store
+    /// steps (the blocking merge itself may already have
+    /// landed; a restart reloads from disk regardless, and
+    /// pending observations survive for the next flight).
+    async fn run_external_refresh_flight(
+        &self,
+        flight: Arc<ExternalRefreshFlight>,
+        generation: Option<u64>,
+    ) {
+        let _guard = ExternalRefreshFlightGuard {
+            refresh: self.inner.external_refresh.clone(),
+            flight,
+        };
+        let current = |core: &Self| {
+            generation.is_none_or(|generation| core.is_current_generation(generation))
+        };
+        #[cfg(test)]
+        {
+            let gate = self
+                .inner
+                .external_refresh_test_gate
+                .lock()
+                .expect("external refresh test gate")
+                .clone();
+            if let Some(gate) = gate {
+                if let Ok(permit) = gate.acquire_owned().await {
+                    permit.forget();
+                }
+            }
+        }
         // Stat walk off the async workers: the fingerprint
-        // itself must not pin a runtime thread.
+        // must not pin a runtime thread. Waiters share this
+        // one walk; none of them re-fingerprints afterwards.
         let fingerprint = {
             let home = self.home().to_path_buf();
-            match tokio::task::spawn_blocking(move || external_state_fingerprint(&home)).await {
+            #[cfg(test)]
+            let fingerprints = self.inner.external_refresh_fingerprints.clone();
+            match tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                fingerprints.fetch_add(1, Ordering::SeqCst);
+                external_state_fingerprint(&home)
+            })
+            .await
+            {
                 Ok(fingerprint) => fingerprint,
                 Err(_) => return,
             }
         };
-        if *last_fingerprint == Some(fingerprint) {
+        if !current(self) {
+            return;
+        }
+        let unchanged = self
+            .inner
+            .external_refresh
+            .state
+            .lock()
+            .expect("external refresh lock")
+            .last_fingerprint
+            == Some(fingerprint);
+        if unchanged {
+            // Nothing to merge, but an earlier flight may have
+            // left merged workspaces unobserved (stop/abandon).
+            self.drain_pending_observations(generation).await;
             return;
         }
         let mut merged_ok = true;
@@ -5349,6 +5560,9 @@ impl AgentsCore {
         let merged = self.registry_merge_blocking(&live).await;
         if merged.is_err() {
             merged_ok = false;
+        }
+        if !current(self) {
+            return;
         }
         if let Ok((added, updated, removed)) = merged {
             if !added.is_empty() {
@@ -5394,10 +5608,16 @@ impl AgentsCore {
                     .publish(CoreEvent::AgentRemoved { agent_id: id });
             }
         }
-        let new_workspaces = match self
-            .workspace_blocking(|store| {
+        // Record pending observations inside the blocking
+        // closure: the merge landing there must not lose the
+        // observe step if this flight then abandons on a stop
+        // (the next flight drains the recorded list).
+        let refresh = self.inner.external_refresh.clone();
+        let workspace_merged = self
+            .workspace_blocking(move |store| {
                 store.refresh_external().map(|ids| {
-                    ids.iter()
+                    let new_workspaces: Vec<Workspace> = ids
+                        .iter()
                         .filter_map(|id| {
                             store
                                 .list_workspaces(true)
@@ -5405,25 +5625,68 @@ impl AgentsCore {
                                 .find(|w| &w.workspace_id == id)
                                 .cloned()
                         })
-                        .collect::<Vec<_>>()
+                        .collect();
+                    let mut state = refresh.state.lock().expect("external refresh lock");
+                    for workspace in &new_workspaces {
+                        if !workspace.is_archived()
+                            && !state
+                                .pending_observations
+                                .iter()
+                                .any(|pending| pending.workspace_id == workspace.workspace_id)
+                        {
+                            state.pending_observations.push(workspace.clone());
+                        }
+                    }
                 })
             })
-            .await
-        {
-            Ok(new_workspaces) => new_workspaces,
-            Err(_) => {
-                merged_ok = false;
-                Vec::new()
-            }
-        };
-        if merged_ok {
-            *last_fingerprint = Some(fingerprint);
+            .await;
+        if workspace_merged.is_err() {
+            merged_ok = false;
         }
-        drop(last_fingerprint);
-        for workspace in new_workspaces {
-            if !workspace.is_archived() {
-                self.observe_workspace(&workspace).await;
+        if !current(self) {
+            return;
+        }
+        if merged_ok {
+            self.inner
+                .external_refresh
+                .state
+                .lock()
+                .expect("external refresh lock")
+                .last_fingerprint = Some(fingerprint);
+        }
+        self.drain_pending_observations(generation).await;
+    }
+
+    /// File-observe every workspace a refresh flight merged
+    /// but has not observed yet, oldest first. Each entry
+    /// leaves the pending list only after its observe lands,
+    /// so abandoning mid-drain (stop) keeps the remainder for
+    /// the next flight.
+    async fn drain_pending_observations(&self, generation: Option<u64>) {
+        loop {
+            if generation.is_some_and(|generation| !self.is_current_generation(generation)) {
+                return;
             }
+            let next = self
+                .inner
+                .external_refresh
+                .state
+                .lock()
+                .expect("external refresh lock")
+                .pending_observations
+                .first()
+                .cloned();
+            let Some(workspace) = next else {
+                return;
+            };
+            self.observe_workspace(&workspace).await;
+            self.inner
+                .external_refresh
+                .state
+                .lock()
+                .expect("external refresh lock")
+                .pending_observations
+                .retain(|pending| pending.workspace_id != workspace.workspace_id);
         }
     }
 
@@ -26656,6 +26919,160 @@ mod start_mode_tests {
         secondary.delete_agent(&created.id).await.unwrap();
         primary.refresh_external_state().await;
         assert!(primary.snapshot(&created.id).is_none());
+        primary.stop().await.unwrap();
+        secondary.stop().await.unwrap();
+    }
+
+    /// Poll until `n` callers are waiting on the in-flight
+    /// external-refresh flight (test gate holds it open).
+    async fn wait_for_refresh_waiters(core: &AgentsCore, n: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiters = core.inner.external_refresh.state.lock().unwrap().waiters;
+            if waiters == n {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refresh waiters stuck at {waiters}, want {n}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_external_state_burst_shares_one_fingerprint() {
+        // A burst of concurrent list reads joins one flight:
+        // exactly one stat fingerprint (and merge) serves all
+        // of them, instead of each waiter serially
+        // re-fingerprinting after the leader. A later
+        // sequential refresh still re-fingerprints, so an
+        // external change is never hidden by the sharing.
+        let home = tempfile::tempdir().unwrap();
+        let (primary, _s, _t) = counting_core(home.path()).await;
+        primary.start_with_mode(StartMode::Primary).await.unwrap();
+        let (secondary, _s2, _t2) = counting_core(home.path()).await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let created = secondary
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(primary.snapshot(&created.id).is_none());
+
+        let gate = Arc::new(Semaphore::new(0));
+        *primary.inner.external_refresh_test_gate.lock().unwrap() = Some(gate.clone());
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let core = primary.clone();
+                tokio::spawn(async move { core.refresh_external_state().await })
+            })
+            .collect();
+        wait_for_refresh_waiters(&primary, 1).await;
+        assert_eq!(
+            primary
+                .inner
+                .external_refresh_fingerprints
+                .load(Ordering::SeqCst),
+            0,
+            "flight is gated before its fingerprint"
+        );
+        gate.add_permits(1);
+        for task in burst {
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("burst refresh settles")
+                .unwrap();
+        }
+        assert_eq!(
+            primary
+                .inner
+                .external_refresh_fingerprints
+                .load(Ordering::SeqCst),
+            1,
+            "burst must share one fingerprint, not re-fingerprint per waiter"
+        );
+        assert!(primary.snapshot(&created.id).is_some());
+
+        *primary.inner.external_refresh_test_gate.lock().unwrap() = None;
+        primary.refresh_external_state().await;
+        assert_eq!(
+            primary
+                .inner
+                .external_refresh_fingerprints
+                .load(Ordering::SeqCst),
+            2,
+            "a sequential refresh after the flight re-fingerprints"
+        );
+        primary.stop().await.unwrap();
+        secondary.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_external_state_leader_abort_keeps_flight_for_waiters() {
+        // List RPCs are abort-registered: evicting the caller
+        // that happened to start the flight must not cancel
+        // the shared merge or strand the other waiters — the
+        // flight is detached from every caller.
+        let home = tempfile::tempdir().unwrap();
+        let (primary, _s, _t) = counting_core(home.path()).await;
+        primary.start_with_mode(StartMode::Primary).await.unwrap();
+        let (secondary, _s2, _t2) = counting_core(home.path()).await;
+        secondary
+            .start_with_mode(StartMode::Secondary)
+            .await
+            .unwrap();
+        let created = secondary
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let gate = Arc::new(Semaphore::new(0));
+        *primary.inner.external_refresh_test_gate.lock().unwrap() = Some(gate.clone());
+        let leader = {
+            let core = primary.clone();
+            tokio::spawn(async move { core.refresh_external_state().await })
+        };
+        wait_for_refresh_waiters(&primary, 1).await;
+        // A concurrent caller returns bounded instead of
+        // joining the parked flight.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            primary.refresh_external_state(),
+        )
+        .await
+        .expect("concurrent refresh returns bounded");
+
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        gate.add_permits(1);
+        // The detached flight still lands the merge.
+        for _ in 0..400 {
+            if primary.snapshot(&created.id).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            primary
+                .inner
+                .external_refresh_fingerprints
+                .load(Ordering::SeqCst),
+            1,
+            "the shared flight ran exactly once despite the abort"
+        );
+        assert!(primary.snapshot(&created.id).is_some());
+        *primary.inner.external_refresh_test_gate.lock().unwrap() = None;
         primary.stop().await.unwrap();
         secondary.stop().await.unwrap();
     }

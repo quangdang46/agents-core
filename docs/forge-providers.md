@@ -215,8 +215,16 @@ a minute has passed.
 The daemon derives `forgeWeb` from `origin` at read time on the
 `workspace.list` descriptor and the `workspace.git.status` snapshot
 (including the observer's status-update event); the persisted
-workspace record never carries it. Non-git workspaces, a missing
-`origin`, and remotes outside the recognized transports (local paths,
+workspace record never carries it. The resolved `origin` URL is
+cached per workspace cwd keyed by the stat fingerprint of the git
+config files git would read (local/common/worktree plus global and
+system), in a bounded cache, so repeated list/status reads do not
+respawn `git remote get-url origin` per workspace; a config change
+(stat-visible, including a same-length edit with a restored mtime)
+misses the cache, and configs using `include`/`includeIf`, git
+environment overrides, and credential-bearing URLs are never cached.
+Non-git workspaces, a missing `origin`, and remotes outside the
+recognized transports (local paths,
 `file://`, `git://`) publish no `forgeWeb`. SSH aliases resolve
 through a bounded `ssh -G`; a self-hosted host passes through, and
 its lookup runs only through a forge CLI already authenticated to

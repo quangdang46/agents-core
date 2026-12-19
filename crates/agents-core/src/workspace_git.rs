@@ -5,7 +5,9 @@
 
 use crate::error::{AgentsError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Git snapshot for one workspace directory. Field names are the wire
 /// shape (`workspace.git.status` RPC, MCP `workspace_status` tool).
@@ -131,18 +133,363 @@ pub fn workspace_git_status(cwd: &str) -> Result<WorkspaceGitStatus> {
     workspace_git_status_for(None, cwd)
 }
 
+/// Bounds for the `origin` URL cache below: at most this many
+/// cwds (cleared wholesale when full, like the forgeWeb alias
+/// cache), and only cwd/URL strings within these sizes are
+/// retained, so worst-case retention stays a few MiB.
+const MAX_ORIGIN_CACHE_ENTRIES: usize = 512;
+const MAX_ORIGIN_CACHE_CWD_BYTES: usize = 4096;
+const MAX_ORIGIN_CACHE_URL_BYTES: usize = 8192;
+/// Config files larger than this are not scanned for
+/// `include` directives; their origin is simply not cached.
+const MAX_ORIGIN_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Stat identity of one git config file: length, mtime, and
+/// birth time, plus device/inode/ctime on Unix, so a
+/// same-length edit with a restored mtime (in-place or
+/// atomic-rename) still changes it — the same mix the
+/// external-state fingerprint relies on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigStat {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+/// One git-config fingerprint: every config file that can
+/// change the resolved `origin`, with its stat.
+type GitConfigFingerprint = Vec<(PathBuf, Option<ConfigStat>)>;
+
+fn config_stat(path: &Path) -> Option<ConfigStat> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Some(ConfigStat {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        ctime_nsec,
+    })
+}
+
+/// The git config files whose contents can change what
+/// `git remote get-url origin` answers for `cwd`, each with
+/// its stat (`None` = absent, so creation/deletion also
+/// changes the fingerprint): the repository config (common
+/// dir, so linked worktrees/submodules key on the shared
+/// config), per-worktree `config.worktree`, the `.git`
+/// pointer / `commondir` files that locate them, and the
+/// global + system configs (`insteadOf` rewrites live
+/// there). `None` (do not cache) when the cwd cannot be
+/// canonicalized or the home directory git would read the
+/// global config from cannot be determined.
+fn git_config_fingerprint(cwd: &str) -> Option<GitConfigFingerprint> {
+    // Without a home we cannot name the global files git
+    // would read, so do not cache.
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from)
+        })?;
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    git_config_fingerprint_with(cwd, &home, &xdg)
+}
+
+fn git_config_fingerprint_with(cwd: &str, home: &Path, xdg: &Path) -> Option<GitConfigFingerprint> {
+    let start = std::fs::canonicalize(cwd).ok()?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    // Repository discovery mirroring git's: walk ancestors
+    // for a `.git` directory or `gitdir:` pointer file; a
+    // bare repository is an ancestor holding HEAD + objects +
+    // refs + config (git discovers it from subdirectories
+    // too). Finding a repository git itself would
+    // refuse (ownership, ceiling) is harmless: the cached
+    // value is whatever git answered, and this fingerprint
+    // only has to change whenever that answer could.
+    let mut git_dir: Option<PathBuf> = None;
+    for ancestor in start.ancestors() {
+        let marker = ancestor.join(".git");
+        if marker.is_dir() {
+            git_dir = Some(marker);
+            break;
+        }
+        if marker.is_file() {
+            // The pointer file's own stat joins the
+            // fingerprint: retargeting it must miss.
+            push(marker.clone());
+            if std::fs::metadata(&marker).is_ok_and(|meta| meta.len() > 64 * 1024) {
+                return None;
+            }
+            let text = std::fs::read_to_string(&marker).ok()?;
+            let target = text.trim().strip_prefix("gitdir:")?.trim();
+            if target.is_empty() {
+                return None;
+            }
+            let target = PathBuf::from(target);
+            git_dir = Some(if target.is_absolute() {
+                target
+            } else {
+                ancestor.join(target)
+            });
+            break;
+        }
+        if marker.symlink_metadata().is_ok() {
+            // A `.git` that is neither directory nor pointer
+            // file (fifo, dangling symlink, …): git's answer
+            // depends on it in ways this fingerprint does not
+            // name, so do not cache.
+            return None;
+        }
+        if ancestor.join("HEAD").is_file()
+            && ancestor.join("objects").is_dir()
+            && ancestor.join("refs").is_dir()
+            && ancestor.join("config").is_file()
+        {
+            git_dir = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+    if let Some(git_dir) = git_dir {
+        let commondir_file = git_dir.join("commondir");
+        let common_dir = if commondir_file.is_file() {
+            push(commondir_file.clone());
+            if std::fs::metadata(&commondir_file).is_ok_and(|meta| meta.len() > 64 * 1024) {
+                return None;
+            }
+            let text = std::fs::read_to_string(&commondir_file).ok()?;
+            let target = PathBuf::from(text.trim());
+            if target.as_os_str().is_empty() {
+                return None;
+            }
+            if target.is_absolute() {
+                target
+            } else {
+                git_dir.join(target)
+            }
+        } else {
+            git_dir.clone()
+        };
+        push(common_dir.join("config"));
+        push(git_dir.join("config.worktree"));
+        push(common_dir.join("config.worktree"));
+    }
+    // Global + system configs (`insteadOf` rewrites).
+    push(home.join(".gitconfig"));
+    push(xdg.join("git").join("config"));
+    push(PathBuf::from("/etc/gitconfig"));
+    Some(
+        paths
+            .into_iter()
+            .map(|path| {
+                let stat = config_stat(&path);
+                (path, stat)
+            })
+            .collect(),
+    )
+}
+
+/// Does any fingerprinted config pull in another file
+/// (`include` / `includeIf`)? The included file's contents
+/// are not in the fingerprint, so such origins are never
+/// cached. An existing config that cannot be read or is
+/// oversized also refuses caching rather than guessing.
+fn git_config_has_include(fingerprint: &[(PathBuf, Option<ConfigStat>)]) -> bool {
+    for (path, stat) in fingerprint {
+        let Some(stat) = stat else { continue };
+        if stat.len > MAX_ORIGIN_CONFIG_BYTES {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return true;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix('[') else {
+                continue;
+            };
+            let section: String = rest
+                .chars()
+                .take_while(|c| !matches!(c, ']' | '"' | ' ' | '\t'))
+                .collect::<String>()
+                .to_ascii_lowercase();
+            // Including the deprecated `[include.path]` /
+            // `[includeIf.…]` subsection spellings.
+            if section == "include"
+                || section == "includeif"
+                || section.starts_with("include.")
+                || section.starts_with("includeif.")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Git environment that can redirect config/repository
+/// resolution away from what the fingerprint names; when
+/// any of it is present the origin is fetched fresh and
+/// never cached.
+fn origin_cache_env_bypass() -> bool {
+    const VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ];
+    VARS.iter().any(|var| std::env::var_os(var).is_some())
+        || std::env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy();
+            key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_")
+        })
+}
+
+/// A URL carrying userinfo (`https://token@host/…`,
+/// `https://user:pass@host/…`) is a credential: never retain
+/// it in the cache (the forgeWeb cache likewise strips and
+/// hashes credential-bearing remotes). SSH `git@host` forms
+/// have no `://` authority and cache normally.
+fn origin_url_cacheable(url: &Option<String>) -> bool {
+    match url {
+        None => true,
+        Some(url) => {
+            if url.len() > MAX_ORIGIN_CACHE_URL_BYTES {
+                return false;
+            }
+            match url.split_once("://") {
+                Some((_, rest)) => {
+                    let authority = rest.split('/').next().unwrap_or_default();
+                    !authority.contains('@')
+                }
+                None => true,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct OriginCache {
+    entries: HashMap<String, (GitConfigFingerprint, Option<String>)>,
+}
+
+/// `origin` URL for `cwd` through `cache`: a hit requires the
+/// git-config fingerprint to match exactly, so any config
+/// change (local origin edit, global `insteadOf`, worktree
+/// config, repository creation) misses and re-fetches. The
+/// fetch runs outside the cache lock — a slow git must not
+/// serialize unrelated lookups — so concurrent misses for
+/// one cwd may duplicate a fetch, bounded by the callers.
+fn origin_url_cached(
+    cache: &Mutex<OriginCache>,
+    cwd: &str,
+    allow_cache: bool,
+    fingerprint_of: impl Fn(&str) -> Option<GitConfigFingerprint>,
+    fetch: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !allow_cache || cwd.len() > MAX_ORIGIN_CACHE_CWD_BYTES {
+        return fetch();
+    }
+    let Some(fingerprint) = fingerprint_of(cwd) else {
+        return fetch();
+    };
+    {
+        let cache = cache.lock().expect("origin cache lock");
+        if let Some((cached, url)) = cache.entries.get(cwd) {
+            if *cached == fingerprint {
+                return url.clone();
+            }
+        }
+    }
+    let url = fetch();
+    // Store only if the config still fingerprints the same
+    // after the fetch (a mid-fetch edit must not pin the new
+    // answer under the old fingerprint), carries no
+    // credential, and pulls in no included config.
+    let store = origin_url_cacheable(&url)
+        && !git_config_has_include(&fingerprint)
+        && fingerprint_of(cwd).as_ref() == Some(&fingerprint);
+    let mut cache = cache.lock().expect("origin cache lock");
+    if store {
+        if !cache.entries.contains_key(cwd) && cache.entries.len() >= MAX_ORIGIN_CACHE_ENTRIES {
+            cache.entries.clear();
+        }
+        cache
+            .entries
+            .insert(cwd.to_string(), (fingerprint, url.clone()));
+    } else {
+        cache.entries.remove(cwd);
+    }
+    url
+}
+
+fn origin_cache() -> &'static Mutex<OriginCache> {
+    static CACHE: OnceLock<Mutex<OriginCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(OriginCache::default()))
+}
+
 /// The `origin` remote URL for `cwd` as git resolves it
 /// (`insteadOf` rewrites included), or `None` for a non-git
-/// directory or a repository without an `origin`.
+/// directory or a repository without an `origin`. Cached per
+/// cwd keyed by the git-config stat fingerprint (see
+/// [`origin_url_cached`]): repeated `workspace.list` /
+/// git-status reads no longer respawn `git remote get-url
+/// origin` per workspace while no config file changed.
 pub fn origin_remote_url(cwd: &str) -> Option<String> {
     if !Path::new(cwd).is_dir() {
         return None;
     }
-    // The git child keeps no secret env (`keep_secret_keys`
-    // stays empty): reading a remote URL is local, and the
-    // forgeWeb lookup this feeds must not inherit the
-    // operator's forge tokens into a remote-derived host.
-    git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+    origin_url_cached(
+        origin_cache(),
+        cwd,
+        !origin_cache_env_bypass(),
+        git_config_fingerprint,
+        || {
+            // The git child keeps no secret env (`keep_secret_keys`
+            // stays empty): reading a remote URL is local, and the
+            // forgeWeb lookup this feeds must not inherit the
+            // operator's forge tokens into a remote-derived host.
+            git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+        },
+    )
 }
 
 /// Browsable forge host of `cwd`'s `origin` (SSH alias
@@ -375,6 +722,241 @@ mod tests {
             origin_remote_host(&cwd).as_deref(),
             Some("ghe.corp.example")
         );
+    }
+
+    /// Origin cache over a temp home, so the operator's real
+    /// global git config (which may legitimately use
+    /// `include` and bypass caching) cannot sway the test.
+    fn cached_origin(
+        cache: &Mutex<OriginCache>,
+        cwd: &str,
+        home: &Path,
+        fetches: &std::sync::atomic::AtomicUsize,
+    ) -> Option<String> {
+        origin_url_cached(
+            cache,
+            cwd,
+            true,
+            |cwd| git_config_fingerprint_with(cwd, home, &home.join(".config")),
+            || {
+                fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                git_output(cwd, &["remote", "get-url", "origin"]).filter(|url| !url.is_empty())
+            },
+        )
+    }
+
+    #[test]
+    fn origin_cache_hits_until_git_config_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:me/one.git"],
+        );
+        // A subdirectory cwd keys on the repository config.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let cwd = sub.to_string_lossy().into_owned();
+        let cache = Mutex::new(OriginCache::default());
+        let fetches = AtomicUsize::new(0);
+
+        assert_eq!(
+            cached_origin(&cache, &cwd, home.path(), &fetches).as_deref(),
+            Some("git@github.com:me/one.git")
+        );
+        assert_eq!(
+            cached_origin(&cache, &cwd, home.path(), &fetches).as_deref(),
+            Some("git@github.com:me/one.git")
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "second read is a hit");
+
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:me/two-longer.git",
+            ],
+        );
+        assert_eq!(
+            cached_origin(&cache, &cwd, home.path(), &fetches).as_deref(),
+            Some("git@github.com:me/two-longer.git")
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "config change misses");
+
+        // Same-length edit with the mtime restored: the stat
+        // mix (inode/ctime) must still miss.
+        let config = dir.path().join(".git/config");
+        let mtime = std::fs::metadata(&config).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:me/two-longex.git",
+            ],
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            cached_origin(&cache, &cwd, home.path(), &fetches).as_deref(),
+            Some("git@github.com:me/two-longex.git")
+        );
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            3,
+            "restored-mtime edit misses"
+        );
+
+        // A global config appearing (insteadOf lives there)
+        // also misses.
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[url \"git@github.com:\"]\n\tinsteadOf = gh:\n",
+        )
+        .unwrap();
+        let _ = cached_origin(&cache, &cwd, home.path(), &fetches);
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            4,
+            "global config change misses"
+        );
+    }
+
+    #[test]
+    fn origin_cache_negative_until_repo_created() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let cache = Mutex::new(OriginCache::default());
+        let fetches = AtomicUsize::new(0);
+        assert_eq!(cached_origin(&cache, &cwd, home.path(), &fetches), None);
+        assert_eq!(cached_origin(&cache, &cwd, home.path(), &fetches), None);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "negative result caches");
+
+        git(dir.path(), &["init", "-b", "main"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:me/new.git"],
+        );
+        assert_eq!(
+            cached_origin(&cache, &cwd, home.path(), &fetches).as_deref(),
+            Some("git@github.com:me/new.git")
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "repo creation misses");
+    }
+
+    #[test]
+    fn origin_cache_never_caches_include_or_credential() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:me/one.git"],
+        );
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let cache = Mutex::new(OriginCache::default());
+        let fetches = AtomicUsize::new(0);
+
+        // Local include: the included file is outside the
+        // fingerprint, so every read fetches fresh. (Fake
+        // fetch: a real git spawn is not needed to prove the
+        // cache refuses, and some git wrappers sanitize
+        // include directives out of repo config on contact.)
+        let config = dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = extra.gitconfig\n");
+        std::fs::write(&config, text).unwrap();
+        for _ in 0..2 {
+            let url = origin_url_cached(
+                &cache,
+                &cwd,
+                true,
+                |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+                || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some("git@github.com:me/one.git".to_string())
+                },
+            );
+            assert_eq!(url.as_deref(), Some("git@github.com:me/one.git"));
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "include config not cached"
+        );
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Credential-bearing URL: never retained.
+        let dir2 = tempfile::tempdir().unwrap();
+        git(dir2.path(), &["init", "-b", "main"]);
+        let cwd2 = dir2.path().to_string_lossy().into_owned();
+        let secret_fetches = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let url = origin_url_cached(
+                &cache,
+                &cwd2,
+                true,
+                |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+                || {
+                    secret_fetches.fetch_add(1, Ordering::SeqCst);
+                    Some("https://token@github.com/me/repo.git".to_string())
+                },
+            );
+            assert_eq!(url.as_deref(), Some("https://token@github.com/me/repo.git"));
+        }
+        assert_eq!(
+            secret_fetches.load(Ordering::SeqCst),
+            2,
+            "credential URL not cached"
+        );
+        assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn origin_cache_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:me/one.git"],
+        );
+        let cache = Mutex::new(OriginCache::default());
+        let fetches = AtomicUsize::new(0);
+        // Distinct cwd spellings of one repository fill the
+        // cache past its bound; it clears instead of growing.
+        for i in 0..=MAX_ORIGIN_CACHE_ENTRIES {
+            let cwd = format!("{}/{}", dir.path().display(), "./".repeat(i));
+            // Fake fetch: the bound is cache bookkeeping, not
+            // 513 real git spawns.
+            let _ = origin_url_cached(
+                &cache,
+                &cwd,
+                true,
+                |cwd| git_config_fingerprint_with(cwd, home.path(), &home.path().join(".config")),
+                || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Some("git@github.com:me/one.git".to_string())
+                },
+            );
+            assert!(cache.lock().unwrap().entries.len() <= MAX_ORIGIN_CACHE_ENTRIES);
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), MAX_ORIGIN_CACHE_ENTRIES + 1);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1, "full cache clears");
     }
 
     #[test]
