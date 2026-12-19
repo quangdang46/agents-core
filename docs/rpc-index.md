@@ -274,7 +274,7 @@ driver consumes them (see
 | `plugin.worktree.create.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
 | `plugin.worktree.remove.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
 | `plugin.worktree.restore.request` | `daemon.manage` + manager permissions | no | [plugins.md](plugins.md) |
-| `provider.list.request` | `daemon.read` | no | [providers.md](providers.md) |
+| `provider.list.request` | `daemon.read` | yes — needs `daemon.read` | [providers.md](providers.md) |
 | `schedule.create.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
 | `schedule.delete.request` | `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |
 | `schedule.list.request` | `workspace.read` or `automation.manage` or `hub.execute` | yes — needs `automation.manage` | [data-model.md](data-model.md) |

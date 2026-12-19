@@ -64,18 +64,25 @@ same agents. Do not add `--caller-agent` here: that flag is how
 the daemon stamps an injected per-agent server with its caller's
 identity, and a hand-configured server has no caller agent.
 
-Methods: `initialize`, `ping`, `tools/list`, `tools/call`.
+Methods: `initialize`, `ping`, `tools/list`, `tools/call`, plus
+the server-sent `notifications/tools/list_changed` below. No
+resources, prompts, sampling, roots, elicitation, logging, or
+completions: those methods answer `-32601`.
 `initialize` is negotiation only, not a lifecycle gate: the
-handler is stateless and requests dispatch concurrently, so
+handler keeps no session state beyond the catalog watch
+below and requests dispatch concurrently, so
 `tools/list` / `tools/call` / `ping` work without it,
 `initialize` may repeat, and `notifications/initialized` is an
 optional no-op. Its `protocolVersion` is echoed when it names
 a supported version (`2025-06-18`, `2025-03-26`, `2024-11-05`);
 a missing, non-string, or unknown version negotiates the
 newest supported (`2025-06-18`), and `capabilities` /
-`clientInfo` are accepted and ignored. `tools/list` is a
-single page — the whole policy-filtered catalog, no
-`nextCursor` member — so a `cursor` parameter (any non-null
+`clientInfo` are accepted and ignored. The live-config
+server (the shipped binary) declares
+`capabilities.tools.listChanged: true`; a static-catalog
+embedder declares no `listChanged`, because its list cannot
+change. `tools/list` is a single page — the whole
+policy-filtered catalog, no `nextCursor` member — so a `cursor` parameter (any non-null
 value; this server never issues one) is refused `-32602`
 instead of being ignored into a re-served first page.
 
@@ -168,6 +175,45 @@ tools (`-32603` on `tools/list`, `isError` on `tools/call`) until
 the config is fixed, instead of serving the startup registry or
 falling back to the global policy.
 
+When the served catalog changes, the server announces
+`notifications/tools/list_changed` (no `id`, empty `params`)
+so a client that cached `tools/list` at `initialize` re-lists
+instead of calling a just-disabled tool or missing a
+just-enabled one. The stdio server polls the config
+fingerprint every 2 s for this, so the announcement does not
+wait for the client's next request; a `tools/list` /
+`tools/call` that observes the change first announces it
+ahead of its own response, and each change is announced
+exactly once across both paths. Entering refusal (broken
+config) and recovering from it each announce once — the
+cached list is stale in both directions — while repeated
+refusals and unchanged catalogs announce nothing. Nothing
+is announced before `initialize`: a change observed earlier
+is already in the client's first `tools/list`.
+
+## Scope
+
+The catalog is the agent-orchestration subset an agent (or an
+MCP host acting for one) needs: discover providers, hosts,
+agents, and workspaces; create/message/cancel/archive/fork/
+rewind/switch agents; read logs and queues; answer permission
+requests; create workspaces, read their git status, and run
+their named scripts; and manage schedules. Tool policy
+(above) can only narrow that set per session.
+
+Deliberate omissions, all reachable through the CLI or daemon
+RPC instead: operator/admin surfaces (daemon config, auth and
+pairing, host registration add/update/remove, plugin
+management, provider configuration and doctor), agent and
+workspace record editing (delete, detach, mode/model set,
+title/metadata/labels, workspace archive/restore/recovery),
+and the terminal, forge/checkout, usage, skills, and browser
+surfaces. There is no general shell or file tool:
+`run_script` runs only a script named in the workspace
+`package.json`. `list_hosts` is the one tool without
+`serverId` — it is the discovery surface for the ids the
+other tools route by.
+
 ## Tools
 
 `Required` is the input schema's required arguments (`a|b` means
@@ -205,9 +251,11 @@ schema, and fails if the table's tool set, required arguments,
 | `create_agent` | `provider`, `cwd` | yes | — |
 | `create_workspace` | `cwd` | yes | — |
 | `fork_agent` | `agentId` | yes | — |
+| `inspect_agent` | `agentId` | yes | read-only |
 | `list_agent_queue` | `agentId` | yes | read-only |
 | `list_agents` | — | yes | read-only |
 | `list_hosts` | — | no | read-only |
+| `list_providers` | — | yes | read-only |
 | `list_workspaces` | — | yes | read-only |
 | `promote_queued_message` | `agentId`, `messageId` | yes | destructive |
 | `respond_to_permission` | `agentId`, `requestId`, `behavior` | yes | destructive |
@@ -222,7 +270,7 @@ schema, and fails if the table's tool set, required arguments,
 | `send_agent_message` | `agentId`, `message` | yes | — |
 | `switch_provider` | `agentId`, `provider`, `prompt\|message` | yes | destructive |
 | `withdraw_queued_message` | `agentId`, `messageId` | yes | destructive |
-| `workspace_status` | `cwd` | yes | read-only |
+| `workspace_status` | `workspaceId\|cwd` | yes | read-only |
 <!-- mcp-tools:end -->
 
 A routed result has the local result's key set plus
@@ -297,6 +345,41 @@ Notes on individual tools:
   `totalRuns`).
 - `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
   discovery surface for `serverId` values.
+- `inspect_agent` answers `{agent: <row>}` — the
+  `list_agents` row shape for one agent (CLI `inspect
+  --json` parity), archived/background included; an unknown
+  id is `agent_not_found`, never an empty row. Routed, it
+  reads the destination `agent.list` (archived/background
+  included) and picks the row — there is no single-agent
+  read RPC — under the same `workspace.read` grant as
+  `list_agents`, with the same not-found error.
+- `list_providers` answers `{providers: [...]}` — the
+  daemon `provider.list` catalog (provider, label,
+  description, order, available/runnable, models, modes,
+  defaultModeId, incomplete, error, capabilities), so a
+  caller can pick a provider/model/mode before
+  `create_agent` / `switch_provider`. `providerId` narrows
+  to one catalog; an unknown id is `provider_unavailable`,
+  never an empty list. A catalog read can probe provider
+  binaries and settles under the catalog-refresh timeout
+  (120 s by default); routed it forwards `provider.list`
+  under `daemon.read` in caller and link alike, with no
+  30 s link deadline for the same reason. Rows carry the
+  same keys local and routed (an older destination's
+  omitted fields fill null or their typed default).
+- `workspace_status` takes exactly one of `workspaceId` /
+  `cwd` (both or neither is `-32602`; explicit null is
+  absent, so `{workspaceId, cwd: null}` is the
+  `workspaceId` form), matching the daemon
+  `workspace.git.status` subject choice without its
+  both-present precedence. `workspaceId` resolves the
+  workspace record (archived included; unknown is
+  `workspace_not_found`) and the snapshot carries that
+  `workspaceId` and the record's `cwd`; `cwd` snapshots
+  that directory directly and omits `workspaceId`. Routed,
+  the chosen subject forwards as-is: a `workspaceId` names
+  a destination workspace, a `cwd` a destination
+  directory.
 - `run_script` runs a named `package.json` script in a workspace
   (`sh -c`, 120s bound, capped output); the script name must exist
   in the manifest before anything executes. With `serverId` it

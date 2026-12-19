@@ -244,6 +244,20 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
         ),
         ("list_agents", "List agents", "orchestration", true, false),
         (
+            "inspect_agent",
+            "Inspect one agent by id",
+            "orchestration",
+            true,
+            false,
+        ),
+        (
+            "list_providers",
+            "List providers and their models/modes",
+            "orchestration",
+            true,
+            false,
+        ),
+        (
             "agent_logs",
             "Read an agent's timeline logs (tail/after/before page)",
             "orchestration",
@@ -428,6 +442,8 @@ mod tests {
         };
         // Reads, destructive mutations, plain mutations.
         assert_eq!(hint("list_agents"), (true, false));
+        assert_eq!(hint("inspect_agent"), (true, false));
+        assert_eq!(hint("list_providers"), (true, false));
         assert_eq!(hint("agent_logs"), (true, false));
         // Promote can interrupt the running turn.
         assert_eq!(hint("promote_queued_message"), (false, true));

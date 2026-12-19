@@ -6,7 +6,8 @@
 //! (`agents_core::tools::builtin_tool_catalog`) over stdio JSON-RPC
 //! (newline-delimited), implementing the MCP methods a host needs:
 //! `initialize`, `tools/list`, `tools/call`, `ping`, plus
-//! `notifications/initialized` (no reply).
+//! `notifications/initialized` (no reply) and, for a live
+//! catalog, server-sent `notifications/tools/list_changed`.
 //!
 //! The transport is stdio only — no HTTP/SSE in v1, matching the TS
 //! server's stdio shape. Tool execution is behind the [`ToolExecutor`]
@@ -76,6 +77,23 @@ pub trait ToolExecutor: Send + Sync {
     /// closed: no tools are listed or called.
     async fn refresh_catalog(&self) -> Result<Option<ToolCatalog>, ToolCallError> {
         Ok(None)
+    }
+
+    /// Whether [`Self::refresh_catalog`] can ever return a
+    /// catalog different from the server's static one (or an
+    /// error where the static catalog used to serve). Only
+    /// then does `initialize` declare
+    /// `capabilities.tools.listChanged` and `serve_stdio`
+    /// poll for changes to announce with
+    /// `notifications/tools/list_changed`; a static executor
+    /// declares neither and is never polled. An executor that
+    /// overrides `refresh_catalog` with a live catalog must
+    /// override this too, or its changes go unannounced.
+    /// The refresh is polled and serialized with request
+    /// refreshes, so it must stay cheap and bounded (the
+    /// production one is a config fingerprint).
+    fn catalog_can_change(&self) -> bool {
+        false
     }
 }
 
@@ -949,6 +967,21 @@ impl CoreToolExecutor {
                         );
                     }
                 }
+                // inspect_agent over agent.list: a destination
+                // list without the id is the local
+                // agent_not_found, never an empty/fabricated
+                // agent row.
+                if name == "inspect_agent" {
+                    let agent_id = required_arg(args, "agentId")?;
+                    let found = payload["agents"].as_array().is_some_and(|agents| {
+                        agents.iter().any(|row| row["id"].as_str() == Some(agent_id))
+                    });
+                    if !found {
+                        return Err(ToolCallError::from(
+                            agents_core::AgentsError::AgentNotFound(agent_id.to_string()),
+                        ));
+                    }
+                }
                 // routed_params already refused non-routed
                 // tools, so the enum parse cannot fail here;
                 // if it ever does, error instead of passing a
@@ -983,6 +1016,8 @@ impl CoreToolExecutor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoutedTool {
     ListAgents,
+    InspectAgent,
+    ListProviders,
     AgentLogs,
     CreateAgent,
     CancelAgent,
@@ -1011,6 +1046,8 @@ impl RoutedTool {
     #[cfg(test)]
     const ALL: &[RoutedTool] = &[
         RoutedTool::ListAgents,
+        RoutedTool::InspectAgent,
+        RoutedTool::ListProviders,
         RoutedTool::AgentLogs,
         RoutedTool::CreateAgent,
         RoutedTool::CancelAgent,
@@ -1038,6 +1075,8 @@ impl RoutedTool {
     fn from_name(name: &str) -> Option<RoutedTool> {
         Some(match name {
             "list_agents" => RoutedTool::ListAgents,
+            "inspect_agent" => RoutedTool::InspectAgent,
+            "list_providers" => RoutedTool::ListProviders,
             "agent_logs" => RoutedTool::AgentLogs,
             "create_agent" => RoutedTool::CreateAgent,
             "cancel_agent" => RoutedTool::CancelAgent,
@@ -1068,6 +1107,8 @@ impl RoutedTool {
     fn name(self) -> &'static str {
         match self {
             RoutedTool::ListAgents => "list_agents",
+            RoutedTool::InspectAgent => "inspect_agent",
+            RoutedTool::ListProviders => "list_providers",
             RoutedTool::AgentLogs => "agent_logs",
             RoutedTool::CreateAgent => "create_agent",
             RoutedTool::CancelAgent => "cancel_agent",
@@ -1224,6 +1265,46 @@ fn schedule_row_json(row: &Value) -> Value {
     project_row(row, SCHEDULE_ROW_KEYS)
 }
 
+/// Provider catalog row keys (`provider.list` entry /
+/// `list_providers` row), shared by the local executor and
+/// the routed normalizer: the local entry serializes with
+/// absent optionals skipped, so both paths project to this
+/// key set with null/default fills instead of drifting.
+const PROVIDER_ROW_KEYS: &[&str] = &[
+    "provider",
+    "label",
+    "description",
+    "order",
+    "available",
+    "runnable",
+    "models",
+    "modes",
+    "defaultModeId",
+    "incomplete",
+    "error",
+    "capabilities",
+];
+
+fn provider_row_json(row: &Value) -> Value {
+    let mut out = project_row(row, PROVIDER_ROW_KEYS);
+    // Typed defaults the local wire guarantees; an older
+    // destination omitting them reads as the default, not
+    // null (`runnable` absent means runnable, per the
+    // catalog entry's additive-field rule).
+    if out["available"].is_null() {
+        out["available"] = json!(false);
+    }
+    if out["runnable"].is_null() {
+        out["runnable"] = json!(true);
+    }
+    for key in ["models", "modes"] {
+        if !out[key].is_array() {
+            out[key] = json!([]);
+        }
+    }
+    out
+}
+
 /// Normalized `agent_logs` fetch parameters, shared by the
 /// local executor and `serverId` routing (daemon
 /// `agent.logs` params): `limit` defaults to the fetch page
@@ -1370,6 +1451,28 @@ fn normalize_routed_result(
     match tool {
         RoutedTool::ListAgents => json!({
             "agents": rows("agents", &agent_row_json),
+            "serverId": server_id,
+        }),
+        // inspect_agent routes over agent.list (there is no
+        // single-agent read RPC): the row for the requested
+        // id, projected like a list_agents row. routed_call
+        // refuses agent_not_found before normalizing when
+        // the destination list has no such row, so the
+        // fallback here is unreachable in production.
+        RoutedTool::InspectAgent => json!({
+            "agent": payload["agents"]
+                .as_array()
+                .and_then(|agents| {
+                    agents
+                        .iter()
+                        .find(|row| row["id"].as_str() == arg(args, "agentId"))
+                })
+                .map(agent_row_json)
+                .unwrap_or_else(|| agent_row_json(&json!({}))),
+            "serverId": server_id,
+        }),
+        RoutedTool::ListProviders => json!({
+            "providers": rows("providers", &provider_row_json),
             "serverId": server_id,
         }),
         RoutedTool::AgentLogs => {
@@ -1665,6 +1768,31 @@ fn routed_params_with_resolved_cadence(
                 "includeBackground": args.get("includeBackground").and_then(|v| v.as_bool()).unwrap_or(false),
             }),
         ),
+        // No single-agent read RPC exists to forward:
+        // inspect_agent reads the destination agent.list
+        // (archived/background included, matching the local
+        // snapshot lookup) and picks the requested row;
+        // routed_call turns a missing row into
+        // agent_not_found. Same workspace.read grant as
+        // list_agents.
+        "inspect_agent" => {
+            required_arg(args, "agentId")?;
+            (
+                "agent.list",
+                json!({ "includeArchived": true, "includeBackground": true }),
+            )
+        }
+        // Remote provider catalog forwards provider.list
+        // (daemon.read at the destination, host-link
+        // allowlisted on that grant); providerId narrows to
+        // one catalog, omission lists all.
+        "list_providers" => {
+            let mut params = json!({});
+            if let Some(provider_id) = arg(args, "providerId") {
+                params["providerId"] = json!(provider_id);
+            }
+            ("provider.list", params)
+        }
         // Remote logs forward agent.logs (workspace.read at
         // the destination, already host-link allowlisted).
         "agent_logs" => ("agent.logs", agent_logs_params(args)?),
@@ -1835,10 +1963,24 @@ fn routed_params_with_resolved_cadence(
                     .unwrap_or(false)
             }),
         ),
-        "workspace_status" => (
-            "workspace.git.status",
-            json!({ "cwd": required_arg(args, "cwd")? }),
-        ),
+        // workspaceId names a destination workspace record
+        // (the destination resolves its cwd); cwd names a
+        // destination directory directly. Exactly one, the
+        // schema/validator one-of — forwarding both would
+        // let the destination's workspaceId precedence
+        // silently ignore the cwd the caller also named.
+        "workspace_status" => {
+            let params =
+                match (arg(args, "workspaceId"), arg(args, "cwd")) {
+                    (Some(workspace_id), None) => json!({ "workspaceId": workspace_id }),
+                    (None, Some(cwd)) => json!({ "cwd": cwd }),
+                    _ => return Err(ToolCallError(
+                        "tool 'workspace_status' requires exactly one of 'workspaceId' or 'cwd'"
+                            .to_string(),
+                    )),
+                };
+            ("workspace.git.status", params)
+        }
         "create_workspace" => {
             // projectId is destination-local; omission lets the
             // destination open the project rooted at cwd.
@@ -2119,6 +2261,8 @@ fn required_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolCallErr
 const KNOWN_TOOLS: &[&str] = &[
     "create_agent",
     "list_agents",
+    "inspect_agent",
+    "list_providers",
     "agent_logs",
     "send_agent_message",
     "cancel_agent",
@@ -2200,6 +2344,42 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                 }
                 Some(_) => {}
             }
+        }
+    }
+    if name == "workspace_status" {
+        // workspaceId|cwd one-of (schema oneOf, daemon
+        // workspace.git.status parity): exactly one,
+        // non-empty. Both present is ambiguous even when
+        // they name the same directory — the RPC would let
+        // workspaceId win and silently ignore cwd; neither
+        // leaves the status without a subject. Explicit
+        // null is absent, so {workspaceId: "w", cwd: null}
+        // is the workspaceId form.
+        match (present("workspaceId"), present("cwd")) {
+            (true, true) => {
+                return Err(ToolCallError(
+                    "tool 'workspace_status' arguments 'workspaceId' and 'cwd' are mutually exclusive; provide exactly one"
+                        .to_string(),
+                ));
+            }
+            (false, false) => {
+                return Err(ToolCallError(
+                    "tool 'workspace_status' argument 'workspaceId' is required (or 'cwd')"
+                        .to_string(),
+                ));
+            }
+            _ if ["workspaceId", "cwd"].iter().any(|field| {
+                obj.get(*field)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.trim().is_empty())
+            }) =>
+            {
+                return Err(ToolCallError(
+                    "tool 'workspace_status' argument 'workspaceId'/'cwd' must be non-empty"
+                        .to_string(),
+                ));
+            }
+            _ => {}
         }
     }
     if name == "switch_provider" {
@@ -2731,6 +2911,13 @@ fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCal
 
 #[async_trait]
 impl ToolExecutor for CoreToolExecutor {
+    fn catalog_can_change(&self) -> bool {
+        // Live config reload re-resolves the tool policy from
+        // config.json, so the served catalog can shrink/grow
+        // (or refuse) without a restart.
+        self.live_config.is_some()
+    }
+
     async fn refresh_catalog(&self) -> Result<Option<ToolCatalog>, ToolCallError> {
         Ok(self
             .refresh_live_config()
@@ -2821,6 +3008,40 @@ impl ToolExecutor for CoreToolExecutor {
                     .map(agents_core::agent_wire_json)
                     .collect();
                 Ok(json!({ "agents": agents }))
+            }
+            "inspect_agent" => {
+                // One agent, the list_agents row shape (CLI
+                // `inspect --json` parity: {agent: row}).
+                // Archived/background agents inspect like any
+                // other; an unknown id is agent_not_found,
+                // never an empty row.
+                let agent_id = required_arg(&args, "agentId")?;
+                let snapshot = self.core.snapshot_async(agent_id).await.ok_or_else(|| {
+                    ToolCallError::from(agents_core::AgentsError::AgentNotFound(
+                        agent_id.to_string(),
+                    ))
+                })?;
+                Ok(json!({ "agent": agents_core::agent_wire_json(&snapshot) }))
+            }
+            "list_providers" => {
+                // Provider catalog (daemon provider.list
+                // parity): every registered/diagnostic
+                // provider with models/modes/availability, or
+                // the one `providerId` names — an unknown id
+                // is provider_unavailable, never an empty
+                // list. Rows project to the routed key set.
+                let entries = self
+                    .core
+                    .provider_catalogs(arg(&args, "providerId"))
+                    .await
+                    .map_err(ToolCallError::from)?;
+                let providers: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| {
+                        provider_row_json(&serde_json::to_value(entry).unwrap_or(Value::Null))
+                    })
+                    .collect();
+                Ok(json!({ "providers": providers }))
             }
             "agent_logs" => {
                 let agent_id = required_arg(&args, "agentId")?.to_string();
@@ -3491,10 +3712,26 @@ impl ToolExecutor for CoreToolExecutor {
                 }))
             }
             "workspace_status" => {
-                let cwd = required_arg(&args, "cwd")?.to_string();
-                tokio::task::spawn_blocking(move || workspace_status(&cwd))
-                    .await
-                    .map_err(|e| ToolCallError(e.to_string()))?
+                // Exactly one subject (validator one-of):
+                // workspaceId resolves the local workspace
+                // record (archived included, daemon
+                // workspace.git.status parity; unknown id is
+                // workspace_not_found) and answers with the
+                // record's cwd + workspaceId in the snapshot;
+                // cwd snapshots that directory directly.
+                if let Some(workspace_id) = arg(&args, "workspaceId") {
+                    let status = self
+                        .core
+                        .workspace_git_status(workspace_id)
+                        .await
+                        .map_err(ToolCallError::from)?;
+                    serde_json::to_value(status).map_err(|e| ToolCallError(e.to_string()))
+                } else {
+                    let cwd = required_arg(&args, "cwd")?.to_string();
+                    tokio::task::spawn_blocking(move || workspace_status(&cwd))
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?
+                }
             }
             "run_script" => {
                 let workspace_id = required_arg(&args, "workspaceId")?;
@@ -3613,6 +3850,20 @@ pub fn tool_input_schema(name: &str) -> Value {
                 "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" },
                 "includeArchived": { "type": "boolean", "description": "Include archived agents (excluded by default)" },
                 "includeBackground": { "type": "boolean", "description": "Include background agents (excluded by default)" }
+            }),
+            &[],
+        ),
+        "inspect_agent" => object(
+            json!({
+                "agentId": { "type": "string", "description": "Agent to inspect (from list_agents); archived/background agents inspect too" },
+                "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
+            }),
+            &["agentId"],
+        ),
+        "list_providers" => object(
+            json!({
+                "providerId": { "type": "string", "description": "Narrow to one provider's catalog; omission lists every provider. An unknown id is provider_unavailable" },
+                "serverId": { "type": "string", "description": "Connected host to query (from list_hosts); omission selects this daemon" }
             }),
             &[],
         ),
@@ -3832,13 +4083,27 @@ pub fn tool_input_schema(name: &str) -> Value {
             ]);
             schema
         }
-        "workspace_status" => object(
-            json!({
-                "cwd": { "type": "string" },
-                "serverId": { "type": "string", "description": "Connected host owning the workspace directory (from list_hosts)" }
-            }),
-            &["cwd"],
-        ),
+        "workspace_status" => {
+            let mut schema = object(
+                json!({
+                    "workspaceId": { "type": "string", "description": "Workspace record to snapshot (from list_workspaces; destination workspace with serverId); exactly one of workspaceId/cwd" },
+                    "cwd": { "type": "string", "description": "Directory to snapshot directly; exactly one of workspaceId/cwd" },
+                    "serverId": { "type": "string", "description": "Connected host owning the workspace (from list_hosts); omission selects this daemon" }
+                }),
+                &[],
+            );
+            // workspaceId|cwd one-of (daemon
+            // workspace.git.status parity): neither is in
+            // `required` alone, exactly one must be present
+            // non-null — both is as invalid as neither
+            // (validator enforces the same rule, including
+            // non-empty).
+            schema["oneOf"] = json!([
+                { "allOf": [present("workspaceId"), { "not": present("cwd") }] },
+                { "allOf": [present("cwd"), { "not": present("workspaceId") }] }
+            ]);
+            schema
+        }
         "run_script" => object(
             json!({
                 "workspaceId": { "type": "string", "description": "Workspace whose package.json script runs (destination workspace with serverId)" },
@@ -3990,10 +4255,84 @@ pub fn tool_input_schema(name: &str) -> Value {
     schema
 }
 
+/// Live-catalog watch state (`notifications/tools/
+/// list_changed`): the signature of the catalog last
+/// observed (the `tools/list` payload, so a description/
+/// schema/annotation change counts, not only a name-set
+/// change), whether the last refresh refused (broken
+/// config: the cached list is stale even though no new
+/// list can be served), and whether the client has
+/// initialized (no server notification before that — a
+/// change observed earlier is folded into the signature
+/// and the client's first `tools/list` already sees it).
+/// Shared (`Arc`) across the per-request server clones
+/// `serve_stdio` dispatches on, so a change is claimed —
+/// and announced — exactly once however it is observed:
+/// the stdio watcher poll, a `tools/list`, or a
+/// `tools/call` refresh, whichever sees it first.
+struct CatalogWatch {
+    signature: String,
+    unavailable: bool,
+    initialized: bool,
+}
+
 /// The MCP server: catalog + executor, speaking JSON-RPC 2.0.
 pub struct McpServer {
     catalog: ToolCatalog,
     executor: Arc<dyn ToolExecutor>,
+    watch: Arc<std::sync::Mutex<CatalogWatch>>,
+    /// Serializes catalog refresh + watch noting across the
+    /// stdio watcher and request handlers, so notes land in
+    /// refresh order: two concurrent refreshes observing
+    /// different catalogs cannot note the older one last
+    /// and announce a stale intermediate state.
+    catalog_refresh: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Stdio serve bounds, bundled so tests can inject a small
+/// parse budget / short deadlines without a long parameter
+/// list. Production values are the `MAX_STDIO_*` /
+/// deadline / poll constants.
+struct StdioBounds {
+    max_in_flight: usize,
+    byte_budget_units: u32,
+    parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
+    writer_deadline: std::time::Duration,
+    catalog_poll_interval: std::time::Duration,
+}
+
+impl StdioBounds {
+    fn production() -> Self {
+        StdioBounds {
+            max_in_flight: MAX_STDIO_IN_FLIGHT,
+            byte_budget_units: MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
+            parse_budget: agents_core::parse_budget::shared_parse_budget(),
+            writer_deadline: STDIO_WRITER_PROGRESS_DEADLINE,
+            catalog_poll_interval: CATALOG_POLL_INTERVAL,
+        }
+    }
+}
+
+/// How often `serve_stdio` re-fingerprints a live catalog
+/// to announce `notifications/tools/list_changed` without
+/// waiting for the client's next request (a client that
+/// cached `tools/list` at initialize otherwise never
+/// learns a policy patch shrank/grew the catalog until it
+/// happens to call a tool). Matches the finish-observer
+/// poll cadence; the refresh itself is a config
+/// fingerprint, and an unchanged fingerprint skips the
+/// parse/registry rebuild.
+const CATALOG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The `notifications/tools/list_changed` line (no `id`:
+/// a notification, never answered).
+fn tools_list_changed_notification() -> String {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed",
+        "params": {},
+    }))
+    .unwrap_or_default()
 }
 
 /// At most this many stdio requests dispatched at once.
@@ -4055,14 +4394,77 @@ fn stdio_byte_weight(line_len: usize, budget_units: u32) -> u32 {
 
 impl McpServer {
     pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
-        McpServer {
-            catalog: builtin_tool_catalog(),
-            executor,
-        }
+        Self::with_catalog(builtin_tool_catalog(), executor)
     }
 
     pub fn with_catalog(catalog: ToolCatalog, executor: Arc<dyn ToolExecutor>) -> Self {
-        McpServer { catalog, executor }
+        let signature = Self::catalog_signature(&catalog);
+        McpServer {
+            catalog,
+            executor,
+            watch: Arc::new(std::sync::Mutex::new(CatalogWatch {
+                signature,
+                unavailable: false,
+                initialized: false,
+            })),
+            catalog_refresh: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Signature of one catalog as served: its `tools/list`
+    /// payload serialized (entries are id-sorted, so the
+    /// signature is order-stable).
+    fn catalog_signature(catalog: &ToolCatalog) -> String {
+        serde_json::to_string(&Self::list_tools_from(catalog)).unwrap_or_default()
+    }
+
+    /// Record one catalog refresh outcome; returns whether
+    /// the client must be told (`notifications/tools/
+    /// list_changed`). A change is a different served
+    /// catalog than last observed, or a transition into /
+    /// out of refusal (broken config: the cached list is
+    /// stale, and recovery re-serves a list the client may
+    /// have dropped when re-listing errored). Repeated
+    /// refusals and unchanged catalogs announce nothing.
+    /// Before `initialize` nothing is announced — the
+    /// signature still advances, so the first list is
+    /// current and no stale notification follows it. A
+    /// static executor (`catalog_can_change` false) is
+    /// never noted: its catalog cannot differ.
+    fn note_catalog_refresh(&self, refresh: &Result<Option<ToolCatalog>, ToolCallError>) -> bool {
+        if !self.executor.catalog_can_change() {
+            return false;
+        }
+        let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = match refresh {
+            Ok(catalog) => {
+                let signature = match catalog {
+                    Some(catalog) => Self::catalog_signature(catalog),
+                    None => Self::catalog_signature(&self.catalog),
+                };
+                let changed = watch.unavailable || watch.signature != signature;
+                watch.signature = signature;
+                watch.unavailable = false;
+                changed
+            }
+            Err(_) => {
+                let changed = !watch.unavailable;
+                watch.unavailable = true;
+                changed
+            }
+        };
+        changed && watch.initialized
+    }
+
+    /// Refresh the live catalog and note the outcome for
+    /// `list_changed` announcement, serialized (see
+    /// `catalog_refresh`). Returns the refresh and whether
+    /// to announce.
+    async fn refresh_catalog_noted(&self) -> (Result<Option<ToolCatalog>, ToolCallError>, bool) {
+        let _guard = self.catalog_refresh.lock().await;
+        let refresh = self.executor.refresh_catalog().await;
+        let announce = self.note_catalog_refresh(&refresh);
+        (refresh, announce)
     }
 
     /// Static catalog as a `tools/list` payload: one entry per
@@ -4102,21 +4504,41 @@ impl McpServer {
     /// Handle one JSON-RPC request line. Returns the response line, or
     /// `None` for notifications (an object with no `id` member),
     /// which get no reply and are never dispatched — even when
-    /// the rest of the envelope is invalid.
+    /// the rest of the envelope is invalid. A catalog change
+    /// this request observes is claimed here but its
+    /// `notifications/tools/list_changed` line is dropped:
+    /// embedders that can send server notifications use
+    /// [`Self::handle_request_lines`] instead (the stdio
+    /// server does).
     pub async fn handle_request(&self, line: &str) -> Option<String> {
         self.handle_request_with_budget(line, &agents_core::parse_budget::shared_parse_budget())
             .await
+            .1
+    }
+
+    /// [`Self::handle_request`] plus any server notification
+    /// lines the request triggered, in wire order
+    /// (notification first, then the response): a live
+    /// catalog that changed since last observed announces
+    /// `notifications/tools/list_changed` ahead of the
+    /// `tools/list`/`tools/call` response that observed it.
+    pub async fn handle_request_lines(&self, line: &str) -> Vec<String> {
+        let (notifications, response) = self
+            .handle_request_with_budget(line, &agents_core::parse_budget::shared_parse_budget())
+            .await;
+        notifications.into_iter().chain(response).collect()
     }
 
     /// [`Self::handle_request`] against an explicit parse
     /// budget: `serve_stdio_bounded` injects one so tests can
     /// use a small account; production charges the shared
-    /// account (see `agents_core::parse_budget`).
+    /// account (see `agents_core::parse_budget`). Returns
+    /// (server notification lines, response line).
     async fn handle_request_with_budget(
         &self,
         line: &str,
         parse_budget: &Arc<agents_core::parse_budget::ParseBudget>,
-    ) -> Option<String> {
+    ) -> (Vec<String>, Option<String>) {
         // Charge the estimated parse expansion before parsing:
         // the 100 MiB line cap and the 128 MiB dispatched-byte
         // budget bound raw lines, but a number-dense line
@@ -4129,20 +4551,26 @@ impl McpServer {
         // recovering the id would mean paying the parse this
         // budget exists to bound.
         let Some(_parse_guard) = parse_budget.try_acquire_json(line.as_bytes()) else {
-            return Some(error_response(
-                None,
-                -32603,
-                "resource_limit: request parse expansion exceeds the shared parse budget; retry",
-            ));
+            return (
+                Vec::new(),
+                Some(error_response(
+                    None,
+                    -32603,
+                    "resource_limit: request parse expansion exceeds the shared parse budget; retry",
+                )),
+            );
         };
         let mut req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
-                return Some(error_response(
-                    None,
-                    -32700,
-                    "Parse error: request is not valid JSON",
-                ));
+                return (
+                    Vec::new(),
+                    Some(error_response(
+                        None,
+                        -32700,
+                        "Parse error: request is not valid JSON",
+                    )),
+                );
             }
         };
         // A notification is an object with no `id` member:
@@ -4158,7 +4586,7 @@ impl McpServer {
         // is a request with a bad id: both get -32600 below
         // with a null id.
         if req.as_object().is_some_and(|obj| !obj.contains_key("id")) {
-            return None;
+            return (Vec::new(), None);
         }
         // Envelope validation (-32600): a batch array, a
         // non-object, a wrong/missing jsonrpc version, a
@@ -4198,26 +4626,44 @@ impl McpServer {
             _ => (None, String::new(), Value::Null),
         };
         if !envelope_ok {
-            return Some(error_response(
-                id.filter(|v| valid_id(v)),
-                -32600,
-                "Invalid Request: expected a JSON-RPC 2.0 object with a string method, string/integer id, and object params",
-            ));
+            return (
+                Vec::new(),
+                Some(error_response(
+                    id.filter(|v| valid_id(v)),
+                    -32600,
+                    "Invalid Request: expected a JSON-RPC 2.0 object with a string method, string/integer id, and object params",
+                )),
+            );
         }
         // Notifications returned above; a valid envelope
         // here always carries a valid id.
-        id.as_ref()?;
+        if id.is_none() {
+            return (Vec::new(), None);
+        }
+        // Server notifications this request triggers (a
+        // catalog change its refresh observes), sent ahead
+        // of the response.
+        let mut notifications: Vec<String> = Vec::new();
         let result: Result<Value, String> = match method.as_str() {
             // Negotiation only, no lifecycle gate: the
-            // handler is stateless (requests dispatch
-            // concurrently), so initialize is not required
+            // handler keeps no session state beyond the
+            // catalog watch (requests dispatch concurrently),
+            // so initialize is not required
             // before tools/list/tools/call/ping, may repeat,
             // and notifications/initialized is an optional
             // no-op notification. A missing/non-string/
             // unknown protocolVersion negotiates the newest
             // supported version; capabilities/clientInfo are
-            // accepted and ignored.
+            // accepted and ignored. A live catalog declares
+            // tools.listChanged (and this request arms the
+            // announcement: no server notification is sent
+            // before initialize); a static catalog declares
+            // no listChanged, since its list cannot change.
             "initialize" => {
+                self.watch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .initialized = true;
                 let client_version = params
                     .get("protocolVersion")
                     .and_then(|v| v.as_str())
@@ -4229,7 +4675,11 @@ impl McpServer {
                 };
                 Ok(json!({
                     "protocolVersion": negotiated,
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": if self.executor.catalog_can_change() {
+                        json!({ "listChanged": true })
+                    } else {
+                        json!({})
+                    } },
                     "serverInfo": { "name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION },
                 }))
             }
@@ -4250,16 +4700,23 @@ impl McpServer {
                 // which a paging client would loop on.
                 // cursor:null is absent, like tool arguments.
                 if matches!(params.get("cursor"), Some(v) if !v.is_null()) {
-                    return Some(error_response(
-                        id,
-                        -32602,
-                        "invalid params: unknown cursor (tools/list is a single page; no nextCursor is issued)",
-                    ));
+                    return (
+                        notifications,
+                        Some(error_response(
+                            id,
+                            -32602,
+                            "invalid params: unknown cursor (tools/list is a single page; no nextCursor is issued)",
+                        )),
+                    );
                 }
-                match self.executor.refresh_catalog().await {
+                let (refresh, announce) = self.refresh_catalog_noted().await;
+                if announce {
+                    notifications.push(tools_list_changed_notification());
+                }
+                match refresh {
                     Ok(Some(catalog)) => Ok(json!({ "tools": Self::list_tools_from(&catalog) })),
                     Ok(None) => Ok(json!({ "tools": self.list_tools() })),
-                    Err(e) => return Some(error_response(id, -32603, &e.0)),
+                    Err(e) => return (notifications, Some(error_response(id, -32603, &e.0))),
                 }
             }
             "tools/call" => {
@@ -4276,16 +4733,23 @@ impl McpServer {
                     Value::Object(mut map) => map.remove("arguments").unwrap_or(json!({})),
                     _ => json!({}),
                 };
-                let catalog = match self.executor.refresh_catalog().await {
+                let (refresh, announce) = self.refresh_catalog_noted().await;
+                if announce {
+                    notifications.push(tools_list_changed_notification());
+                }
+                let catalog = match refresh {
                     Ok(catalog) => catalog,
                     Err(e) => {
-                        return Some(success_response(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": e.0 }],
-                                "isError": true,
-                            }),
-                        ));
+                        return (
+                            notifications,
+                            Some(success_response(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": e.0 }],
+                                    "isError": true,
+                                }),
+                            )),
+                        );
                     }
                 };
                 if catalog
@@ -4294,14 +4758,17 @@ impl McpServer {
                     .get(&name)
                     .is_none()
                 {
-                    return Some(error_response(
-                        id,
-                        -32602,
-                        &format!("unknown tool '{name}'"),
-                    ));
+                    return (
+                        notifications,
+                        Some(error_response(
+                            id,
+                            -32602,
+                            &format!("unknown tool '{name}'"),
+                        )),
+                    );
                 }
                 if let Err(e) = validate_tool_args(&name, &args) {
-                    return Some(error_response(id, -32602, &e.0));
+                    return (notifications, Some(error_response(id, -32602, &e.0)));
                 }
                 match self.executor.call(&name, args).await {
                     Ok(value) => Ok(json!({
@@ -4315,16 +4782,19 @@ impl McpServer {
                 }
             }
             _ => {
-                return Some(error_response(
-                    id,
-                    -32601,
-                    &format!("method not found: '{method}'"),
-                ));
+                return (
+                    notifications,
+                    Some(error_response(
+                        id,
+                        -32601,
+                        &format!("method not found: '{method}'"),
+                    )),
+                );
             }
         };
         match result {
-            Ok(value) => Some(success_response(id, value)),
-            Err(msg) => Some(error_response(id, -32603, &msg)),
+            Ok(value) => (notifications, Some(success_response(id, value))),
+            Err(msg) => (notifications, Some(error_response(id, -32603, &msg))),
         }
     }
 
@@ -4342,34 +4812,32 @@ impl McpServer {
         R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_stdio_bounded(
-            reader,
-            stdout,
-            MAX_STDIO_IN_FLIGHT,
-            MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
-            agents_core::parse_budget::shared_parse_budget(),
-            STDIO_WRITER_PROGRESS_DEADLINE,
-        )
-        .await
+        self.serve_stdio_bounded(reader, stdout, StdioBounds::production())
+            .await
     }
 
     /// `serve_stdio_inner` with explicit bounds: tests inject
-    /// a small parse budget and a short writer deadline;
-    /// production passes the shared budget and
-    /// [`STDIO_WRITER_PROGRESS_DEADLINE`].
+    /// a small parse budget, a short writer deadline, and a
+    /// short catalog poll; production passes the shared
+    /// budget, [`STDIO_WRITER_PROGRESS_DEADLINE`], and
+    /// [`CATALOG_POLL_INTERVAL`].
     async fn serve_stdio_bounded<R, W>(
         &self,
         mut reader: R,
         mut stdout: W,
-        max_in_flight: usize,
-        byte_budget_units: u32,
-        parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
-        writer_deadline: std::time::Duration,
+        bounds: StdioBounds,
     ) -> std::io::Result<()>
     where
         R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        let StdioBounds {
+            max_in_flight,
+            byte_budget_units,
+            parse_budget,
+            writer_deadline,
+            catalog_poll_interval,
+        } = bounds;
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
@@ -4381,6 +4849,8 @@ impl McpServer {
         let server = std::sync::Arc::new(McpServer {
             catalog: self.catalog.clone(),
             executor: self.executor.clone(),
+            watch: self.watch.clone(),
+            catalog_refresh: self.catalog_refresh.clone(),
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
         // Close signal: if the client closed stdout (EPIPE on
@@ -4402,6 +4872,51 @@ impl McpServer {
                 }
             }
         });
+        // Live-catalog watcher: a client that cached
+        // tools/list at initialize sends nothing until it
+        // calls a tool, so a policy patch would otherwise go
+        // unannounced until then (and a call to a just-
+        // disabled tool would fail unknown with no warning).
+        // Poll the executor's catalog refresh and announce
+        // notifications/tools/list_changed on a claimed
+        // change; the shared watch state claims each change
+        // exactly once across watcher and request handlers.
+        // Static executors are never polled. The watcher
+        // holds a response-channel sender, so it is aborted
+        // before the channel closes below; a stalled writer
+        // closes it via the close signal instead of parking
+        // it on a full channel.
+        let catalog_watcher = if server.executor.catalog_can_change() {
+            let server = server.clone();
+            let tx = tx.clone();
+            let mut close_rx = close_rx.clone();
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(catalog_poll_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = close_rx.changed() => break,
+                        _ = interval.tick() => {}
+                    }
+                    let (_refresh, announce) = server.refresh_catalog_noted().await;
+                    if announce {
+                        tokio::select! {
+                            biased;
+                            _ = close_rx.changed() => break,
+                            result = tx.send(tools_list_changed_notification()) => {
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_in_flight));
         // Byte-weighted budget over dispatched request lines,
         // in 1 MiB units. A line's weight is only known once
@@ -4499,11 +5014,13 @@ impl McpServer {
             tasks.spawn(async move {
                 let _permit = permit;
                 let _byte_permit = byte_permit;
-                if let Some(response) = server
+                let (notifications, response) = server
                     .handle_request_with_budget(&trimmed, &parse_budget)
-                    .await
-                {
-                    let _ = tx.send(response).await;
+                    .await;
+                for line in notifications.into_iter().chain(response) {
+                    if tx.send(line).await.is_err() {
+                        break;
+                    }
                 }
             });
             while tasks.try_join_next().is_some() {}
@@ -4531,6 +5048,9 @@ impl McpServer {
                 }
                 _ = tasks.join_next() => {}
             }
+        }
+        if let Some(watcher) = catalog_watcher {
+            watcher.abort();
         }
         drop(tx);
         let _ = writer.await;
@@ -4785,10 +5305,11 @@ mod tests {
                 .serve_stdio_bounded(
                     BufReader::new(server_in),
                     server_out,
-                    32,
-                    4,
-                    agents_core::parse_budget::shared_parse_budget(),
-                    STDIO_WRITER_PROGRESS_DEADLINE,
+                    StdioBounds {
+                        max_in_flight: 32,
+                        byte_budget_units: 4,
+                        ..StdioBounds::production()
+                    },
                 )
                 .await
         });
@@ -4865,10 +5386,10 @@ mod tests {
                 .serve_stdio_bounded(
                     BufReader::new(server_in),
                     server_out,
-                    MAX_STDIO_IN_FLIGHT,
-                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
-                    serve_budget,
-                    STDIO_WRITER_PROGRESS_DEADLINE,
+                    StdioBounds {
+                        parse_budget: serve_budget,
+                        ..StdioBounds::production()
+                    },
                 )
                 .await
         });
@@ -4955,10 +5476,10 @@ mod tests {
                 .serve_stdio_bounded(
                     BufReader::new(server_in),
                     server_out,
-                    MAX_STDIO_IN_FLIGHT,
-                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
-                    serve_budget,
-                    STDIO_WRITER_PROGRESS_DEADLINE,
+                    StdioBounds {
+                        parse_budget: serve_budget,
+                        ..StdioBounds::production()
+                    },
                 )
                 .await
         });
@@ -5055,10 +5576,10 @@ mod tests {
                 .serve_stdio_bounded(
                     BufReader::new(server_in),
                     StalledWriter,
-                    MAX_STDIO_IN_FLIGHT,
-                    MAX_STDIO_IN_FLIGHT_BYTE_UNITS,
-                    agents_core::parse_budget::shared_parse_budget(),
-                    std::time::Duration::from_millis(100),
+                    StdioBounds {
+                        writer_deadline: std::time::Duration::from_millis(100),
+                        ..StdioBounds::production()
+                    },
                 )
                 .await
         });
@@ -5158,6 +5679,8 @@ mod tests {
         let bases: Vec<(&str, Value)> = vec![
             ("create_agent", json!({ "provider": "mock", "cwd": "/tmp" })),
             ("list_agents", json!({})),
+            ("inspect_agent", json!({ "agentId": "a" })),
+            ("list_providers", json!({})),
             ("agent_logs", json!({ "agentId": "a" })),
             (
                 "send_agent_message",
@@ -5211,6 +5734,9 @@ mod tests {
             ("switch_provider", "message"),
             ("schedule_create", "agentId"),
             ("schedule_create", "cron"),
+            // workspace_status base is the cwd form; null
+            // cwd leaves neither subject.
+            ("workspace_status", "cwd"),
         ];
         let mut optional_count = 0usize;
         for (tool, base) in &bases {
@@ -5296,6 +5822,14 @@ mod tests {
             (
                 "respond_to_permission",
                 json!({ "agentId": "a", "requestId": "r", "behavior": "allow", "message": null }),
+            ),
+            (
+                "workspace_status",
+                json!({ "workspaceId": "w", "cwd": null }),
+            ),
+            (
+                "workspace_status",
+                json!({ "workspaceId": null, "cwd": "/tmp" }),
             ),
         ] {
             assert!(validate_tool_args(tool, &args).is_ok(), "{tool} {args}");
@@ -5743,6 +6277,10 @@ mod tests {
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(v["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+        // Static catalog: no listChanged declared, since the
+        // list cannot change (live servers declare it; see
+        // the list_changed tests).
+        assert_eq!(v["result"]["capabilities"]["tools"], json!({}));
         // Lenient negotiation, no lifecycle gate (docs/mcp.md):
         // missing/non-string/unknown versions negotiate the
         // newest supported, initialize may repeat, and
@@ -8145,6 +8683,27 @@ mod tests {
                 &["agents", "serverId"],
             ),
             (
+                // inspect_agent routes over agent.list; the
+                // payload is that list, the result the one
+                // requested row.
+                RoutedTool::InspectAgent,
+                json!({ "agentId": "a1" }),
+                json!({ "requestId": "r", "agents": [
+                    { "id": "a2", "provider": "mock", "cwd": "/tmp", "status": "idle" },
+                    { "id": "a1", "provider": "mock", "cwd": "/tmp", "status": "running" },
+                ]}),
+                &["agent", "serverId"],
+            ),
+            (
+                RoutedTool::ListProviders,
+                json!({}),
+                json!({ "requestId": "r", "providers": [{
+                    "provider": "mock", "available": true,
+                    "models": [], "modes": [],
+                }]}),
+                &["providers", "serverId"],
+            ),
+            (
                 RoutedTool::AgentLogs,
                 json!({ "agentId": "a1", "limit": 5 }),
                 json!({
@@ -8589,6 +9148,403 @@ mod tests {
         assert_eq!(schedules["schedules"][0]["totalRuns"], 1);
         // Run history is not list data.
         assert!(schedules["schedules"][0].get("runs").is_none());
+    }
+
+    #[tokio::test]
+    async fn live_catalog_change_announces_list_changed_once() {
+        // Live config: initialize declares listChanged, and
+        // each catalog change (policy patch, entering
+        // refusal, recovering) announces
+        // notifications/tools/list_changed exactly once,
+        // ahead of the response that observed it. Unchanged
+        // catalogs and repeated refusals announce nothing.
+        let home = tempfile::tempdir().unwrap();
+        let write_config = |text: &str| {
+            std::fs::write(home.path().join("config.json"), text).unwrap();
+        };
+        write_config(r#"{"version":1}"#);
+        let (_core, _executor, server) = live_config_server(home.path(), "mock").await;
+        async fn lines(server: &McpServer, method: &str) -> Vec<Value> {
+            let line = json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": {},
+            })
+            .to_string();
+            server
+                .handle_request_lines(&line)
+                .await
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+        let is_notification = |value: &Value| {
+            value["method"] == "notifications/tools/list_changed" && value.get("id").is_none()
+        };
+
+        let init = lines(&server, "initialize").await;
+        assert_eq!(init.len(), 1, "{init:?}");
+        assert_eq!(
+            init[0]["result"]["capabilities"]["tools"]["listChanged"], true,
+            "{init:?}"
+        );
+        // First list: catalog as advertised, no announcement.
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(
+            listed[0]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "list_agents"),
+            "{listed:?}"
+        );
+
+        // Policy patch disables list_agents: announcement
+        // first, then the shrunken list; a second list is
+        // silent (claimed once).
+        write_config(
+            r#"{"version":1,"agents":{"providers":{
+                "mock":{"agentsTools":{"disabledTools":["list_agents"]}}
+            }}}"#,
+        );
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(is_notification(&listed[0]), "{listed:?}");
+        assert!(
+            !listed[1]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "list_agents"),
+            "{listed:?}"
+        );
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 1, "change announced twice: {listed:?}");
+
+        // Broken config: entering refusal announces once
+        // (the cached list is stale), repeated refusal is
+        // silent, recovery announces again.
+        write_config("{not json");
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(is_notification(&listed[0]), "{listed:?}");
+        assert_eq!(listed[1]["error"]["code"], -32603, "{listed:?}");
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 1, "refusal announced twice: {listed:?}");
+        assert_eq!(listed[0]["error"]["code"], -32603, "{listed:?}");
+        write_config(r#"{"version":1}"#);
+        let listed = lines(&server, "tools/list").await;
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(is_notification(&listed[0]), "{listed:?}");
+        assert!(
+            listed[1]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "list_agents"),
+            "{listed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_watcher_announces_list_changed_without_a_request() {
+        // A client that cached tools/list at initialize sends
+        // nothing until it calls a tool: the stdio watcher
+        // must announce a catalog change on its own, exactly
+        // once, and likewise for entering/recovering from
+        // refusal.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct LiveCatalogExecutor {
+            state: Arc<std::sync::Mutex<Result<Option<ToolCatalog>, String>>>,
+        }
+        #[async_trait]
+        impl ToolExecutor for LiveCatalogExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                Err(ToolCallError("unused".to_string()))
+            }
+            async fn refresh_catalog(&self) -> Result<Option<ToolCatalog>, ToolCallError> {
+                self.state.lock().unwrap().clone().map_err(ToolCallError)
+            }
+            fn catalog_can_change(&self) -> bool {
+                true
+            }
+        }
+
+        let state = Arc::new(std::sync::Mutex::new(Ok(Some(builtin_tool_catalog()))));
+        let server = McpServer::new(Arc::new(LiveCatalogExecutor {
+            state: state.clone(),
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    StdioBounds {
+                        catalog_poll_interval: std::time::Duration::from_millis(10),
+                        ..StdioBounds::production()
+                    },
+                )
+                .await
+        });
+        let mut lines = BufReader::new(client_out).lines();
+        async fn next_line(
+            lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        ) -> Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("line within timeout")
+                .unwrap()
+                .expect("stream open");
+            serde_json::from_str(&line).unwrap()
+        }
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let init = next_line(&mut lines).await;
+        assert_eq!(
+            init["result"]["capabilities"]["tools"]["listChanged"], true,
+            "{init}"
+        );
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let listed = next_line(&mut lines).await;
+        assert_eq!(listed["id"], 2, "{listed}");
+
+        // Catalog shrinks with no request in flight: the
+        // watcher announces it; the next list is the
+        // shrunken one with no duplicate announcement.
+        let mut policy = agents_core::tools::ToolPolicy::allow_all();
+        policy.disabled_tools = Some(["list_agents".to_string()].into_iter().collect());
+        let shrunk = builtin_tool_catalog().filtered_catalog(&policy);
+        *state.lock().unwrap() = Ok(Some(shrunk.clone()));
+        let notification = next_line(&mut lines).await;
+        assert_eq!(
+            notification["method"], "notifications/tools/list_changed",
+            "{notification}"
+        );
+        assert!(notification.get("id").is_none(), "{notification}");
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let listed = next_line(&mut lines).await;
+        assert_eq!(listed["id"], 3, "duplicate announcement: {listed}");
+        assert!(
+            !listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "list_agents"),
+            "{listed}"
+        );
+
+        // Refusal and recovery each announce once, again
+        // with no request in flight.
+        *state.lock().unwrap() = Err("config load failed".to_string());
+        let notification = next_line(&mut lines).await;
+        assert_eq!(
+            notification["method"], "notifications/tools/list_changed",
+            "{notification}"
+        );
+        *state.lock().unwrap() = Ok(Some(shrunk));
+        let notification = next_line(&mut lines).await;
+        assert_eq!(
+            notification["method"], "notifications/tools/list_changed",
+            "{notification}"
+        );
+
+        client_in.shutdown().await.unwrap();
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspect_agent_list_providers_and_workspace_status_subjects() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let agent = core
+            .agents()
+            .create(AgentSessionConfig {
+                provider: "mock".to_string(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+
+        // inspect_agent: the list_agents row for one agent;
+        // unknown is agent_not_found.
+        let inspected = executor
+            .call("inspect_agent", json!({ "agentId": agent.id }))
+            .await
+            .unwrap();
+        assert_eq!(inspected["agent"]["id"], agent.id, "{inspected}");
+        assert_eq!(inspected["agent"]["provider"], "mock", "{inspected}");
+        let mut row_keys: Vec<&str> = inspected["agent"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        row_keys.sort_unstable();
+        let mut expected_keys: Vec<&str> = AGENT_ROW_KEYS.to_vec();
+        expected_keys.sort_unstable();
+        assert_eq!(row_keys, expected_keys);
+        let err = executor
+            .call("inspect_agent", json!({ "agentId": "no-such" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("agent_not_found: "), "{}", err.0);
+
+        // list_providers: catalog rows with the routed key
+        // set; providerId narrows, unknown refuses.
+        let listed = executor.call("list_providers", json!({})).await.unwrap();
+        let mock = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == "mock")
+            .unwrap_or_else(|| panic!("mock provider listed: {listed}"));
+        let mut provider_keys: Vec<&str> = mock
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        provider_keys.sort_unstable();
+        let mut expected_provider_keys: Vec<&str> = PROVIDER_ROW_KEYS.to_vec();
+        expected_provider_keys.sort_unstable();
+        assert_eq!(provider_keys, expected_provider_keys);
+        assert!(mock["models"].is_array(), "{mock}");
+        assert!(mock["modes"].is_array(), "{mock}");
+        let narrowed = executor
+            .call("list_providers", json!({ "providerId": "mock" }))
+            .await
+            .unwrap();
+        assert_eq!(narrowed["providers"].as_array().unwrap().len(), 1);
+        let err = executor
+            .call("list_providers", json!({ "providerId": "no-such" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("provider_unavailable: "), "{}", err.0);
+
+        // Policy fit: both are orchestration read tools —
+        // disabled by name or by group, like list_agents.
+        let catalog = builtin_tool_catalog();
+        let mut policy = agents_core::tools::ToolPolicy::allow_all();
+        policy.disabled_tools = Some(
+            ["inspect_agent".to_string(), "list_providers".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        let filtered = catalog.filtered_catalog(&policy);
+        assert!(filtered.get("inspect_agent").is_none());
+        assert!(filtered.get("list_providers").is_none());
+        assert!(filtered.get("list_agents").is_some());
+        let mut policy = agents_core::tools::ToolPolicy::allow_all();
+        policy.disabled_groups = Some(["orchestration".to_string()].into_iter().collect());
+        let filtered = catalog.filtered_catalog(&policy);
+        assert!(filtered.get("inspect_agent").is_none());
+        assert!(filtered.get("list_providers").is_none());
+
+        // Routed mapping: inspect over agent.list
+        // (archived/background included), providers over
+        // provider.list on the daemon.read grant.
+        let (rpc, params) = routed_params("inspect_agent", &json!({ "agentId": "a1" })).unwrap();
+        assert_eq!(rpc, "agent.list");
+        assert_eq!(
+            params,
+            json!({ "includeArchived": true, "includeBackground": true })
+        );
+        let (rpc, params) = routed_params("list_providers", &json!({})).unwrap();
+        assert_eq!(rpc, "provider.list");
+        assert_eq!(params, json!({}));
+        let (rpc, params) =
+            routed_params("list_providers", &json!({ "providerId": "mock" })).unwrap();
+        assert_eq!(rpc, "provider.list");
+        assert_eq!(params, json!({ "providerId": "mock" }));
+        assert_eq!(
+            agents_host_link::forwarded_rpc_permission(rpc),
+            Some("daemon.read")
+        );
+
+        // workspace_status subjects: workspaceId resolves
+        // the record, cwd snapshots directly, exactly one.
+        let created = executor
+            .call("create_workspace", json!({ "cwd": cwd }))
+            .await
+            .unwrap();
+        let workspace_id = created["workspaceId"].as_str().unwrap().to_string();
+        let by_id = executor
+            .call("workspace_status", json!({ "workspaceId": workspace_id }))
+            .await
+            .unwrap();
+        assert_eq!(by_id["workspaceId"], workspace_id, "{by_id}");
+        assert_eq!(by_id["cwd"], cwd, "{by_id}");
+        let by_cwd = executor
+            .call("workspace_status", json!({ "cwd": cwd }))
+            .await
+            .unwrap();
+        assert!(by_cwd.get("workspaceId").is_none(), "{by_cwd}");
+        assert_eq!(by_cwd["cwd"], cwd, "{by_cwd}");
+        let err = executor
+            .call("workspace_status", json!({ "workspaceId": "no-such" }))
+            .await
+            .unwrap_err();
+        assert!(err.0.starts_with("workspace_not_found: "), "{}", err.0);
+        for args in [
+            json!({}),
+            json!({ "workspaceId": "w", "cwd": "/tmp" }),
+            json!({ "workspaceId": "  " }),
+            json!({ "cwd": "" }),
+            json!({ "workspaceId": null, "cwd": null }),
+        ] {
+            assert!(
+                validate_tool_args("workspace_status", &args).is_err(),
+                "{args} accepted"
+            );
+        }
+        // Schema: one-of over non-null presence, neither
+        // subject in `required` alone.
+        let schema = tool_input_schema("workspace_status");
+        assert_eq!(schema["required"], json!([]));
+        let present = |field: &str| {
+            let mut properties = serde_json::Map::new();
+            properties.insert(field.to_string(), json!({ "not": { "type": "null" } }));
+            json!({ "properties": properties, "required": [field] })
+        };
+        assert_eq!(
+            schema["oneOf"],
+            json!([
+                { "allOf": [present("workspaceId"), { "not": present("cwd") }] },
+                { "allOf": [present("cwd"), { "not": present("workspaceId") }] }
+            ])
+        );
+        // Routed: the chosen subject forwards as-is; both
+        // refuses in the mapping, before any frame.
+        let (rpc, params) =
+            routed_params("workspace_status", &json!({ "workspaceId": "w1" })).unwrap();
+        assert_eq!(rpc, "workspace.git.status");
+        assert_eq!(params, json!({ "workspaceId": "w1" }));
+        let (rpc, params) = routed_params("workspace_status", &json!({ "cwd": "/tmp" })).unwrap();
+        assert_eq!(rpc, "workspace.git.status");
+        assert_eq!(params, json!({ "cwd": "/tmp" }));
+        assert!(routed_params(
+            "workspace_status",
+            &json!({ "workspaceId": "w1", "cwd": "/tmp" })
+        )
+        .is_err());
+        assert!(routed_params("workspace_status", &json!({})).is_err());
+        core.stop().await.unwrap();
     }
 
     /// Drift test for docs/mcp.md: the marker table must list
