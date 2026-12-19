@@ -189,8 +189,14 @@ impl JsonRpcTransport {
         let closed = transport.closed.clone();
         let child_weak: Weak<Mutex<Option<Child>>> = Arc::downgrade(&transport._child);
         let label = transport.label.clone();
+        // Set by the reader when the malformed-line threshold
+        // trips, so pending waiters fail with that reason
+        // instead of a generic process-ended.
+        let malformed_exceeded = Arc::new(AtomicBool::new(false));
+        let reader_malformed = malformed_exceeded.clone();
         tokio::spawn(async move {
             let mut reader_io = BufReader::new(stdout);
+            let mut malformed = crate::common::MalformedLineTracker::default();
             loop {
                 match agents_core::line_reader::read_line_bounded(
                     &mut reader_io,
@@ -212,7 +218,19 @@ impl JsonRpcTransport {
                             kill_weak_child(&child_weak);
                             break;
                         };
-                        if !handle_jsonrpc_line(&pending, &incoming_tx, &line, parse_guard).await {
+                        if !handle_jsonrpc_line(
+                            &pending,
+                            &incoming_tx,
+                            &line,
+                            parse_guard,
+                            &mut malformed,
+                            &label,
+                        )
+                        .await
+                        {
+                            if malformed.exceeded() {
+                                reader_malformed.store(true, Ordering::SeqCst);
+                            }
                             // Incoming receiver dropped: the
                             // session is gone, kill the child
                             // instead of reading its stdout into
@@ -241,9 +259,17 @@ impl JsonRpcTransport {
                 }
             }
             closed.store(true, Ordering::SeqCst);
+            let ended = if malformed_exceeded.load(Ordering::SeqCst) {
+                format!(
+                    "{label} process ended: {} consecutive malformed stdout lines",
+                    crate::common::MAX_CONSECUTIVE_MALFORMED_LINES
+                )
+            } else {
+                format!("{label} process ended")
+            };
             let mut pending = pending.lock().unwrap();
             for (_, (_, tx)) in pending.drain() {
-                let _ = tx.send((Err(Value::String(format!("{label} process ended"))), None));
+                let _ = tx.send((Err(Value::String(ended.clone())), None));
             }
         });
         Ok((transport, incoming_rx))
@@ -291,19 +317,28 @@ fn kill_weak_child(child: &Weak<Mutex<Option<Child>>>) {
 /// `params`/`id` move out of the parsed object by value: a
 /// maximum-size line otherwise retained the raw text, the
 /// parsed tree, and a clone of the payload at once. Returns
-/// false when the incoming receiver is gone.
+/// false when the incoming receiver is gone or the malformed
+/// threshold tripped. Malformed lines (unparseable, not a
+/// JSON object, or an object that is neither a response nor
+/// a method frame) are counted in `malformed`: tolerated
+/// below the consecutive threshold (banner noise), fatal at
+/// it, instead of being discarded uncounted forever while
+/// pending requests hang.
 async fn handle_jsonrpc_line(
     pending: &JsonRpcPending,
     incoming_tx: &crate::transport_channel::ByteBoundedSender<JsonRpcIncoming>,
     line: &str,
     guard: ParseGuard,
+    malformed: &mut crate::common::MalformedLineTracker,
+    label: &str,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return true;
+        return !malformed.record_malformed(label);
     };
     // Response to one of our requests: has `id` and (`result`|`error`).
     if let Some(id) = value.get("id") {
         if value.get("result").is_some() || value.get("error").is_some() {
+            malformed.record_valid();
             let tx = pending.lock().unwrap().remove(id).map(|(_, tx)| tx);
             if let Some(tx) = tx {
                 let mut obj = match value {
@@ -324,15 +359,23 @@ async fn handle_jsonrpc_line(
     }
     // Server request (has id + method) or notification (method only).
     let Value::Object(mut obj) = value else {
-        return true;
+        return !malformed.record_malformed(label);
     };
     let Some(method) = obj
         .get("method")
         .and_then(|m| m.as_str())
         .map(str::to_string)
     else {
-        return true;
+        // An object with id + result/error that matched no
+        // waiter is a late response (timed-out request), a
+        // valid frame; anything else cannot be dispatched.
+        if obj.contains_key("id") && (obj.contains_key("result") || obj.contains_key("error")) {
+            malformed.record_valid();
+            return true;
+        }
+        return !malformed.record_malformed(label);
     };
+    malformed.record_valid();
     let params = obj.remove("params").unwrap_or(Value::Null);
     let incoming = match obj.remove("id") {
         Some(id) => JsonRpcIncoming::Request {
@@ -794,6 +837,51 @@ done
         .expect("request after death must not hang")
         .unwrap_err();
         assert!(err.to_string().contains("process ended"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_flood_fails_pending_at_threshold() {
+        // Below-threshold banner lines are tolerated and the
+        // request still resolves; a consecutive flood past
+        // the threshold kills the child and fails pending
+        // with the malformed reason instead of hanging.
+        let dir =
+            std::env::temp_dir().join(format!("agents-jsonrpc-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let banner = crate::write_mock_script(
+            &dir,
+            "banner.py",
+            "#!/usr/bin/env python3\nimport sys, json\nfor i in range(50): print('banner', flush=True)\nfor line in sys.stdin:\n    msg=json.loads(line)\n    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'ok':True}}), flush=True)\n",
+        );
+        let (transport, _incoming) = JsonRpcTransport::spawn(&banner, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let result = transport
+            .request_timeout("echo", json!({}), std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+        transport.kill_child();
+
+        let flood = crate::write_mock_script(
+            &dir,
+            "flood.py",
+            "#!/usr/bin/env python3\nimport sys, time\nfor line in sys.stdin:\n    for i in range(500): print('garbage', flush=True)\n    time.sleep(30)\n",
+        );
+        let (transport, _incoming) = JsonRpcTransport::spawn(&flood, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request("echo", json!({})),
+        )
+        .await
+        .expect("malformed flood must fail pending, not hang")
+        .unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err}");
+        assert!(transport.is_closed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

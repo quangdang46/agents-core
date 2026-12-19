@@ -84,12 +84,48 @@ pub enum ClaudeStreamEvent {
     },
 }
 
+/// Caps for `result.permission_denials`: the array rides a
+/// line that can be 100 MiB, and every retained name is
+/// joined into the permission-blocked error — unbounded, a
+/// hostile/broken stream pinned millions of names and built
+/// a megabyte error string. Names past the cap collapse to
+/// one `…and N more` entry; each name truncates like task
+/// text.
+const MAX_PERMISSION_DENIALS: usize = 64;
+const MAX_PERMISSION_DENIAL_NAME_BYTES: usize = 256;
+
+fn parse_permission_denials(value: &Value) -> Vec<String> {
+    let Some(denials) = value.get("permission_denials").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut extra: u64 = 0;
+    for denial in denials {
+        let Some(name) = denial.get("tool_name").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        if out.len() < MAX_PERMISSION_DENIALS {
+            out.push(truncate_task_text(name, MAX_PERMISSION_DENIAL_NAME_BYTES));
+        } else {
+            extra = extra.saturating_add(1);
+        }
+    }
+    if extra > 0 {
+        out.push(format!("\u{2026}and {extra} more"));
+    }
+    out
+}
+
 /// Parse one stream-json line into the events it carries.
 /// Unparseable lines and unknown message types produce no events.
 pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
+    parse_stream_json_value(&value)
+}
+
+fn parse_stream_json_value(value: &Value) -> Vec<ClaudeStreamEvent> {
     let Some(kind) = value.get("type").and_then(|t| t.as_str()) else {
         return Vec::new();
     };
@@ -114,7 +150,7 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
             }
         }
         "assistant" | "user" => {
-            let mut events = parse_message_blocks(&value, kind == "user");
+            let mut events = parse_message_blocks(value, kind == "user");
             if let Some(parent) = value
                 .get("parent_tool_use_id")
                 .and_then(|v| v.as_str())
@@ -145,23 +181,10 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ClaudeStreamEvent> {
                 .unwrap_or(false),
             num_turns: value.get("num_turns").and_then(|v| v.as_u64()),
             total_cost_usd: value.get("total_cost_usd").and_then(|v| v.as_f64()),
-            usage: parse_usage(&value),
-            permission_denials: value
-                .get("permission_denials")
-                .and_then(|v| v.as_array())
-                .map(|denials| {
-                    denials
-                        .iter()
-                        .filter_map(|d| {
-                            d.get("tool_name")
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            usage: parse_usage(value),
+            permission_denials: parse_permission_denials(value),
         }],
-        "stream_event" => parse_partial_event(&value),
+        "stream_event" => parse_partial_event(value),
         _ => Vec::new(),
     }
 }
@@ -178,7 +201,10 @@ fn parse_usage(value: &Value) -> Option<AgentUsage> {
         get("cache_creation_input_tokens"),
     ) {
         (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        // Saturating: provider-reported counts near u64::MAX
+        // must not overflow-panic (debug) or wrap to a small
+        // cached count (release).
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
     };
     Some(AgentUsage {
         input_tokens: get("input_tokens"),
@@ -591,6 +617,12 @@ pub struct ClaudeLineMapper {
     result_num_turns: Option<u64>,
     saw_unfinished_at_resume: bool,
     tasks: ClaudeTaskState,
+    /// Malformed stream-json lines this mapper has seen
+    /// (unparseable or not a JSON object). Counted with a
+    /// consecutive threshold like the other transports:
+    /// below it lines are discarded as banner noise, at it
+    /// the turn fails instead of discarding a flood forever.
+    malformed: crate::common::MalformedLineTracker,
 }
 
 impl ClaudeLineMapper {
@@ -607,6 +639,7 @@ impl ClaudeLineMapper {
             result_num_turns: None,
             saw_unfinished_at_resume: false,
             tasks: ClaudeTaskState::default(),
+            malformed: crate::common::MalformedLineTracker::default(),
         }
     }
 
@@ -627,6 +660,27 @@ impl ClaudeLineMapper {
 
     pub fn saw_result(&self) -> bool {
         self.saw_result
+    }
+
+    /// The malformed-line threshold tripped: callers fail
+    /// the turn (and kill/respawn the child) instead of
+    /// discarding further lines.
+    pub fn malformed_exceeded(&self) -> bool {
+        self.malformed.exceeded()
+    }
+
+    pub fn malformed_total(&self) -> u64 {
+        self.malformed.total()
+    }
+
+    pub fn malformed_error(&self) -> Option<String> {
+        self.malformed_exceeded().then(|| {
+            format!(
+                "Claude emitted {} consecutive malformed stream-json lines ({} total); treating the provider process as broken",
+                crate::common::MAX_CONSECUTIVE_MALFORMED_LINES,
+                self.malformed.total()
+            )
+        })
     }
 
     /// Clear per-turn accumulation for a queued steer turn in the
@@ -718,10 +772,30 @@ impl ClaudeLineMapper {
     /// Map one stdout line to core events.
     pub fn feed(&mut self, line: &str, provider: &str, turn_id: &str) -> Vec<AgentStreamEvent> {
         let mut out = Vec::new();
+        // Parse once here (not via parse_stream_json_line) so
+        // malformed lines are counted: unparseable or
+        // non-object lines are banner noise below the
+        // consecutive threshold and a broken provider at it.
+        // Empty lines count as neither. Valid JSON with an
+        // unknown/absent type stays tolerated (forward
+        // compatibility) and resets the streak.
+        if line.trim().is_empty() {
+            return out;
+        }
+        let events = match serde_json::from_str::<Value>(line) {
+            Ok(value) if value.is_object() => {
+                self.malformed.record_valid();
+                parse_stream_json_value(&value)
+            }
+            _ => {
+                self.malformed.record_malformed(provider);
+                Vec::new()
+            }
+        };
         // Sidechain owner for this line's blocks, when the frame
         // carries parent_tool_use_id naming a declared task.
         let mut sidechain_task: Option<Option<String>> = None;
-        for event in parse_stream_json_line(line) {
+        for event in events {
             if let ClaudeStreamEvent::TaskFrame { subtype, frame } = &event {
                 if subtype == "sidechain" {
                     let parent = frame["parent_tool_use_id"].as_str().unwrap_or("");
@@ -1999,6 +2073,9 @@ impl AgentSession for ClaudeSession {
                 for event in mapper.feed(line, &self.provider_id, &turn_id) {
                     let _ = events.send(event);
                 }
+                if let Some(error) = mapper.malformed_error() {
+                    return Err(AgentsError::provider(self.provider_id.clone(), error));
+                }
                 if mapper.saw_result() {
                     mapper.discard_stale_result();
                     backlog_segment_open = false;
@@ -2089,6 +2166,12 @@ impl AgentSession for ClaudeSession {
                         }
                         for event in mapper.feed(line, &self.provider_id, &turn_id) {
                             let _ = events.send(event);
+                        }
+                        if let Some(error) = mapper.malformed_error() {
+                            return Err(AgentsError::provider(
+                                self.provider_id.clone(),
+                                error,
+                            ));
                         }
                         if mapper.saw_result() {
                             if (!sent
@@ -2570,6 +2653,60 @@ mod tests {
         let blocked = mapper.permission_blocked_error().unwrap();
         assert!(blocked.contains("permission blocked"), "{blocked}");
         assert!(blocked.contains("Bash"), "{blocked}");
+    }
+
+    #[test]
+    fn permission_denials_capped_and_usage_saturates() {
+        // A result line can carry millions of denials with
+        // huge names: retained list and joined error stay
+        // bounded, with the overflow counted.
+        let denials: Vec<Value> = (0..5000)
+            .map(|i| serde_json::json!({ "tool_name": format!("Tool{i}-{}", "x".repeat(1000)) }))
+            .collect();
+        let line = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "result": "done", "permission_denials": denials,
+            "usage": {
+                "input_tokens": 1,
+                "cache_read_input_tokens": u64::MAX,
+                "cache_creation_input_tokens": u64::MAX,
+                "output_tokens": 2
+            }
+        })
+        .to_string();
+        let mut mapper = ClaudeLineMapper::new(None);
+        mapper.feed(&line, "claude", "turn-1");
+        // Cached input saturates instead of overflowing.
+        assert_eq!(mapper.usage().unwrap().cached_input_tokens, Some(u64::MAX));
+        let blocked = mapper.permission_blocked_error().unwrap();
+        assert!(blocked.contains("and 4936 more"), "{blocked:.200}");
+        assert!(blocked.len() < 20_000, "{}", blocked.len());
+    }
+
+    #[test]
+    fn malformed_lines_counted_with_consecutive_threshold() {
+        let mut mapper = ClaudeLineMapper::new(None);
+        // Banner noise below the threshold is discarded; a
+        // valid frame resets the streak (total keeps count).
+        for _ in 0..50 {
+            assert!(mapper.feed("banner", "claude", "t").is_empty());
+        }
+        assert!(!mapper.malformed_exceeded());
+        mapper.feed(r#"{"type":"system","session_id":"s"}"#, "claude", "t");
+        for _ in 0..50 {
+            mapper.feed("[1,2]", "claude", "t");
+        }
+        assert!(!mapper.malformed_exceeded(), "streak must reset on valid");
+        assert_eq!(mapper.malformed_total(), 100);
+        // Unknown-type valid JSON is forward compatibility,
+        // not malformed.
+        mapper.feed(r#"{"type":"future_frame"}"#, "claude", "t");
+        assert_eq!(mapper.malformed_total(), 100);
+        for _ in 0..100 {
+            mapper.feed("garbage", "claude", "t");
+        }
+        assert!(mapper.malformed_exceeded());
+        assert!(mapper.malformed_error().unwrap().contains("malformed"));
     }
 
     #[test]

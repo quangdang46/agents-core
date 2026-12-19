@@ -845,6 +845,13 @@ impl CliSession {
         let turn_id2 = turn_id.clone();
         let events2 = events.clone();
         let mut mapper = crate::claude::ClaudeLineMapper::new(resume);
+        // Malformed flood abort: `run_one_shot` only polls
+        // `cancelled`, so the feed closure latches it (plus a
+        // distinguishing flag) once the mapper's threshold
+        // trips; the child is group-killed instead of the
+        // flood being discarded until it chooses to exit.
+        let malformed_abort = AtomicBool::new(false);
+        let cancelled = &self.cancelled;
         let status = run_one_shot(
             &self.binary,
             &argv,
@@ -856,9 +863,20 @@ impl CliSession {
                 for event in mapper.feed(&line, &provider, &turn_id2) {
                     let _ = events2.send(event);
                 }
+                if mapper.malformed_exceeded() {
+                    malformed_abort.store(true, Ordering::SeqCst);
+                    cancelled.store(true, Ordering::SeqCst);
+                }
             },
         )
         .await;
+        if malformed_abort.load(Ordering::SeqCst) {
+            // Our latch, not a user interrupt: clear it so
+            // the turn settles as the malformed failure below
+            // (a close racing this re-latches closed+cancelled
+            // itself; the next run resets cancelled anyway).
+            self.cancelled.store(false, Ordering::SeqCst);
+        }
         drop(mcp_config_file);
         if let Some(captured) = mapper.session_id().map(str::to_string) {
             *self.session_id.lock().unwrap() = Some(captured);
@@ -866,8 +884,8 @@ impl CliSession {
         let final_text = mapper.final_text().to_string();
         let usage = mapper.usage();
         let result_error = mapper
-            .error()
-            .map(str::to_string)
+            .malformed_error()
+            .or_else(|| mapper.error().map(str::to_string))
             .or_else(|| mapper.permission_blocked_error());
         let session_id = self.session_id.lock().unwrap().clone().unwrap_or_default();
         if self.cancelled.load(Ordering::SeqCst) {
@@ -889,6 +907,17 @@ impl CliSession {
         // A terminal result with is_error fails the turn even
         // when the process exits 0.
         let status = match (status, result_error) {
+            // Malformed abort surfaced as run_one_shot's
+            // "interrupted"; report the real reason.
+            (Err(_), Some(error)) if malformed_abort.load(Ordering::SeqCst) => {
+                let _ = events.send(AgentStreamEvent::TurnFailed {
+                    provider: self.spec.id.to_string(),
+                    error: error.clone(),
+                    code: None,
+                    turn_id: Some(turn_id),
+                });
+                return Err(AgentsError::provider(&*self.spec.id, error));
+            }
             (Ok(status), Some(error)) if status.success() => {
                 let _ = events.send(AgentStreamEvent::TurnFailed {
                     provider: self.spec.id.to_string(),
