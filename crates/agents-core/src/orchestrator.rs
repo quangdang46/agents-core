@@ -9834,12 +9834,20 @@ impl AgentsCore {
             .as_ref()
             .map(|s| s.is_turn_active())
             .unwrap_or(false);
-        if let Some(session) = session {
-            session.interrupt().await?;
-        }
-        // Hold the queue: messages admitted before the Stop wait until a
-        // direct prompt reopens it. Skipped when the caller
-        // owns the hold (rewind's reopen guard).
+        // Hold the queue BEFORE the provider interrupt, and
+        // persist the hold before it too: messages admitted
+        // before the Stop wait until a direct prompt reopens
+        // it. Interrupting first defeated the hold two ways —
+        // an abort (eviction/disconnect) during the provider
+        // await left the queue unheld while the turn was
+        // already cut, so the settle drain dispatched the
+        // queued batch; and even without an abort, the turn
+        // could settle and drain before the hold landed. A
+        // settled provider error likewise leaves the hold in
+        // place: the interrupt outcome is unknown, and held is
+        // the safe side (a direct prompt reopens). Skipped
+        // when the caller owns the hold (rewind's reopen
+        // guard).
         let held_queue = hold_queue
             && match self.inner.queues.lock().await.get_mut(id) {
                 Some(q) => {
@@ -9851,7 +9859,9 @@ impl AgentsCore {
         // Abort guard before the persist await: an abort
         // re-persists the hold instead of leaving it
         // in-memory only (a restart would reopen the queue
-        // the Stop held).
+        // the Stop held). Disarmed once the hold is durable;
+        // an abort during the provider interrupt after that
+        // needs no completion.
         let mut rollback = held_queue.then(|| {
             QueueMutationGuard::new(
                 self,
@@ -9868,6 +9878,9 @@ impl AgentsCore {
         }
         if let Some(rollback) = &mut rollback {
             rollback.disarm();
+        }
+        if let Some(session) = session {
+            session.interrupt().await?;
         }
         let mut machines = self.inner.machines.lock().await;
         let machine_interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
@@ -27945,7 +27958,9 @@ mod queue_track_tests {
                 .await
         });
         // The gate blocks the interrupt's queue-hold persist,
-        // after the row was restamped to interrupt.
+        // after the row was restamped to interrupt. The hold
+        // persists before the provider interrupt, so the
+        // aborted promote never cut the running turn.
         wait_gate_entered(&gate).await;
         promote.abort();
         gate.release();
@@ -27957,7 +27972,67 @@ mod queue_track_tests {
         })
         .await;
         assert!(snapshot.held, "{snapshot:?}");
+        assert!(
+            f.block.load(Ordering::SeqCst),
+            "provider interrupt must not run before the hold persists"
+        );
+        f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn aborted_interrupt_hold_persists_before_provider_interrupt() {
+        // Stop holds + persists the queue before the provider
+        // interrupt: aborting at the hold persist (the
+        // eviction/disconnect window) completes the hold via
+        // the guard, in memory and durably, and the queued
+        // batch never dispatches when the turn settles. The
+        // old order interrupted the provider first, so this
+        // abort left the queue unheld behind a cut turn.
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "queued one").await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let stop = tokio::spawn(async move { core.interrupt_agent(&agent_id).await });
+        wait_gate_entered(&gate).await;
+        assert!(
+            f.block.load(Ordering::SeqCst),
+            "provider interrupt ran before the queue hold persisted"
+        );
+        stop.abort();
+        gate.release();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.held && s.messages.len() == 1 && s.messages[0].message_id == "q1"
+        })
+        .await;
+        assert!(snapshot.held, "{snapshot:?}");
+        // Durable side settles held too (guard re-persist
+        // ordered after the detached sync by the sync gate).
+        let mut durable_held = false;
+        for _ in 0..400 {
+            let (durable, held) = durable_queue(&f).await;
+            if durable == vec!["q1".to_string()] && held {
+                durable_held = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(durable_held, "hold never persisted");
+        // Turn settles: the held queue does not drain.
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert!(snapshot.held, "{snapshot:?}");
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(f.runs.lock().unwrap().clone(), vec!["first".to_string()]);
         f.core.stop().await.unwrap();
     }
 
