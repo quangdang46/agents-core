@@ -222,6 +222,10 @@ pub struct PiTransport {
     /// (see `jsonrpc.rs`): later sends refuse, child killed.
     write_poisoned: Arc<AtomicBool>,
     detached: Arc<Semaphore>,
+    /// Bounded stderr tail of the child (see
+    /// `process::stderr_suffix`): process-ended errors append
+    /// it instead of reporting a blind death.
+    stderr_tail: crate::process::StderrTail,
     // Sole strong owner: the reader holds only a Weak, so dropping
     // the transport group-kills the child (see Drop) instead of
     // the reader Arc-cycle leaking the process and keeping the
@@ -265,17 +269,22 @@ impl PiTransport {
         Arc<Self>,
         crate::transport_channel::ByteBoundedReceiver<PiEvent>,
     )> {
-        let (child, stdin, stdout) =
-            crate::process::spawn_piped(binary, args, cwd, env, "Pi process")
-                .await
-                .map_err(|e| match e {
-                    // spawn_piped prefixes the binary path; the
-                    // registered id is the error identity.
-                    AgentsError::Provider { message, .. } => {
-                        AgentsError::provider(provider_id, message)
-                    }
-                    other => other,
-                })?;
+        let crate::process::PipedChild {
+            child,
+            stdin,
+            stdout,
+            stderr_tail,
+            mut stderr_task,
+        } = crate::process::spawn_piped(binary, args, cwd, env, "Pi process")
+            .await
+            .map_err(|e| match e {
+                // spawn_piped prefixes the binary path; the
+                // registered id is the error identity.
+                AgentsError::Provider { message, .. } => {
+                    AgentsError::provider(provider_id, message)
+                }
+                other => other,
+            })?;
         let (events_tx, events_rx) = crate::transport_channel::transport_incoming_channel();
         let transport = Arc::new(PiTransport {
             provider_id: provider_id.to_string(),
@@ -286,12 +295,14 @@ impl PiTransport {
             closed: Arc::new(AtomicBool::new(false)),
             write_poisoned: Arc::new(AtomicBool::new(false)),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
+            stderr_tail,
             _child: Arc::new(Mutex::new(Some(child))),
         });
         // Reader owns the only events sender (channel closes on
         // reader exit) and only Weak/Arc handles to shared state,
         // never the transport itself.
         let pending = transport.pending.clone();
+        let reader_stderr_tail = transport.stderr_tail.clone();
         let closed = transport.closed.clone();
         let provider_id = transport.provider_id.clone();
         // Set by the reader when the malformed-line threshold
@@ -359,14 +370,19 @@ impl PiTransport {
                     }
                 }
             }
+            // Settle stderr before failing pending (see
+            // jsonrpc.rs): the final stderr line may still
+            // be in its pipe when stdout EOF lands.
+            crate::process::settle_stderr_tail(&mut stderr_task).await;
             closed.store(true, Ordering::SeqCst);
+            let suffix = crate::process::stderr_suffix(&reader_stderr_tail);
             let ended = if malformed_exceeded.load(Ordering::SeqCst) {
                 format!(
-                    "Pi process ended: {} consecutive malformed stdout lines",
+                    "Pi process ended: {} consecutive malformed stdout lines{suffix}",
                     crate::common::MAX_CONSECUTIVE_MALFORMED_LINES
                 )
             } else {
-                "Pi process ended".to_string()
+                format!("Pi process ended{suffix}")
             };
             let mut pending = pending.lock().unwrap();
             for (_, (_, tx)) in pending.drain() {
@@ -477,7 +493,10 @@ impl PiTransport {
         let _pending_guard = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.load(Ordering::SeqCst) {
-                return Err(AgentsError::provider(&self.provider_id, "Pi process ended"));
+                return Err(AgentsError::provider(
+                    &self.provider_id,
+                    format!("Pi process ended{}", self.stderr_suffix()),
+                ));
             }
             if pending.contains_key(&id) {
                 return Err(AgentsError::provider(
@@ -506,7 +525,19 @@ impl PiTransport {
         if let Some(obj) = frame.as_object_mut() {
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
-        self.send_frame(&frame).await?;
+        if let Err(e) = self.send_frame(&frame).await {
+            // EPIPE against a just-died child beats the
+            // reader's process-ended drain (see jsonrpc.rs).
+            let suffix = crate::process::wait_stderr_suffix(&self.stderr_tail).await;
+            return Err(match e {
+                AgentsError::Provider { message, .. }
+                    if !suffix.is_empty() && !message.contains("; stderr:") =>
+                {
+                    AgentsError::provider(&self.provider_id, format!("{message}{suffix}"))
+                }
+                other => other,
+            });
+        }
         let wait = async {
             // The response's parse guard held the charge while
             // it sat in the oneshot; it releases here, where
@@ -531,6 +562,12 @@ impl PiTransport {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Redacted bounded stderr suffix for session-level
+    /// process-ended errors (mid-turn channel close).
+    pub fn stderr_suffix(&self) -> String {
+        crate::process::stderr_suffix(&self.stderr_tail)
     }
 
     /// Kill the child process group now (cancel grace expiry:
@@ -631,6 +668,7 @@ impl PiTransport {
         let closed = self.closed.clone();
         let child = self._child.clone();
         let pending = self.pending.clone();
+        let stderr_tail = self.stderr_tail.clone();
         let mut write_guard = crate::process::WriteGuard::armed(move || {
             // Partial frame: poison, close + drain pending,
             // kill the group (see `jsonrpc.rs`).
@@ -640,8 +678,12 @@ impl PiTransport {
             let mut pending = pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ended = format!(
+                "Pi process ended{}",
+                crate::process::stderr_suffix(&stderr_tail)
+            );
             for (_, (_, tx)) in pending.drain() {
-                let _ = tx.send(Err("Pi process ended".to_string()));
+                let _ = tx.send(Err(ended.clone()));
             }
         });
         // No-progress deadline: a Pi that stops reading stdin
@@ -1238,11 +1280,30 @@ impl PiSession {
                                 .to_string(),
                         );
                     }
+                    // Truncation is not completion: a `length`
+                    // stop settles failed unless a later
+                    // successful assistant message recovers it
+                    // (below). Settling Ok hid a cut-off answer
+                    // as a finished turn.
+                    Some("length") => {
+                        *turn_error = Some(
+                            "turn stopped at the length limit (stopReason: length)".to_string(),
+                        );
+                    }
+                    // An aborted message is not completion
+                    // either: it settles canceled when we asked
+                    // for the abort (the cancelled flag decides
+                    // at turn end) and failed when Pi aborted
+                    // on its own. `agent_settled.aborted` alone
+                    // missed this shape (settled can report
+                    // `aborted: false` after it).
+                    Some("aborted") => {
+                        *turn_error = Some("turn aborted".to_string());
+                    }
                     // A later successful assistant message (the
                     // auto-retry recovered) clears the earlier
                     // error: the turn must not settle failed on
-                    // a stale failure. `length`/`aborted` do not
-                    // clear — truncation/abort is not recovery.
+                    // a stale failure.
                     Some("stop" | "toolUse")
                         if message.and_then(|m| m.get("role")).and_then(|r| r.as_str())
                             == Some("assistant") =>
@@ -1471,7 +1532,10 @@ impl AgentSession for PiSession {
                         None => {
                             break Err(AgentsError::provider(
                                 &self.provider_id,
-                                "Pi process ended mid-turn",
+                                format!(
+                                    "Pi process ended mid-turn{}",
+                                    self.transport.stderr_suffix()
+                                ),
                             ));
                         }
                     }
@@ -1563,8 +1627,10 @@ impl AgentSession for PiSession {
                                     }
                                 }
                                 None => {
-                                    turn_error =
-                                        Some("Pi process ended mid-turn".to_string());
+                                    turn_error = Some(format!(
+                                        "Pi process ended mid-turn{}",
+                                        self.transport.stderr_suffix()
+                                    ));
                                     break;
                                 }
                             }
@@ -2616,6 +2682,17 @@ while IFS= read -r line; do
         *retry-fails*)
           printf '%s\n' '{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"retry exhausted"}'
           ;;
+        *length-recover*)
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"length"}}'
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"continued"}}'
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+          ;;
+        *length-stop*)
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"length"}}'
+          ;;
+        *aborted-stop*)
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"aborted"}}'
+          ;;
       esac
       printf '%s\n' '{"type":"agent_settled","aborted":false}'
       printf '%s\n' "{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{\"disposition\":\"started\"}}"
@@ -2634,6 +2711,9 @@ done
         for (prompt, expected) in [
             ("recover-message", "recovered"),
             ("recover-retry", "retried"),
+            // A length truncation a later successful message
+            // recovers from is not a failed turn.
+            ("length-recover", "continued"),
         ] {
             let (tx, mut rx) = agents_core::agent_event_channel();
             let result = session.run(prompt, &tx).await.unwrap();
@@ -2667,6 +2747,32 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let err = session.run("retry-fails", &tx).await.unwrap_err();
         assert!(err.to_string().contains("retry exhausted"), "{err}");
+        // `length` / `aborted` message stops settle failed
+        // (agent_settled reports aborted:false here, and we
+        // never asked to cancel), never fake success.
+        for (prompt, needle) in [
+            ("length-stop", "length limit"),
+            ("aborted-stop", "turn aborted"),
+        ] {
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let err = session.run(prompt, &tx).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "{prompt}: {err}");
+            drop(tx);
+            let mut failed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::TurnFailed { error, .. } => {
+                        assert!(error.contains(needle), "{prompt}: {error}");
+                        failed = true;
+                    }
+                    AgentStreamEvent::TurnCompleted { .. } => {
+                        panic!("{prompt} must not complete the turn")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(failed, "{prompt} must emit TurnFailed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3315,6 +3421,40 @@ for line in sys.stdin:
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "grandchild survived graceful shutdown");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn process_ended_error_carries_redacted_stderr_tail() {
+        // Pi startup death: pending and later requests carry
+        // the redacted stderr tail, not a blind process-ended.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(
+            dir.path(),
+            "die.sh",
+            "#!/bin/sh\nread -r line\necho 'pi auth exploded api_key=sk-fakefakefake1234' >&2\nexit 3\n",
+        );
+        let (transport, _events) = PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.request(json!({ "type": "get_state" }), None),
+        )
+        .await
+        .expect("startup death must fail pending, not hang")
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Pi process ended"), "{message}");
+        assert!(message.contains("; stderr: pi auth exploded"), "{message}");
+        assert!(!message.contains("sk-fakefakefake1234"), "{message}");
+        let err = transport
+            .request(json!({ "type": "get_state" }), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("; stderr: pi auth exploded"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

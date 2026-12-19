@@ -16,6 +16,8 @@
 //! `max_tokens` / `max_turn_requests` fail the turn
 //! (`TurnFailed`) — the agent stopped without finishing, so
 //! reporting success would hide a truncated/refused answer.
+//! A missing, non-string, or unknown `stopReason` also fails
+//! (naming the value): only an explicit `end_turn` is success.
 
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use agents_core::provider::{
@@ -369,17 +371,29 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
 }
 
 /// Failure message for a non-completing `stopReason`, else
-/// `None` (`end_turn`, `cancelled`, and unknown values keep
-/// their existing handling; unknown is not invented into a
-/// failure the agent did not declare).
-fn stop_reason_failure(stop_reason: &str) -> Option<String> {
-    match stop_reason {
-        "refusal" => Some("agent refused the prompt (stopReason: refusal)".into()),
-        "max_tokens" => Some("turn stopped at the token limit (stopReason: max_tokens)".into()),
-        "max_turn_requests" => {
+/// `None` (only explicit `end_turn` completes and
+/// `cancelled` cancels). Missing / non-string / unknown
+/// values fail naming what arrived: defaulting them to
+/// `end_turn` reported a turn the agent never declared
+/// finished as success.
+fn stop_reason_failure(stop_reason: Option<&Value>) -> Option<String> {
+    match stop_reason.and_then(|v| v.as_str()) {
+        Some("end_turn" | "cancelled") => None,
+        Some("refusal") => Some("agent refused the prompt (stopReason: refusal)".into()),
+        Some("max_tokens") => {
+            Some("turn stopped at the token limit (stopReason: max_tokens)".into())
+        }
+        Some("max_turn_requests") => {
             Some("turn stopped at the request limit (stopReason: max_turn_requests)".into())
         }
-        _ => None,
+        Some(_) => Some(format!(
+            "turn ended with unknown stopReason: {}",
+            crate::common::bound_terminal_value(stop_reason)
+        )),
+        None => Some(format!(
+            "turn ended without a valid stopReason: {}",
+            crate::common::bound_terminal_value(stop_reason)
+        )),
     }
 }
 
@@ -579,6 +593,11 @@ impl AcpTransport {
         let (inner, incoming_rx) =
             JsonRpcTransport::spawn_with_env(binary, args, cwd, "acp", env).await?;
         Ok((Arc::new(AcpTransport { inner }), incoming_rx))
+    }
+
+    /// Redacted bounded stderr suffix for process-ended errors.
+    pub fn stderr_suffix(&self) -> String {
+        self.inner.stderr_suffix()
     }
 
     /// Send a request and await its result.
@@ -2044,7 +2063,13 @@ impl AgentSession for AcpSession {
                     match incoming_msg {
                         Some(msg) => self.handle_incoming(msg, &turn_id, events, &mut final_text).await,
                         None => {
-                            outcome = Some(Err(AgentsError::provider(&self.provider, "ACP process ended mid-turn")));
+                            outcome = Some(Err(AgentsError::provider(
+                                &self.provider,
+                                format!(
+                                    "ACP process ended mid-turn{}",
+                                    self.transport.stderr_suffix()
+                                ),
+                            )));
                             break;
                         }
                     }
@@ -2099,10 +2124,7 @@ impl AgentSession for AcpSession {
         }
         match outcome.expect("every loop exit sets an outcome") {
             Ok(result) => {
-                let stop = result
-                    .get("stopReason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("end_turn");
+                let stop = result.get("stopReason");
                 let usage = usage_from_result(&result);
                 let failure = if self.cancelled.load(Ordering::SeqCst) {
                     None
@@ -2118,7 +2140,9 @@ impl AgentSession for AcpSession {
                         turn_id: Some(turn_id),
                     });
                     Err(error)
-                } else if stop == "cancelled" || self.cancelled.load(Ordering::SeqCst) {
+                } else if stop.and_then(|v| v.as_str()) == Some("cancelled")
+                    || self.cancelled.load(Ordering::SeqCst)
+                {
                     let _ = events.send(AgentStreamEvent::TurnCanceled {
                         provider: self.provider.clone(),
                         reason: "cancelled".into(),
@@ -3251,8 +3275,14 @@ while IFS= read -r line; do
         *max_tokens*) stop=max_tokens ;;
         *max_turn_requests*) stop=max_turn_requests ;;
       esac
+      result="{\"stopReason\":\"$stop\"}"
+      case "$line" in
+        *unknown_stop*) result='{"stopReason":"mystery_stop"}' ;;
+        *missing_stop*) result='{}' ;;
+        *numeric_stop*) result='{"stopReason":42}' ;;
+      esac
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}'
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"$stop\"}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
       ;;
   esac
 done
@@ -3278,16 +3308,27 @@ done
             ..Default::default()
         };
         let session = client.create_session(&config).await.unwrap();
-        for stop in ["refusal", "max_tokens", "max_turn_requests"] {
+        // Explicit non-completing reasons, plus unknown /
+        // missing / non-string values that used to default
+        // to end_turn fake success: all fail naming the
+        // value that arrived.
+        for (stop, needle) in [
+            ("refusal", "refusal"),
+            ("max_tokens", "max_tokens"),
+            ("max_turn_requests", "max_turn_requests"),
+            ("unknown_stop", "mystery_stop"),
+            ("missing_stop", "<missing>"),
+            ("numeric_stop", "42"),
+        ] {
             let (tx, mut rx) = agents_core::agent_event_channel();
             let err = session.run(stop, &tx).await.unwrap_err();
-            assert!(err.to_string().contains(stop), "{stop}: {err}");
+            assert!(err.to_string().contains(needle), "{stop}: {err}");
             drop(tx);
             let mut failed = false;
             while let Some(event) = rx.recv().await {
                 match event {
                     AgentStreamEvent::TurnFailed { error, .. } => {
-                        assert!(error.contains(stop), "{stop}: {error}");
+                        assert!(error.contains(needle), "{stop}: {error}");
                         failed = true;
                     }
                     AgentStreamEvent::TurnCompleted { .. } => {
@@ -3298,8 +3339,8 @@ done
             }
             assert!(failed, "{stop} must emit TurnFailed");
         }
-        assert_eq!(stop_reason_failure("end_turn"), None);
-        assert_eq!(stop_reason_failure("cancelled"), None);
+        assert_eq!(stop_reason_failure(Some(&json!("end_turn"))), None);
+        assert_eq!(stop_reason_failure(Some(&json!("cancelled"))), None);
         // The session stays usable: a normal end_turn succeeds.
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hello", &tx).await.unwrap();

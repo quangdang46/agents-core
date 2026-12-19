@@ -423,10 +423,25 @@ Rules that hold for every adapter:
   for eviction/resume rather than continuing on the fork.
 - **Terminal reasons are outcomes, not decoration.** ACP
   `stopReason: refusal|max_tokens|max_turn_requests` fails the turn
-  (`TurnFailed`), only `end_turn` completes and `cancelled` cancels.
-  A Pi `message_end` error is cleared by a later successful assistant
-  `message_end` or successful auto-retry in the same turn, so a
-  recovered turn does not settle failed on the stale error.
+  (`TurnFailed`), only `end_turn` completes and `cancelled` cancels;
+  a missing, non-string, or unknown `stopReason` also fails, naming
+  the value. Codex `turn/completed` maps `turn.status` the same way:
+  only `completed` succeeds, `interrupted` cancels, and `failed` /
+  unknown / missing fails naming the value. A Pi `message_end`
+  `length` stop fails and an `aborted` stop cancels when we asked
+  for the abort, otherwise fails. A Pi `message_end` error is
+  cleared by a later successful assistant `message_end` or
+  successful auto-retry in the same turn, so a recovered turn does
+  not settle failed on the stale error.
+- **Process-death errors carry stderr.** A provider child that dies
+  at startup or mid-turn (Codex/ACP/MSP/Pi transports, OpenCode
+  serve, Claude) appends its bounded, redacted stderr tail to the
+  process-ended/startup error; that tail is often the only place
+  the auth/CLI cause exists. An OpenCode no-progress abort whose
+  upstream detail is a bare `<none>` additionally names any env
+  var the serve child is known to be missing (`{env:NAME}`
+  template or empty known API-key entry, name only) as the likely
+  `Unauthorized` cause.
 - **Resume is provider-owned.** The core stores the persistence handle
   and hands it back; restoring the conversation is the adapter's job.
   Only a typed stale handle (`AgentsError::StaleSessionHandle`: the
