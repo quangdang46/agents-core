@@ -212,10 +212,23 @@ removal/recreation), with the gate claimed at the first commit
 point. Eviction between commit points refuses the remaining
 commits and rolls back (worktree/receipt removed, stamped agents
 unarchived, a recreated checkout removed) instead of stranding an
-orphan worktree or a half-archive/restore. Once a claim lands,
+orphan worktree or a half-archive/restore. Agent
+`agent.timeline.rewind` and `agent.fork` are multi-commit units
+of the same shape: the epoch is checked before the interrupt /
+operation-lock wait, claimed at the intent/fork journal, and
+rechecked before the provider cut/fork, before each fork
+timeline-copy chunk, and before retire/publish (handle adopt
+and fork publish claim inside the per-record flock). Eviction
+between commit points refuses the remaining commits and rolls
+back — journal cleared, adopted handle reverted, copied fork
+timeline discarded, rewind queue hold reopened — instead of
+retiring rows, adopting a cut handle, or publishing a fork
+under revoked authority; the provider-side cut/fork itself,
+once made, is never adopted. Once a claim lands,
 the detached post-commit steps (link invalidate, provider reload,
 revoke eviction, archive/delete teardown, mode/model persist,
-workspace create/archive/restore completion) still run to
+workspace create/archive/restore completion, rewind
+retire/publish and fork publish/rollback completion) still run to
 completion, so aborting the handler after the claim cannot
 strand them.
 
