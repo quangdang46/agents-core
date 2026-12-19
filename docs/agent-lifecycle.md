@@ -639,7 +639,9 @@ fan-out and `agent.queue.list` answer an additive
 `invalidated: true` payload with no rows and the current cursor
 instead of a frame that would overflow the outbound budget and close
 the connection; clients must not treat it as an empty queue, and
-refetch once the queue drains below the cap.
+refetch once the queue drains below the cap. A fan-out queue read
+error answers the same invalidation shape, never a synthesized
+empty snapshot.
 
 Rows take these commands:
 

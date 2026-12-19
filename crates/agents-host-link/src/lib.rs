@@ -556,6 +556,20 @@ impl QueuedFrame {
     }
 }
 
+/// Whether a failed control-frame (keepalive ping / pong reply)
+/// `try_send` means the link is dead. A full outbound queue is
+/// not death: 64 data frames queued behind a busy-but-progressing
+/// writer is a healthy link under load, and killing it failed
+/// every pending call outcome-unknown for a momentary burst.
+/// The ping/pong coalesces away instead — the next tick (or the
+/// peer's next ping) retries, and real death is still caught by
+/// the reader keepalive timeout (no inbound frame) and the
+/// writer's per-frame write timeout (peer not reading). Only a
+/// closed queue — the writer task is gone — is fatal here.
+fn control_send_is_fatal(result: &Result<(), mpsc::error::TrySendError<QueuedFrame>>) -> bool {
+    matches!(result, Err(mpsc::error::TrySendError::Closed(_)))
+}
+
 struct Link {
     /// Registration target this link was established for. A
     /// cached link is only reused while the saved registration
@@ -1601,11 +1615,14 @@ impl HostLinkManager {
                 if !keepalive_link.is_alive() {
                     break;
                 }
-                if keepalive_link
-                    .tx
-                    .try_send(QueuedFrame::control(Message::Ping(Vec::new().into())))
-                    .is_err()
-                {
+                // Full queue: skip this ping (see
+                // `control_send_is_fatal`); only a closed
+                // queue — writer gone — kills the link.
+                if control_send_is_fatal(
+                    &keepalive_link
+                        .tx
+                        .try_send(QueuedFrame::control(Message::Ping(Vec::new().into()))),
+                ) {
                     HostLinkManager::close_link(
                         &keepalive_link,
                         "host link lost (outcome unknown)",
@@ -1754,11 +1771,15 @@ impl HostLinkManager {
                         if !unsolicited.charge(payload.len() + 64, std::time::Instant::now()) {
                             break;
                         }
-                        if reader_link
-                            .tx
-                            .try_send(QueuedFrame::control(Message::Pong(payload)))
-                            .is_err()
-                        {
+                        // Same coalesce rule as keepalive: a
+                        // full queue drops this pong (the peer
+                        // pings again), only a closed queue
+                        // ends the reader.
+                        if control_send_is_fatal(
+                            &reader_link
+                                .tx
+                                .try_send(QueuedFrame::control(Message::Pong(payload))),
+                        ) {
                             break;
                         }
                     }
@@ -2039,7 +2060,20 @@ impl HostLinkManager {
     /// Connect (or reuse) and report destination identity + link grants.
     pub async fn probe(&self, registration_id: &str) -> Result<Value, String> {
         validate_call_envelope(registration_id, "host.probe", &Value::Null)?;
-        let link = self.link_for(registration_id).await?;
+        let mut link = self.link_for(registration_id).await?;
+        // Recheck alive at report time: the link can die
+        // between `link_for`'s cached-link check (or a fresh
+        // connect) and here, and reporting `connected` for a
+        // just-died link sends callers at a dead host. Retry
+        // once — `link_for` refuses the dead cached link and
+        // reconnects — then fail rather than report a second
+        // corpse as connected.
+        if !link.is_alive() {
+            link = self.link_for(registration_id).await?;
+            if !link.is_alive() {
+                return Err("host link lost (outcome unknown)".to_string());
+            }
+        }
         Ok(json!({
             "registrationId": registration_id,
             "serverId": link.server_id,
@@ -3280,6 +3314,61 @@ mod tests {
         // Give a wrong retry loop a chance to show itself.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn control_send_full_queue_coalesces_closed_queue_is_fatal() {
+        let (tx, rx) = mpsc::channel::<QueuedFrame>(1);
+        // Fill the queue: a keepalive ping / pong reply that
+        // cannot queue behind busy data frames must coalesce
+        // away, not kill a healthy link.
+        tx.try_send(QueuedFrame::control(Message::Ping(Vec::new().into())))
+            .unwrap();
+        let full = tx.try_send(QueuedFrame::control(Message::Ping(Vec::new().into())));
+        assert!(matches!(full, Err(mpsc::error::TrySendError::Full(_))));
+        assert!(
+            !control_send_is_fatal(&full),
+            "full queue killed a healthy link"
+        );
+        // Writer gone (receiver dropped): fatal.
+        drop(rx);
+        let closed = tx.try_send(QueuedFrame::control(Message::Ping(Vec::new().into())));
+        assert!(control_send_is_fatal(&closed));
+        // A queued control frame is never fatal.
+        let (tx, _rx) = mpsc::channel::<QueuedFrame>(1);
+        let ok = tx.try_send(QueuedFrame::control(Message::Ping(Vec::new().into())));
+        assert!(!control_send_is_fatal(&ok));
+    }
+
+    #[tokio::test]
+    async fn probe_reconnects_instead_of_reporting_just_died_link_connected() {
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, _events) = fake_host(FakeMode::Keepalive).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        links.probe(&registration_id).await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // The cached link just died (marked dead, still in
+        // the map): probe must reconnect and report the new
+        // link, never `connected` for the corpse.
+        let dead = links
+            .links
+            .lock()
+            .unwrap()
+            .get(&registration_id)
+            .cloned()
+            .expect("cached link");
+        dead.close_state();
+        assert!(!dead.is_alive());
+        let probe = links.probe(&registration_id).await.unwrap();
+        assert_eq!(probe["status"], "connected");
+        assert_eq!(probe["serverId"], "dest-server");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "probe did not reconnect past the dead link"
+        );
+        links.disconnect_all().await;
     }
 
     #[tokio::test]

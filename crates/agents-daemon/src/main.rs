@@ -47,6 +47,19 @@ struct Cli {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    // Install SIGTERM/SIGINT handlers before bind and core
+    // start, not after: a signal during startup (bind,
+    // provider registry, Primary recovery) previously hit the
+    // default disposition and killed the process uncleanly —
+    // local credential/discovery left pointing at a dead port,
+    // core never stopped. Tokio buffers a signal delivered
+    // before the first `recv`, so one arriving during startup
+    // is honored as soon as `serve` starts and teardown runs
+    // in order.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("failed to install SIGINT handler");
     let home = match CoreConfig::resolve_home_arg(cli.home) {
         Ok(home) => home,
         Err(message) => {
@@ -226,10 +239,6 @@ async fn main() {
     // Clean shutdown on SIGTERM or SIGINT.
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler");
-        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .expect("failed to install SIGINT handler");
         tokio::select! {
             _ = sigterm.recv() => eprintln!("agents-daemon: SIGTERM received, shutting down"),
             _ = sigint.recv() => eprintln!("agents-daemon: SIGINT received, shutting down"),
