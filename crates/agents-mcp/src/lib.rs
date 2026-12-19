@@ -990,6 +990,7 @@ enum RoutedTool {
     ScheduleResume,
     ScheduleDelete,
     ScheduleUpdate,
+    RespondToPermission,
 }
 
 impl RoutedTool {
@@ -1016,6 +1017,7 @@ impl RoutedTool {
         RoutedTool::ScheduleResume,
         RoutedTool::ScheduleDelete,
         RoutedTool::ScheduleUpdate,
+        RoutedTool::RespondToPermission,
     ];
 
     fn from_name(name: &str) -> Option<RoutedTool> {
@@ -1041,6 +1043,7 @@ impl RoutedTool {
             "schedule_resume" => RoutedTool::ScheduleResume,
             "schedule_delete" => RoutedTool::ScheduleDelete,
             "schedule_update" => RoutedTool::ScheduleUpdate,
+            "respond_to_permission" => RoutedTool::RespondToPermission,
             _ => return None,
         })
     }
@@ -1069,6 +1072,7 @@ impl RoutedTool {
             RoutedTool::ScheduleResume => "schedule_resume",
             RoutedTool::ScheduleDelete => "schedule_delete",
             RoutedTool::ScheduleUpdate => "schedule_update",
+            RoutedTool::RespondToPermission => "respond_to_permission",
         }
     }
 }
@@ -1521,6 +1525,22 @@ fn normalize_routed_result(
             "schedule": payload["schedule"],
             "serverId": server_id,
         }),
+        // Local shape {agentId, requestId, followUp} plus
+        // serverId. The destination names the permission id
+        // `permissionRequestId` (and adds `responded`); the
+        // payload `requestId` is transport correlation and
+        // must never fill the local field. `followUp` is the
+        // local Option<String>: null when the destination
+        // omits it.
+        RoutedTool::RespondToPermission => json!({
+            "agentId": agent_id(),
+            "requestId": payload["permissionRequestId"]
+                .as_str()
+                .or_else(|| arg(args, "requestId"))
+                .unwrap_or_default(),
+            "followUp": payload["followUp"].as_str(),
+            "serverId": server_id,
+        }),
     }
 }
 
@@ -1890,12 +1910,89 @@ fn routed_params_with_resolved_cadence(
             }
             ("schedule.update", params)
         }
+        // Remote permission response forwards
+        // agent.permission.respond (workspace.write at the
+        // destination, already host-link allowlisted). The
+        // tool's `requestId` is the destination's
+        // `permissionRequestId`; behavior/selectedActionId/
+        // message fold into its `response` object, validated
+        // locally (shared with the local executor) so an
+        // allow+message or unknown behavior fails before any
+        // frame is sent instead of being dropped downstream.
+        "respond_to_permission" => {
+            let response = match permission_response(args)? {
+                agents_core::AgentPermissionResponse::Allow {
+                    selected_action_id, ..
+                } => {
+                    let mut response = json!({ "behavior": "allow" });
+                    if let Some(id) = selected_action_id {
+                        response["selectedActionId"] = json!(id);
+                    }
+                    response
+                }
+                agents_core::AgentPermissionResponse::Deny {
+                    selected_action_id,
+                    message,
+                    ..
+                } => {
+                    let mut response = json!({ "behavior": "deny" });
+                    if let Some(id) = selected_action_id {
+                        response["selectedActionId"] = json!(id);
+                    }
+                    if let Some(message) = message {
+                        response["message"] = json!(message);
+                    }
+                    response
+                }
+            };
+            (
+                "agent.permission.respond",
+                json!({
+                    "agentId": required_arg(args, "agentId")?,
+                    "permissionRequestId": required_arg(args, "requestId")?,
+                    "response": response,
+                }),
+            )
+        }
         _ => {
             return Err(ToolCallError(format!(
                 "tool '{name}' does not accept serverId routing"
             )))
         }
     })
+}
+
+/// Permission response from tool arguments, shared by the
+/// local executor and `serverId` routing so both reject the
+/// same values: `behavior` is required (omission is never
+/// consent), `message` is deny-only, and `selectedActionId`
+/// rides either side. `updatedInput`/`interrupt` are not
+/// tool arguments and are never constructed here.
+fn permission_response(
+    args: &Value,
+) -> Result<agents_core::AgentPermissionResponse, ToolCallError> {
+    match required_arg(args, "behavior")? {
+        "allow" => {
+            if matches!(args.get("message"), Some(v) if !v.is_null()) {
+                return Err(ToolCallError(
+                    "tool 'respond_to_permission' argument 'message' requires behavior 'deny'"
+                        .to_string(),
+                ));
+            }
+            Ok(agents_core::AgentPermissionResponse::Allow {
+                selected_action_id: arg(args, "selectedActionId").map(str::to_string),
+                updated_input: None,
+            })
+        }
+        "deny" => Ok(agents_core::AgentPermissionResponse::Deny {
+            selected_action_id: arg(args, "selectedActionId").map(str::to_string),
+            message: arg(args, "message").map(str::to_string),
+            interrupt: None,
+        }),
+        other => Err(ToolCallError(format!(
+            "behavior must be 'allow' or 'deny', got '{other}'"
+        ))),
+    }
 }
 
 /// Map the wire `activeTurnBehavior` for a provider switch, shared
@@ -3330,24 +3427,8 @@ impl ToolExecutor for CoreToolExecutor {
                 let agent_id = required_arg(&args, "agentId")?.to_string();
                 let request_id = required_arg(&args, "requestId")?.to_string();
                 // No default: an omitted behavior must not read
-                // as consent.
-                let behavior = required_arg(&args, "behavior")?;
-                let response = match behavior {
-                    "allow" => agents_core::AgentPermissionResponse::Allow {
-                        selected_action_id: arg(&args, "selectedActionId").map(str::to_string),
-                        updated_input: None,
-                    },
-                    "deny" => agents_core::AgentPermissionResponse::Deny {
-                        selected_action_id: arg(&args, "selectedActionId").map(str::to_string),
-                        message: arg(&args, "message").map(str::to_string),
-                        interrupt: None,
-                    },
-                    other => {
-                        return Err(ToolCallError(format!(
-                            "behavior must be 'allow' or 'deny', got '{other}'"
-                        )))
-                    }
-                };
+                // as consent (shared with routed mapping).
+                let response = permission_response(&args)?;
                 let follow_up = self
                     .core
                     .respond_to_permission(&agent_id, &request_id, response)
@@ -3871,7 +3952,8 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "requestId": { "type": "string" },
                     "behavior": { "type": "string", "enum": ["allow", "deny"], "description": "Required; omission is never consent" },
                     "selectedActionId": { "type": "string", "description": "ACP only: must name an option the request offered, on the same side as behavior; refused by drivers that cannot deliver it (Codex, OpenCode), leaving the request pending" },
-                    "message": { "type": "string", "description": "Deny only; refused with behavior allow. Delivered as reject feedback where the driver has a wire shape for it (OpenCode, legacy Codex approvals); refused where it does not (ACP, current Codex approvals), leaving the request pending" }
+                    "message": { "type": "string", "description": "Deny only; refused with behavior allow. Delivered as reject feedback where the driver has a wire shape for it (OpenCode, legacy Codex approvals); refused where it does not (ACP, current Codex approvals), leaving the request pending" },
+                    "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
                 }),
                 &["agentId", "requestId", "behavior"],
             );
@@ -6209,6 +6291,33 @@ mod tests {
             schema["properties"]["serverId"]["type"],
             json!(["string", "null"])
         );
+        // respond_to_permission routes too: an unknown host
+        // errors explicitly instead of answering locally, and
+        // its schema advertises serverId (null = absent).
+        let err = executor
+            .call(
+                "respond_to_permission",
+                json!({
+                    "agentId": "agt_1", "requestId": "perm-1",
+                    "behavior": "allow", "serverId": "no-such-host",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
+        let schema = tool_input_schema("respond_to_permission");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
+        assert!(validate_tool_args(
+            "respond_to_permission",
+            &json!({
+                "agentId": "a", "requestId": "r",
+                "behavior": "deny", "serverId": null,
+            })
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -8268,6 +8377,19 @@ mod tests {
                 json!({ "requestId": "r", "schedule": { "id": "s1", "prompt": "yo" } }),
                 &["schedule", "serverId"],
             ),
+            (
+                RoutedTool::RespondToPermission,
+                json!({ "agentId": "a1", "requestId": "perm-1", "behavior": "deny", "message": "no" }),
+                // Destination payload: permissionRequestId +
+                // responded are daemon spellings, requestId is
+                // transport correlation — none may leak as-is.
+                json!({
+                    "requestId": "r", "agentId": "a1",
+                    "permissionRequestId": "perm-1", "responded": true,
+                    "followUp": "try again",
+                }),
+                &["agentId", "followUp", "requestId", "serverId"],
+            ),
         ];
         assert_eq!(
             table.len(),
@@ -8282,13 +8404,92 @@ mod tests {
             let out = normalize_routed_result(*tool, payload.clone(), "dest", None, args);
             assert_eq!(keys(&out), *expected, "{}", tool.name());
             assert_eq!(out["serverId"], "dest", "{}", tool.name());
-            assert!(out.get("requestId").is_none(), "{}", tool.name());
+            if *tool == RoutedTool::RespondToPermission {
+                // The one local `requestId`: the permission id
+                // from `permissionRequestId`, never the
+                // transport `requestId` ("r") in the payload.
+                assert_eq!(out["requestId"], "perm-1");
+                assert_eq!(out["followUp"], "try again");
+                assert!(out.get("permissionRequestId").is_none());
+                assert!(out.get("responded").is_none());
+            } else {
+                assert!(out.get("requestId").is_none(), "{}", tool.name());
+            }
         }
         // Non-routed catalog tools stay non-routed.
-        for name in ["list_hosts", "respond_to_permission", "run_script"] {
+        for name in ["list_hosts", "run_script"] {
             assert_eq!(RoutedTool::from_name(name), None, "{name}");
             assert!(routed_params(name, &json!({})).is_err(), "{name}");
         }
+        // respond_to_permission mapping: agent.permission.respond
+        // (host-link forwardable on workspace.write), requestId
+        // renamed to permissionRequestId, response folded.
+        assert_eq!(
+            agents_host_link::forwarded_rpc_permission("agent.permission.respond"),
+            Some("workspace.write")
+        );
+        let (rpc, params) = routed_params(
+            "respond_to_permission",
+            &json!({
+                "agentId": "a1", "requestId": "perm-1", "behavior": "deny",
+                "selectedActionId": "reject", "message": "no",
+                "serverId": "dest",
+            }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "agent.permission.respond");
+        assert_eq!(
+            params,
+            json!({
+                "agentId": "a1",
+                "permissionRequestId": "perm-1",
+                "response": {
+                    "behavior": "deny",
+                    "selectedActionId": "reject",
+                    "message": "no",
+                },
+            })
+        );
+        let (_, params) = routed_params(
+            "respond_to_permission",
+            &json!({
+                "agentId": "a1", "requestId": "perm-1", "behavior": "allow",
+                "selectedActionId": "once", "message": null, "serverId": "dest",
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            params["response"],
+            json!({ "behavior": "allow", "selectedActionId": "once" })
+        );
+        // Invalid responses refuse in the mapping, before any
+        // frame: unknown behavior, allow+message, no behavior.
+        for args in [
+            json!({ "agentId": "a1", "requestId": "p", "behavior": "maybe" }),
+            json!({ "agentId": "a1", "requestId": "p", "behavior": "allow", "message": "no" }),
+            json!({ "agentId": "a1", "requestId": "p" }),
+        ] {
+            assert!(
+                routed_params("respond_to_permission", &args).is_err(),
+                "{args}"
+            );
+        }
+        // An older destination omitting followUp fills null
+        // (local Option<String> parity), ids from the args.
+        let out = normalize_routed_result(
+            RoutedTool::RespondToPermission,
+            json!({ "requestId": "r", "responded": true }),
+            "dest",
+            None,
+            &json!({ "agentId": "a1", "requestId": "perm-1", "behavior": "allow" }),
+        );
+        assert_eq!(
+            out,
+            json!({
+                "agentId": "a1", "requestId": "perm-1",
+                "followUp": null, "serverId": "dest",
+            })
+        );
         // Values, not just keys, for the filled/stripped fields.
         let cancel = normalize_routed_result(
             RoutedTool::CancelAgent,
