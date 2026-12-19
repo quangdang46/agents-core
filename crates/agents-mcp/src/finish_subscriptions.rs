@@ -461,17 +461,31 @@ fn stored_accepted(home: &Path, subscription: &FinishSubscription) -> Option<boo
 /// interval is reused. The fetching observer's producer
 /// identity carries the call — grants are the same daemon
 /// set for every observer, and the payload is host-wide.
-type PollSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<Value, String>)>>>;
+/// The shared payload is `Arc`-shared (never cloned per
+/// observer) together with its retained-reply charge, so
+/// the cached tree stays charged against the host-link
+/// retained-reply budget until the cache entry and every
+/// observer holding it drop. (`None` charge is test-only:
+/// the production fetch always carries one.)
+type PollPayload = (
+    Arc<Value>,
+    Option<Arc<agents_host_link::RetainedReplyGuard>>,
+);
+type PollSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<PollPayload, String>)>>>;
 
 fn poll_slots() -> &'static Mutex<HashMap<String, PollSlot>> {
     static SLOTS: OnceLock<Mutex<HashMap<String, PollSlot>>> = OnceLock::new();
     SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn grouped_poll<F, Fut>(server_id: &str, ttl: Duration, fetch: F) -> Result<Value, String>
+async fn grouped_poll<F, Fut>(
+    server_id: &str,
+    ttl: Duration,
+    fetch: F,
+) -> Result<PollPayload, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Value, String>>,
+    Fut: std::future::Future<Output = Result<PollPayload, String>>,
 {
     let slot = {
         let mut slots = poll_slots().lock().unwrap();
@@ -491,6 +505,12 @@ where
             return result.clone();
         }
     }
+    // Expired: release the cached tree and its retained
+    // charge before fetching the replacement, so old + new
+    // never double-charge the retained-reply budget (the
+    // new reply could otherwise refuse against its own
+    // predecessor's pin).
+    *guard = None;
     let result = fetch().await;
     *guard = Some((Instant::now(), result.clone()));
     result
@@ -555,16 +575,20 @@ pub async fn observe_until_settled(
             let server_id = subscription.server_id.clone();
             let caller = caller.clone();
             async move {
-                host_links
+                let reply = host_links
                     .call_by_server_id(&server_id, "agent.list", poll_params(), &caller, &producer)
-                    .await
+                    .await?;
+                let (payload, retained) = reply.into_parts();
+                Ok((Arc::new(payload), Some(Arc::new(retained))))
             }
         })
         .await;
         // Terminal outcome candidate from this poll, if any.
         let mut terminal: Option<String> = None;
         match result {
-            Ok(payload) => {
+            // `_retained` holds the shared retained-reply
+            // charge until this reading is observed.
+            Ok((payload, _retained)) => {
                 failures = 0;
                 match observe(&payload, &subscription.child_agent_id) {
                     Observation::Running => {
@@ -792,7 +816,7 @@ mod tests {
                 let fetches = fetches.clone();
                 async move {
                     fetches.fetch_add(1, Ordering::SeqCst);
-                    Ok(json!({ "agents": [] }))
+                    Ok((Arc::new(json!({ "agents": [] })), None))
                 }
             }
         };

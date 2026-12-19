@@ -41,6 +41,12 @@
 //! response oneshot), the guard travels with the item and
 //! releases when the consumer drops it; the MCP handler holds
 //! its guard for the whole request, executor call included.
+//! Host-link solicited replies are the exception: at handoff
+//! the parse guard converts to a retained-reply charge
+//! (estimated tree bytes, per-link + global budgets in
+//! `agents-host-link`) held until the consumer drops the
+//! reply, so long-retained replies neither pile up uncharged
+//! nor starve this shared parse account.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
