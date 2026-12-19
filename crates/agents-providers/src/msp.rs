@@ -250,6 +250,11 @@ impl MspTransport {
         self.inner.is_closed()
     }
 
+    /// Redacted bounded stderr suffix for process-ended errors.
+    pub fn stderr_suffix(&self) -> String {
+        self.inner.stderr_suffix()
+    }
+
     pub fn fingerprint_mismatch(&self) -> bool {
         self.fingerprint_mismatch.load(Ordering::SeqCst)
     }
@@ -762,7 +767,10 @@ impl MspSession {
                         Ok(None) => {
                             return Err(AgentsError::provider(
                                 "muse",
-                                "MSP process ended during view backfill",
+                                format!(
+                                    "MSP process ended during view backfill{}",
+                                    self.transport.stderr_suffix()
+                                ),
                             ));
                         }
                         Err(_) => {} // tick: re-check the cancel flag
@@ -1092,7 +1100,13 @@ impl AgentSession for MspSession {
                         .await;
                 }
                 Ok(None) => {
-                    outcome = Err(AgentsError::provider("muse", "MSP process ended mid-turn"));
+                    outcome = Err(AgentsError::provider(
+                        "muse",
+                        format!(
+                            "MSP process ended mid-turn{}",
+                            self.transport.stderr_suffix()
+                        ),
+                    ));
                     break;
                 }
                 Err(_) => {} // tick: re-check the cancel flag

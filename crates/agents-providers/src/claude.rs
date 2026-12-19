@@ -1648,15 +1648,12 @@ impl Drop for ClaudeSession {
 
 impl ClaudeSession {
     fn stderr_suffix(&self) -> String {
-        let tail = self.stderr_tail.lock().unwrap().lock().unwrap().clone();
-        let tail = tail.trim();
-        if tail.is_empty() {
-            return String::new();
-        }
-        format!(
-            "; stderr: {}",
-            agents_core::subprocess::redact_cli_stderr(tail)
-        )
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        crate::process::stderr_suffix(&tail)
     }
 
     async fn ensure_process(&self) -> Result<()> {

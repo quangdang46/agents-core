@@ -227,6 +227,10 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Shared bounded stderr tail a [`drain_child_stderr`] task
+/// keeps current; error paths snapshot it via [`stderr_suffix`].
+pub type StderrTail = std::sync::Arc<std::sync::Mutex<String>>;
+
 /// Drain piped stderr so a chatty provider cannot deadlock on a
 /// full pipe buffer (~64 KiB) while we wait on stdout. Keeps a
 /// bounded tail: one-shot CLIs (codex exec outside a git repo,
@@ -235,10 +239,7 @@ impl Drop for TempFileGuard {
 /// (dogfood 2026-12-13).
 pub fn drain_child_stderr(
     child: &mut tokio::process::Child,
-) -> (
-    tokio::task::JoinHandle<String>,
-    std::sync::Arc<std::sync::Mutex<String>>,
-) {
+) -> (tokio::task::JoinHandle<String>, StderrTail) {
     let stderr = child.stderr.take();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let shared_task = shared.clone();
@@ -257,7 +258,9 @@ pub fn drain_child_stderr(
                         tail.push_str(&line);
                         tail.push('\n');
                         trim_stderr_tail(&mut tail);
-                        *shared_task.lock().unwrap() = tail.clone();
+                        *shared_task
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tail.clone();
                     }
                     Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                         // Resync to the next line; the remainder
@@ -278,7 +281,9 @@ pub fn drain_child_stderr(
                         // the tail honest about the gap.
                         tail.push_str("[invalid utf-8 line]\n");
                         trim_stderr_tail(&mut tail);
-                        *shared_task.lock().unwrap() = tail.clone();
+                        *shared_task
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tail.clone();
                     }
                     Err(_) => break,
                 }
@@ -287,6 +292,62 @@ pub fn drain_child_stderr(
         tail.trim().to_string()
     });
     (handle, shared)
+}
+
+/// `; stderr: …` suffix for a process-ended / startup error,
+/// or empty when the child said nothing there. Redacted and
+/// bounded exactly like Claude's (`redact_cli_stderr` caps the
+/// echo at ~500 chars): auth/CLI failures often exist only on
+/// stderr, and a bare "process ended" is undiagnosable, but
+/// the tail is provider-controlled text that may echo a key.
+pub fn stderr_suffix(tail: &StderrTail) -> String {
+    let tail = tail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; stderr: {}",
+        agents_core::subprocess::redact_cli_stderr(tail)
+    )
+}
+
+/// Bounded wait for a non-empty [`stderr_suffix`]: a send
+/// that fails with EPIPE against a just-died child returns
+/// before the reader's settle, and the child's final stderr
+/// line may still be in its pipe. Poll briefly so the
+/// send-failure error carries the same diagnostic the
+/// process-ended drain would; empty after the bound means
+/// the child really said nothing.
+pub async fn wait_stderr_suffix(tail: &StderrTail) -> String {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let suffix = stderr_suffix(tail);
+        if !suffix.is_empty() || tokio::time::Instant::now() >= deadline {
+            return suffix;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Bounded wait for the stderr drain to reach EOF before an
+/// error snapshots the tail: stdout EOF / child exit can be
+/// observed before the drain task reads the child's final
+/// stderr line out of its pipe, and snapshotting then races
+/// the very diagnostic the suffix exists for. A grandchild
+/// inheriting stderr keeps the pipe open past the child's
+/// death, so the wait is capped (then the drain is aborted)
+/// instead of hanging the error path on the grandchild.
+pub async fn settle_stderr_tail(task: &mut tokio::task::JoinHandle<String>) {
+    if tokio::time::timeout(std::time::Duration::from_millis(250), &mut *task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
 }
 
 /// Keep only the last ~4 KiB of stderr. The cut must land on a
@@ -917,6 +978,20 @@ async fn run_one_shot_inner(
     Ok(status)
 }
 
+/// A [`spawn_piped`] child with its stdio pipes and stderr
+/// drain. The tail/task are returned, not discarded: the
+/// transport reader settles the drain on stdout EOF and
+/// appends [`stderr_suffix`] to its process-ended errors
+/// (Codex/ACP/MSP/Pi startup and mid-turn deaths were blind
+/// without it — the real auth/CLI error sat in the tail).
+pub struct PipedChild {
+    pub child: tokio::process::Child,
+    pub stdin: tokio::process::ChildStdin,
+    pub stdout: tokio::process::ChildStdout,
+    pub stderr_tail: StderrTail,
+    pub stderr_task: tokio::task::JoinHandle<String>,
+}
+
 /// Spawn a provider child with piped stdio for a JSONL transport
 /// (Pi RPC, JSON-RPC): secret env stripped, configured env applied,
 /// stderr drained, ETXTBSY-retried. `noun` names the process in
@@ -928,11 +1003,7 @@ pub async fn spawn_piped(
     cwd: &str,
     env: &HashMap<String, String>,
     noun: &str,
-) -> agents_core::Result<(
-    tokio::process::Child,
-    tokio::process::ChildStdin,
-    tokio::process::ChildStdout,
-)> {
+) -> agents_core::Result<PipedChild> {
     let child = spawn_retrying_etxtbsy(|| {
         let mut cmd = Command::new(binary);
         cmd.args(args)
@@ -953,14 +1024,21 @@ pub async fn spawn_piped(
     // error return group-kills instead of orphaning
     // grandchildren behind the leader-only kill_on_drop.
     let mut guard = SpawnGuard::new(child);
-    let _ = drain_child_stderr(guard.child_mut());
+    let (stderr_task, stderr_tail) = drain_child_stderr(guard.child_mut());
+    guard.track(&stderr_task);
     let stdin = guard.child_mut().stdin.take().ok_or_else(|| {
         AgentsError::provider(binary.to_string_lossy(), format!("no stdin on {noun}"))
     })?;
     let stdout = guard.child_mut().stdout.take().ok_or_else(|| {
         AgentsError::provider(binary.to_string_lossy(), format!("no stdout on {noun}"))
     })?;
-    Ok((guard.into_child(), stdin, stdout))
+    Ok(PipedChild {
+        child: guard.into_child(),
+        stdin,
+        stdout,
+        stderr_tail,
+        stderr_task,
+    })
 }
 
 /// Write config JSON (may carry MCP secrets) to a private 0600

@@ -1027,18 +1027,16 @@ fn missing_env_template_warning(
     }
 }
 
-/// Warn (never auto-pass: a repo-controlled project config must
-/// not be able to pull arbitrary daemon secrets into the child
-/// by naming them in a template) about `{env:NAME}` templates
-/// in the configs serve will load — operator `OPENCODE_CONFIG` /
-/// `OPENCODE_CONFIG_CONTENT`, the global config under the
-/// child's HOME, and project `opencode.json` files walking up
-/// from the workspace — whose variable the child will not
-/// receive. `declared` is the provider's `envPassThrough`
-/// names, so the warning can tell declared-but-unset apart
-/// from never-declared; it names the variable and the file so
-/// the upstream `Unauthorized` is diagnosable.
-fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>, declared: &[String]) {
+/// `{env:NAME}` templates in the configs serve will load —
+/// operator `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT`,
+/// the global config under the child's HOME, and project
+/// `opencode.json` files walking up from the workspace —
+/// whose variable the child will not receive, as
+/// `(source, name)` deduplicated by name. Computed at spawn
+/// (when the child's env is decided) and retained for the
+/// no-progress error hint, so a later daemon-env change
+/// cannot rewrite what the running child actually got.
+fn missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) -> Vec<(String, String)> {
     let mut sources: Vec<(String, String)> = Vec::new();
     if let Some(content) = extra_env.get("OPENCODE_CONFIG_CONTENT") {
         sources.push(("OPENCODE_CONFIG_CONTENT".to_string(), content.clone()));
@@ -1072,31 +1070,108 @@ fn warn_missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>, de
         }
         dir = current.parent();
     }
-    let mut warned: Vec<String> = Vec::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
     for (source, text) in &sources {
         for name in env_templates(text) {
-            if child_receives_env(&name, extra_env) || warned.contains(&name) {
+            if child_receives_env(&name, extra_env) || missing.iter().any(|(_, seen)| seen == &name)
+            {
                 continue;
             }
-            warned.push(name.clone());
-            eprintln!(
-                "{}",
-                missing_env_template_warning(
-                    source,
-                    &name,
-                    declared.iter().any(|d| d == &name),
-                    std::env::var_os(&name).is_some_and(|v| !v.is_empty()),
-                    extra_env.get(&name).is_some_and(|v| v.is_empty()),
-                )
-            );
+            missing.push((source.clone(), name));
         }
     }
+    missing
+}
+
+/// Warn (never auto-pass: a repo-controlled project config
+/// must not be able to pull arbitrary daemon secrets into
+/// the child by naming them in a template) about missing
+/// `{env:NAME}` templates. `declared` is the provider's
+/// `envPassThrough` names, so the warning can tell
+/// declared-but-unset apart from never-declared; it names
+/// the variable and the file so the upstream `Unauthorized`
+/// is diagnosable.
+fn warn_missing_env_templates(
+    missing: &[(String, String)],
+    extra_env: &HashMap<String, String>,
+    declared: &[String],
+) {
+    for (source, name) in missing {
+        eprintln!(
+            "{}",
+            missing_env_template_warning(
+                source,
+                name,
+                declared.iter().any(|d| d == name),
+                std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+                extra_env.get(name).is_some_and(|v| v.is_empty()),
+            )
+        );
+    }
+}
+
+/// Env var names the serve child is known to be missing a
+/// usable value for: missing `{env:NAME}` template variables,
+/// plus known provider API-key names the provider env sets
+/// explicitly empty (which substitutes empty exactly like an
+/// unset template variable). Names only, never values.
+fn missing_env_names(
+    missing_templates: &[(String, String)],
+    extra_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut names: Vec<String> = missing_templates
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect();
+    for (name, value) in extra_env {
+        if value.is_empty()
+            && (agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&name.as_str())
+                || name.ends_with("_API_KEY"))
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Detail suffix for the no-progress abort error. Upstream
+/// can report the retry error as a bare `<none>` (no 401
+/// detail at all), leaving the abort undiagnosable; when the
+/// child is known to be missing an env var (see
+/// [`missing_env_names`]), name it and the likely
+/// `Unauthorized` instead of only echoing `<none>`. With no
+/// known missing var the reported detail is kept as-is.
+fn no_progress_detail(stall_detail: Option<&str>, missing: &[String]) -> String {
+    let mut detail = stall_detail
+        .map(|detail| format!("; last reported error: {detail}"))
+        .unwrap_or_default();
+    if !missing.is_empty() {
+        let names: Vec<String> = missing
+            .iter()
+            .take(8)
+            .map(|name| format!("{{env:{name}}}"))
+            .collect();
+        detail.push_str(&format!(
+            "; likely Unauthorized (401): the serve child did not receive {} \
+             (unset, empty, or stripped as a secret), so the config substitution \
+             is empty; set the variable in the daemon environment and declare it \
+             in the provider's envPassThrough, or set it in the provider env",
+            names.join(", ")
+        ));
+    }
+    detail
 }
 
 pub async fn spawn_server(
     binary: &std::path::Path,
     cwd: &str,
-) -> Result<(OpenCodeHttp, tokio::process::Child)> {
+) -> Result<(
+    OpenCodeHttp,
+    tokio::process::Child,
+    crate::process::StderrTail,
+    Vec<String>,
+)> {
     spawn_server_with_env(binary, cwd, &HashMap::new(), &[]).await
 }
 
@@ -1105,7 +1180,12 @@ pub async fn spawn_server_with_env(
     cwd: &str,
     extra_env: &HashMap<String, String>,
     extra_args: &[String],
-) -> Result<(OpenCodeHttp, tokio::process::Child)> {
+) -> Result<(
+    OpenCodeHttp,
+    tokio::process::Child,
+    crate::process::StderrTail,
+    Vec<String>,
+)> {
     spawn_server_with_env_and_declared(binary, cwd, extra_env, extra_args, &[]).await
 }
 
@@ -1118,8 +1198,15 @@ pub async fn spawn_server_with_env_and_declared(
     extra_env: &HashMap<String, String>,
     extra_args: &[String],
     declared_env_pass_through: &[String],
-) -> Result<(OpenCodeHttp, tokio::process::Child)> {
-    warn_missing_env_templates(cwd, extra_env, declared_env_pass_through);
+) -> Result<(
+    OpenCodeHttp,
+    tokio::process::Child,
+    crate::process::StderrTail,
+    Vec<String>,
+)> {
+    let missing_templates = missing_env_templates(cwd, extra_env);
+    warn_missing_env_templates(&missing_templates, extra_env, declared_env_pass_through);
+    let missing_names = missing_env_names(&missing_templates, extra_env);
     let port = free_port().await?;
     let port_arg = port.to_string();
     let password = generate_server_password();
@@ -1149,7 +1236,11 @@ pub async fn spawn_server_with_env_and_declared(
     // group-kills serve + grandchildren instead of the
     // leader-only kill_on_drop orphaning them.
     let mut guard = crate::process::SpawnGuard::new(child);
-    let _ = crate::process::drain_child_stderr(guard.child_mut());
+    // Tail returned to the caller (stored with the serve
+    // child): startup and mid-turn serve deaths append it
+    // instead of reporting a blind exit status.
+    let (mut stderr_task, stderr_tail) = crate::process::drain_child_stderr(guard.child_mut());
+    guard.track(&stderr_task);
     let mut http = OpenCodeHttp::new("127.0.0.1", port);
     http.password = Some(password);
     // Poll child liveness while waiting: free_port() drops its
@@ -1197,16 +1288,28 @@ pub async fn spawn_server_with_env_and_declared(
     }
     .await;
     match ready {
-        Ok(()) => Ok((http, guard.into_child())),
+        Ok(()) => Ok((http, guard.into_child(), stderr_tail, missing_names)),
         Err(e) => {
             // Kill the whole group, not just the leader: serve
             // grandchildren must not outlive a failed startup.
             crate::process::kill_child_group(guard.child_mut());
             let _ = timeout(Duration::from_secs(5), guard.child_mut().wait()).await;
+            // Settle stderr (bounded) so the startup error
+            // carries serve's own diagnostic, redacted/bounded
+            // like Claude's, not just the exit status.
+            crate::process::settle_stderr_tail(&mut stderr_task).await;
+            let suffix = crate::process::stderr_suffix(&stderr_tail);
             // Disarm after the reap attempt: dropping the
             // guard would re-kill a possibly reused pid.
             drop(guard.into_child());
-            Err(e)
+            Err(match e {
+                AgentsError::Provider {
+                    provider, message, ..
+                } if !suffix.is_empty() => {
+                    AgentsError::provider(provider, format!("{message}{suffix}"))
+                }
+                other => other,
+            })
         }
     }
 }
@@ -1549,7 +1652,20 @@ pub struct OpenCodeServer {
     extra_args: Vec<String>,
     env: HashMap<String, String>,
     env_pass_through: Vec<String>,
-    server: tokio::sync::Mutex<Option<(OpenCodeHttp, tokio::process::Child)>>,
+    /// Env vars the live serve child is known to be missing
+    /// (captured at spawn, see `missing_env_names`): the
+    /// no-progress abort names them as the likely
+    /// `Unauthorized` cause when upstream reports only
+    /// `<none>`. Retained across kill/respawn until the next
+    /// spawn recomputes it.
+    missing_env: Mutex<Vec<String>>,
+    server: tokio::sync::Mutex<
+        Option<(
+            OpenCodeHttp,
+            tokio::process::Child,
+            crate::process::StderrTail,
+        )>,
+    >,
     /// Set by shutdown: ensure_http must not queue a spawn
     /// behind (or resurrect after) shutdown, and shutdown must
     /// not queue behind an in-flight spawn holding `server`.
@@ -1565,7 +1681,7 @@ impl OpenCodeServer {
             ));
         }
         let mut guard = self.server.lock().await;
-        if let Some((http, child)) = guard.as_mut() {
+        if let Some((http, child, _stderr_tail)) = guard.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
                 let mut http = http.clone();
                 http.directory = Some(cwd.to_string());
@@ -1596,7 +1712,7 @@ impl OpenCodeServer {
             &self.env_pass_through,
         )
         .await;
-        let (mut http, child) = match spawned {
+        let (mut http, child, stderr_tail, missing_names) = match spawned {
             Ok(pair) => pair,
             Err(_) => {
                 // Stale cached path (binary moved/replaced):
@@ -1630,10 +1746,14 @@ impl OpenCodeServer {
                 "OpenCode server is shut down",
             ));
         }
+        *self
+            .missing_env
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = missing_names;
         http.provider = self.id.clone();
         let mut scoped = http.clone();
         scoped.directory = Some(cwd.to_string());
-        *guard = Some((http, child));
+        *guard = Some((http, child, stderr_tail));
         Ok(scoped)
     }
 
@@ -1644,7 +1764,7 @@ impl OpenCodeServer {
     async fn kill_child(&self) {
         let guard = tokio::time::timeout(Duration::from_secs(5), self.server.lock()).await;
         if let Ok(mut guard) = guard {
-            if let Some((_http, mut child)) = guard.take() {
+            if let Some((_http, mut child, _stderr_tail)) = guard.take() {
                 crate::process::kill_child_group(&mut child);
                 let _ = timeout(Duration::from_secs(5), child.wait()).await;
             }
@@ -1659,11 +1779,34 @@ impl OpenCodeServer {
         // contended, the spawning ensure_http observes the flag
         // and kills its child; shutdown returns immediately.
         if let Ok(mut guard) = self.server.try_lock() {
-            if let Some((_http, mut child)) = guard.take() {
+            if let Some((_http, mut child, _stderr_tail)) = guard.take() {
                 crate::process::kill_child_group(&mut child);
                 let _ = timeout(Duration::from_secs(5), child.wait()).await;
             }
         }
+    }
+
+    /// Redacted bounded stderr suffix of the live serve
+    /// child for session-level serve-death errors; empty
+    /// when no child is installed or the slot is contended
+    /// (a spawn in flight owns the diagnostic then).
+    fn stderr_suffix(&self) -> String {
+        match self.server.try_lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .map(|(_, _, tail)| crate::process::stderr_suffix(tail))
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Env var names the serve child is known to be missing
+    /// (names only), for the no-progress error hint.
+    fn missing_env_names(&self) -> Vec<String> {
+        self.missing_env
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn binary_available(&self) -> bool {
@@ -1713,6 +1856,7 @@ impl OpenCodeClient {
                 extra_args: spec.extra_args.clone(),
                 env: spec.env.clone(),
                 env_pass_through: spec.env_pass_through.clone(),
+                missing_env: Mutex::new(Vec::new()),
                 server: tokio::sync::Mutex::new(None),
                 shutdown: std::sync::atomic::AtomicBool::new(false),
             })),
@@ -3235,10 +3379,12 @@ impl AgentSession for OpenCodeSession {
             if deadline_since.is_some_and(|since| since.elapsed() >= self.first_progress_timeout) {
                 self.abort_turn_bounded(&session_id).await;
                 self.dead.store(true, Ordering::SeqCst);
-                let detail = stall_detail
-                    .as_deref()
-                    .map(|detail| format!("; last reported error: {detail}"))
+                let missing = self
+                    .server
+                    .as_ref()
+                    .map(|server| server.missing_env_names())
                     .unwrap_or_default();
+                let detail = no_progress_detail(stall_detail.as_deref(), &missing);
                 outcome = Err(AgentsError::provider(
                     &self.provider_id,
                     if saw_progress {
@@ -3297,7 +3443,13 @@ impl AgentSession for OpenCodeSession {
                             self.dead.store(true, Ordering::SeqCst);
                             outcome = Err(AgentsError::provider(
                                 &self.provider_id,
-                                "event stream ended mid-turn",
+                                format!(
+                                    "event stream ended mid-turn{}",
+                                    self.server
+                                        .as_ref()
+                                        .map(|server| server.stderr_suffix())
+                                        .unwrap_or_default()
+                                ),
                             ));
                             break;
                         }
@@ -4760,6 +4912,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serve_startup_death_error_carries_redacted_stderr_tail() {
+        // Serve dies during startup with the real error only
+        // on stderr: the startup error carries the redacted
+        // bounded tail, not just the exit status.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(
+            dir.path(),
+            "opencode",
+            "#!/bin/sh\necho 'serve config exploded api_key=sk-fakefakefake1234' >&2\nexit 3\n",
+        );
+        let err = spawn_server(&script, "/tmp").await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("OpenCode server exited during startup"),
+            "{message}"
+        );
+        assert!(
+            message.contains("; stderr: serve config exploded"),
+            "{message}"
+        );
+        assert!(!message.contains("sk-fakefakefake1234"), "{message}");
+    }
+
+    #[tokio::test]
     async fn serve_death_respawns_and_shutdown_kills_child() {
         use agents_core::provider::{AgentClient, AgentSessionConfig};
         let dir = std::env::temp_dir().join(format!("oc-serve-{}", std::process::id()));
@@ -4831,7 +5007,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         let server = client.server.clone().unwrap();
         let pid = {
             let mut guard = server.server.lock().await;
-            let (_, child) = guard.as_mut().unwrap();
+            let (_, child, _) = guard.as_mut().unwrap();
             let pid = child.id().unwrap();
             child.kill().await.unwrap();
             pid
@@ -5058,6 +5234,51 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         }
     }
 
+    #[test]
+    fn no_progress_detail_names_missing_env_var() {
+        // Known missing vars: template names plus known
+        // API-key names set explicitly empty; names only.
+        let missing = missing_env_names(
+            &[("opencode.json".to_string(), "LOOP56_UNSET_KEY".to_string())],
+            &HashMap::from([
+                ("OPENAI_API_KEY".to_string(), String::new()),
+                ("CUSTOM_API_KEY".to_string(), String::new()),
+                ("HOME".to_string(), String::new()),
+                ("ANTHROPIC_API_KEY".to_string(), "present".to_string()),
+            ]),
+        );
+        assert!(
+            missing.contains(&"LOOP56_UNSET_KEY".to_string()),
+            "{missing:?}"
+        );
+        assert!(
+            missing.contains(&"OPENAI_API_KEY".to_string()),
+            "{missing:?}"
+        );
+        assert!(
+            missing.contains(&"CUSTOM_API_KEY".to_string()),
+            "{missing:?}"
+        );
+        assert!(!missing.contains(&"HOME".to_string()), "{missing:?}");
+        assert!(
+            !missing.contains(&"ANTHROPIC_API_KEY".to_string()),
+            "{missing:?}"
+        );
+        // Upstream `<none>` detail + known missing var: the
+        // abort names the likely Unauthorized and the var.
+        let detail = no_progress_detail(Some("<none>"), &missing);
+        assert!(detail.contains("last reported error: <none>"), "{detail}");
+        assert!(detail.contains("likely Unauthorized (401)"), "{detail}");
+        assert!(detail.contains("{env:LOOP56_UNSET_KEY}"), "{detail}");
+        assert!(!detail.contains("present"), "{detail}");
+        // No known missing var: reported detail kept as-is.
+        assert_eq!(
+            no_progress_detail(Some("429 slow down"), &[]),
+            "; last reported error: 429 slow down"
+        );
+        assert_eq!(no_progress_detail(None, &[]), "");
+    }
+
     #[tokio::test]
     async fn children_capped_terminal_pruned_title_truncated() {
         let session = test_session(1, "build", true);
@@ -5223,7 +5444,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
                             }
                         }
                         tokio::time::sleep(Duration::from_secs(30)).await;
-                    } else if path.contains("/abort") {
+                    } else if path.starts_with("/global/health") || path.contains("/abort") {
                         let _ = socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                             .await;
@@ -5344,6 +5565,64 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(message.contains("no progress"), "{message}");
         assert!(message.contains("401 Unauthorized"), "{message}");
         assert!(!message.contains(&fake_key), "{message}");
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
+            "abort sent: {:?}",
+            paths.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unauth_none_detail_names_missing_env_var() {
+        // Retest shape: serve retries upstream and reports
+        // the error as a bare `<none>` (no 401 detail), so
+        // the no-progress abort was undiagnosable. With a
+        // known missing `{env:NAME}` var captured at spawn,
+        // the abort names the likely Unauthorized + the var
+        // (name only, never a value).
+        let retry = json!({
+            "type": "session.status",
+            "properties": {
+                "sessionID": "ses_1",
+                "status": { "type": "retry", "attempt": 1, "message": "<none>" },
+            },
+        })
+        .to_string();
+        let events = vec![
+            (
+                0,
+                json!({
+                    "type": "session.status",
+                    "properties": {"sessionID": "ses_1", "status": {"type": "busy"}},
+                })
+                .to_string(),
+            ),
+            (0, retry),
+        ];
+        let (port, paths) = progress_mock_server(events, true, Duration::ZERO, None).await;
+        let mut session = test_session(port, "build", false);
+        session.first_progress_timeout = Duration::from_millis(300);
+        session.server = Some(std::sync::Arc::new(OpenCodeServer {
+            id: "opencode".into(),
+            binary: Mutex::new(None),
+            binary_name: "opencode".into(),
+            extra_args: Vec::new(),
+            env: HashMap::new(),
+            env_pass_through: Vec::new(),
+            missing_env: Mutex::new(vec!["LOOP56_UNSET_KEY".to_string()]),
+            server: tokio::sync::Mutex::new(None),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+        }));
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("unauth turn must settle bounded")
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("no progress"), "{message}");
+        assert!(message.contains("last reported error: <none>"), "{message}");
+        assert!(message.contains("likely Unauthorized (401)"), "{message}");
+        assert!(message.contains("{env:LOOP56_UNSET_KEY}"), "{message}");
         assert!(
             paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
             "abort sent: {:?}",

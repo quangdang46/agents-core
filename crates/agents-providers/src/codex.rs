@@ -521,20 +521,51 @@ pub fn completion_matches(params: &Value, thread_id: &str, native: Option<&str>)
     }
 }
 
-/// Error message when a turn/completed notification reports a failed
-/// turn (`{ turn: { status: "failed", error: { message } } }`), else None.
-pub fn turn_failure(params: &Value) -> Option<String> {
-    let turn = params.get("turn")?;
-    if turn.get("status").and_then(|v| v.as_str()) != Some("failed") {
-        return None;
+/// Terminal outcome of a `turn/completed` notification,
+/// mapped explicitly from `turn.status`: only `completed`
+/// is success, `interrupted` cancels, `failed` fails with
+/// the reported error, and a missing / non-string / unknown
+/// status (including `inProgress` on a completed frame)
+/// fails naming the value instead of settling as fake
+/// success.
+#[derive(Debug, PartialEq, Eq)]
+enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed(String),
+}
+
+fn turn_outcome(params: &Value) -> TurnOutcome {
+    let turn = params.get("turn");
+    let status = turn.and_then(|t| t.get("status"));
+    match status.and_then(|v| v.as_str()) {
+        Some("completed") => TurnOutcome::Completed,
+        Some("interrupted") => TurnOutcome::Interrupted,
+        Some("failed") => TurnOutcome::Failed(
+            turn.and_then(|t| t.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Codex turn failed")
+                .to_string(),
+        ),
+        Some(_) => TurnOutcome::Failed(format!(
+            "turn ended with unknown status: {}",
+            crate::common::bound_terminal_value(status)
+        )),
+        None => TurnOutcome::Failed(format!(
+            "turn ended without a valid status: {}",
+            crate::common::bound_terminal_value(status)
+        )),
     }
-    Some(
-        turn.get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("Codex turn failed")
-            .to_string(),
-    )
+}
+
+/// Error message when a turn/completed notification reports
+/// a failed (or unclassifiable) turn, else None.
+pub fn turn_failure(params: &Value) -> Option<String> {
+    match turn_outcome(params) {
+        TurnOutcome::Failed(message) => Some(message),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+    }
 }
 
 /// A Codex AppServer client. Built from the CLI `ProviderSpec` so
@@ -1219,6 +1250,9 @@ impl AgentSession for CodexSession {
         )));
         let mut accepted = false;
         let mut completed_before_acceptance: Option<Option<String>> = None;
+        // An early `interrupted` completion only cancels once
+        // acceptance proves it was this turn's (not stale).
+        let mut early_interrupted = false;
         let mut interrupted = false;
         let mut cancel_seen_at: Option<tokio::time::Instant> = None;
         let mut final_text = String::new();
@@ -1346,10 +1380,16 @@ impl AgentSession for CodexSession {
                                         // turn, and its text /
                                         // failure are not ours.
                                         completed_before_acceptance = None;
+                                        early_interrupted = false;
                                         final_text.clear();
                                         outcome = Ok(());
                                     }
-                                    _ => break,
+                                    _ => {
+                                        if early_interrupted {
+                                            interrupted = true;
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1399,7 +1439,11 @@ impl AgentSession for CodexSession {
                                     "provider": self.provider_id,
                                     "title": "Subagent",
                                     "description": "",
-                                    "status": if turn_failure(&params).is_some() { "failed" } else { "completed" },
+                                    "status": match turn_outcome(&params) {
+                                        TurnOutcome::Completed => "completed",
+                                        TurnOutcome::Interrupted => "cancelled",
+                                        TurnOutcome::Failed(_) => "failed",
+                                    },
                                     "toolCallId": null,
                                 },
                             }),
@@ -1470,8 +1514,19 @@ impl AgentSession for CodexSession {
                                 final_text =
                                     agents_core::bounded_final_text(completed_turn_text(&params));
                             }
-                            if let Some(message) = turn_failure(&params) {
-                                outcome = Err(AgentsError::provider(&self.provider_id, message));
+                            match turn_outcome(&params) {
+                                TurnOutcome::Completed => {}
+                                TurnOutcome::Interrupted => {
+                                    if accepted {
+                                        interrupted = true;
+                                    } else {
+                                        early_interrupted = true;
+                                    }
+                                }
+                                TurnOutcome::Failed(message) => {
+                                    outcome =
+                                        Err(AgentsError::provider(&self.provider_id, message));
+                                }
                             }
                             if accepted {
                                 break;
@@ -1552,7 +1607,10 @@ impl AgentSession for CodexSession {
                 Ok(None) => {
                     outcome = Err(AgentsError::provider(
                         &self.provider_id,
-                        "AppServer process ended mid-turn",
+                        format!(
+                            "AppServer process ended mid-turn{}",
+                            self.transport().stderr_suffix()
+                        ),
                     ));
                     break;
                 }
@@ -2810,7 +2868,7 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
       printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"itemId":"i1","delta":"ok","threadId":"thread-9"}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9","turn":{{"id":"n1","status":"completed"}}}}}}'
       ;;
   esac
 done
@@ -2903,7 +2961,7 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"itemId":"i1","delta":"ok","threadId":"thread-9"}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turnId":"n1","threadId":"thread-9","turn":{{"id":"n1","status":"completed"}}}}}}'
       ;;
   esac
 done
@@ -3072,6 +3130,37 @@ done
             .as_deref(),
             Some("not logged in")
         );
+        // Explicit terminal mapping: interrupted cancels,
+        // unknown / missing / non-string status fails naming
+        // the value (never fake success).
+        assert_eq!(
+            turn_outcome(&json!({"turn": {"id": "t1", "status": "interrupted"}})),
+            TurnOutcome::Interrupted
+        );
+        assert_eq!(
+            turn_outcome(&json!({"turn": {"id": "t1", "status": "completed"}})),
+            TurnOutcome::Completed
+        );
+        for (params, needle) in [
+            (
+                json!({"turn": {"id": "t1", "status": "mystery"}}),
+                "mystery",
+            ),
+            (
+                json!({"turn": {"id": "t1", "status": "inProgress"}}),
+                "inProgress",
+            ),
+            (json!({"turn": {"id": "t1"}}), "<missing>"),
+            (json!({"turnId": "t1"}), "<missing>"),
+            (json!({"turn": {"id": "t1", "status": 42}}), "42"),
+        ] {
+            match turn_outcome(&params) {
+                TurnOutcome::Failed(message) => {
+                    assert!(message.contains(needle), "{params}: {message}")
+                }
+                other => panic!("{params} must fail, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -3166,12 +3255,12 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
-      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"child-turn","threadId":"child-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"child-turn","threadId":"child-1","turn":{"id":"child-turn","status":"inProgress"}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"ci1","delta":"CHILD","threadId":"child-1"}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"child-turn","threadId":"child-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"child-turn","threadId":"child-1","turn":{"id":"child-turn","status":"completed"}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"i1","delta":"Hello ","threadId":"thread-1"}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"native-turn-1","threadId":"thread-1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"native-turn-1","threadId":"thread-1","turn":{"id":"native-turn-1","status":"inProgress"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"native-turn-1","threadId":"thread-1","turn":{"id":"native-turn-1","status":"completed"}}}'
       ;;
     *'"method":"turn/interrupt"'*|*'"method":"thread/resume"'*|*'"method":"thread/unarchive"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
@@ -3255,12 +3344,12 @@ for line in sys.stdin:
         send({"jsonrpc":"2.0","id":mid,"result":{"turn":{"id":f"native-{turns}"}}})
         send({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thread-1","turn":{"id":f"native-{turns}"}}})
         if turns == 2:
-            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1"}}})
+            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1","status":"completed"}}})
             send({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m2","delta":"second"}})
-            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-2"}}})
+            send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-2","status":"completed"}}})
     elif method == "turn/interrupt":
         send({"jsonrpc":"2.0","id":mid,"result":{}})
-        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1"}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-1","status":"interrupted"}}})
 "#;
         let dir = std::env::temp_dir().join(format!("agents-codex-int-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3298,6 +3387,101 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn terminal_status_mapping_on_mock_wire() {
+        // turn/completed status mapping on the wire:
+        // interrupted (incl. before acceptance) settles
+        // canceled, unknown/missing status fails naming the
+        // value, and the session stays usable afterwards.
+        const MOCK: &str = r#"#!/usr/bin/env python3
+import sys, json
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    def send(obj):
+        print(json.dumps(obj), flush=True)
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+    elif method == "thread/start":
+        send({"jsonrpc":"2.0","id":mid,"result":{"thread":{"id":"thread-1"}}})
+    elif method == "turn/start":
+        turns += 1
+        prompt = msg["params"]["input"][0]["text"]
+        turn = {"id": f"native-{turns}"}
+        if "missing-status" not in prompt:
+            turn["status"] = (
+                "interrupted" if "interrupted" in prompt
+                else "mystery" if "unknown-status" in prompt
+                else "completed"
+            )
+        completed = {"jsonrpc":"2.0","method":"turn/completed",
+                     "params":{"threadId":"thread-1","turn":turn}}
+        if "early-interrupted" in prompt:
+            send(completed)
+        send({"jsonrpc":"2.0","id":mid,"result":{"turn":{"id":f"native-{turns}"}}})
+        send({"jsonrpc":"2.0","method":"item/agentMessage/delta",
+              "params":{"threadId":"thread-1","itemId":"m","delta":"partial"}})
+        if "early-interrupted" not in prompt:
+            send(completed)
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "mock.py", MOCK);
+        let client = CodexClient::with_command(script, vec![]);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.create_session(&config).await.unwrap();
+        for prompt in ["interrupted", "early-interrupted"] {
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let result = session.run(prompt, &tx).await.unwrap();
+            assert!(result.canceled, "{prompt}: {result:?}");
+            drop(tx);
+            let mut canceled = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::TurnCanceled { .. } => canceled = true,
+                    AgentStreamEvent::TurnCompleted { .. } => {
+                        panic!("{prompt} must not complete the turn")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(canceled, "{prompt} must emit TurnCanceled");
+        }
+        for (prompt, needle) in [
+            ("unknown-status", "mystery"),
+            ("missing-status", "<missing>"),
+        ] {
+            let (tx, mut rx) = agents_core::agent_event_channel();
+            let err = session.run(prompt, &tx).await.unwrap_err();
+            assert!(err.to_string().contains(needle), "{prompt}: {err}");
+            drop(tx);
+            let mut failed = false;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentStreamEvent::TurnFailed { error, .. } => {
+                        assert!(error.contains(needle), "{prompt}: {error}");
+                        failed = true;
+                    }
+                    AgentStreamEvent::TurnCompleted { .. } => {
+                        panic!("{prompt} must not complete the turn")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(failed, "{prompt} must emit TurnFailed");
+        }
+        // Session stays usable: explicit completed succeeds.
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = session.run("hello", &tx).await.unwrap();
+        assert!(!result.canceled);
+        assert_eq!(result.final_text, "partial");
+    }
+
+    #[tokio::test]
     async fn idle_flood_does_not_strand_turn_acceptance() {
         // After thread/start the server floods idle notifications
         // past the bounded incoming capacity, then blocks on its
@@ -3325,7 +3509,7 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turn\":{\"id\":\"native-turn-1\"}}}"
       printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m1","delta":"done"}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-1","status":"completed"}}}'
       ;;
   esac
 done
@@ -3385,7 +3569,7 @@ while IFS= read -r line; do
           printf '%s\n' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thread-1","itemId":"m1","delta":"x"}}'
           i=$((i+1))
         done
-        printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-2"}}}'
+        printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"native-turn-2","status":"completed"}}}'
         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turn\":{\"id\":\"native-turn-2\"}}}"
       fi
       ;;

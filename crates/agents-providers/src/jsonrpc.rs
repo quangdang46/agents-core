@@ -114,6 +114,10 @@ pub struct JsonRpcTransport {
     /// frame, and the child group is already killed.
     write_poisoned: Arc<AtomicBool>,
     detached: Arc<Semaphore>,
+    /// Bounded stderr tail of the child (see
+    /// `process::stderr_suffix`): process-ended errors append
+    /// it instead of reporting a blind death.
+    stderr_tail: crate::process::StderrTail,
     // Sole strong owner (reader holds a Weak): dropping the
     // transport kills the child instead of an Arc cycle leaking
     // it and keeping the incoming channel open (audit loop 8).
@@ -171,8 +175,13 @@ impl JsonRpcTransport {
         Arc<Self>,
         crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
     )> {
-        let (child, stdin, stdout) =
-            crate::process::spawn_piped(binary, args, cwd, extra_env, "child process").await?;
+        let crate::process::PipedChild {
+            child,
+            stdin,
+            stdout,
+            stderr_tail,
+            mut stderr_task,
+        } = crate::process::spawn_piped(binary, args, cwd, extra_env, "child process").await?;
         let (incoming_tx, incoming_rx) = crate::transport_channel::transport_incoming_channel();
         let transport = Arc::new(JsonRpcTransport {
             label: label.to_string(),
@@ -183,9 +192,11 @@ impl JsonRpcTransport {
             closed: Arc::new(AtomicBool::new(false)),
             write_poisoned: Arc::new(AtomicBool::new(false)),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
+            stderr_tail,
             _child: Arc::new(Mutex::new(Some(child))),
         });
         let pending = transport.pending.clone();
+        let reader_stderr_tail = transport.stderr_tail.clone();
         let closed = transport.closed.clone();
         let child_weak: Weak<Mutex<Option<Child>>> = Arc::downgrade(&transport._child);
         let label = transport.label.clone();
@@ -258,14 +269,20 @@ impl JsonRpcTransport {
                     }
                 }
             }
+            // Settle stderr before failing pending: the
+            // child's final stderr line (the real startup /
+            // auth error) may still be in its pipe when
+            // stdout EOF lands.
+            crate::process::settle_stderr_tail(&mut stderr_task).await;
             closed.store(true, Ordering::SeqCst);
+            let suffix = crate::process::stderr_suffix(&reader_stderr_tail);
             let ended = if malformed_exceeded.load(Ordering::SeqCst) {
                 format!(
-                    "{label} process ended: {} consecutive malformed stdout lines",
+                    "{label} process ended: {} consecutive malformed stdout lines{suffix}",
                     crate::common::MAX_CONSECUTIVE_MALFORMED_LINES
                 )
             } else {
-                format!("{label} process ended")
+                format!("{label} process ended{suffix}")
             };
             let mut pending = pending.lock().unwrap();
             for (_, (_, tx)) in pending.drain() {
@@ -281,6 +298,13 @@ impl JsonRpcTransport {
     /// will ever be answered on this transport again.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Redacted bounded stderr suffix for session-level
+    /// process-ended errors (mid-turn channel close), which
+    /// are constructed outside this transport.
+    pub fn stderr_suffix(&self) -> String {
+        crate::process::stderr_suffix(&self.stderr_tail)
     }
 
     pub fn kill_child(&self) {
@@ -534,7 +558,11 @@ impl JsonRpcTransport {
         let _pending_guard = {
             let mut pending = self.pending.lock().unwrap();
             if self.closed.load(Ordering::SeqCst) {
-                return Err(Value::String(format!("{} process ended", self.label)));
+                return Err(Value::String(format!(
+                    "{} process ended{}",
+                    self.label,
+                    self.stderr_suffix()
+                )));
             }
             if pending.contains_key(&id) {
                 return Err(Value::String(format!(
@@ -562,7 +590,17 @@ impl JsonRpcTransport {
             "params": params,
         });
         if let Err(e) = self.send_line(&message).await {
-            return Err(Value::String(format!("send failed: {e}")));
+            // EPIPE against a just-died child beats the
+            // reader's process-ended drain: wait boundedly
+            // for the stderr tail so this startup error is
+            // not blind either.
+            let suffix = crate::process::wait_stderr_suffix(&self.stderr_tail).await;
+            let message = e.to_string();
+            return Err(Value::String(if message.contains("; stderr:") {
+                format!("send failed: {message}")
+            } else {
+                format!("send failed: {message}{suffix}")
+            }));
         }
         let wait = async {
             // The response's parse guard held the charge while
@@ -687,6 +725,7 @@ impl JsonRpcTransport {
         let child = self._child.clone();
         let pending = self.pending.clone();
         let label = self.label.clone();
+        let stderr_tail = self.stderr_tail.clone();
         let mut write_guard = crate::process::WriteGuard::armed(move || {
             // Partial frame in the pipe: poison first so no
             // queued writer reuses the stream, mark closed
@@ -699,8 +738,12 @@ impl JsonRpcTransport {
             let mut pending = pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ended = format!(
+                "{label} process ended{}",
+                crate::process::stderr_suffix(&stderr_tail)
+            );
             for (_, (_, tx)) in pending.drain() {
-                let _ = tx.send((Err(Value::String(format!("{label} process ended"))), None));
+                let _ = tx.send((Err(Value::String(ended.clone())), None));
             }
         });
         let result = crate::process::write_with_progress_deadline(
@@ -838,6 +881,40 @@ done
         .unwrap_err();
         assert!(err.to_string().contains("process ended"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn process_ended_error_carries_redacted_stderr_tail() {
+        // Startup death (Codex/ACP/MSP initialize shape): the
+        // real error is only on stderr. The pending request
+        // and a later request against the closed transport
+        // both carry the tail, redacted and bounded like
+        // Claude's, instead of a blind "process ended".
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(
+            dir.path(),
+            "die.sh",
+            "#!/bin/sh\nread -r line\necho 'auth exploded api_key=sk-fakefakefake1234' >&2\nexit 3\n",
+        );
+        let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.request("initialize", json!({})),
+        )
+        .await
+        .expect("startup death must fail pending, not hang")
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("process ended"), "{message}");
+        assert!(message.contains("; stderr: auth exploded"), "{message}");
+        assert!(!message.contains("sk-fakefakefake1234"), "{message}");
+        let err = transport
+            .request("initialize", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("; stderr: auth exploded"), "{err}");
     }
 
     #[tokio::test]

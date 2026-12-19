@@ -714,6 +714,37 @@ pub(crate) fn bound_permission_field(value: &str) -> String {
     agents_core::bound_permission_field(value)
 }
 
+/// Name a provider terminal value (`stopReason`, turn
+/// `status`) in a failure message: missing, non-string, and
+/// unknown values fail the turn instead of settling as fake
+/// success, and the message must say what actually arrived.
+/// Strings are redacted and bounded (provider-controlled
+/// text); non-strings name only their JSON type / scalar, so
+/// an object/array payload is never dumped into the error.
+pub(crate) fn bound_terminal_value(value: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    match value {
+        None => "<missing>".to_string(),
+        Some(Value::Null) => "null".to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(text)) => {
+            let prefix: String = text.chars().take(1024).collect();
+            let redacted = agents_core::subprocess::redact_cli_stderr(prefix.trim());
+            if redacted.chars().count() > 128 {
+                let head: String = redacted.chars().take(125).collect();
+                format!("{head}...")
+            } else if redacted.is_empty() {
+                "<empty>".to_string()
+            } else {
+                redacted
+            }
+        }
+        Some(Value::Array(_)) => "<array>".to_string(),
+        Some(Value::Object(_)) => "<object>".to_string(),
+    }
+}
+
 /// Pending permission answer targets (ACP `server_requests`,
 /// Codex approvals) with a generation token. `respond` removes
 /// the entry before the send await; a bare local lost it on
