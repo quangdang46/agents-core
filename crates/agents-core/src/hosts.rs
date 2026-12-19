@@ -14,6 +14,7 @@
 //! link lives in `agents-host-link`; multiplexing and routed scopes
 //! build on this store. See `docs/connected-hosts.md`.
 
+use crate::commit_gate::{claim_guard, CommitGuard};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -426,9 +427,18 @@ impl HostRegistry {
     /// Reload-mutate-rename under the cross-process flock (plus
     /// this instance's mutex, the non-Unix fallback). The closure
     /// reports whether it changed anything; clean results and
-    /// errors write nothing.
+    /// errors write nothing. A commit guard claims inside the
+    /// flock closure, after version/validation and before the
+    /// mutation (see [`CommitGuard`]): the flock wait (up to
+    /// 10s on a blocking thread abort cannot recall) is part of
+    /// the window a revocation can land in, so claiming before
+    /// the wait would let an evicted/attenuated session, or an
+    /// aborted handler, still register/retarget/remove a host.
+    /// Even a no-op repeat/absent remove claims, because the
+    /// caller's detached link-invalidate follows the commit.
     fn update_file<T>(
         &self,
+        guard: Option<&CommitGuard>,
         mutate: impl FnOnce(&mut HostsFile) -> crate::Result<(T, bool)>,
     ) -> crate::Result<T> {
         let _guard = self.lock.lock().unwrap();
@@ -440,6 +450,9 @@ impl HostRegistry {
             |file| {
                 check_hosts_version(file, &self.path)?;
                 validate_hosts_file(file, &self.path)?;
+                // Commit point: claim gate + epoch inside the
+                // flock, before anything mutates.
+                claim_guard(guard)?;
                 mutate(file)
             },
         )
@@ -457,7 +470,8 @@ impl HostRegistry {
 
     /// Add a registration. Unchanged repeat by the same producer +
     /// source key returns the saved entry; changed input without
-    /// `update` is an error.
+    /// `update` is an error. Unguarded local/CLI path; daemon
+    /// RPCs use [`Self::add_gated`].
     pub fn add(
         &self,
         producer: &str,
@@ -466,11 +480,27 @@ impl HostRegistry {
         target: HostTarget,
         update: bool,
     ) -> crate::Result<HostView> {
+        self.add_gated(producer, source_key, label, target, update, None)
+    }
+
+    /// [`Self::add`] with a commit guard claimed inside the
+    /// `hosts.json` flock (see `update_file`): eviction/
+    /// attenuation/abort during the flock wait registers
+    /// nothing (`permission_denied`).
+    pub fn add_gated(
+        &self,
+        producer: &str,
+        source_key: &str,
+        label: Option<String>,
+        target: HostTarget,
+        update: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<HostView> {
         check_host_field("producer", producer, MAX_HOST_PRODUCER_BYTES)?;
         check_host_field("sourceKey", source_key, MAX_HOST_SOURCE_KEY_BYTES)?;
         check_host_label(&label)?;
         validate_host_target(&target, false)?;
-        self.update_file(|file| {
+        self.update_file(guard.as_ref(), |file| {
             if let Some(existing) = file
                 .registrations
                 .iter_mut()
@@ -529,6 +559,8 @@ impl HostRegistry {
             .find(|r| r.registration_id == registration_id))
     }
 
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::update_gated`].
     pub fn update(
         &self,
         registration_id: &str,
@@ -536,11 +568,25 @@ impl HostRegistry {
         enabled: Option<bool>,
         replace_identity: bool,
     ) -> crate::Result<HostView> {
+        self.update_gated(registration_id, label, enabled, replace_identity, None)
+    }
+
+    /// [`Self::update`] with a commit guard claimed inside the
+    /// `hosts.json` flock: eviction/attenuation/abort during
+    /// the flock wait changes nothing (`permission_denied`).
+    pub fn update_gated(
+        &self,
+        registration_id: &str,
+        label: Option<Option<String>>,
+        enabled: Option<bool>,
+        replace_identity: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<HostView> {
         check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
         if let Some(label) = &label {
             check_host_label(label)?;
         }
-        self.update_file(|file| {
+        self.update_file(guard.as_ref(), |file| {
             let existing = file
                 .registrations
                 .iter_mut()
@@ -563,9 +609,22 @@ impl HostRegistry {
         })
     }
 
+    /// Unguarded local/CLI path; daemon RPCs use
+    /// [`Self::remove_gated`].
     pub fn remove(&self, registration_id: &str) -> crate::Result<bool> {
+        self.remove_gated(registration_id, None)
+    }
+
+    /// [`Self::remove`] with a commit guard claimed inside the
+    /// `hosts.json` flock: eviction/attenuation/abort during
+    /// the flock wait removes nothing (`permission_denied`).
+    pub fn remove_gated(
+        &self,
+        registration_id: &str,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<bool> {
         check_host_field("registrationId", registration_id, MAX_HOST_SERVER_ID_BYTES)?;
-        self.update_file(|file| {
+        self.update_file(guard.as_ref(), |file| {
             let before = file.registrations.len();
             file.registrations
                 .retain(|r| r.registration_id != registration_id);
@@ -605,7 +664,9 @@ impl HostRegistry {
         expected_target: Option<&HostTarget>,
     ) -> crate::Result<HostView> {
         check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
-        self.update_file(|file| {
+        // Identity pinning is link-layer work with no issuing
+        // session, so it stays on the unguarded path.
+        self.update_file(None, |file| {
             let existing = file
                 .registrations
                 .iter_mut()
@@ -671,8 +732,22 @@ impl HostRegistry {
         target: HostTarget,
         update: bool,
     ) -> crate::Result<HostView> {
+        self.add_gated_async(producer, source_key, label, target, update, None)
+            .await
+    }
+
+    /// [`Self::add_gated`] on the blocking pool.
+    pub async fn add_gated_async(
+        self: &Arc<Self>,
+        producer: String,
+        source_key: String,
+        label: Option<String>,
+        target: HostTarget,
+        update: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<HostView> {
         self.run_blocking(move |registry| {
-            registry.add(&producer, &source_key, label, target, update)
+            registry.add_gated(&producer, &source_key, label, target, update, guard)
         })
         .await
     }
@@ -694,15 +769,37 @@ impl HostRegistry {
         enabled: Option<bool>,
         replace_identity: bool,
     ) -> crate::Result<HostView> {
+        self.update_gated_async(registration_id, label, enabled, replace_identity, None)
+            .await
+    }
+
+    /// [`Self::update_gated`] on the blocking pool.
+    pub async fn update_gated_async(
+        self: &Arc<Self>,
+        registration_id: String,
+        label: Option<Option<String>>,
+        enabled: Option<bool>,
+        replace_identity: bool,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<HostView> {
         self.run_blocking(move |registry| {
-            registry.update(&registration_id, label, enabled, replace_identity)
+            registry.update_gated(&registration_id, label, enabled, replace_identity, guard)
         })
         .await
     }
 
     /// [`Self::remove`] on the blocking pool.
     pub async fn remove_async(self: &Arc<Self>, registration_id: String) -> crate::Result<bool> {
-        self.run_blocking(move |registry| registry.remove(&registration_id))
+        self.remove_gated_async(registration_id, None).await
+    }
+
+    /// [`Self::remove_gated`] on the blocking pool.
+    pub async fn remove_gated_async(
+        self: &Arc<Self>,
+        registration_id: String,
+        guard: Option<CommitGuard>,
+    ) -> crate::Result<bool> {
+        self.run_blocking(move |registry| registry.remove_gated(&registration_id, guard))
             .await
     }
 
@@ -969,6 +1066,147 @@ mod tests {
         }
         assert!(registry.remove(&view.registration_id).unwrap());
         assert!(!registry.remove(&view.registration_id).unwrap());
+    }
+
+    /// A gated host mutation queued on the `hosts.json` flock
+    /// (10s wait on a blocking thread abort cannot recall)
+    /// must commit nothing when the issuing session is evicted
+    /// (epoch bump) or its handler aborted (gate cancel)
+    /// during the wait: add registers nothing, update changes
+    /// nothing, remove removes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn gated_host_mutations_refused_when_evicted_or_aborted_during_flock_wait() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let seed = registry
+            .add(
+                "producer-a",
+                "key-1",
+                Some("Seed".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guard = |epoch: &Arc<AtomicU64>| {
+            Some(CommitGuard::new(
+                CommitGate::new(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ))
+        };
+        let hold_flock = || {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        // Wait until the spawned mutation holds the registry
+        // mutex, i.e. it is queued on the externally held
+        // flock and has not reached its commit point.
+        let wait_queued = |registry: &Arc<HostRegistry>| {
+            for _ in 0..400 {
+                if registry.lock.try_lock().is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("gated mutation never queued on the hosts flock");
+        };
+
+        // Add, evicted during the flock wait.
+        let external = hold_flock();
+        let add_registry = registry.clone();
+        let add_guard = guard(&epoch);
+        let add = std::thread::spawn(move || {
+            add_registry.add_gated(
+                "producer-a",
+                "key-2",
+                None,
+                target("ws://127.0.0.1:9999"),
+                false,
+                add_guard,
+            )
+        });
+        wait_queued(&registry);
+        epoch.fetch_add(1, Ordering::SeqCst); // eviction
+        drop(external);
+        let err = add.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(registry.list().unwrap().len(), 1, "revoked add registered");
+
+        // Update, handler aborted during the flock wait.
+        let external = hold_flock();
+        let gate = CommitGate::new();
+        let update_registry = registry.clone();
+        let update_id = seed.registration_id.clone();
+        let update_guard = Some(CommitGuard::new(
+            gate.clone(),
+            AuthorityEpochSnapshot::capture(epoch.clone()),
+        ));
+        let update = std::thread::spawn(move || {
+            update_registry.update_gated(
+                &update_id,
+                Some(Some("Nope".into())),
+                Some(false),
+                true,
+                update_guard,
+            )
+        });
+        wait_queued(&registry);
+        gate.cancel_if_pending(); // handler abort
+        drop(external);
+        let err = update.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        let listed = registry.list().unwrap();
+        assert_eq!(listed[0].label.as_deref(), Some("Seed"));
+        assert!(listed[0].enabled, "aborted update disabled the host");
+
+        // Remove, evicted during the flock wait.
+        let external = hold_flock();
+        let remove_registry = registry.clone();
+        let remove_id = seed.registration_id.clone();
+        let remove_guard = guard(&epoch);
+        let remove =
+            std::thread::spawn(move || remove_registry.remove_gated(&remove_id, remove_guard));
+        wait_queued(&registry);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(external);
+        let err = remove.join().unwrap().unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(registry.list().unwrap().len(), 1, "revoked remove removed");
+
+        // Positive controls: current-epoch gated add, update,
+        // and remove commit normally.
+        let added = registry
+            .add_gated(
+                "producer-a",
+                "key-2",
+                None,
+                target("ws://127.0.0.1:9999"),
+                false,
+                guard(&epoch),
+            )
+            .unwrap();
+        let updated = registry
+            .update_gated(
+                &seed.registration_id,
+                Some(Some("Renamed".into())),
+                Some(false),
+                false,
+                guard(&epoch),
+            )
+            .unwrap();
+        assert_eq!(updated.label.as_deref(), Some("Renamed"));
+        assert!(!updated.enabled);
+        assert!(registry
+            .remove_gated(&added.registration_id, guard(&epoch))
+            .unwrap());
+        assert_eq!(registry.list().unwrap().len(), 1);
     }
 
     #[test]

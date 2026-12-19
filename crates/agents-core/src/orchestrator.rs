@@ -15403,8 +15403,24 @@ impl AgentsCore {
         &self,
         patch: serde_json::Value,
     ) -> Result<ConfigPatchResult> {
+        self.update_daemon_config_gated_async(patch, None).await
+    }
+
+    /// [`Self::update_daemon_config_async`] with a commit
+    /// guard claimed inside the config flock (see
+    /// `DaemonConfigStore::apply_patch_gated`): the daemon's
+    /// `daemon.config.update` path, so eviction/attenuation/
+    /// abort during the flock wait patches nothing.
+    pub async fn update_daemon_config_gated_async(
+        &self,
+        patch: serde_json::Value,
+        guard: Option<CommitGuard>,
+    ) -> Result<ConfigPatchResult> {
         self.require_writable("update_daemon_config")?;
-        self.inner.config_store.apply_patch_async(patch).await
+        self.inner
+            .config_store
+            .apply_patch_gated_async(patch, guard)
+            .await
     }
 
     /// After a live provider-registry reload applied the
