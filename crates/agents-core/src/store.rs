@@ -260,6 +260,16 @@ pub fn timeline_row_to_item(row: &Value) -> Result<TimelineItem> {
     serde_json::from_value(Value::Object(item)).map_err(AgentsError::from)
 }
 
+/// Assigned source sequence of one appended source row,
+/// read without cloning or deserializing the row's item.
+fn appended_row_seq(row: &Value) -> Result<u64> {
+    row.get("seq")
+        .and_then(Value::as_i64)
+        .and_then(|seq| u64::try_from(seq).ok())
+        .filter(|seq| *seq >= 1)
+        .ok_or_else(|| AgentsError::storage("sqlite append row has no valid seq"))
+}
+
 /// Convert stored rows to typed items, skipping (with a
 /// warning) rows whose `type` this build does not understand —
 /// a newer/foreign writer's row must not fail the whole fetch.
@@ -497,6 +507,23 @@ impl SqliteTimeline {
         timeline_row_to_item(&row)
     }
 
+    /// Append one raw entry like [`SqliteTimeline::append_item`],
+    /// returning only the assigned source sequence. The
+    /// orchestrator's mirror fold needs nothing else, and
+    /// converting the stored row back to a `TimelineItem`
+    /// cloned and deserialized the whole item (text up to
+    /// the 256 KiB content bound) on every streamed chunk
+    /// just to read its `seq`.
+    pub fn append_item_seq(&self, agent_id: &str, item: &TimelineItem) -> Result<u64> {
+        let entry = timeline_item_to_entry(item)?;
+        let appended = self.append_entries(agent_id, std::slice::from_ref(&entry))?;
+        let row = appended
+            .rows
+            .first()
+            .ok_or_else(|| AgentsError::storage("sqlite append returned no row"))?;
+        appended_row_seq(row)
+    }
+
     /// Append a chunk of raw entries in one backend
     /// transaction (the fork copy), returning each entry's
     /// assigned source sequence in order for the mirror fold.
@@ -521,16 +548,7 @@ impl SqliteTimeline {
                 items.len()
             )));
         }
-        appended
-            .rows
-            .iter()
-            .map(|row| {
-                row.get("seq")
-                    .and_then(Value::as_i64)
-                    .and_then(|seq| u64::try_from(seq).ok())
-                    .ok_or_else(|| AgentsError::storage("sqlite batch append row has no valid seq"))
-            })
-            .collect()
+        appended.rows.iter().map(appended_row_seq).collect()
     }
 
     /// Backend append with first-use scope creation, shared
@@ -562,6 +580,25 @@ impl SqliteTimeline {
         agent_id: &str,
         item: &TimelineItem,
     ) -> Result<TimelineItem> {
+        let row = self.commit_provider_switch_row(agent_id, item)?;
+        timeline_row_to_item(&row)
+    }
+
+    /// Commit a provider-switch marker like
+    /// [`SqliteTimeline::commit_provider_switch_marker`],
+    /// returning only the marker's assigned sequence (the
+    /// orchestrator's mirror fold needs nothing else; see
+    /// [`SqliteTimeline::append_item_seq`]).
+    pub fn commit_provider_switch_marker_seq(
+        &self,
+        agent_id: &str,
+        item: &TimelineItem,
+    ) -> Result<u64> {
+        let row = self.commit_provider_switch_row(agent_id, item)?;
+        appended_row_seq(&row)
+    }
+
+    fn commit_provider_switch_row(&self, agent_id: &str, item: &TimelineItem) -> Result<Value> {
         let entry = timeline_item_to_entry(item)?;
         let committed = match self.store.commit_provider_switch(agent_id, &entry, None) {
             Ok(committed) => committed,
@@ -575,7 +612,7 @@ impl SqliteTimeline {
             }
             Err(e) => return Err(store_error(e)),
         };
-        timeline_row_to_item(&committed.row)
+        Ok(committed.row)
     }
 
     /// All active rows for the agent, oldest first. A timeline that was
@@ -1295,6 +1332,72 @@ mod tests {
         let head = timeline.head("a1").unwrap().unwrap();
         assert_eq!(head.seq, 2);
         assert_eq!(head.size, 1);
+    }
+
+    #[test]
+    fn append_item_seq_matches_append_item_and_marker_seq() {
+        // Seq-only appends must assign exactly the sequences
+        // the item-returning appends do — including folded
+        // chunks (source seq still consumed), tool-call
+        // updates, and the provider-switch marker — and
+        // leave identical stored rows.
+        let dir = tempfile::tempdir().unwrap();
+        let timeline = SqliteTimeline::open(dir.path()).unwrap();
+        let tool = |status: &str| {
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::ToolCall {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    input: Some(json!({ "command": "ls" })),
+                    status: Some(status.into()),
+                    error: None,
+                },
+            )
+        };
+        let switch = TimelineItem::new(
+            None,
+            TimelineKind::ProviderSwitch {
+                from_provider: "mock-a".into(),
+                to_provider: "mock-b".into(),
+                from_model: None,
+                to_model: None,
+                from_session_id: None,
+                to_session_id: None,
+                context: None,
+            },
+        );
+        let items = [
+            assistant("m1", "Hel", "t1"),
+            assistant("m1", "lo", "t1"),
+            tool("running"),
+            tool("completed"),
+        ];
+        for (index, item) in items.iter().enumerate() {
+            let seq_only = timeline.append_item_seq("seq-only", item).unwrap();
+            let stored = timeline.append_item("item", item).unwrap();
+            assert_eq!(seq_only, stored.seq, "item {index}");
+            assert_eq!(seq_only, index as u64 + 1, "item {index}");
+        }
+        let marker_seq = timeline
+            .commit_provider_switch_marker_seq("seq-only", &switch)
+            .unwrap();
+        let marker = timeline
+            .commit_provider_switch_marker("item", &switch)
+            .unwrap();
+        assert_eq!(marker_seq, marker.seq);
+        assert_eq!(marker_seq, 5);
+        // Same call_id after the switch opens a new row on
+        // both paths, with the same next source seq.
+        let after = tool("completed");
+        assert_eq!(
+            timeline.append_item_seq("seq-only", &after).unwrap(),
+            timeline.append_item("item", &after).unwrap().seq
+        );
+        assert_eq!(
+            serde_json::to_string(&timeline.load_items("seq-only").unwrap()).unwrap(),
+            serde_json::to_string(&timeline.load_items("item").unwrap()).unwrap()
+        );
     }
 
     #[test]

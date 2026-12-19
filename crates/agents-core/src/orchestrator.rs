@@ -9297,12 +9297,15 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         {
             let (agent_owned, item_owned) = (agent_id.to_string(), item.clone());
+            // Seq-only append: the mirror fold needs just the
+            // assigned source sequence, so the stored row is
+            // not cloned/deserialized back into an item here.
             let sqlite_result = self
                 .sqlite_blocking(move |sqlite| {
                     if commit_switch {
-                        sqlite.commit_provider_switch_marker(&agent_owned, &item_owned)
+                        sqlite.commit_provider_switch_marker_seq(&agent_owned, &item_owned)
                     } else {
-                        sqlite.append_item(&agent_owned, &item_owned)
+                        sqlite.append_item_seq(&agent_owned, &item_owned)
                     }
                 })
                 .await;
@@ -9312,8 +9315,8 @@ impl AgentsCore {
                     .entry(agent_id.to_string())
                     .or_insert_with(TimelineProjection::new);
                 return match result {
-                    Ok(stored) => {
-                        projection.append_stored(item, stored.seq);
+                    Ok(stored_seq) => {
+                        projection.append_stored(item, stored_seq);
                         Ok(())
                     }
                     // A failed commit must not advance the mirror
