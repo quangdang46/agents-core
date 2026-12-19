@@ -1,14 +1,52 @@
 # Remaining work
 
-Resumed 2026-12-18; loop 53 stacked on main `c0f9fb8`
-(12 units + docs, see Current state). Loop 52 is merged to
-main (`c0f9fb8`, PR #692).
+Resumed 2026-12-18; loop 54 stacked on main `1e3b9a8`
+(10 units + docs, see Current state). Loop 53 is merged to
+main (`1e3b9a8`, PR #693-#705).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 53 (2026-12-18, stacked on main `c0f9fb8`, 12 units
+- Loop 54 (2026-12-18, stacked on main `1e3b9a8`, 10 units
+  + docs): commit gate (session authority epoch) extended
+  to the remaining flock-bound mutations — schedule
+  create/update/pause/resume/delete, skills
+  save-selection/reconcile/uninstall/import-legacy, host
+  add/update/remove + daemon config patch (claim inside
+  the flock), credential/principal revoke, agent
+  archive/delete/metadata/detach/attention-acknowledge/
+  mode/model, workspace labels/title/pin/metadata, and
+  workspace create/archive/restore + agent create as
+  detached gated units (epoch rechecked at each commit
+  point, rollback between points); abort/eviction before
+  the claim commits nothing (`permission_denied`), abort
+  after it completes eviction/teardown/persist/reload
+  detached, unguarded wrappers keep CLI/MCP/local trust.
+  Auth eviction serialized against the revalidation tick,
+  daemon tests de-flaked; provider abort/close/interrupt
+  settle canceled with the session dead (CLI/MSP/OpenCode/
+  Pi); plugin provider-session/worktree long-call
+  deadlines and shutdown/stop abort group-kill, host-link
+  long forwards, hello-write/reap bounds and
+  reconnect-policy clamp; MCP `agent_logs`, enriched
+  list rows, `promote_queued_message` marked destructive;
+  CLI daemon config get/update, agent
+  mode/model/metadata/detach/attention and workspace
+  title/metadata parity. Docs: settled turn-error codes
+  (`turn_failed`/`permission_blocked`/`turn_aborted`/
+  `turn_event_budget_exceeded`) listed in cli.md and
+  rpc-index.md with drift-test literals, docs CI paths
+  deduped and synced to pull_request. Tests 1822 passed / 0 failed /
+  2 ignored measured workspace stack head (loop 53 baseline
+  1793). Real 4-provider dogfood NOT claimed in
+  coordinator env (key absent) — parent re-runs the real
+  gate before shipping. Backlog remaining: receipt
+  retention TTL (owner); remaining new-angle audit
+  leftovers; owner/design/external list otherwise
+  unchanged.
+- Loop 53 (2026-12-18, merged to main `1e3b9a8` through
+  PR #693-#705, 12 units
   + docs): detached/gated commit audit — schedule claim +
   fire-spawn as one detached unit (generation rechecked
   inside the flock), password/pairing commits gated inside
@@ -41,13 +79,9 @@ from scratch.
   workspace stack head (loop 52 baseline 1763); fmt
   --check CI package list clean on every loop-53 branch. Real 4-provider dogfood NOT claimed
   in coordinator env — parent re-runs real gate before
-  shipping. Backlog remaining: receipt retention TTL
-  (owner); generic commit-after-evict treatment for the
-  remaining flock-bound mutations (extend the
-  detached/gated pattern or document accepted
-  commit-after-evict per mutation — decision/audit
-  leftover); remaining new-angle audit leftovers;
-  owner/design/external list otherwise unchanged.
+  shipping. Receipt retention TTL (owner) remains
+  backlog; the generic commit-after-evict treatment for
+  the remaining flock-bound mutations landed in loop 54.
 - Loop 52 (2026-12-18, merged to main `c0f9fb8` through PR #692, 12 units
   + docs): size estimators charge deep subtrees past the
   former depth cut and empty containers in stored extras;
@@ -768,12 +802,11 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1412 passed / 0 failed / 2 ignored (measured workspace,
-  loop 43 stack head).
+- Tests: 1822 passed / 0 failed / 2 ignored (measured workspace,
+  loop 54 stack head; loop 53 baseline 1793).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
-  Clippy workspace `--all-targets` clean at loop 41 head;
-  clippy is advisory in CI,
-  not a required gate (owner decision below).
+  Clippy is advisory in CI, not a required gate (owner
+  decision below).
 - Providers proven live end-to-end: Codex AppServer, Claude Code
   interactive, OpenCode serve, Pi RPC, ACP generic, custom
   `extends` providers, mock. Dogfooded: daemon auth/pairing,
@@ -809,9 +842,10 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loops 33-44 since loop 32 (1412 tests at loop 43 head;
-   real 4-provider dogfood PASS on main `c35b7d0`, loop 43
-   real gate still owed by parent with provider key).
+   Loop 54 is stacked on main `1e3b9a8` (loop 53 baseline
+   1793 tests; loop 54 count and the real 4-provider
+   dogfood gate are owed by parent — key absent in the
+   coordinator env, not claimed).
 2. Loop-44 audit backlog, if still real on re-check:
    registry/workspace/schedule/config/host sync IO
    (flock + read + fsync) inline under global locks on

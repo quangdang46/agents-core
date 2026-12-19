@@ -378,8 +378,16 @@ creation checking out a branch another worktree holds),
 (CLI alias spelling; the wire code is `invalid_request`),
 `message_id_conflict`, `agent_request_outcome_unknown`,
 `rewind_unsupported`, `fork_unsupported`, `rate_limited`,
-`turn_failed`, and per-operation `*_failed` codes for unmapped
-failures). The remaining typed wire codes are
+and per-operation `*_failed` codes for unmapped failures).
+A turn that settles in error is not an `rpc_error`: the
+settled payload (`agent.run`, a dispatched switch/promote)
+and the agent record's `lastErrorCode` carry `error` plus a
+machine `code` — `turn_failed` (generic, including a
+session that never opens), `permission_blocked`,
+`turn_aborted` (the turn was dropped before it settled),
+or `turn_event_budget_exceeded` (the queued event/byte
+budget was exceeded and the event stream truncated).
+The remaining typed wire codes are
 `core_not_started`, `core_already_started`, `read_only`,
 `agent_archived`, `agent_already_exists`,
 `agent_record_corrupt`, `workspace_label_already_exists`,
@@ -397,4 +405,6 @@ the typed `timeout` code on every plugin RPC, never the
 CLI callers exit `124` like the local plugin commands.
 Branch on `code`, not on the human-readable `message`. The
 drift test asserts every error-code literal in the daemon
-dispatch/auth code and every `wire_code` value is named here.
+dispatch/auth code, every `wire_code` value, and every
+settled turn-error code above is named here (and in
+docs/cli.md).

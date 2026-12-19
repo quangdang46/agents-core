@@ -6,7 +6,45 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 53 (2026-12-18, stacked on main `c0f9fb8`, 12 units
+- Loop 54 (2026-12-18, stacked on main `1e3b9a8`, 10 units
+  + docs): commit gate (session authority epoch) extended
+  to the remaining flock-bound mutations — schedule
+  create/update/pause/resume/delete, skills
+  save-selection/reconcile/uninstall/import-legacy, host
+  add/update/remove + daemon config patch (claim inside
+  the flock), credential/principal revoke, agent
+  archive/delete/metadata/detach/attention-acknowledge/
+  mode/model, workspace labels/title/pin/metadata, and
+  workspace create/archive/restore + agent create as
+  detached gated units (epoch rechecked at each commit
+  point, rollback between points); abort/eviction before
+  the claim commits nothing (`permission_denied`), abort
+  after it completes eviction/teardown/persist/reload
+  detached, unguarded wrappers keep CLI/MCP/local trust.
+  Auth eviction serialized against the revalidation tick,
+  daemon tests de-flaked; provider abort/close/interrupt
+  settle canceled with the session dead (CLI/MSP/OpenCode/
+  Pi); plugin provider-session/worktree long-call
+  deadlines and shutdown/stop abort group-kill, host-link
+  long forwards, hello-write/reap bounds and
+  reconnect-policy clamp; MCP `agent_logs`, enriched
+  list rows, `promote_queued_message` marked destructive;
+  CLI daemon config get/update, agent
+  mode/model/metadata/detach/attention and workspace
+  title/metadata parity. Docs: settled turn-error codes
+  (`turn_failed`/`permission_blocked`/`turn_aborted`/
+  `turn_event_budget_exceeded`) listed in cli.md and
+  rpc-index.md with drift-test literals, docs CI paths
+  deduped and synced to pull_request. Tests 1822 passed / 0 failed /
+  2 ignored measured workspace stack head (loop 53 baseline
+  1793). Real 4-provider dogfood NOT claimed in
+  coordinator env (key absent) — parent re-runs the real
+  gate before shipping. Backlog remaining: receipt
+  retention TTL (owner); remaining new-angle audit
+  leftovers; owner/design/external list otherwise
+  unchanged.
+- Loop 53 (2026-12-18, merged to main `1e3b9a8` through
+  PR #693-#705, 12 units
   + docs): detached/gated commit audit — schedule claim +
   fire-spawn as one detached unit (generation rechecked
   inside the flock), password/pairing commits gated inside
@@ -39,13 +77,9 @@ this file keeps only facts that are still load-bearing.
   workspace stack head (loop 52 baseline 1763); fmt
   --check CI package list clean on every loop-53 branch. Real 4-provider dogfood NOT claimed
   in coordinator env — parent re-runs real gate before
-  shipping. Backlog remaining: receipt retention TTL
-  (owner); generic commit-after-evict treatment for the
-  remaining flock-bound mutations (extend the
-  detached/gated pattern or document accepted
-  commit-after-evict per mutation — decision/audit
-  leftover); remaining new-angle audit leftovers;
-  owner/design/external list otherwise unchanged.
+  shipping. Receipt retention TTL (owner) remains
+  backlog; the generic commit-after-evict treatment for
+  the remaining flock-bound mutations landed in loop 54.
 - Loop 52 (2026-12-18, merged to main `c0f9fb8` through PR #692, 12 units
   + docs): size estimators charge deep subtrees past the
   former depth cut and empty containers in stored extras;
@@ -1349,10 +1383,12 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop-37 audit backlog shipped in loop 38 (above).
-  Owner/design list below is unchanged in loop 38.
-  Real 4-provider dogfood PASS on main `c35b7d0`;
-  loop-38 real gate pending parent (key absent here).
+- Loop 54 is stacked on main `1e3b9a8` (above); receipt
+  retention TTL (owner) and remaining new-angle audit
+  leftovers are the backlog. Owner/design list below is
+  unchanged in loop 54. Real 4-provider dogfood NOT
+  claimed for loop 54 (key absent in coordinator env) —
+  parent re-runs the real gate before shipping.
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
