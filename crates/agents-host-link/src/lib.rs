@@ -3013,15 +3013,32 @@ mod tests {
             .unwrap()
             .insert("reg".to_string(), link.clone());
         // Contend the links lock so invalidate blocks inside
-        // its first poll, then abort it there.
-        let guard = links.links.lock().unwrap();
+        // its first poll, then abort it there. The lock is
+        // held on a std thread, not across an await in this
+        // task: holding a std mutex across `.await` is exactly
+        // what this test must not model.
+        let (acquired_tx, acquired_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let links = links.clone();
+            std::thread::spawn(move || {
+                let _guard = links.links.lock().unwrap();
+                let _ = acquired_tx.send(());
+                let _ = release_rx.recv();
+            })
+        };
+        acquired_rx.await.unwrap();
         let task = {
             let links = links.clone();
             tokio::spawn(async move { links.invalidate("reg").await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         task.abort();
-        drop(guard);
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || holder.join())
+            .await
+            .unwrap()
+            .unwrap();
         let _ = task.await;
         assert!(!link.is_alive(), "aborted invalidate left the link up");
         assert!(links.links.lock().unwrap().is_empty());
