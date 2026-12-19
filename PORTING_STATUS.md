@@ -6,8 +6,57 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 54 (2026-12-18, stacked on main `1e3b9a8`, 10 units
-  + docs): commit gate (session authority epoch) extended
+- Loop 55 (2026-12-19, stacked on main `6065a89`, 12 units
+  + docs): OpenCode unauthenticated-retry hang — serve
+  busy/retry, the user echo, and the empty assistant
+  placeholder no longer count as progress, so the 90s
+  first-progress abort fires instead of hanging past 180s
+  on the timeout-less POST /message (a retry/error report
+  after real progress starts the same bounded stall watch;
+  part-cap truncation marker, incremental part accounting,
+  linear SSE scan); auth commit order — claim the commit
+  gate before the authority recheck, pairing issuer
+  grants+binding+epoch snapshotted atomically,
+  notifyOnFinish and plugin-settings persists gated on the
+  session epoch; provider one-shot drain bounded after
+  leader exit (30s/128MiB), prompt-writer EPIPE surfaced,
+  Pi graceful shutdown group-kills grandchildren,
+  malformed-line threshold (100 consecutive) for
+  JSON-RPC/Pi/Claude, Claude permission_denials and
+  cached-usage caps; CLI parity — workspace-create RPC/MCP
+  aliases (`localCheckout`, `checkout-branch`), `host ls
+  --json` selfServerId, skills commands/docs; timeline
+  rewind and fork commits gated on the session epoch
+  (journal rollback, queue hold reopened on refusal);
+  eviction on virtual-channel exit and at physical
+  disconnect before the writer flush, agent.stop holds and
+  persists the queue before interrupting; plugin bounds —
+  output floods share the host-callback token bucket,
+  tool/session payload caps, hook dispatch refused past
+  shutdown; daemon/host-link bounds — probe recheck,
+  keepalive coalescing, binary-frame window budget,
+  fan-out `agent.invalidated` on snapshot/removal races,
+  signal handlers installed before bind; MCP
+  respond_to_permission routed by serverId; CLI logs
+  agent.logs parity — whole-turns, cursor
+  epoch/retirement, full wire envelope local and routed;
+  workspace.script.run RPC (workspace.write only,
+  feature-flagged, host-link forwardable) with CLI
+  run-script and MCP run_script serverId routing; examples
+  subscribe streaming (daemon-client.py --subscribe,
+  embedded subscribe_agent) and a total stdin frame-write
+  deadline bounding slow-drip lock hold. Tests 1869
+  passed / 0 failed / 2 ignored measured workspace stack
+  head (loop 54 baseline 1822); fmt and clippy clean on
+  every loop-55 branch. Real 4-provider dogfood NOT
+  claimed (provider key absent) — the OpenCode unauth hang
+  above was found in real use and treated in unit 1;
+  parent retests it with the real gate before shipping.
+  Backlog remaining: receipt retention TTL (owner);
+  owner/design/external list otherwise unchanged.
+- Loop 54 (2026-12-18, merged to main `6065a89` through
+  PR #706-#716, 10 units + docs): commit gate (session
+  authority epoch) extended
   to the remaining flock-bound mutations — schedule
   create/update/pause/resume/delete, skills
   save-selection/reconcile/uninstall/import-legacy, host
@@ -1383,12 +1432,13 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop 54 is stacked on main `1e3b9a8` (above); receipt
-  retention TTL (owner) and remaining new-angle audit
-  leftovers are the backlog. Owner/design list below is
-  unchanged in loop 54. Real 4-provider dogfood NOT
-  claimed for loop 54 (key absent in coordinator env) —
-  parent re-runs the real gate before shipping.
+- Loop 55 is stacked on main `6065a89` (above); receipt
+  retention TTL (owner) is the backlog. Owner/design list
+  below is unchanged in loop 55. Real 4-provider dogfood
+  NOT claimed for loop 55 (key absent) — parent re-runs
+  the real gate before shipping, including retesting the
+  OpenCode unauthenticated-retry hang treatment from
+  unit 1.
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
