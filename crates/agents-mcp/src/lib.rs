@@ -820,7 +820,13 @@ impl CoreToolExecutor {
                             )
                             .await
                             .map_err(ToolCallError)?;
-                        Some(retimed_cadence(&list, schedule_id, timezone)?)
+                        // `list` carries its retained-reply
+                        // charge; it drops (releasing it)
+                        // here, before the update call below,
+                        // once the cadence is read from it.
+                        let cadence = retimed_cadence(&list, schedule_id, timezone)?;
+                        drop(list);
+                        Some(cadence)
                     }
                     _ => None,
                 };
@@ -950,13 +956,20 @@ impl CoreToolExecutor {
                 let tool = RoutedTool::from_name(name).ok_or_else(|| {
                     ToolCallError(format!("tool '{name}' does not accept serverId routing"))
                 })?;
-                Ok(normalize_routed_result(
+                // Hold the retained-reply charge until the
+                // payload is normalized (consumed); the
+                // normalized result is this process's own
+                // allocation from there.
+                let (payload, retained) = payload.into_parts();
+                let normalized = normalize_routed_result(
                     tool,
                     payload,
                     server_id,
                     finish_subscription_id.as_deref(),
                     args,
-                ))
+                );
+                drop(retained);
+                Ok(normalized)
             }
             .await,
         )

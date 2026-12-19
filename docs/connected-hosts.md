@@ -249,6 +249,16 @@ included, charges its estimated parse expansion to the shared
 parse budget (see [rpc-index.md](rpc-index.md)) before parsing;
 a frame that does not fit drops the link outcome-unknown
 instead of expanding unbounded, and the next call reconnects.
+A correlated reply tree then charges a retained-reply budget
+before handoff to its waiter — 256 MiB per link (the outbound
+transport budget) and 512 MiB across all links (the shared
+parse budget), charged at the estimated tree size — held
+until the consumer has consumed and dropped the reply. A
+reply that does not fit is discarded and that call alone
+fails `resource_limit` with outcome unknown (the destination
+already ran the RPC); the link stays up. One maximum-size
+string-heavy reply, such as a full timeline page, fits the
+per-link budget with headroom to spare.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
 and queued outbound frames/bytes. On the destination, virtual channels reserve against the

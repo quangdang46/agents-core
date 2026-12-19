@@ -1972,7 +1972,12 @@ fn plugin_rpc_error(
 /// Host-link errors are strings; the unknown-registration
 /// message is the `HostNotFound` display text, and it keeps
 /// the `host_not_found` code (CLI exit 3) instead of
-/// flattening into `host_error`.
+/// flattening into `host_error`. Typed prefixes keep their
+/// code likewise: a retained-reply / transport / queue
+/// budget refusal is `resource_limit` on the wire, not
+/// `host_error`, so callers can tell a retryable budget
+/// refusal (outcome unknown for a discarded reply) from a
+/// destination failure.
 fn host_string_error_code(message: &str) -> &'static str {
     if message.starts_with("no host registration '") {
         "host_not_found"
@@ -1980,6 +1985,8 @@ fn host_string_error_code(message: &str) -> &'static str {
         "invalid_request"
     } else if message.starts_with("permission_denied") {
         "permission_denied"
+    } else if message.starts_with("resource_limit") {
+        "resource_limit"
     } else {
         "host_error"
     }
@@ -9946,14 +9953,25 @@ async fn dispatch_admitted_inner(
                 )
                 .await
             {
-                Ok(result) => send(
-                    out,
-                    rpc_response(
-                        "host.call",
-                        request_id,
-                        json!({ "registrationId": registration_id, "rpc": rpc, "result": result }),
-                    ),
-                ),
+                Ok(reply) => {
+                    // Hold the retained-reply charge across
+                    // serialize+queue: `send` consumes the
+                    // tree synchronously, and the queued text
+                    // is then bounded by the outbound budget.
+                    // Releasing at `call_gated` return would
+                    // let concurrent handlers retain reply
+                    // trees past the budget while serializing.
+                    let (result, retained) = reply.into_parts();
+                    send(
+                        out,
+                        rpc_response(
+                            "host.call",
+                            request_id,
+                            json!({ "registrationId": registration_id, "rpc": rpc, "result": result }),
+                        ),
+                    );
+                    drop(retained);
+                }
                 Err(e) if e.starts_with("permission_denied") => {
                     err(out, request_id, "permission_denied", &e)
                 }
@@ -14909,6 +14927,13 @@ mod error_code_tests {
         assert_eq!(
             host_string_error_code("no host registration 'h1'"),
             "host_not_found"
+        );
+        assert_eq!(
+            host_string_error_code(
+                "resource_limit: host reply retained-byte budget exceeded; \
+                 reply discarded (outcome unknown)"
+            ),
+            "resource_limit"
         );
         assert_eq!(host_string_error_code("connect refused"), "host_error");
     }

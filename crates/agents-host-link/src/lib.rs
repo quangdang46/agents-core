@@ -110,7 +110,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// before parsing (see [`charge_host_frame_parse`]): the
 /// unsolicited window alone left a solicited 100 MiB
 /// number-dense reply expanding past 1 GiB uncharged, times
-/// every link reader.
+/// every link reader. The parse guard alone still released
+/// at handoff to the waiter, so solicited reply trees could
+/// pile up retained past it (100 MiB frame x 256 pending);
+/// they now charge the retained-reply budget below, held
+/// until the consumer drops the reply.
 const MAX_PRE_HELLO_FRAMES: u32 = 16;
 const MAX_PRE_HELLO_BYTES: usize = 1024 * 1024;
 const MAX_UNSOLICITED_BYTES_PER_MIN: usize = 16 * 1024 * 1024;
@@ -124,6 +128,129 @@ fn charge_host_frame_parse(
     text: &str,
 ) -> Option<agents_core::parse_budget::ParseGuard> {
     budget.try_acquire_json(text.as_bytes())
+}
+
+/// Retained solicited-reply budget, per link. Aligned with
+/// the existing per-link outbound transport budget
+/// (`HostTransportBudget`, 256 MiB): a link may retain as
+/// much reply tree as it may queue outbound. One maximum
+/// 100 MiB string-heavy frame (a full timeline page is the
+/// legit large reply; `agent.logs` pages cap at 1000
+/// entries, so its tree tracks its raw size) charges
+/// ~100 MiB of tree and fits with >2x headroom, as do two
+/// concurrent maximum frames; the 256-pending pile-up past
+/// that is refused per call instead of retained.
+pub const MAX_RETAINED_REPLY_BYTES_PER_LINK: usize =
+    agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT as usize;
+/// Retained solicited-reply budget across every link in
+/// the process. Aligned with the shared parse budget
+/// (512 MiB): retained reply trees in total are bounded by
+/// the same total the process already budgets for parse
+/// expansion, and per-link caps alone would scale with
+/// registration count. Two links can each hold their full
+/// per-link budget; a third link's large replies refuse
+/// until retained replies are consumed.
+pub const MAX_RETAINED_REPLY_BYTES_GLOBAL: usize =
+    agents_core::parse_budget::MAX_SHARED_PARSE_BYTES;
+
+/// Byte account for retained replies. Reuses the parse
+/// budget's try-acquire RAII account; the charge is the
+/// estimated retained tree (see [`retained_reply_charge`]),
+/// not parse expansion.
+type RetainedReplyBudget = agents_core::parse_budget::ParseBudget;
+
+/// Process-wide retained-reply account shared by every
+/// manager/link in the process (daemon and embedded MCP
+/// managers alike), like the shared parse budget.
+fn shared_retained_reply_budget() -> Arc<RetainedReplyBudget> {
+    static SHARED: std::sync::OnceLock<Arc<RetainedReplyBudget>> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| RetainedReplyBudget::new(MAX_RETAINED_REPLY_BYTES_GLOBAL))
+        .clone()
+}
+
+/// Estimated retained tree bytes of one solicited reply:
+/// the parse charge (raw text + estimated `Value` tree)
+/// minus the raw text, which drops at handoff. Charging
+/// raw length instead would let number/object-dense trees
+/// retain many times their charge; charging the full parse
+/// charge would double-count text nobody retains and halve
+/// the concurrent legit replies the budgets above admit.
+fn retained_reply_charge(parse_charge: usize, text_len: usize) -> usize {
+    parse_charge.saturating_sub(text_len).max(1)
+}
+
+/// RAII retained-reply charge against the per-link and
+/// global budgets. Held by [`HostReply`] until the
+/// consumer has consumed (serialized / normalized /
+/// observed) and dropped it; dropping releases both
+/// accounts on every path — waiter timeout/abort (the
+/// oneshot payload drops), consumer drop, link close.
+#[derive(Debug)]
+pub struct RetainedReplyGuard {
+    per_link: agents_core::parse_budget::ParseGuard,
+    _global: agents_core::parse_budget::ParseGuard,
+}
+
+impl RetainedReplyGuard {
+    /// Bytes charged against each budget for this reply.
+    pub fn charged_bytes(&self) -> usize {
+        self.per_link.charged_bytes()
+    }
+}
+
+/// Charge one solicited reply against the per-link budget
+/// first (local fairness), then the global budget. `None`
+/// = refused; a per-link charge taken before a global
+/// refusal releases as it drops. Try-acquire only: the
+/// reader never queues a retained tree behind the budget.
+fn try_retain_reply(
+    per_link: &Arc<RetainedReplyBudget>,
+    global: &Arc<RetainedReplyBudget>,
+    charge: usize,
+) -> Option<RetainedReplyGuard> {
+    let per_link = per_link.try_acquire(charge)?;
+    let global = global.try_acquire(charge)?;
+    Some(RetainedReplyGuard {
+        per_link,
+        _global: global,
+    })
+}
+
+/// One solicited reply payload plus its retained-byte
+/// charge. Derefs to the payload for inspection; consumers
+/// that move the payload onward use
+/// [`HostReply::into_parts`] and hold the guard until the
+/// payload has been consumed (the daemon holds it across
+/// serialize+queue, MCP across normalize), so the budget
+/// is released when the retained tree actually drops, not
+/// at reader handoff.
+#[derive(Debug)]
+pub struct HostReply {
+    value: Value,
+    retained: RetainedReplyGuard,
+}
+
+impl HostReply {
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Split into payload and its retained charge. Hold
+    /// the guard until the payload is consumed/dropped;
+    /// dropping it early re-opens the uncharged-retention
+    /// hole this type exists to close.
+    pub fn into_parts(self) -> (Value, RetainedReplyGuard) {
+        (self.value, self.retained)
+    }
+}
+
+impl std::ops::Deref for HostReply {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.value
+    }
 }
 
 /// Move the `payload` out of a correlated reply (unwrapping a
@@ -592,6 +719,13 @@ struct Link {
     /// ([`BudgetReservation`]) over a synchronous mutex, so no
     /// abort path can leak one.
     budget: TransportBudget,
+    /// Retained solicited-reply accounts (see
+    /// [`MAX_RETAINED_REPLY_BYTES_PER_LINK`]): this link's
+    /// own account plus the process-wide one. The reader
+    /// charges both before handing a reply tree to its
+    /// waiter; the guard travels with the reply.
+    reply_budget: Arc<RetainedReplyBudget>,
+    reply_budget_global: Arc<RetainedReplyBudget>,
     /// `alive`, `pending`, and the virtual-channel LRU under one
     /// synchronous lock: a call inserts its pending entry (with
     /// its channel) only while alive, and close marks dead +
@@ -626,7 +760,7 @@ struct Link {
 /// plain forwarding), so a destination channel close fails
 /// exactly its calls instead of leaving them to hang.
 struct PendingEntry {
-    tx: oneshot::Sender<Result<Value, String>>,
+    tx: oneshot::Sender<Result<HostReply, String>>,
     channel_id: Option<String>,
     channel_generation: u64,
 }
@@ -720,7 +854,7 @@ impl Link {
     fn insert_pending(
         &self,
         request_id: String,
-        tx: oneshot::Sender<Result<Value, String>>,
+        tx: oneshot::Sender<Result<HostReply, String>>,
     ) -> Result<(), PendingInsertError> {
         self.insert_pending_on_channel(request_id, tx, None)
             .map(|_| ())
@@ -738,7 +872,7 @@ impl Link {
     fn insert_pending_on_channel(
         &self,
         request_id: String,
-        tx: oneshot::Sender<Result<Value, String>>,
+        tx: oneshot::Sender<Result<HostReply, String>>,
         channel_id: Option<String>,
     ) -> Result<Admission, PendingInsertError> {
         let mut state = self.lock_state();
@@ -820,7 +954,7 @@ impl Link {
         &self,
         request_id: &str,
         envelope_channel: Option<&str>,
-    ) -> Option<oneshot::Sender<Result<Value, String>>> {
+    ) -> Option<oneshot::Sender<Result<HostReply, String>>> {
         let mut state = self.lock_state();
         match state.pending.get(request_id) {
             Some(entry)
@@ -927,7 +1061,7 @@ impl Link {
     fn handle_channel_closed(
         &self,
         channel_id: &str,
-    ) -> Vec<oneshot::Sender<Result<Value, String>>> {
+    ) -> Vec<oneshot::Sender<Result<HostReply, String>>> {
         let mut state = self.lock_state();
         let ack_generation = state
             .outstanding_channel_closes
@@ -963,7 +1097,7 @@ impl Link {
 
     /// Mark dead and drain pending atomically; the caller sends
     /// the outcome-unknown errors after releasing the lock.
-    fn close_state(&self) -> Vec<oneshot::Sender<Result<Value, String>>> {
+    fn close_state(&self) -> Vec<oneshot::Sender<Result<HostReply, String>>> {
         let mut state = self.lock_state();
         state.alive = false;
         state.channels.clear();
@@ -1154,6 +1288,14 @@ pub struct HostLinkManager {
     ssh_program: String,
     /// Per-link outbound budget limit; injectable for tests.
     transport_budget_limit: i64,
+    /// Per-link retained-reply budget limit; injectable
+    /// for tests (see [`MAX_RETAINED_REPLY_BYTES_PER_LINK`]).
+    reply_budget_limit_per_link: usize,
+    /// Global retained-reply account: the process-wide
+    /// shared account by default, replaceable in tests so
+    /// a small injected global does not leak charges into
+    /// (or observe charges from) parallel tests.
+    reply_budget_global: Arc<RetainedReplyBudget>,
     /// Prompt-RPC response deadline; injectable for tests.
     /// Long RPCs ignore it (see `call_timeout`).
     call_timeout: Duration,
@@ -1184,6 +1326,8 @@ impl HostLinkManager {
             ssh_program: "ssh".to_string(),
             transport_budget_limit:
                 agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
+            reply_budget_limit_per_link: MAX_RETAINED_REPLY_BYTES_PER_LINK,
+            reply_budget_global: shared_retained_reply_budget(),
             call_timeout: CALL_TIMEOUT,
             disconnect_epoch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -1215,6 +1359,18 @@ impl HostLinkManager {
     /// 256 MiB). Exists so tests can inject a small budget.
     pub fn with_transport_budget_limit(mut self, limit: i64) -> Self {
         self.transport_budget_limit = limit;
+        self
+    }
+
+    /// Override the retained-reply budget limits (defaults
+    /// [`MAX_RETAINED_REPLY_BYTES_PER_LINK`] per link and
+    /// the process-wide [`MAX_RETAINED_REPLY_BYTES_GLOBAL`]
+    /// account). Exists so tests can inject small budgets;
+    /// the global override is a fresh account owned by this
+    /// manager, so injected charges stay isolated.
+    pub fn with_reply_budget_limits(mut self, per_link: usize, global: usize) -> Self {
+        self.reply_budget_limit_per_link = per_link;
+        self.reply_budget_global = RetainedReplyBudget::new(global);
         self
     }
 
@@ -1565,6 +1721,8 @@ impl HostLinkManager {
             target: registration.target.clone(),
             tx,
             budget,
+            reply_budget: RetainedReplyBudget::new(self.reply_budget_limit_per_link),
+            reply_budget_global: self.reply_budget_global.clone(),
             state: StdMutex::new(LinkState::new()),
             server_id,
             permissions,
@@ -1660,9 +1818,14 @@ impl HostLinkManager {
                         // solicited replies included; refusal
                         // drops the link outcome-unknown rather
                         // than expand past the shared budget.
-                        // The guard releases after the payload
-                        // is handed to its waiter below.
-                        let Some(_parse_guard) = charge_host_frame_parse(&parse_budget, &text)
+                        // The parse guard releases after handoff
+                        // below, but a solicited payload first
+                        // charges the retained-reply budget
+                        // (per-link + global), whose guard
+                        // travels with the tree until the
+                        // consumer drops it — handoff is not
+                        // where retention ends.
+                        let Some(parse_guard) = charge_host_frame_parse(&parse_budget, &text)
                         else {
                             break;
                         };
@@ -1766,10 +1929,51 @@ impl HostLinkManager {
                                 }
                             }
                             Some((tx, Some(error))) => {
+                                // Bounded code/message strings
+                                // only; no retained tree, no
+                                // retained-reply charge.
                                 let _ = tx.send(Err(error));
                             }
                             Some((tx, None)) => {
-                                let _ = tx.send(Ok(take_reply_payload(value)));
+                                // Charge the retained tree
+                                // before handoff. Refusal
+                                // discards this reply only —
+                                // typed `resource_limit`, and
+                                // outcome unknown because the
+                                // destination already ran the
+                                // RPC; claiming it never ran
+                                // would invite a duplicate
+                                // mutation on retry. The link
+                                // and sibling calls stay up,
+                                // unlike a parse-budget refusal.
+                                // A waiter already gone
+                                // (timeout/abort) drops the
+                                // payload and guard with the
+                                // failed send, releasing both
+                                // accounts.
+                                let charge =
+                                    retained_reply_charge(parse_guard.charged_bytes(), text_len);
+                                match try_retain_reply(
+                                    &reader_link.reply_budget,
+                                    &reader_link.reply_budget_global,
+                                    charge,
+                                ) {
+                                    Some(retained) => {
+                                        let _ = tx.send(Ok(HostReply {
+                                            value: take_reply_payload(value),
+                                            retained,
+                                        }));
+                                    }
+                                    None => {
+                                        let _ = tx.send(Err(format!(
+                                            "{}: host reply retained-byte budget exceeded \
+                                             ({charge} bytes charged against the per-link/global \
+                                             retained-reply budget); reply discarded \
+                                             (outcome unknown)",
+                                            agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2094,6 +2298,11 @@ impl HostLinkManager {
 
     /// Forward one allowlisted dotted RPC. Caller must hold the RPC's
     /// permission; the destination enforces the link principal's.
+    /// The reply carries its retained-byte charge
+    /// ([`HostReply`]): hold it until the payload is consumed.
+    /// A reply that does not fit the retained-reply budget
+    /// fails `resource_limit` with outcome unknown (the
+    /// destination already ran the RPC) and the link stays up.
     pub async fn call(
         &self,
         registration_id: &str,
@@ -2101,7 +2310,7 @@ impl HostLinkManager {
         params: Value,
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<HostReply, String> {
         self.call_gated(
             registration_id,
             rpc,
@@ -2137,7 +2346,7 @@ impl HostLinkManager {
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
         authority: Option<agents_core::AuthorityEpochSnapshot>,
-    ) -> Result<Value, String> {
+    ) -> Result<HostReply, String> {
         let authority_current = || {
             authority
                 .as_ref()
@@ -2498,7 +2707,7 @@ impl HostLinkManager {
         params: Value,
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<HostReply, String> {
         // Same envelope bounds as `call` (serverId is echoed
         // in the unknown-host error), checked before the
         // registry read.
@@ -2577,6 +2786,8 @@ mod tests {
                     agents_host::host_transport_budget::DEFAULT_HOST_TRANSPORT_BUDGET_LIMIT,
                 ),
             )),
+            reply_budget: RetainedReplyBudget::new(MAX_RETAINED_REPLY_BYTES_PER_LINK),
+            reply_budget_global: RetainedReplyBudget::new(MAX_RETAINED_REPLY_BYTES_GLOBAL),
             state: StdMutex::new(LinkState::new()),
             server_id: "dest-server".to_string(),
             permissions: vec!["workspace.read".to_string()],
@@ -3029,6 +3240,11 @@ mod tests {
         /// RPCs are never answered: the call stays pending
         /// until cancelled or the link closes.
         HangReply,
+        /// Plain forwarding; the reply payload carries a
+        /// `blob` string of the call's `replyBytes` param
+        /// length (string-heavy, like a timeline page), so
+        /// retained-reply budget tests control reply size.
+        LargeReply,
     }
 
     /// Minimal destination daemon: hello -> server_info, plus the
@@ -3178,10 +3394,17 @@ mod tests {
                                         if mode == FakeMode::SlowReply {
                                             tokio::time::sleep(Duration::from_millis(300)).await;
                                         }
+                                        let payload = if mode == FakeMode::LargeReply {
+                                            let bytes =
+                                                value["replyBytes"].as_u64().unwrap_or(0) as usize;
+                                            json!({"agents": [], "blob": "x".repeat(bytes)})
+                                        } else {
+                                            json!({"agents": []})
+                                        };
                                         let response = json!({
                                             "type": "agent.list.response",
                                             "requestId": request_id,
-                                            "payload": {"agents": []},
+                                            "payload": payload,
                                         });
                                         let _ = ws
                                             .send(Message::Text(response.to_string().into()))
@@ -4375,6 +4598,270 @@ pump(sock, sys.stdout.buffer)
         // Link not marked dead: probe reuses the same connection.
         links.probe(&registration_id).await.unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+        links.disconnect_all().await;
+    }
+
+    #[test]
+    fn retained_reply_budget_aligns_existing_budgets_and_charges_tree() {
+        // Values align with the budgets already in force:
+        // per-link = outbound transport budget, global =
+        // shared parse budget. One maximum 100 MiB
+        // string-heavy frame's tree (~100 MiB) fits per-link
+        // with >2x headroom — a legit timeline page is never
+        // refused for size alone on an idle link.
+        assert_eq!(MAX_RETAINED_REPLY_BYTES_PER_LINK, 256 * 1024 * 1024);
+        assert_eq!(MAX_RETAINED_REPLY_BYTES_GLOBAL, 512 * 1024 * 1024);
+        const {
+            assert!(
+                MAX_RETAINED_REPLY_BYTES_PER_LINK
+                    > 2 * agents_host::host_route::MAX_WEBSOCKET_MESSAGE_BYTES
+            )
+        };
+        // Charge is the retained tree, not raw length: a
+        // string-heavy reply charges ~its blob, a
+        // number-dense reply charges its expansion.
+        let budget = agents_core::parse_budget::ParseBudget::new(64 * 1024 * 1024);
+        let text = format!(
+            "{{\"requestId\":\"r\",\"payload\":{{\"blob\":\"{}\"}}}}",
+            "x".repeat(256 * 1024)
+        );
+        let guard = charge_host_frame_parse(&budget, &text).unwrap();
+        let charge = retained_reply_charge(guard.charged_bytes(), text.len());
+        assert!(
+            (256 * 1024..256 * 1024 + 4096).contains(&charge),
+            "{charge}"
+        );
+        drop(guard);
+        let mut dense = String::from("{\"requestId\":\"r\",\"payload\":[");
+        while dense.len() < 64 * 1024 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]}");
+        let guard = charge_host_frame_parse(&budget, &dense).unwrap();
+        assert!(
+            retained_reply_charge(guard.charged_bytes(), dense.len()) > dense.len() * 8,
+            "dense tree must charge its expansion, not its raw length"
+        );
+        drop(guard);
+
+        // Per-link refusal, release on drop, and global
+        // refusal across two links (with the refused link's
+        // per-link charge released, not leaked).
+        let global = RetainedReplyBudget::new(600_000);
+        let link_a = RetainedReplyBudget::new(600_000);
+        let link_b = RetainedReplyBudget::new(600_000);
+        let first = try_retain_reply(&link_a, &global, 263_000).unwrap();
+        let second = try_retain_reply(&link_a, &global, 263_000).unwrap();
+        assert_eq!(first.charged_bytes(), 263_000);
+        assert!(
+            try_retain_reply(&link_a, &global, 263_000).is_none(),
+            "third concurrent large reply exceeds the per-link budget"
+        );
+        assert!(
+            try_retain_reply(&link_b, &global, 263_000).is_none(),
+            "global budget bounds retained replies across links"
+        );
+        assert_eq!(
+            link_b.used_bytes(),
+            0,
+            "global refusal leaked the per-link charge"
+        );
+        drop(first);
+        assert!(
+            try_retain_reply(&link_b, &global, 263_000).is_some(),
+            "dropping a retained reply releases budget for other links"
+        );
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn concurrent_large_replies_charge_retained_budget_until_dropped() {
+        // 4 concurrent ~256 KiB replies against a 600 KiB
+        // per-link retained budget: exactly 2 are retained,
+        // the rest refuse typed resource_limit /
+        // outcome-unknown (destination already ran them) —
+        // and the link stays up. Before this budget the
+        // parse guard released at handoff and all 4 trees
+        // (x256 pending at full size) retained uncharged.
+        use std::sync::atomic::Ordering;
+        let home = tempfile::tempdir().unwrap();
+        let (url, connections, _events) = fake_host(FakeMode::LargeReply).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let links = Arc::new(links.with_reply_budget_limits(600_000, 64 * 1024 * 1024));
+        links.probe(&registration_id).await.unwrap();
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let links = links.clone();
+            let registration_id = registration_id.clone();
+            let caller = caller.clone();
+            tasks.push(tokio::spawn(async move {
+                links
+                    .call(
+                        &registration_id,
+                        "agent.list",
+                        json!({"replyBytes": 256 * 1024}),
+                        &caller,
+                        "local",
+                    )
+                    .await
+            }));
+        }
+        let mut retained = Vec::new();
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(reply) => {
+                    assert_eq!(reply["blob"].as_str().unwrap().len(), 256 * 1024);
+                    retained.push(reply);
+                }
+                Err(err) => {
+                    assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
+                    assert!(err.contains("outcome unknown"), "unexpected: {err}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(
+            retained.len(),
+            2,
+            "per-link budget admits two large replies"
+        );
+        assert_eq!(refused, 2);
+        // Held until dropped, not released at handoff: the
+        // waiters have consumed their replies, yet another
+        // large reply still refuses while they are retained.
+        let err = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({"replyBytes": 256 * 1024}),
+                &caller,
+                "local",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
+        // Refusal is per call, not link death: a small reply
+        // still succeeds on the same connection.
+        let small = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({"replyBytes": 0}),
+                &caller,
+                "local",
+            )
+            .await
+            .unwrap();
+        assert_eq!(small["agents"], json!([]));
+        drop(small);
+        // Dropping the retained replies releases the budget.
+        drop(retained);
+        let again = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({"replyBytes": 256 * 1024}),
+                &caller,
+                "local",
+            )
+            .await
+            .unwrap();
+        drop(again);
+        // A single reply larger than the whole per-link
+        // budget refuses the same typed way; the link and
+        // later small calls survive it.
+        let err = links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({"replyBytes": 1024 * 1024}),
+                &caller,
+                "local",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
+        assert!(err.contains("outcome unknown"), "unexpected: {err}");
+        links
+            .call(
+                &registration_id,
+                "agent.list",
+                json!({"replyBytes": 0}),
+                &caller,
+                "local",
+            )
+            .await
+            .unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_large_replies_charge_global_budget_across_links() {
+        // Per-link budgets are generous; the 600 KiB global
+        // account admits exactly 2 of 4 concurrent large
+        // replies spread over two links of one manager.
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, _events) = fake_host(FakeMode::LargeReply).await;
+        let (links, registration_id) = fast_manager(home.path(), url.clone());
+        let registry = HostRegistry::new(home.path());
+        let second = registry
+            .add(
+                "producer",
+                "dest2",
+                None,
+                HostTarget {
+                    kind: "direct".into(),
+                    url,
+                    credential: None,
+                    auth_kind: None,
+                    extra: Default::default(),
+                },
+                false,
+            )
+            .unwrap();
+        let links = Arc::new(links.with_reply_budget_limits(64 * 1024 * 1024, 600_000));
+        links.probe(&registration_id).await.unwrap();
+        links.probe(&second.registration_id).await.unwrap();
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        let mut tasks = Vec::new();
+        for registration_id in [
+            registration_id.clone(),
+            registration_id,
+            second.registration_id.clone(),
+            second.registration_id,
+        ] {
+            let links = links.clone();
+            let caller = caller.clone();
+            tasks.push(tokio::spawn(async move {
+                links
+                    .call(
+                        &registration_id,
+                        "agent.list",
+                        json!({"replyBytes": 256 * 1024}),
+                        &caller,
+                        "local",
+                    )
+                    .await
+            }));
+        }
+        let mut retained = Vec::new();
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(reply) => retained.push(reply),
+                Err(err) => {
+                    assert!(err.starts_with("resource_limit:"), "unexpected: {err}");
+                    assert!(err.contains("outcome unknown"), "unexpected: {err}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(retained.len(), 2, "global budget admits two large replies");
+        assert_eq!(refused, 2);
+        drop(retained);
         links.disconnect_all().await;
     }
 
