@@ -1203,9 +1203,19 @@ async fn workspace_create_commit(
         // the manager call is caught at the workspace
         // record below and rolls the checkout back.
         guard.claim().map_err(workspace_create_core_error)?;
+        // The claim above does not cover the plugin call's
+        // own queueing (respawn, stdin lock): pass the epoch
+        // so the write itself is refused after eviction.
+        // The rollback `worktree_remove` below stays
+        // ungated — cleanup must run after eviction.
         let result = ctx
             .plugins
-            .worktree_create(plugin_id, request, &commit.caller)
+            .worktree_create_gated(
+                plugin_id,
+                request,
+                &commit.caller,
+                guard.authority_snapshot(),
+            )
             .await
             .map_err(|e| {
                 (
@@ -2245,6 +2255,56 @@ async fn capture_epoch_snapshot(
     let s = session.lock().await;
     let snapshot = (s.authenticated && any_of.iter().any(|p| s.has_permission(p)))
         .then(|| agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()));
+    drop(s);
+    if snapshot.is_none() {
+        err(
+            out,
+            request_id,
+            "permission_denied",
+            &format!("requires one of: {}", any_of.join(", ")),
+        );
+    }
+    snapshot
+}
+
+/// Permission gate + caller-grant snapshot + epoch for a
+/// forwarded/contribution call (`host.call`, the plugin
+/// contribution handlers): grants, producer identity, and
+/// epoch captured under the same session lock, so an
+/// attenuation between a separate `require_any` and grant
+/// snapshot cannot pair the old wide grants with the new
+/// epoch (the downstream predicate would pass) or the new
+/// narrow grants with a stale epoch. The epoch is
+/// rechecked downstream immediately before the frame is
+/// serialized and queued/written (`call_gated` /
+/// `*_gated` in agents-host-link / agents-plugins), since
+/// aborting this handler only lands at an await point and
+/// the synchronous send segment would otherwise complete
+/// after eviction. Sends `permission_denied` and returns
+/// `None` when the session holds none of `any_of`.
+struct CallerSnapshot {
+    permissions: HashSet<String>,
+    producer: String,
+    epoch: agents_core::AuthorityEpochSnapshot,
+}
+
+async fn capture_caller_snapshot(
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    request_id: Option<&str>,
+    any_of: &[&str],
+) -> Option<CallerSnapshot> {
+    let s = session.lock().await;
+    let snapshot =
+        (s.authenticated && any_of.iter().any(|p| s.has_permission(p))).then(|| CallerSnapshot {
+            permissions: s.permissions.clone(),
+            producer: s
+                .source_id
+                .clone()
+                .or_else(|| s.principal_id.clone())
+                .unwrap_or_else(|| "local".to_string()),
+            epoch: agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()),
+        });
     drop(s);
     if snapshot.is_none() {
         err(
@@ -3648,24 +3708,35 @@ async fn verify_password_limited(
     peer_ip: Option<std::net::IpAddr>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(bool, Option<String>), ()> {
-    let _permit = ctx
+    let permit = ctx
         .auth
         .password_limiter
         .acquire_from(peer_ip, deadline)
         .await?;
     let auth = ctx.auth.clone();
-    let (ok, epoch) =
-        tokio::task::spawn_blocking(move || auth.verify_password_with_epoch(&candidate))
-            .await
-            .unwrap_or((false, None));
-    // Rotation race: password changed/removed while bcrypt
-    // verified — the proof is stale, do not admit on it.
-    let ok = ok && ctx.auth.password_epoch() == epoch;
-    if ok {
-        ctx.auth.password_limiter.record_success_from(peer_ip);
-    } else {
-        ctx.auth.password_limiter.record_failure_from(peer_ip);
-    }
+    // The limiter permit and the success/failure record
+    // ride into the blocking closure (same shape as pairing
+    // redeem): aborting/disconnecting the handler while
+    // bcrypt runs on the blocking pool must neither free
+    // the verify slot early nor lose the failure record —
+    // either let a disconnecting attacker verify past the
+    // concurrency cap and the backoff alike.
+    let (ok, epoch) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (ok, epoch) = auth.verify_password_with_epoch(&candidate);
+        // Rotation race: password changed/removed while
+        // bcrypt verified — the proof is stale, do not
+        // admit on it (and record it as the failure it is).
+        let ok = ok && auth.password_epoch() == epoch;
+        if ok {
+            auth.password_limiter.record_success_from(peer_ip);
+        } else {
+            auth.password_limiter.record_failure_from(peer_ip);
+        }
+        (ok, epoch)
+    })
+    .await
+    .unwrap_or((false, None));
     // Digest of the verified epoch, captured from the epoch
     // itself (not re-read): a rotation landing after the
     // equality check above leaves the session holding the
@@ -9089,7 +9160,7 @@ async fn dispatch_admitted_inner(
                 let caller: HashSet<String> = session.lock().await.permissions.clone();
                 if let Err(e) = ctx
                     .plugins
-                    .validate_worktree_create(plugin_id, &caller)
+                    .validate_worktree_create_gated(plugin_id, &caller, Some(epoch.clone()))
                     .await
                 {
                     plugin_rpc_error(out, request_id, "workspace_create_failed", &e);
@@ -9825,9 +9896,16 @@ async fn dispatch_admitted_inner(
             }
         }
         "host.call.request" => {
-            if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
+            // Grants + producer + epoch atomically; the epoch
+            // is rechecked in `call_gated` before serialize
+            // and before `try_send`, so an eviction landing
+            // in the connect wait (or after the last await)
+            // queues no forwarded mutation.
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(registration_id), Some(rpc)) =
                 (req_str(body, "registrationId"), req_str(body, "rpc"))
             else {
@@ -9856,19 +9934,16 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            let (caller, producer) = {
-                let s = session.lock().await;
-                (
-                    s.permissions.clone(),
-                    s.source_id
-                        .clone()
-                        .or_else(|| s.principal_id.clone())
-                        .unwrap_or_else(|| "local".to_string()),
-                )
-            };
             match ctx
                 .host_links
-                .call(&registration_id, &rpc, params, &caller, &producer)
+                .call_gated(
+                    &registration_id,
+                    &rpc,
+                    params,
+                    &caller.permissions,
+                    &caller.producer,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10452,9 +10527,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.tool.call.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(tool)) = (req_str(body, "pluginId"), req_str(body, "tool"))
             else {
                 err(
@@ -10466,10 +10543,15 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let arguments = body.get("arguments").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .call_tool(&plugin_id, &tool, arguments, &caller)
+                .call_tool_gated(
+                    &plugin_id,
+                    &tool,
+                    arguments,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10550,9 +10632,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.usage.check.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_READ]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(source_id)) =
                 (req_str(body, "pluginId"), req_str(body, "sourceId"))
             else {
@@ -10564,10 +10648,14 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .check_usage(&plugin_id, &source_id, &caller)
+                .check_usage_gated(
+                    &plugin_id,
+                    &source_id,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(report) => send(
@@ -10585,16 +10673,21 @@ async fn dispatch_admitted_inner(
             }
         }
         "usage.list_reports.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_READ]).await
+            else {
                 return;
-            }
+            };
             // Finite stream (docs/rpc-namespacing.md): one
             // `.update` per settled report, then a terminal
             // `.response` with `error: null`. An empty successful
             // stream is an empty list; per-source failures arrive
             // as error entries inside their update.
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
-            for report in ctx.plugins.list_usage_reports(&caller).await {
+            for report in ctx
+                .plugins
+                .list_usage_reports_gated(&caller.permissions, Some(caller.epoch))
+                .await
+            {
                 send(
                     out,
                     json!({
@@ -10614,9 +10707,11 @@ async fn dispatch_admitted_inner(
             );
         }
         "plugin.tunnel.status.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_READ]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(provider_id)) =
                 (req_str(body, "pluginId"), req_str(body, "providerId"))
             else {
@@ -10628,10 +10723,14 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .tunnel_status(&plugin_id, &provider_id, &caller)
+                .tunnel_status_gated(
+                    &plugin_id,
+                    &provider_id,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10649,9 +10748,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.tunnel.open.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(provider_id)) =
                 (req_str(body, "pluginId"), req_str(body, "providerId"))
             else {
@@ -10664,10 +10765,15 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let target = body.get("target").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .tunnel_open(&plugin_id, &provider_id, target, &caller)
+                .tunnel_open_gated(
+                    &plugin_id,
+                    &provider_id,
+                    target,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10685,9 +10791,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.tunnel.close.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(provider_id), Some(exposure_id)) = (
                 req_str(body, "pluginId"),
                 req_str(body, "providerId"),
@@ -10701,10 +10809,15 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .tunnel_close(&plugin_id, &provider_id, &exposure_id, &caller)
+                .tunnel_close_gated(
+                    &plugin_id,
+                    &provider_id,
+                    &exposure_id,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10722,9 +10835,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.provider.status.request" | "plugin.provider.catalog.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_READ]).await
+            else {
                 return;
-            }
+            };
             let is_status = msg_type == "plugin.provider.status.request";
             let (Some(plugin_id), Some(provider_id)) =
                 (req_str(body, "pluginId"), req_str(body, "providerId"))
@@ -10737,14 +10852,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             let result = if is_status {
                 ctx.plugins
-                    .provider_status(&plugin_id, &provider_id, &caller)
+                    .provider_status_gated(
+                        &plugin_id,
+                        &provider_id,
+                        &caller.permissions,
+                        Some(caller.epoch),
+                    )
                     .await
             } else {
                 ctx.plugins
-                    .provider_catalog(&plugin_id, &provider_id, &caller)
+                    .provider_catalog_gated(
+                        &plugin_id,
+                        &provider_id,
+                        &caller.permissions,
+                        Some(caller.epoch),
+                    )
                     .await
             };
             match result {
@@ -10767,9 +10891,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.provider.session.run.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let (Some(plugin_id), Some(provider_id)) =
                 (req_str(body, "pluginId"), req_str(body, "providerId"))
             else {
@@ -10782,10 +10908,15 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let request = body.get("request").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .provider_session_run(&plugin_id, &provider_id, request, &caller)
+                .provider_session_run_gated(
+                    &plugin_id,
+                    &provider_id,
+                    request,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -10803,9 +10934,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.worktree.create.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -10816,10 +10949,9 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let request = body.get("request").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .worktree_create(&plugin_id, request, &caller)
+                .worktree_create_gated(&plugin_id, request, &caller.permissions, Some(caller.epoch))
                 .await
             {
                 Ok(result) => send(
@@ -10837,9 +10969,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.worktree.remove.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -10850,10 +10984,9 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let request = body.get("request").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .worktree_remove(&plugin_id, request, &caller)
+                .worktree_remove_gated(&plugin_id, request, &caller.permissions, Some(caller.epoch))
                 .await
             {
                 Ok(result) => send(
@@ -10871,9 +11004,11 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.worktree.restore.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            let Some(caller) =
+                capture_caller_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -10884,10 +11019,14 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let request = body.get("request").cloned().unwrap_or(Value::Null);
-            let caller: HashSet<String> = session.lock().await.permissions.clone();
             match ctx
                 .plugins
-                .worktree_restore(&plugin_id, request, &caller)
+                .worktree_restore_gated(
+                    &plugin_id,
+                    request,
+                    &caller.permissions,
+                    Some(caller.epoch),
+                )
                 .await
             {
                 Ok(result) => send(
@@ -12372,6 +12511,56 @@ mod bounds_tests {
         )
         .await
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_caller_snapshot_grants_producer_epoch_move_together() {
+        // host.call / plugin contribution capture: grants,
+        // producer, and epoch from one lock hold. A snapshot
+        // taken before attenuation stales (the downstream
+        // send predicate refuses); one taken after carries
+        // the attenuated grants with the current epoch; a
+        // session without the gate grant captures nothing.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            principal_id: Some("principal-1".into()),
+            permissions: [
+                PERM_TUNNEL_MANAGE.to_string(),
+                PERM_WORKSPACE_WRITE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        let out = Out::channel(1 << 20).out;
+        let before = capture_caller_snapshot(&session, &out, Some("r"), &[PERM_TUNNEL_MANAGE])
+            .await
+            .expect("tunnel.manage captures");
+        assert!(before.permissions.contains(PERM_WORKSPACE_WRITE));
+        assert_eq!(before.producer, "principal-1");
+        assert!(before.epoch.is_current());
+
+        session
+            .lock()
+            .await
+            .attenuate(&[PERM_TUNNEL_MANAGE.to_string()])
+            .await;
+        assert!(
+            !before.epoch.is_current(),
+            "pre-attenuation snapshot must stale at send"
+        );
+        let after = capture_caller_snapshot(&session, &out, Some("r"), &[PERM_TUNNEL_MANAGE])
+            .await
+            .expect("attenuated session still holds tunnel.manage");
+        assert!(!after.permissions.contains(PERM_WORKSPACE_WRITE));
+        assert!(after.epoch.is_current());
+
+        session.lock().await.attenuate(&[]).await;
+        assert!(
+            capture_caller_snapshot(&session, &out, Some("r"), &[PERM_TUNNEL_MANAGE])
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -14580,6 +14769,51 @@ mod bounds_tests {
         assert!(session_limiter_deadline(&pre_admission_session())
             .await
             .is_some());
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
+    async fn aborted_password_verify_still_records_failure() {
+        // Permit + record ride into the blocking closure:
+        // aborting the handler mid-bcrypt (disconnect) must
+        // not lose the failure record, or a disconnecting
+        // attacker never reaches the backoff. Seed one
+        // failure short of the free allowance; the aborted
+        // wrong verify is the one that trips it.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 2, std::time::Duration::ZERO).await;
+        let hash = crate::auth::AuthManager::hash_password("correct horse").unwrap();
+        ctx.auth.set_password_hash(Some(hash)).unwrap();
+        for _ in 0..crate::auth::FREE_FAILURES - 1 {
+            ctx.auth.password_limiter.record_failure();
+        }
+        let verify = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                verify_password_limited(&ctx, "wrong".to_string(), None, None).await
+            })
+        };
+        // Bcrypt at cost 12 runs well past this; the abort
+        // lands while the blocking closure is verifying.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        verify.abort();
+        assert!(verify.await.unwrap_err().is_cancelled());
+        // The detached closure records the failure when
+        // bcrypt settles: acquiring now waits out the
+        // backoff instead of succeeding at once.
+        let mut recorded = false;
+        for _ in 0..100 {
+            let acquire = ctx.auth.password_limiter.acquire_from(
+                None,
+                Some(tokio::time::Instant::now() + std::time::Duration::from_millis(20)),
+            );
+            if acquire.await.is_err() {
+                recorded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(recorded, "aborted verify lost its failure record");
         let _ = ctx.core.stop().await;
     }
 

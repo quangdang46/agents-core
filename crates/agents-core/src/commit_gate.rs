@@ -169,6 +169,15 @@ impl CommitGuard {
         }
     }
 
+    /// The epoch half, for a sub-step that rechecks it at
+    /// its own point of no return inside this unit (the
+    /// plugin worktree write inside `workspace.create`):
+    /// the gate was already claimed by the unit, so the
+    /// sub-step needs the epoch predicate alone.
+    pub fn authority_snapshot(&self) -> Option<AuthorityEpochSnapshot> {
+        self.authority.clone()
+    }
+
     /// Claim a commit point: claim the gate first, then
     /// recheck the epoch. Claiming first means an eviction
     /// landing after the claim but before the epoch recheck
