@@ -12,7 +12,7 @@
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
-> the 22 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
+> the 23 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
 > forward the mapped allowlisted RPC to the host whose identity was
 > pinned by `host.probe` (discover ids with `list_hosts`); an
 > unknown id errors, never falls back to local. For
@@ -149,9 +149,9 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 
 ## Delegating agents
 
-Agent MCP discovers destination IDs with `list_hosts`. The 22 tools marked `serverId`
+Agent MCP discovers destination IDs with `list_hosts`. The 23 tools marked `serverId`
 in [mcp.md](mcp.md) — agent create/list/logs/cancel/archive/prompt/switch/queue/rewind/fork,
-permission respond, workspace create/list/status, and the six schedule tools — accept
+permission respond, workspace create/list/status/run-script, and the six schedule tools — accept
 `serverId`; omission selects the calling daemon. Remote `create_agent` requires `provider` and a `cwd` on the
 destination (`model`/`modeId` are optional and take destination defaults; `workspaceId`,
 when given, is a destination workspace). Caller filesystem defaults apply only on the
@@ -224,9 +224,10 @@ Long RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
 `agent.fork`, and `agent.timeline.rewind`, whose responses wait for a turn to settle, plus
 `workspace.archive`, `workspace.unarchive`, and `workspace.recovery.restore`, which cascade
 into agent teardown and git worktree removal/recreation, `workspace.create`, which may cut
-a native or plugin-managed worktree, and `workspace.git.status`, whose destination git
+a native or plugin-managed worktree, `workspace.git.status`, whose destination git
 subprocesses can outlive 30s on a large repository (the CLI allows it 60s routed, and
-600s for `workspace.create`) — have
+600s for `workspace.create`), and `workspace.script.run`, which answers when the
+script settles under its 120s destination bound — have
 no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome

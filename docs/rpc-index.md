@@ -90,7 +90,9 @@ reader, so one slow call does not head-of-line block `ping`,
 reads, or sibling virtual channels on the same connection:
 `forge.*`, `plugin.*`, `agent.skills.*`, `provider.list`,
 `usage.list_reports`, `host.call`, `host.probe`,
-`workspace.git.status`, `workspace.create`, `workspace.archive`,
+`workspace.git.status`, `workspace.script.run` (answers when
+the script settles under its 120s bound), `workspace.create`,
+`workspace.archive`,
 `workspace.unarchive`, `workspace.recovery.restore`,
 `agent.create`, `agent.archive`, `agent.delete`,
 `daemon.config.update`, the
@@ -190,7 +192,7 @@ or `interrupt: true` as `invalid_request` until a provider
 driver consumes them (see
 [agent-lifecycle.md](agent-lifecycle.md)).
 
-## Methods (101)
+## Methods (102)
 
 <!-- rpc-index:begin -->
 | Method | Permission (any-of) | Forwardable via `host.call` | Detail |
@@ -294,6 +296,7 @@ driver consumes them (see
 | `workspace.pin.set.request` | `workspace.manage` | no | [data-model.md](data-model.md) |
 | `workspace.recovery.inspect.request` | `workspace.read` or `workspace.manage` or `hub.execute` | yes — needs `workspace.read` | [data-model.md](data-model.md) |
 | `workspace.recovery.restore.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.manage` | [data-model.md](data-model.md) |
+| `workspace.script.run.request` | `workspace.write` | yes — needs `workspace.write` | [mcp.md](mcp.md) |
 | `workspace.title.set.request` | `workspace.manage` or `hub.execute` | no | [hub.md](hub.md) |
 | `workspace.unarchive.request` | `workspace.manage` or `hub.execute` | yes — needs `workspace.manage` | [data-model.md](data-model.md) |
 <!-- rpc-index:end -->

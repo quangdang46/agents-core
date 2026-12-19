@@ -15353,6 +15353,46 @@ impl AgentsCore {
         .map_err(|e| AgentsError::Other(format!("workspace git status task: {e}")))?
     }
 
+    /// Run a named `package.json` script in one workspace
+    /// record (archived included, matching the MCP
+    /// `run_script` lookup this lifts): the shared
+    /// [`crate::workspace_script`] runner on a blocking
+    /// thread, 120s bound, capped output. Dropping this
+    /// future (daemon eviction/abort, MCP disconnect)
+    /// cancels the script's process group instead of
+    /// leaving arbitrary code running under revoked
+    /// authority. A non-zero exit is a settled result, not
+    /// an error; an unknown workspace/script refuses
+    /// before anything executes.
+    pub async fn run_workspace_script(
+        &self,
+        workspace_id: &str,
+        script: &str,
+    ) -> Result<crate::workspace_script::WorkspaceScriptResult> {
+        let workspace = self
+            .list_workspaces(true)
+            .await
+            .into_iter()
+            .find(|w| w.workspace_id == workspace_id)
+            .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
+        let cwd = workspace.cwd.clone();
+        let script = script.to_string();
+        let token = crate::subprocess::CancelToken::new();
+        let mut cancel_guard = crate::subprocess::CancelOnDrop::new(token.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            crate::workspace_script::run_workspace_script_timeout(
+                &cwd,
+                &script,
+                crate::workspace_script::WORKSPACE_SCRIPT_TIMEOUT,
+                Some(token),
+            )
+        })
+        .await
+        .map_err(|e| AgentsError::Other(format!("workspace script task: {e}")))?;
+        cancel_guard.disarm();
+        result
+    }
+
     // -- schedules -----------------------------------------------------------
 
     fn schedules_path(&self) -> PathBuf {

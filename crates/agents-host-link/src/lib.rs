@@ -67,6 +67,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// (each bounded at 30s there) and the CLI allows the routed
 /// call 60s, so a 30s link deadline cut off healthy snapshots
 /// of large repositories; the caller's own deadline bounds it.
+/// `workspace.script.run` answers when the script settles
+/// under its own 120s destination bound, so a 30s link
+/// deadline would report outcome unknown for a healthy run
+/// and invite a duplicate execution on retry.
 /// Those calls are bounded by the link instead: the keepalive
 /// reader declares the link dead after `keepalive_timeout`
 /// without an inbound frame (pongs count, so a live destination
@@ -85,7 +89,8 @@ fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
         | "workspace.unarchive"
         | "workspace.recovery.restore"
         | "workspace.create"
-        | "workspace.git.status" => None,
+        | "workspace.git.status"
+        | "workspace.script.run" => None,
         _ => Some(prompt_deadline),
     }
 }
@@ -394,7 +399,11 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         | "agent.attention.acknowledge"
         | "agent.mode.set"
         | "agent.model.set"
-        | "workspace.create" => Some("workspace.write"),
+        | "workspace.create"
+        // Arbitrary script execution: workspace.write in
+        // caller and link alike, matching the destination
+        // gate (no hub.execute alternative there either).
+        | "workspace.script.run" => Some("workspace.write"),
         // Destination gates archive/unarchive/recovery on
         // workspace.manage; forwarding on workspace.write let a
         // write-only caller attempt (and a write+manage link
@@ -2899,6 +2908,8 @@ mod tests {
             // subprocesses are each bounded at 30s there).
             "workspace.create",
             "workspace.git.status",
+            // Script settles under its 120s destination bound.
+            "workspace.script.run",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
@@ -4146,6 +4157,10 @@ pump(sock, sys.stdout.buffer)
         );
         assert_eq!(
             forwarded_rpc_permission("workspace.create"),
+            Some("workspace.write")
+        );
+        assert_eq!(
+            forwarded_rpc_permission("workspace.script.run"),
             Some("workspace.write")
         );
         assert_eq!(

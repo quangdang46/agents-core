@@ -3376,6 +3376,111 @@ fn workspace_status_cli_json_human_and_not_found() {
     );
 }
 
+#[test]
+fn workspace_run_script_cli_json_human_failure_and_not_found() {
+    let home = TempHome::new();
+    let ws_dir = TempHome::new();
+    std::fs::write(
+        ws_dir.path().join("package.json"),
+        r#"{"scripts":{"hello":"echo hello-from-script","fail":"echo oops >&2; exit 3"}}"#,
+    )
+    .unwrap();
+    let cwd = ws_dir.path().to_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "workspace", "create", &cwd]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ws: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    // --json prints the RPC payload shape, exit 0 on success.
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "run-script", &workspace_id, "hello"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["workspaceId"], workspace_id, "{result}");
+    assert_eq!(result["script"], "hello");
+    assert_eq!(result["success"], true);
+    assert_eq!(result["exitCode"], 0);
+    assert!(
+        result["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("hello-from-script"),
+        "{result}"
+    );
+
+    // Human mode prints script stdout.
+    let out = agents(
+        home.path(),
+        &["workspace", "run-script", &workspace_id, "hello"],
+    );
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hello-from-script"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Non-zero script exit: output still printed, CLI exit 1
+    // (the script's own code stays in --json exitCode).
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "run-script", &workspace_id, "fail"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(result["exitCode"], 3);
+    let out = agents(
+        home.path(),
+        &["workspace", "run-script", &workspace_id, "fail"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("oops"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Unknown workspace is exit 3; unknown script and blank
+    // script are usage errors (exit 2), nothing executes.
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "workspace",
+            "run-script",
+            "no-such-workspace",
+            "hello",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let out = agents(
+        home.path(),
+        &["--json", "workspace", "run-script", &workspace_id, "nope"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = agents(
+        home.path(),
+        &["workspace", "run-script", &workspace_id, "  "],
+    );
+    assert_eq!(out.status.code(), Some(2));
+}
+
 /// A missing envPassThrough variable must not warn on every
 /// CLI invocation: registry construction is silent, doctor is
 /// the surface that reports it.

@@ -984,6 +984,7 @@ enum RoutedTool {
     ListWorkspaces,
     WorkspaceStatus,
     CreateWorkspace,
+    RunScript,
     ScheduleList,
     ScheduleCreate,
     SchedulePause,
@@ -1011,6 +1012,7 @@ impl RoutedTool {
         RoutedTool::ListWorkspaces,
         RoutedTool::WorkspaceStatus,
         RoutedTool::CreateWorkspace,
+        RoutedTool::RunScript,
         RoutedTool::ScheduleList,
         RoutedTool::ScheduleCreate,
         RoutedTool::SchedulePause,
@@ -1037,6 +1039,7 @@ impl RoutedTool {
             "list_workspaces" => RoutedTool::ListWorkspaces,
             "workspace_status" => RoutedTool::WorkspaceStatus,
             "create_workspace" => RoutedTool::CreateWorkspace,
+            "run_script" => RoutedTool::RunScript,
             "schedule_list" => RoutedTool::ScheduleList,
             "schedule_create" => RoutedTool::ScheduleCreate,
             "schedule_pause" => RoutedTool::SchedulePause,
@@ -1066,6 +1069,7 @@ impl RoutedTool {
             RoutedTool::ListWorkspaces => "list_workspaces",
             RoutedTool::WorkspaceStatus => "workspace_status",
             RoutedTool::CreateWorkspace => "create_workspace",
+            RoutedTool::RunScript => "run_script",
             RoutedTool::ScheduleList => "schedule_list",
             RoutedTool::ScheduleCreate => "schedule_create",
             RoutedTool::SchedulePause => "schedule_pause",
@@ -1494,6 +1498,22 @@ fn normalize_routed_result(
             "parentWorkspaceId": payload["workspace"]["parentWorkspaceId"],
             "serverId": server_id,
         }),
+        RoutedTool::RunScript => json!({
+            // Local key set plus serverId: the destination
+            // payload's workspaceId/requestId never leak, and
+            // fields an older destination omits fill from the
+            // request / typed defaults.
+            "script": payload["script"]
+                .as_str()
+                .or_else(|| arg(args, "script"))
+                .unwrap_or_default(),
+            "command": payload["command"].as_str().unwrap_or_default(),
+            "exitCode": payload["exitCode"],
+            "success": payload["success"].as_bool().unwrap_or(false),
+            "stdout": payload["stdout"].as_str().unwrap_or_default(),
+            "stderr": payload["stderr"].as_str().unwrap_or_default(),
+            "serverId": server_id,
+        }),
         RoutedTool::ScheduleList => json!({
             "schedules": rows("schedules", &schedule_row_json),
             "serverId": server_id,
@@ -1831,6 +1851,17 @@ fn routed_params_with_resolved_cadence(
             }
             ("workspace.create", params)
         }
+        // Remote script forwards workspace.script.run
+        // (workspace.write at the destination, already
+        // host-link allowlisted; the workspaceId names a
+        // destination workspace).
+        "run_script" => (
+            "workspace.script.run",
+            json!({
+                "workspaceId": required_arg(args, "workspaceId")?,
+                "script": required_arg(args, "script")?,
+            }),
+        ),
         // Remote schedules forward schedule.* (automation.manage
         // at the host-link allowlist, caller and link alike).
         "schedule_list" => ("schedule.list", json!({})),
@@ -3453,23 +3484,14 @@ impl ToolExecutor for CoreToolExecutor {
                     .map_err(|e| ToolCallError(e.to_string()))?
             }
             "run_script" => {
-                let workspace_id = required_arg(&args, "workspaceId")?.to_string();
-                let script = required_arg(&args, "script")?.to_string();
-                let workspace = self
+                let workspace_id = required_arg(&args, "workspaceId")?;
+                let script = required_arg(&args, "script")?;
+                let result = self
                     .core
-                    .list_workspaces(true)
+                    .run_workspace_script(workspace_id, script)
                     .await
-                    .into_iter()
-                    .find(|w| w.workspace_id == workspace_id)
-                    .ok_or_else(|| {
-                        ToolCallError::from(agents_core::AgentsError::WorkspaceNotFound(
-                            workspace_id.clone(),
-                        ))
-                    })?;
-                let cwd = workspace.cwd.clone();
-                tokio::task::spawn_blocking(move || run_workspace_script(&cwd, &script))
-                    .await
-                    .map_err(|e| ToolCallError(e.to_string()))?
+                    .map_err(ToolCallError::from)?;
+                serde_json::to_value(result).map_err(|e| ToolCallError(e.to_string()))
             }
             _ => Err(ToolCallError(format!("unknown tool '{name}'"))),
         }
@@ -3485,81 +3507,16 @@ pub fn workspace_status(cwd: &str) -> Result<Value, ToolCallError> {
     serde_json::to_value(status).map_err(|e| ToolCallError(e.to_string()))
 }
 
-/// `run_script`: run a named `package.json` script in the workspace.
-/// The script name must exist in `package.json` (validated before any
-/// execution); the command itself comes from the workspace's own
-/// manifest and runs via `sh -c`, matching npm semantics. Output is
-/// capped; timeout 120s.
+/// `run_script`: run a named `package.json` script in a
+/// workspace directory. The runner lives in the core
+/// (`agents_core::run_workspace_script`, shared with the
+/// daemon `workspace.script.run` RPC and the CLI); this
+/// wrapper keeps the MCP result shape. The script name
+/// must exist in `package.json` before anything executes;
+/// output is capped, timeout 120s.
 pub fn run_workspace_script(cwd: &str, script: &str) -> Result<Value, ToolCallError> {
-    run_workspace_script_timeout(cwd, script, std::time::Duration::from_secs(120))
-}
-
-fn run_workspace_script_timeout(
-    cwd: &str,
-    script: &str,
-    timeout: std::time::Duration,
-) -> Result<Value, ToolCallError> {
-    let manifest_path = std::path::Path::new(cwd).join("package.json");
-    let text = agents_core::read_to_string_capped(&manifest_path, agents_core::MAX_MANIFEST_BYTES)
-        .map_err(|e| ToolCallError(format!("no readable package.json in '{cwd}': {e}")))?;
-    let manifest: Value = serde_json::from_str(&text)
-        .map_err(|e| ToolCallError(format!("package.json is not valid JSON: {e}")))?;
-    let command = manifest["scripts"][script]
-        .as_str()
-        .ok_or_else(|| ToolCallError(format!("no script '{script}' in package.json")))?
-        .to_string();
-    // Shared bounded runner: stdin null (a script reading it
-    // would consume JSON-RPC frames), secret env stripped, own
-    // process group killed on timeout, pipes drained with caps
-    // and a drain deadline so a detached grandchild holding a
-    // pipe cannot stretch the call past the timeout.
-    let mut cmd =
-        agents_core::subprocess::BoundedCommand::new("sh", &["-c".to_string(), command.clone()]);
-    cmd.cwd = Some(std::path::PathBuf::from(cwd));
-    cmd.timeout = timeout;
-    cmd.stdout_cap = 65536;
-    cmd.stderr_cap = 65536;
-    let output = agents_core::subprocess::run_bounded(cmd).map_err(|e| match e {
-        agents_core::subprocess::BoundedError::Timeout(_) => ToolCallError(format!(
-            "script '{script}' timed out after {}s",
-            timeout.as_secs()
-        )),
-        agents_core::subprocess::BoundedError::Spawn(e) => {
-            ToolCallError(format!("spawn script: {e}"))
-        }
-        agents_core::subprocess::BoundedError::Overloaded(message) => {
-            ToolCallError(format!("script '{script}': {message}"))
-        }
-        agents_core::subprocess::BoundedError::Cancelled => {
-            ToolCallError(format!("script '{script}' cancelled"))
-        }
-        agents_core::subprocess::BoundedError::Io(e) => ToolCallError(format!("wait script: {e}")),
-    })?;
-    let status = output.status;
-    let stdout = output.stdout;
-    let stderr = output.stderr;
-    let cap = |bytes: &[u8]| {
-        let text = String::from_utf8_lossy(bytes);
-        if text.len() >= 65536 {
-            // Cut on a char boundary: byte 65536 can sit inside a
-            // multi-byte character.
-            let mut end = 65536;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}…[truncated]", &text[..end])
-        } else {
-            text.into_owned()
-        }
-    };
-    Ok(json!({
-        "script": script,
-        "command": command,
-        "exitCode": status.code(),
-        "success": status.success(),
-        "stdout": cap(&stdout),
-        "stderr": cap(&stderr),
-    }))
+    let result = agents_core::run_workspace_script(cwd, script).map_err(ToolCallError::from)?;
+    serde_json::to_value(result).map_err(|e| ToolCallError(e.to_string()))
 }
 
 /// Input schemas for the catalog tools, keyed by tool id. The core
@@ -3871,8 +3828,9 @@ pub fn tool_input_schema(name: &str) -> Value {
         ),
         "run_script" => object(
             json!({
-                "workspaceId": { "type": "string" },
-                "script": { "type": "string" }
+                "workspaceId": { "type": "string", "description": "Workspace whose package.json script runs (destination workspace with serverId)" },
+                "script": { "type": "string", "description": "Named package.json script; must exist in the manifest" },
+                "serverId": { "type": "string", "description": "Connected host owning the workspace (from list_hosts); omission selects this daemon" }
             }),
             &["workspaceId", "script"],
         ),
@@ -6318,6 +6276,33 @@ mod tests {
             })
         )
         .is_ok());
+        // run_script routes too: unknown host errors
+        // explicitly (never a silent local run), and the
+        // schema advertises serverId.
+        let err = executor
+            .call(
+                "run_script",
+                json!({ "workspaceId": "w1", "script": "hello", "serverId": "no-such-host" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("no connected host"), "{}", err.0);
+        let schema = tool_input_schema("run_script");
+        assert_eq!(
+            schema["properties"]["serverId"]["type"],
+            json!(["string", "null"])
+        );
+        let (rpc, params) = routed_params(
+            "run_script",
+            &json!({ "workspaceId": "w1", "script": "hello", "serverId": "dest" }),
+        )
+        .unwrap();
+        assert_eq!(rpc, "workspace.script.run");
+        assert_eq!(params, json!({ "workspaceId": "w1", "script": "hello" }));
+        assert_eq!(
+            agents_host_link::forwarded_rpc_permission(rpc),
+            Some("workspace.write")
+        );
     }
 
     #[tokio::test]
@@ -6412,8 +6397,7 @@ mod tests {
         assert!(stdout.ends_with("…[truncated]"), "capped output");
         assert!(stdout.len() <= 65536 + "…[truncated]".len());
         // stdin is null, so `read` returns immediately.
-        let result =
-            run_workspace_script_timeout(&cwd, "read", std::time::Duration::from_secs(10)).unwrap();
+        let result = run_workspace_script(&cwd, "read").unwrap();
         assert!(result["stdout"].as_str().unwrap().contains("read-done"));
     }
 
@@ -6427,8 +6411,7 @@ mod tests {
         .unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let started = std::time::Instant::now();
-        let result =
-            run_workspace_script_timeout(&cwd, "bg", std::time::Duration::from_secs(10)).unwrap();
+        let result = run_workspace_script(&cwd, "bg").unwrap();
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "grandchild pipe stretched run_script: {:?}",
@@ -8336,6 +8319,18 @@ mod tests {
                 &["background", "parentWorkspaceId", "serverId", "workspaceId"],
             ),
             (
+                RoutedTool::RunScript,
+                json!({ "workspaceId": "w1", "script": "hello" }),
+                json!({
+                    "requestId": "r", "workspaceId": "w1", "script": "hello",
+                    "command": "echo hi", "exitCode": 0, "success": true,
+                    "stdout": "hi\n", "stderr": "",
+                }),
+                &[
+                    "command", "exitCode", "script", "serverId", "stderr", "stdout", "success",
+                ],
+            ),
+            (
                 RoutedTool::ScheduleList,
                 json!({}),
                 json!({ "requestId": "r", "schedules": [{
@@ -8416,11 +8411,9 @@ mod tests {
                 assert!(out.get("requestId").is_none(), "{}", tool.name());
             }
         }
-        // Non-routed catalog tools stay non-routed.
-        for name in ["list_hosts", "run_script"] {
-            assert_eq!(RoutedTool::from_name(name), None, "{name}");
-            assert!(routed_params(name, &json!({})).is_err(), "{name}");
-        }
+        // The one non-routed catalog tool stays non-routed.
+        assert_eq!(RoutedTool::from_name("list_hosts"), None);
+        assert!(routed_params("list_hosts", &json!({})).is_err());
         // respond_to_permission mapping: agent.permission.respond
         // (host-link forwardable on workspace.write), requestId
         // renamed to permissionRequestId, response folded.
