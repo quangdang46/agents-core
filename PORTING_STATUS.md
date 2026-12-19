@@ -6,7 +6,43 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 56 (2026-12-19, stacked on main `f3ecac0`, 8 units
+- Loop 57 (2026-12-19, stacked on main `1d98909`, 9 units
+  incl. docs): bcrypt verify cost capped, stored password
+  hash and top-level extra fields bounded; `plugin.restart`
+  gated on the session authority epoch; plugin host
+  notifications commit against the issuing generation
+  (stale generation sends nothing and consumes no
+  dedupe/rate slot, tunnel open rechecks authority before
+  promoting the reservation, wrong-typed notification
+  fields refuse `-32602`); auth/forge bounds — bearer
+  attempts fall through to password verify only on
+  InvalidCredential (throttled/store/join errors record no
+  password attempt), forge checkout cwd gated at dispatch
+  and in each provider client, poll-budget merges only
+  complete observations from the same-or-newer reset
+  window; turn settle saves the record exactly once and
+  surfaces save failures (publish only after the save, a
+  failed save leaves the pre-settle record retryable);
+  timeline fold linear (one reverse scan, in-place chunk
+  append, amortized mirror compaction) and appends
+  seq-only without cloning the stored item; event bus
+  skips no-receiver retention and weak-lock sweeps are
+  amortized; catalog probes parallel and bounded,
+  missing-binary negative cache, lazy fan-out snapshots;
+  docs honesty — timeouts, counts, queue and permission
+  claims corrected. Tests 1943 passed / 0 failed /
+  2 ignored measured workspace stack head (loop 56
+  baseline 1903); fmt and clippy clean on every loop-57
+  branch. Real 4-provider dogfood NOT claimed (provider
+  key absent) — 0/4 with honest auth failures; the
+  OpenCode unauthenticated missing-env hint was observed
+  in real use. Backlog remaining: timeline batch append;
+  projection global budget; run-result clone; receipt
+  retention TTL (owner); connection-fairness thresholds
+  (owner); owner/design/external list otherwise
+  unchanged.
+- Loop 56 (2026-12-19, merged to main `1d98909` through
+  PR #730-#738, 8 units
   + docs): plugin reload gated on the session epoch with config
   re-read after resolve (entry unchanged and still enabled, or
   the reload refuses), resolve caps (2/session, 8 daemon-wide)
@@ -1482,15 +1518,16 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop 56 is stacked on main `f3ecac0` (above); receipt
-  retention TTL (owner) and connection-fairness
-  thresholds (owner) are the backlog. Owner/design list
-  below is unchanged in loop 56. Real 4-provider dogfood
-  NOT claimed for loop 56 (key absent) — OpenCode
-  unauthenticated settle retested bounded ~101-102s
-  exit 1 but detail still `<none>` with no 401 cause;
-  unit 4 adds the missing-env hint and parent re-runs
-  the real gate before shipping.
+- Loop 57 is stacked on main `1d98909` (above); backlog:
+  timeline batch append, projection global budget,
+  run-result clone, receipt retention TTL (owner), and
+  connection-fairness thresholds (owner). Owner/design
+  list below is unchanged in loop 57. Real 4-provider
+  dogfood NOT claimed for loop 57 (provider key absent)
+  — 0/4 honest auth failures; the OpenCode
+  unauthenticated missing-env hint was observed, and
+  parent re-runs the real gate with a key before
+  shipping.
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
