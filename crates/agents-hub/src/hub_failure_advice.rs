@@ -65,7 +65,7 @@ pub struct HubAttemptShape {
 }
 
 pub fn sign_in_advice(origin: &str) -> String {
-    format!("Run `paseo hub login {origin}`, or check --api-key and PASEO_HUB_API_KEY.")
+    format!("Run `agents hub login {origin}`, or check --api-key and AGENTS_CORE_HUB_API_KEY (legacy PASEO_HUB_API_KEY).")
 }
 
 pub fn actor_forbidden_advice() -> &'static str {

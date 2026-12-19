@@ -128,6 +128,9 @@ Each agent is stored as a separate JSON file, grouped by project directory.
 | `attentionTimestamp` | `string?` (ISO 8601)                     | When attention was flagged                                                                                                                                                                                                                                                                                                                                                          |
 | `internal`           | `boolean?`                               | Whether this is a system-internal agent                                                                                                                                                                                                                                                                                                                                             |
 | `archivedAt`         | `string?` (ISO 8601)                     | Soft-delete timestamp                                                                                                                                                                                                                                                                                                                                                               |
+| `lastErrorCode`      | `string?`                                | Machine code for `lastError` (`permission_blocked`, `turn_failed`, …), persisted with it so a later `wait` reports the settled code, not just the message |
+| `background`         | `boolean?`                               | Background agent: never raises attention, stays out of default listings; absent means foreground. Fixed at creation |
+| `autoArchive`        | `boolean?`                               | Archive after the first terminal turn event (see [agent-lifecycle.md](agent-lifecycle.md)) |
 
 A record file that exists but does not parse is corrupt, not missing:
 loads skip it with a warning, primary merge-refresh never tombstones
@@ -203,9 +206,17 @@ orphaned rows, never a record whose history was deleted under it.
 
 ## Runtime-only Terminal Sessions
 
-Terminals are live daemon state, not persisted JSON records. A terminal carries a `workspaceId` while it is running; workspace-scoped terminal lists include only terminals with the matching `workspaceId`. Legacy live terminals without an owner remain visible to unscoped terminal reads but contribute to no workspace status.
-
-Terminal activity contributes to the workspace status bucket **per `workspaceId`**: a working terminal drives `running` onto the workspace it carries only. Same-`cwd` siblings are untouched; terminal visibility is likewise `workspaceId`-scoped.
+> **Not implemented.** Terminal/PTY execution is deliberately not
+> ported into the headless core (see `REMAINING.md`): there are no live
+> terminal sessions, no terminal list/read RPC, and no terminal
+> contribution to workspace status today. Only the pure decision
+> helpers in `crates/agents-terminal` exist, for a UI consumer to
+> build on. The two paragraphs below are the upstream target contract
+> for whoever ports terminals; do not build against them yet.
+>
+> Terminals are live daemon state, not persisted JSON records. A terminal carries a `workspaceId` while it is running; workspace-scoped terminal lists include only terminals with the matching `workspaceId`. Legacy live terminals without an owner remain visible to unscoped terminal reads but contribute to no workspace status.
+>
+> Terminal activity contributes to the workspace status bucket **per `workspaceId`**: a working terminal drives `running` onto the workspace it carries only. Same-`cwd` siblings are untouched; terminal visibility is likewise `workspaceId`-scoped.
 
 ---
 
@@ -399,6 +410,7 @@ patch, so a selection save writes only that field.
     trustedProxies: true | string[], // defaults to ["loopback"]; Express proxy names/CIDRs
     tools: { enabled: boolean, groups: { orchestration, schedules, changeRequests, browser: boolean } },
     mcp: { enabled: boolean, injectIntoAgents: boolean }, // `enabled: false` always disables injection; `injectIntoAgents` is legacy, read only when `tools` is absent
+    browserTools: { enabled: boolean },  // stored-no-consumer: no browser tools ship
     git: { maxProcessesPerSecond: number, maxProcessConcurrency: number },
     appendSystemPrompt: string,    // composed into the session system prompt; drivers without supportsSystemPrompt reject agent/session creation while it is set (providers.md)
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
@@ -424,6 +436,10 @@ patch, so a selection save writes only that field.
     skills?: {
       selection?: { mode: "all" } | { mode: "custom", skills: string[] }
     },
+    resumeOnStartup: boolean,   // resume interrupted agents on daemon start (agent-lifecycle.md)
+    resumePrompt: string,       // prompt sent on resume; default "Resume working."
+    idleRuntimeCleanup: boolean, // collect idle runtimes after 1h; live field
+    catalogRefreshTimeoutMs: number, // provider catalog refresh bound; live field
     // ProviderOverrideSchema; legacy entries with `command: { mode, ... }` are migrated to the
     // current shape on load via `migrateProviderSettings`. Custom provider IDs must declare
     // `extends` (one of the built-ins or `"acp"`) and `label`.
@@ -434,7 +450,7 @@ patch, so a selection save writes only that field.
     }
   },
   pluginsEnabled: boolean,
-  plugins: Record<pluginId, { source: "directory" | "git", path?, url?, ref?, subdir?, enabled?, permissions?, settings? }>,
+  plugins: Record<pluginId, { source: "directory" | "git", path?, url?, ref?, revision?, subdir?, enabled?, permissions?, settings? }>,
   features: {
     dictation: { enabled, stt: SpeechSttConfig },
     voiceMode: { enabled, llm, stt: SpeechSttConfig, turnDetection, tts: SpeechTtsConfig }
@@ -829,11 +845,13 @@ Array of workspace records. A workspace is a specific working directory within a
 | `createdAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `updatedAt`                    | `string` (ISO 8601)                                          |                                                                                                                                                                                               |
 | `archivedAt`                   | `string \| null` (ISO 8601)                                  | Soft-delete; required nullable                                                                                                                                                                |
-| `autoArchivedChangeRequestUrl` | `string \| null`                                             | Change request whose merged state triggered auto-archive. Restore replaces it with the current merged change request, when present, so repeated snapshots cannot archive the workspace again. |
+| `autoArchivedChangeRequestUrl` | `string \| null` (target)                                    | **Target contract, not implemented:** no code writes or reads this field today (it only round-trips as an unknown field, below). Design: change request whose merged state triggered auto-archive; restore replaces it with the current merged change request, when present, so repeated snapshots cannot archive the workspace again. |
 | `labels`                       | `string[]?`                                                  | Normalized display names assigned from this host's shared label catalog. Missing means unlabelled.                                                                                            |
 | `metadata`                     | `Record<string, JsonValue>`                                  | Plugin-owned data (default `{}`). The core stores and forwards it and never reads a key. Set at creation or by `workspace.metadata.update.request` (`workspace.manage`, feature `metadataUpdate`): replace-whole-object, object required, 64 KiB serialized cap                                         |
 | `pinnedAt`                     | `string \| null` (ISO 8601)                                  | Pinned-to-top-of-sidebar timestamp; null means "not pinned"                                                                                                                                   |
-| `untrustedSource`              | `{ kind: "change_request", forge, number, headRepository }?` | Provenance captured when a cross-repository change request creates the workspace. Missing means repository automation is allowed; explicit setup removes the field.                           |
+| `background`                   | `boolean?`                                                    | Background workspace: hidden from default lists/discovery unless `includeBackground`; absent means foreground. Fixed at creation (see [agent-lifecycle.md](agent-lifecycle.md)) |
+| `parentWorkspaceId`            | `string?`                                                     | Informational ancestry: the caller's workspace when an agent-scoped creation made this workspace. Absent for unscoped/existing workspaces; never inferred from directories, projects, or branches |
+| `untrustedSource`              | `{ kind: "change_request", forge, number, headRepository }?` (target) | **Target contract, not implemented:** not a modeled field today — it rides the unknown-field preservation (`extra`) and nothing captures, checks, or removes it, so it gates no automation. Design: provenance captured when a cross-repository change request creates the workspace; missing means repository automation is allowed; explicit setup removes the field. |
 
 > **Opaque-ID invariant:** `workspaceId` is opaque identity, never a filesystem path. Filesystem and git operations take `cwd`/`workspaceDirectory` only — never the id. A compatibility-only first-materialization bootstrap still groups pre-registry agent records by path and Git remote so existing installs retain their legacy records. That grouping never runs against a live registry, and its keys are not runtime project or workspace identity.
 

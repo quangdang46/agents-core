@@ -1,7 +1,7 @@
 //! Projects, workspaces, and git worktrees.
 //!
-//! Ports `docs/data-model.md` §4–§5 (project registry, workspace registry)
-//! and the placement rules in `docs/paseo-core-boundary.md`: a workspace is
+//! Implements `docs/data-model.md` §4–§5 (project registry, workspace
+//! registry) and its placement rules: a workspace is
 //! a specific working directory within a project; `workspaceId` is an opaque
 //! id and must never be parsed back into a path; `cwd` is the exact
 //! execution directory, `worktreeRoot` the backing checkout root.
@@ -140,7 +140,8 @@ pub struct Workspace {
     pub worktree_root: Option<String>,
     #[serde(default)]
     pub base_branch: Option<String>,
-    // Persisted/wire key stays `isPaseoOwnedWorktree` until the alias unit.
+    // Persisted/wire key is `isAgentsOwnedWorktree`; the legacy
+    // `isPaseoOwnedWorktree` spelling is read as an alias.
     #[serde(
         default,
         rename = "isAgentsOwnedWorktree",

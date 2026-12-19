@@ -78,6 +78,14 @@ and the agent refuses prompts with the unknown-outcome error.
 
 ## Presence is not delivery
 
+> **Target contract — no client heartbeat today.** This daemon has no
+> presence/heartbeat RPC and routes no notification by client focus;
+> only the pure attention-policy helper
+> (`crates/agents-agent-model/src/agent_attention_policy.rs`) models
+> the focused-agent/threshold rule. The paragraph below is the
+> upstream design; the invariant it states (presence never gates
+> delivery) holds trivially today because delivery reads no presence.
+
 Client heartbeat reports presence:
 
 - device type
@@ -91,11 +99,12 @@ Heartbeat is used for notification routing. It must not be used as a correctness
 
 Large unbounded timeline responses can exceed relay frame limits, so catch-up uses bounded pages. Bounded does not mean partial.
 
-Page limits are projected-item targets. A tool call lifecycle is one projected item even if it spans many source sequence numbers, and assistant/reasoning chunks are merged before counting. The response carries `seqStart`, `seqEnd`, `sourceSeqRanges`, and `collapsed` so clients can advance sequence cursors without rendering delta rows.
+Page limits are projected-item targets. A tool call lifecycle is one projected item even if it spans many source sequence numbers, and assistant/reasoning chunks are merged before counting. Each projected row in `rows` carries `seqStart`, `seqEnd`, `sourceSeqRanges`, and `collapsed`; the response itself carries `startSeq`/`endSeq` (plus `epoch`, `hasOlder`/`hasNewer`, … — see the `agent.logs.request` paragraph below), so clients advance sequence cursors from `endSeq` without rendering delta rows. There is no `endCursor` field: the next cursor is constructed as `{epoch, seq: endSeq}`.
 
-When live delivery detects a sequence gap, the app fetches `direction: "after"` its end cursor. If
-the daemon responds with `hasNewer: true`, the app immediately fetches the next page from
-`endCursor`. Gap recovery is complete only when `hasNewer: false`.
+When live delivery detects a sequence gap, the app fetches `direction: "after"` its end cursor
+(`{epoch, seq}` built from the last page's `epoch`/`endSeq`). If
+the daemon responds with `hasNewer: true`, the app immediately fetches the next page after that
+page's `endSeq`. Gap recovery is complete only when `hasNewer: false`.
 
 A chat that was empty when it last caught up has no end cursor to compare a live row against. Such a
 row starts coverage only if it is the epoch's first row, seq 1. A later row means the chat missed the

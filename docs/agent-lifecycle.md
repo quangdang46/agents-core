@@ -151,7 +151,19 @@ never inferred from directories, projects, or Git branches.
 
 Runtime ownership is resolved from explicit workspace ID and caller context, never from `cwd`. Workspace creation is a separate operation with `local | worktree` isolation; agent creation reuses that workspace unless a new workspace is explicitly requested.
 
-Setup belongs to the workspace, including combined workspace-plus-agent creation and the supported agent `worktree` request. Run setup through the workspace workflow before launching configured terminals or scripts. Setup output is read in the Setup panel from per-command snapshots; never produce setup chat timeline rows or concatenate command logs. Legacy agent `git`/`worktreeName` inputs and hidden MCP worktree placement are rejected with workspace-creation guidance. Existing wire schemas retain an empty combined-log string for parsing compatibility.
+> **Target contract — setup workflow not implemented.** There is no
+> workspace setup workflow, Setup panel, per-command setup snapshot, or
+> combined setup log in this core today, and no configured-terminal
+> launch for setup to precede (terminal/PTY execution is not ported;
+> see [data-model.md](data-model.md#runtime-only-terminal-sessions)).
+> The paragraph below is the upstream design a future setup unit must
+> meet; do not build a client against it yet. What exists today is
+> only the named `package.json` script runner (`workspace.script.run`
+> / MCP `run_script`), which runs one script on demand and returns its
+> capped stdout/stderr — it is not a setup phase and runs nothing at
+> workspace or agent creation.
+>
+> Setup belongs to the workspace, including combined workspace-plus-agent creation and the supported agent `worktree` request. Run setup through the workspace workflow before launching configured terminals or scripts. Setup output is read in the Setup panel from per-command snapshots; never produce setup chat timeline rows or concatenate command logs. Legacy agent `git`/`worktreeName` inputs and hidden MCP worktree placement are rejected with workspace-creation guidance. Existing wire schemas retain an empty combined-log string for parsing compatibility.
 
 Users can also detach an existing subagent from the subagents track. Detach is deliberately a manual lifecycle gesture, not an agent-facing MCP tool. It removes the parent and open-tab lifecycle labels: it does not stop, archive, move, or restart the agent. The agent keeps its current `cwd` and `workspaceId`, leaves the former parent's track, and behaves like a root agent for tab close, workspace activity, and future parent archive.
 
@@ -366,7 +378,18 @@ subscription, so observing the same outcome again while the notice is queued add
 after successful dispatch but before removal commits can repeat the notification. This is an
 at-least-once wakeup, without turn attribution or exactly-once delivery.
 
-A turn end is not always a settled child. A child can end its turn with work that will start its next
+> **Target contract — finish "following" not implemented.** The next
+> two paragraphs are the upstream design, not current behavior: there
+> is no pending-work probe (`AgentSession.hasPendingWakeup` does not
+> exist), no `followingSince` field, no 24-hour following window, and
+> no suppression of a redundant `finished` notice after a child
+> messages its caller. Today a local child's turn end notifies its
+> parent at once (unless `notifyOnFinish` is `false`), whatever
+> background work the child may still have pending, and a remote
+> child's watch settles on the first settled/missing reading. The
+> following design is recorded as backlog in `REMAINING.md`.
+>
+> A turn end is not always a settled child. A child can end its turn with work that will start its next
 turn by itself: a running turn, queued messages, a pending provider wake-up
 (`AgentSession.hasPendingWakeup`: Claude background tasks, task notifications, and one-shot
 wake-ups), or the child's own outstanding finish subscriptions as a caller. Heartbeats, recurring
