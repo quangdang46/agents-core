@@ -8,7 +8,7 @@
 //! There is no WebSocket.
 //!
 //! ```text
-//! opencode serve [--port <n> --hostname 127.0.0.1]   (server; one shared process)
+//! opencode serve --port 0 --hostname 127.0.0.1   (server; one shared process)
 //! GET  /global/health                  -> { healthy: true, version }
 //! POST /session { parentID?, title? }  -> Session { id, ... }
 //! POST /session/:id/message { parts: [{ type: "text", text }], model? }
@@ -41,6 +41,17 @@
 //! providerID/modelID, session memory across turns proven against
 //! opencode 1.19.6 with a custom provider endpoint. The one-shot
 //! `opencode run` path stays in `cli.rs` unregistered.
+//!
+//! Endpoint identity: serve is spawned with `--port 0` and the
+//! bound address is parsed from the child's own stdout
+//! (`opencode server listening on http://127.0.0.1:<port>`;
+//! verified on 1.19.6, which tries 4096 first and falls back to
+//! an ephemeral port when that is taken). No port is probed
+//! free-then-released, so a local squatter cannot win a
+//! predetermined port and harvest the `Authorization` header or
+//! a prompt: the first health probe to the printed address is
+//! unauthenticated and must answer 401 before any credential is
+//! sent, and a 200 to that probe refuses startup outright.
 //!
 //! Modes: `plan` runs the serve `plan` agent, `build` the
 //! `build` agent and surfaces every `permission.asked` for a
@@ -86,7 +97,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+#[cfg(test)]
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 
 /// Budget for the OpenCode HTTP server to become usable after spawn
@@ -900,7 +913,8 @@ async fn read_http_response(
     Ok((status, headers, body))
 }
 
-/// Spawn `opencode serve` on a free localhost port and wait for it.
+/// Spawn `opencode serve --port 0`, parse its announced
+/// loopback address from stdout, and verify it before use.
 /// Returns the HTTP client for the server. The child is kept alive by
 /// the returned handle; dropping it kills the server process group
 /// (the TS manager refcounts a shared server instead — that
@@ -1206,16 +1220,22 @@ pub async fn spawn_server_with_env_and_declared(
     let missing_templates = missing_env_templates(cwd, extra_env);
     warn_missing_env_templates(&missing_templates, extra_env, declared_env_pass_through);
     let missing_names = missing_env_names(&missing_templates, extra_env);
-    let port = free_port().await?;
-    let port_arg = port.to_string();
     let password = generate_server_password();
     let child = crate::process::spawn_retrying_etxtbsy(|| {
         let mut cmd = tokio::process::Command::new(binary);
+        // `--port 0`: serve binds a port itself (4096, else an
+        // ephemeral fallback) and prints the bound address on
+        // stdout. Probing a free port, releasing it, and handing
+        // the number to serve instead left a TOCTOU window in
+        // which a local squatter could bind that port first and
+        // receive the Authorization header and prompts meant for
+        // serve; a port serve chose and announced over its own
+        // stdout pipe has no such window.
         cmd.args(extra_args)
-            .args(["serve", "--port", &port_arg, "--hostname", "127.0.0.1"])
+            .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         crate::process::strip_child_secret_env(&mut cmd);
         for (key, value) in extra_env {
@@ -1223,7 +1243,7 @@ pub async fn spawn_server_with_env_and_declared(
         }
         // Per-spawn password wins over any inherited/configured one:
         // an unauthenticated loopback server would accept prompts
-        // from any local process that wins the port race.
+        // from any local process that finds the port.
         cmd.env("OPENCODE_SERVER_PASSWORD", &password);
         crate::process::configure_provider_child(&mut cmd);
         cmd
@@ -1231,8 +1251,8 @@ pub async fn spawn_server_with_env_and_declared(
     .await
     .map_err(|e| AgentsError::provider(binary.to_string_lossy(), e.to_string()))?;
     // Guarded until readiness transfers ownership to the
-    // caller: aborting this future during the health poll
-    // group-kills serve + grandchildren instead of the
+    // caller: aborting this future during the address/health
+    // wait group-kills serve + grandchildren instead of the
     // leader-only kill_on_drop orphaning them.
     let mut guard = crate::process::SpawnGuard::new(child);
     // Tail returned to the caller (stored with the serve
@@ -1240,54 +1260,170 @@ pub async fn spawn_server_with_env_and_declared(
     // instead of reporting a blind exit status.
     let (mut stderr_task, stderr_tail) = crate::process::drain_child_stderr(guard.child_mut());
     guard.track(&stderr_task);
-    let mut http = OpenCodeHttp::new("127.0.0.1", port);
-    http.password = Some(password);
-    // Poll child liveness while waiting: free_port() drops its
-    // listener before spawn (TOCTOU), so a local squatter can win
-    // the port and answer /global/health itself. If our serve
-    // child died (e.g. EADDRINUSE), fail fast instead of trusting
-    // whoever answers. The per-spawn password also closes the
-    // race: a squatter cannot answer authenticated health.
     let ready = async {
-        let start = tokio::time::Instant::now();
-        loop {
-            if let Ok(Some(status)) = guard.child_mut().try_wait() {
-                return Err(AgentsError::provider(
-                    "opencode",
-                    format!("OpenCode server exited during startup: {status}"),
+        let deadline = tokio::time::Instant::now() + SERVER_STARTUP_TIMEOUT;
+        let stdout = guard.child_mut().stdout.take().ok_or_else(|| {
+            provider_err("OpenCode server stdout was not piped at spawn")
+        })?;
+        let mut reader = BufReader::new(stdout);
+        // Phase 1: the bound address, from the child's stdout
+        // only. Bounded scan: a child flooding stdout (or never
+        // announcing) fails startup instead of growing memory or
+        // hanging past the deadline.
+        let mut scanned = 0usize;
+        let port = loop {
+            check_serve_alive(&mut guard)?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(provider_err(
+                    "OpenCode server did not report its listening address",
                 ));
             }
-            match http
-                .request("GET", "/global/health", None, Some(Duration::from_secs(2)))
-                .await
+            let wait = remaining.min(Duration::from_millis(250));
+            match timeout(
+                wait,
+                agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    MAX_LISTENING_LINE_BYTES,
+                ),
+            )
+            .await
             {
-                Ok((status, _, _)) if (200..300).contains(&status) => {
-                    // Re-check liveness after a 200: the answer
-                    // must come from our child, not a squatter
-                    // that raced it.
-                    if let Ok(Some(status)) = guard.child_mut().try_wait() {
-                        return Err(AgentsError::provider(
-                            "opencode",
-                            format!("OpenCode server exited during startup: {status}"),
+                // Poll liveness/deadline, then keep reading.
+                Err(_elapsed) => continue,
+                Ok(Ok(agents_core::line_reader::BoundedLine::Line(line))) => {
+                    scanned += line.len() + 1;
+                    if scanned > MAX_PRE_LISTENING_BYTES {
+                        return Err(provider_err(
+                            "OpenCode server flooded stdout before reporting its listening address",
                         ));
                     }
-                    return Ok(());
+                    if let Some(port) = parse_listening_port(&line) {
+                        break port;
+                    }
                 }
-                _ => {
-                    if start.elapsed() >= SERVER_STARTUP_TIMEOUT {
-                        return Err(AgentsError::provider(
-                            "opencode",
-                            "OpenCode server did not become ready",
+                Ok(Ok(agents_core::line_reader::BoundedLine::TooLong)) => {
+                    return Err(provider_err(
+                        "OpenCode server stdout line exceeds size cap before its listening address",
+                    ));
+                }
+                Ok(Ok(agents_core::line_reader::BoundedLine::Eof)) => {
+                    // Stdout closed before the address: usually
+                    // the child just exited; give its status a
+                    // bounded moment to land so the error names
+                    // it (stderr tail appended by the caller).
+                    let settle = deadline
+                        .min(tokio::time::Instant::now() + Duration::from_secs(2));
+                    loop {
+                        check_serve_alive(&mut guard)?;
+                        if tokio::time::Instant::now() >= settle {
+                            return Err(provider_err(
+                                "OpenCode server closed stdout before reporting its listening address",
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    // Invalid UTF-8 line, consumed: count it
+                    // against the scan bound and keep looking.
+                    scanned += MAX_LISTENING_LINE_BYTES;
+                    if scanned > MAX_PRE_LISTENING_BYTES {
+                        return Err(provider_err(
+                            "OpenCode server flooded stdout before reporting its listening address",
                         ));
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(Err(e)) => {
+                    return Err(provider_err(format!(
+                        "reading OpenCode server stdout: {e}"
+                    )));
                 }
             }
+        };
+        // Drain the rest of stdout for the child's lifetime so a
+        // chatty serve cannot deadlock on a full pipe; tracked
+        // by the guard (aborted on failed startup, detached by
+        // `into_child` like the stderr drain on success).
+        let stdout_drain = tokio::spawn(async move {
+            loop {
+                match agents_core::line_reader::read_line_bounded(
+                    &mut reader,
+                    agents_core::line_reader::MAX_LOG_LINE_BYTES,
+                )
+                .await
+                {
+                    Ok(agents_core::line_reader::BoundedLine::Line(_)) => {}
+                    Ok(agents_core::line_reader::BoundedLine::TooLong) => {
+                        if agents_core::line_reader::discard_until_newline(&mut reader)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(agents_core::line_reader::BoundedLine::Eof) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        guard.track(&stdout_drain);
+        let mut http = OpenCodeHttp::new("127.0.0.1", port);
+        http.password = Some(password);
+        // Phase 2: identity before credentials. The first probe
+        // carries no Authorization: our serve (per-spawn
+        // password set) must answer 401, and only then is the
+        // authenticated health check sent. A 2xx to the
+        // unauthenticated probe means the endpoint is not
+        // password-protected serve — refuse outright rather
+        // than hand it the password or a prompt. Child
+        // liveness is polled throughout and re-checked after
+        // the authenticated 200.
+        let mut probe = http.clone();
+        probe.password = None;
+        loop {
+            check_serve_alive(&mut guard)?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(provider_err("OpenCode server did not become ready"));
+            }
+            let wait = remaining.min(Duration::from_secs(2));
+            match probe.request("GET", "/global/health", None, Some(wait)).await {
+                Ok((401, _, _)) => {
+                    let remaining =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(provider_err("OpenCode server did not become ready"));
+                    }
+                    let wait = remaining.min(Duration::from_secs(2));
+                    match http.request("GET", "/global/health", None, Some(wait)).await {
+                        Ok((status, _, _)) if (200..300).contains(&status) => {
+                            check_serve_alive(&mut guard)?;
+                            return Ok(http);
+                        }
+                        Err(e) if is_parse_refusal(&e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                Ok((status, _, _)) if (200..300).contains(&status) => {
+                    return Err(provider_err(
+                        "OpenCode server answered health without authentication; \
+                         refusing to send credentials or prompts to an unverified endpoint",
+                    ));
+                }
+                Err(e) if is_parse_refusal(&e) => return Err(e),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(provider_err("OpenCode server did not become ready"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
     .await;
     match ready {
-        Ok(()) => Ok((http, guard.into_child(), stderr_tail, missing_names)),
+        Ok(http) => Ok((http, guard.into_child(), stderr_tail, missing_names)),
         Err(e) => {
             // Kill the whole group, not just the leader: serve
             // grandchildren must not outlive a failed startup.
@@ -1300,7 +1436,11 @@ pub async fn spawn_server_with_env_and_declared(
             let suffix = crate::process::stderr_suffix(&stderr_tail);
             // Disarm after the reap attempt: dropping the
             // guard would re-kill a possibly reused pid.
-            drop(guard.into_child());
+            // Tracked drains still abort on guard drop, so a
+            // grandchild holding stdout/stderr open cannot park
+            // them past failed startup.
+            guard.disarm_kill();
+            drop(guard);
             Err(match e {
                 AgentsError::Provider {
                     provider, message, ..
@@ -1313,11 +1453,42 @@ pub async fn spawn_server_with_env_and_declared(
     }
 }
 
-async fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| AgentsError::provider("opencode", e.to_string()))?;
-    Ok(listener.local_addr().map(|a| a.port()).unwrap_or(0))
+/// Cap on one stdout line while scanning for serve's listening
+/// announcement (the real line is ~50 bytes).
+const MAX_LISTENING_LINE_BYTES: usize = 4096;
+/// Cap on stdout scanned before the listening announcement:
+/// plugin/log chatter ahead of it is tolerated, a flood is not.
+const MAX_PRE_LISTENING_BYTES: usize = 64 * 1024;
+
+/// Parse serve's listening announcement,
+/// `opencode server listening on http://127.0.0.1:<port>`, as
+/// printed by opencode 1.19.6 for `--port 0 --hostname
+/// 127.0.0.1`. Strict on purpose: only the loopback host we
+/// asked for, a bare non-zero port, nothing else on the line —
+/// anything else is not an address we will send credentials to.
+fn parse_listening_port(line: &str) -> Option<u16> {
+    let rest = line
+        .trim()
+        .strip_prefix("opencode server listening on http://127.0.0.1:")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match rest.parse::<u16>() {
+        Ok(port) if port != 0 => Some(port),
+        _ => None,
+    }
+}
+
+/// Fail startup if the serve child already exited: whatever
+/// answers on the printed port after that is not our child.
+fn check_serve_alive(guard: &mut crate::process::SpawnGuard) -> Result<()> {
+    if let Ok(Some(status)) = guard.child_mut().try_wait() {
+        return Err(AgentsError::provider(
+            "opencode",
+            format!("OpenCode server exited during startup: {status}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Model body for /message: the API requires providerID+modelID
@@ -4941,6 +5112,205 @@ mod tests {
         assert!(!message.contains("sk-fakefakefake1234"), "{message}");
     }
 
+    #[test]
+    fn listening_port_parse_is_strict_loopback() {
+        assert_eq!(
+            parse_listening_port("opencode server listening on http://127.0.0.1:4096"),
+            Some(4096)
+        );
+        assert_eq!(
+            parse_listening_port("  opencode server listening on http://127.0.0.1:40543\r"),
+            Some(40543)
+        );
+        for line in [
+            "",
+            "opencode server listening on http://127.0.0.1:0",
+            "opencode server listening on http://127.0.0.1:65536",
+            "opencode server listening on http://127.0.0.1:4096/",
+            "opencode server listening on http://127.0.0.1:4096x",
+            "opencode server listening on http://0.0.0.0:4096",
+            "opencode server listening on http://localhost:4096",
+            "opencode server listening on https://127.0.0.1:4096",
+            "listening on http://127.0.0.1:4096",
+            "opencode server listening on http://127.0.0.1:",
+        ] {
+            assert_eq!(parse_listening_port(line), None, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_port_zero_squatter_gets_no_auth_or_prompt() {
+        // A squatter already holds the port serve would try
+        // first and answers healthy to anything. Serve spawned
+        // with `--port 0` must fall back to its own bound port,
+        // announce it on stdout, and startup must talk only to
+        // that endpoint: first probe unauthenticated (401),
+        // then authenticated. The squatter records every byte
+        // it receives; it must receive nothing — no
+        // Authorization header, no prompt.
+        let squatter = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let squatter_port = squatter.local_addr().unwrap().port();
+        let squatter_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let squatter_task = {
+            let log = squatter_log.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = squatter.accept().await else {
+                        return;
+                    };
+                    let log = log.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        log.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        let body = r#"{"healthy":true}"#;
+                        let _ = socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    });
+                }
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("serve.log");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "opencode",
+            r#"#!/usr/bin/env python3
+import sys, os, socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+if sys.argv[sys.argv.index("--port") + 1] != "0":
+    sys.exit(9)
+# Emulate real serve: the preferred port is squatted, so the
+# bind fails and serve falls back to an ephemeral port.
+probe = socket.socket()
+try:
+    probe.bind(("127.0.0.1", int(os.environ["MOCK_SQUATTER_PORT"])))
+    sys.exit(8)
+except OSError:
+    pass
+finally:
+    probe.close()
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        auth = "present" if self.headers.get("Authorization") else "absent"
+        with open(os.environ["MOCK_LOG"], "a") as f:
+            f.write(f"GET {self.path} auth={auth}\n")
+        if self.path.startswith("/global/health") and auth == "absent":
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b'{"healthy":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", 0), H)
+print("some plugin chatter before the announcement", flush=True)
+print(f"opencode server listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
+server.serve_forever()
+"#,
+        );
+        let env = HashMap::from([
+            ("MOCK_SQUATTER_PORT".to_string(), squatter_port.to_string()),
+            (
+                "MOCK_LOG".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let (http, mut child, _tail, _missing) = timeout(
+            Duration::from_secs(15),
+            spawn_server_with_env(&script, "/tmp", &env, &[]),
+        )
+        .await
+        .expect("spawn bounded")
+        .unwrap();
+        assert_ne!(http.port, squatter_port);
+        assert!(http.password.is_some());
+        // Give any misdirected request a moment to land.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            squatter_log.lock().unwrap().is_empty(),
+            "squatter received: {:?}",
+            squatter_log.lock().unwrap()
+        );
+        let serve_log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            serve_log.lines().collect::<Vec<_>>(),
+            vec![
+                "GET /global/health auth=absent",
+                "GET /global/health auth=present"
+            ],
+            "{serve_log}"
+        );
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        squatter_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_endpoint_answering_health_without_auth() {
+        // The announced endpoint answers 200 to the
+        // unauthenticated probe: it is not password-protected
+        // serve (or the password was not applied), so startup
+        // refuses before any Authorization header is sent.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("serve.log");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "opencode",
+            r#"#!/usr/bin/env python3
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        auth = "present" if self.headers.get("Authorization") else "absent"
+        with open(os.environ["MOCK_LOG"], "a") as f:
+            f.write(f"GET {self.path} auth={auth}\n")
+        body = b'{"healthy":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", 0), H)
+print(f"opencode server listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
+server.serve_forever()
+"#,
+        );
+        let env = HashMap::from([(
+            "MOCK_LOG".to_string(),
+            log_path.to_string_lossy().into_owned(),
+        )]);
+        let err = timeout(
+            Duration::from_secs(15),
+            spawn_server_with_env(&script, "/tmp", &env, &[]),
+        )
+        .await
+        .expect("spawn bounded")
+        .unwrap_err();
+        assert!(err.to_string().contains("without authentication"), "{err}");
+        let serve_log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            serve_log.lines().collect::<Vec<_>>(),
+            vec!["GET /global/health auth=absent"],
+            "{serve_log}"
+        );
+    }
+
     #[tokio::test]
     async fn serve_death_respawns_and_shutdown_kills_child() {
         use agents_core::provider::{AgentClient, AgentSessionConfig};
@@ -4964,7 +5334,11 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
-        if self.path.startswith("/event"):
+        if self.path.startswith("/global/health") and not self.headers.get("Authorization"):
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path.startswith("/event"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -4979,7 +5353,9 @@ class H(BaseHTTPRequestHandler):
             self.reply(json.dumps({"parts":[{"type":"text","text":"hi"}]}))
         else:
             self.reply('{"id":"ses_1"}')
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+server = ThreadingHTTPServer(("127.0.0.1", port), H)
+print(f"opencode server listening on http://127.0.0.1:{server.server_address[1]}", flush=True)
+server.serve_forever()
 "#,
         );
         let binary: std::borrow::Cow<'static, str> =
