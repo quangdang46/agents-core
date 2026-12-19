@@ -3,7 +3,10 @@ name: Rust
 # Headless Rust core CI (adoption gate in MIGRATION_POLICY.md).
 # Single Cargo workspace at repo root; every crate lives under crates/
 # (all agents-* crates). No separate rust/ folder,
-# no TypeScript test suite.
+# no TypeScript test suite. docs/** is a trigger because drift
+# tests read docs (rpc-index, protocol-compatibility, cli, mcp,
+# custom-providers, providers, architecture, plugins, ...): a
+# docs-only change can break them and must run this workflow.
 
 on:
   push:
@@ -14,9 +17,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/rust.yml"
       - ".tool-versions"
-      - "docs/rpc-index.md"
-      - "docs/cli.md"
-      - "docs/mcp.md"
+      - "docs/**"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"
@@ -28,9 +29,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/rust.yml"
       - ".tool-versions"
-      - "docs/rpc-index.md"
-      - "docs/cli.md"
-      - "docs/mcp.md"
+      - "docs/**"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"

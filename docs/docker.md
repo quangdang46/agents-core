@@ -54,7 +54,13 @@ and the daemon rejects it on a non-loopback bind.
 Provider CLIs are not in the image. Providers handle their own auth
 through their own CLI login, so mount or install the provider CLIs
 your deployment uses, or run the daemon on the host where they are
-already authenticated.
+already authenticated. `python3` is not in the image either (the
+runtime layer is Debian slim plus `ca-certificates` and `git`), so
+the Python plugin examples under `plugin-examples/` — and any
+Python plugin — cannot run in the stock image: build a derived
+image that installs `python3` (and copies the plugin in), or use a
+plugin whose interpreter the image has, such as the POSIX sh
+`notify-shell` example.
 
 ## Lifecycle
 

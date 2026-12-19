@@ -258,5 +258,133 @@ class SubscribeStreamTest(unittest.TestCase):
         self.assertIn("permission_denied", str(caught.exception))
 
 
+class CreatePromptTest(unittest.TestCase):
+    def run_create(self, frames, prompt="Say hello"):
+        ws = FakeWebSocket(frames)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = daemon_client.create_and_prompt(
+                ws, "mock", "/repo", prompt, "req-1"
+            )
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        return result, ws, lines
+
+    def created(self):
+        return session(
+            {
+                "type": "agent.create.response",
+                "requestId": "req-1-create",
+                "payload": {"agent": {"id": "a1", "status": "initializing"}},
+            }
+        )
+
+    def ack(self, kind, suffix, payload):
+        return session(
+            {
+                "type": f"agent.{kind}.response",
+                "requestId": f"req-1-{suffix}",
+                "payload": payload,
+            }
+        )
+
+    def stream(self, kind, agent_id="a1", **extra):
+        event = {"type": kind, **extra}
+        return session(
+            {
+                "type": "agent.stream.update",
+                "payload": {"agentId": agent_id, "event": event},
+            }
+        )
+
+    def test_create_only_prints_payload_and_sends_create(self):
+        result, ws, lines = self.run_create([self.created()], prompt=None)
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            ws.sent,
+            [
+                {
+                    "type": "agent.create.request",
+                    "requestId": "req-1-create",
+                    "provider": "mock",
+                    "cwd": "/repo",
+                }
+            ],
+        )
+        self.assertEqual(lines, [{"agent": {"id": "a1", "status": "initializing"}}])
+
+    def test_create_prompt_streams_until_terminal(self):
+        # The terminal event races ahead of the prompt ack and
+        # another agent's event interleaves: neither is lost or
+        # mistaken for this turn's end.
+        result, ws, lines = self.run_create(
+            [
+                self.created(),
+                self.ack("subscribe", "subscribe", {"subscribed": True}),
+                self.stream("turn_completed", agent_id="other"),
+                self.stream("timeline"),
+                self.stream("turn_completed"),
+                self.ack("prompt", "prompt", {"accepted": True, "agentId": "a1"}),
+            ]
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [frame["type"] for frame in ws.sent],
+            [
+                "agent.create.request",
+                "agent.subscribe.request",
+                "agent.prompt.request",
+            ],
+        )
+        self.assertEqual(ws.sent[2]["prompt"], "Say hello")
+        kinds = [
+            line.get("payload", {}).get("event", {}).get("type")
+            for line in lines
+            if line.get("type") == "agent.stream.update"
+        ]
+        self.assertEqual(kinds, ["timeline", "turn_completed"])
+
+    def test_failed_turn_raises_after_printing(self):
+        ws = FakeWebSocket(
+            [
+                self.created(),
+                self.ack("subscribe", "subscribe", {"subscribed": True}),
+                self.ack("prompt", "prompt", {"accepted": True}),
+                self.stream("turn_failed", error="boom"),
+            ]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ClientError) as caught:
+                daemon_client.create_and_prompt(ws, "mock", "/repo", "hi", "req-1")
+        self.assertIn("boom", str(caught.exception))
+
+    def test_create_rpc_error_raises(self):
+        ws = FakeWebSocket(
+            [
+                session(
+                    {
+                        "type": "rpc_error",
+                        "requestId": "req-1-create",
+                        "error": {"code": "invalid_request", "message": "no cwd"},
+                    }
+                )
+            ]
+        )
+        with self.assertRaises(ClientError) as caught:
+            daemon_client.create_and_prompt(ws, "mock", "/repo", None, "req-1")
+        self.assertIn("invalid_request", str(caught.exception))
+
+    def test_create_arg_validation(self):
+        assert_usage = SubscribeArgsTest("test_subscribe_arg_validation")
+        for argv in (
+            ["--create", "--subscribe", "a1"],
+            ["--prompt", "hi"],
+            ["--provider", "mock"],
+            ["--cwd", "/repo"],
+            ["--create", "--prompt", "  "],
+            ["--create", "--provider", ""],
+        ):
+            assert_usage.assert_usage_error(argv)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,14 @@ AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
 # Daemon-client example (Python stdlib): hello with the local
 # credential + agent.list.request against the smoke daemon.
 "${PYTHON:-python3}" examples/daemon-client.py "ws://127.0.0.1:$PORT" --home "$HOME_DIR" | grep -q '"agents"'
+# Daemon-client --create --prompt: create + subscribe + prompt
+# against the smoke daemon, streamed until turn_completed.
+"${PYTHON:-python3}" examples/daemon-client.py "ws://127.0.0.1:$PORT" --home "$HOME_DIR" \
+  --create --provider mock --cwd "$PWD" --prompt "smoke create" --timeout 30 > "$HOME_DIR/create.jsonl"
+grep -q '"accepted": true' "$HOME_DIR/create.jsonl"
+grep -q 'Mock reply to' "$HOME_DIR/create.jsonl"
+grep -q ': smoke create' "$HOME_DIR/create.jsonl"
+grep -q '"type": "turn_completed"' "$HOME_DIR/create.jsonl"
 # Embedded example: in-process core + mock agent, exact reply.
 "${CARGO:-cargo}" run -q -p agents-core --example embedded | grep -qx 'Mock reply to: Say hello'
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python

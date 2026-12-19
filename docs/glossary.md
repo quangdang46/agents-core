@@ -23,8 +23,11 @@ here. UI labels belong to UI consumers and are not defined in this repo.
 - **Isolation** — Create-time choice for a new workspace: work in the
   project's own directory, cut a dedicated git worktree, or work in a git
   worktree already on disk. A transient setup input, not a workspace
-  property. On the wire it is the create request's `source.kind`
-  (`directory | worktree`).
+  property. On the wire there is no `source` object: it is the
+  `workspace.create.request` `kind` field (`"worktree" | "directory" |
+  "localCheckout"`, absent meaning `localCheckout`; `local_checkout` is
+  also accepted), with `worktreeSlug`/`action`/`refName` for a native
+  worktree. The persisted result is the **Workspace kind** above.
 - **Archive workspace** — Removes one workspace from active use and
   archives everything it owns. The daemon leaves ordinary directories
   intact and removes a core-owned worktree only when no active workspace
@@ -64,9 +67,13 @@ here. UI labels belong to UI consumers and are not defined in this repo.
 - **Attachment** — A file or image supplied with a prompt.
 - **Schedule** — A persisted cron-like trigger that starts or messages an
   agent. A **heartbeat** is a schedule that messages an existing agent.
-- **Workspace script** / **Service** — A command declared for a workspace
-  (setup, run, teardown) or a long-running process the core supervises
-  for a workspace.
+- **Workspace script** — A named entry in the workspace's own
+  `package.json` `scripts`, run on demand via `workspace.script.run`
+  (CLI `workspace run-script`, MCP `run_script`) under a 120s bound;
+  the core declares no setup/run/teardown lifecycle of its own. There
+  is no supervised **Service** concept in this core: nothing starts,
+  restarts, or health-checks a long-running workspace process (the
+  `worktrees.servicePorts` config is only a port-allocation policy).
 - **Forge** — A git hosting service integration (GitHub, GitLab, Gitea,
   Forgejo, Codeberg). The registry and the GitHub/GitLab/Gitea clients
   are ported. See [forge-providers.md](forge-providers.md).
