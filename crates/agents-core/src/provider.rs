@@ -1188,9 +1188,19 @@ pub trait AgentSession: Send + Sync {
 
     async fn run(&self, prompt: &str, events: &AgentEventSink) -> Result<AgentRunResult>;
 
-    /// Start a turn and return its id. The turn runs in the background;
-    /// events arrive through the session subscription.
-    async fn start_turn(&self, prompt: &str) -> Result<String>;
+    /// Start a turn in the background and return its id;
+    /// events arrive through the session subscription. The
+    /// default is a typed refusal: no built-in driver wires
+    /// a background-turn surface (turns run through `run`,
+    /// whose event sink is the subscription), and a stub
+    /// minting an id while dropping the prompt reported a
+    /// turn that never ran. A session only overrides this
+    /// when the prompt really reaches the provider.
+    async fn start_turn(&self, _prompt: &str) -> Result<String> {
+        Err(AgentsError::StartTurnUnsupported {
+            provider: self.provider().to_string(),
+        })
+    }
 
     /// Steer the running turn. Returns `false` when the provider cannot
     /// steer (caller should queue instead).

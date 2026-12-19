@@ -2,11 +2,12 @@
 //!
 //! Every adapter implements the same `AgentSession` surface with
 //! small per-provider deltas; the identical pieces (timeline event
-//! shape, turn-id minting, runtime info, persistence handle) live
-//! here so a shape change lands once. Per-provider quirks stay at
-//! the call sites: turn-id prefixes are NOT always the provider id
-//! (custom-provider sessions keep the base prefix), and cancel /
-//! error epilogues differ per provider, so those are not unified.
+//! shape, runtime info, persistence handle, resume/binary/model
+//! validation) live here so a shape change lands once.
+//! Per-provider quirks stay at the call sites: turn-id prefixes
+//! are NOT always the provider id (custom-provider sessions keep
+//! the base prefix), and cancel / error epilogues differ per
+//! provider, so those are not unified.
 
 use agents_core::provider::{AgentPermissionRequest, AgentPermissionResponse};
 use agents_core::{
@@ -14,7 +15,7 @@ use agents_core::{
     RuntimeInfo, TimelineItem, TimelineKind,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn timeline_event(
@@ -82,14 +83,6 @@ impl MalformedLineTracker {
     pub(crate) fn total(&self) -> u64 {
         self.total
     }
-}
-
-/// Mint the next turn id. `prefix` is the base provider prefix,
-/// which for custom-provider sessions deliberately differs from
-/// the session's provider id.
-pub(crate) fn mint_turn(counter: &AtomicU64, prefix: &str) -> String {
-    let turn_no = counter.fetch_add(1, Ordering::SeqCst) + 1;
-    crate::unique_turn_id(prefix, turn_no)
 }
 
 pub(crate) fn runtime_info(
@@ -673,29 +666,126 @@ pub(crate) fn claim_turn<'a>(
 /// load method itself unsupported) is a stale handle the
 /// orchestrator may fall back from. Auth, config, and
 /// transport errors stay plain provider errors and propagate.
+///
+/// A bare "not found" / "does not exist" is NOT enough: a
+/// resume can fail because the configured model, provider,
+/// or config file is missing, and classifying that as stale
+/// masked the config error behind a fresh session with no
+/// history. The gone phrase must name its subject —
+/// session, thread, rollout, or conversation — adjacent to
+/// the phrase ("thread not found: x", "no such session",
+/// "session config file not found" does not qualify).
+/// Anything unrecognized propagates as a provider error:
+/// the safe direction is surfacing the failure, never
+/// silently starting over.
 pub(crate) fn resume_rpc_error(provider: &str, error: &Value) -> AgentsError {
     let message = crate::jsonrpc::json_rpc_error_message(error);
     let code = error.get("code").and_then(Value::as_i64);
     let lower = message.to_ascii_lowercase();
     let gone = code == Some(-32601) // method not found: no load/resume support
-        || [
-            "not found",
-            "no such session",
-            "no such thread",
-            "unknown session",
-            "unknown thread",
-            "session does not exist",
-            "thread does not exist",
-            "does not exist",
-            "no rollout found",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
+        || ["session", "thread", "rollout", "conversation"]
+            .iter()
+            .any(|subject| {
+                [
+                    format!("{subject} not found"),
+                    format!("{subject} was not found"),
+                    format!("{subject} could not be found"),
+                    format!("{subject} cannot be found"),
+                    format!("{subject} does not exist"),
+                    format!("{subject} doesn't exist"),
+                    format!("no such {subject}"),
+                    format!("unknown {subject}"),
+                    format!("no {subject} found"),
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle.as_str()))
+            });
     if gone {
         AgentsError::stale_session_handle(provider.to_string(), message)
     } else {
         AgentsError::provider(provider.to_string(), message)
     }
+}
+
+/// Resolve a client's provider binary, re-resolving when the
+/// slot is still `None`: a binary installed after the client
+/// was constructed (daemon start, registry build) must become
+/// available without a restart instead of the cached `None`
+/// reading unavailable forever. A resolved path is kept as
+/// is — only the missing case retries, matching OpenCode's
+/// serve client. Callers: `is_available`, create, and resume.
+pub(crate) fn resolve_binary(
+    slot: &Mutex<Option<std::path::PathBuf>>,
+    binary_name: &str,
+) -> Option<std::path::PathBuf> {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = crate::process::find_binary(binary_name);
+    }
+    slot.clone()
+}
+
+/// Validate a resume handle before any spawn: a handle
+/// minted by another provider (foreign) or carrying no id
+/// (blank) is a stale handle the orchestrator may fall back
+/// from to a fresh session, never a session this driver
+/// silently adopts or resumes under a blank id. `provider`
+/// is the registered id; `base` is the built-in the driver
+/// extends, whose handles a custom profile may also resume
+/// (`None` when the registered id is the only owner).
+/// `label` names the driver in the message. Returns the id
+/// to resume: the native handle when `native_fallback` (the
+/// drivers whose resume key is the native handle — Claude,
+/// Pi, ACP) and it is non-blank, else the session id.
+pub(crate) fn resume_handle_id(
+    provider: &str,
+    base: Option<&str>,
+    label: &str,
+    handle: &PersistenceHandle,
+    native_fallback: bool,
+) -> Result<String> {
+    if handle.provider != provider && Some(handle.provider.as_str()) != base {
+        return Err(AgentsError::stale_session_handle(
+            provider.to_string(),
+            format!(
+                "{label} cannot resume a '{}' session handle",
+                handle.provider
+            ),
+        ));
+    }
+    let id = if native_fallback {
+        handle
+            .native_handle
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| handle.session_id.clone())
+    } else {
+        handle.session_id.clone()
+    };
+    if id.trim().is_empty() {
+        return Err(AgentsError::stale_session_handle(
+            provider.to_string(),
+            format!("{label} resume handle is empty; start a fresh session"),
+        ));
+    }
+    Ok(id)
+}
+
+/// Reject a present-but-blank model selection. `None` is the
+/// catalog/CLI default; `Some("")` stamped as the session
+/// model would ride argv / turn params as an empty model
+/// (or be silently omitted for the default while runtime
+/// info claims it). Drivers with a model shape gate
+/// (Pi/OpenCode/ACP) already reject blank inside it; this
+/// is the same refusal for the drivers without one.
+pub(crate) fn validate_model_not_blank(provider: &str, model: Option<&str>) -> Result<()> {
+    if model.is_some_and(|model| model.trim().is_empty()) {
+        return Err(AgentsError::InvalidConfig(format!(
+            "modelId must not be empty for provider '{provider}': \
+             omit the model to use the default"
+        )));
+    }
+    Ok(())
 }
 
 /// Same classification for a resume failure already flattened
@@ -1087,6 +1177,118 @@ mod turn_claim_tests {
         assert!(!resume_rpc_error("codex", &auth).is_stale_session_handle());
         let transport = Value::String("codex process ended".into());
         assert!(!resume_rpc_error("codex", &transport).is_stale_session_handle());
+        // A gone phrase naming its subject is stale, for
+        // every subject a driver resumes by.
+        for message in [
+            "session not found",
+            "Session does not exist",
+            "no such thread",
+            "unknown conversation",
+            "no rollout found for thread id x",
+            "conversation was not found",
+        ] {
+            let error = serde_json::json!({"code": -32602, "message": message});
+            assert!(
+                resume_rpc_error("codex", &error).is_stale_session_handle(),
+                "{message}"
+            );
+        }
+        // A bare gone phrase is a config/auth failure until
+        // proven otherwise: classifying it stale masked the
+        // error behind a fresh session with no history.
+        for message in [
+            "model not found",
+            "config file does not exist",
+            "provider 'ultra' not found",
+            "session config file not found",
+            "api key does not exist",
+            "not found",
+            "does not exist",
+        ] {
+            let error = serde_json::json!({"code": -32602, "message": message});
+            assert!(
+                !resume_rpc_error("codex", &error).is_stale_session_handle(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_handle_id_rejects_foreign_and_blank() {
+        let handle = |provider: &str, session_id: &str, native: Option<&str>| PersistenceHandle {
+            provider: provider.into(),
+            session_id: session_id.into(),
+            native_handle: native.map(str::to_string),
+            metadata: None,
+        };
+        // Own and base-provider handles resume; the native
+        // handle is the resume key only where asked for.
+        assert_eq!(
+            resume_handle_id(
+                "claude-plus",
+                Some("claude"),
+                "Claude",
+                &handle("claude", "s1", Some("n1")),
+                true
+            )
+            .unwrap(),
+            "n1"
+        );
+        assert_eq!(
+            resume_handle_id(
+                "claude-plus",
+                Some("claude"),
+                "Claude",
+                &handle("claude-plus", "s1", Some("n1")),
+                false
+            )
+            .unwrap(),
+            "s1"
+        );
+        // Blank native falls back to the session id.
+        assert_eq!(
+            resume_handle_id(
+                "pi",
+                Some("pi"),
+                "Pi",
+                &handle("pi", "s1", Some("  ")),
+                true
+            )
+            .unwrap(),
+            "s1"
+        );
+        for foreign in [
+            handle("codex", "s1", None),
+            handle("", "s1", None),
+            handle("claude", "", None),
+            handle("claude", "  ", Some("")),
+        ] {
+            let err =
+                resume_handle_id("claude", Some("claude"), "Claude", &foreign, true).unwrap_err();
+            assert!(err.is_stale_session_handle(), "{foreign:?}: {err:?}");
+        }
+        assert!(validate_model_not_blank("claude", None).is_ok());
+        assert!(validate_model_not_blank("claude", Some("xxx")).is_ok());
+        assert!(matches!(
+            validate_model_not_blank("claude", Some(" ")),
+            Err(AgentsError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_binary_retries_only_while_missing() {
+        // A missing binary stays missing (and retryable); a
+        // resolved slot is returned as cached.
+        let slot = Mutex::new(None);
+        assert!(resolve_binary(&slot, "definitely-not-a-real-binary-xyz").is_none());
+        assert!(slot.lock().unwrap().is_none());
+        let sh = crate::process::find_binary("sh").expect("sh on PATH");
+        let slot = Mutex::new(None);
+        assert_eq!(resolve_binary(&slot, "sh"), Some(sh.clone()));
+        assert_eq!(
+            resolve_binary(&slot, "definitely-not-a-real-binary-xyz"),
+            Some(sh)
+        );
     }
 
     fn permission_request(id: &str) -> AgentPermissionRequest {

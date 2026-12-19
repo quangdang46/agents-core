@@ -780,7 +780,9 @@ fn normalize_pi_model(model: Option<String>, synthetic: bool) -> Option<String> 
 /// A Pi client.
 pub struct PiClient {
     id: String,
-    binary: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary: Mutex<Option<PathBuf>>,
     binary_name: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -806,7 +808,7 @@ impl PiClient {
     pub fn from_spec(spec: crate::cli::ProviderSpec) -> Self {
         PiClient {
             id: spec.id.to_string(),
-            binary: find_binary(&spec.binary),
+            binary: Mutex::new(find_binary(&spec.binary)),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
@@ -836,7 +838,7 @@ impl PiClient {
         PiClient {
             id: id.to_string(),
             binary_name: binary.to_string_lossy().to_string(),
-            binary: Some(binary),
+            binary: Mutex::new(Some(binary)),
             args,
             env: HashMap::new(),
             models: Vec::new(),
@@ -876,12 +878,13 @@ impl PiClient {
         let effective_model = normalize_pi_model(config.model.clone(), self.models.is_empty())
             .or_else(|| crate::common::default_model(&self.models));
         validate_pi_model_shape(&self.id, effective_model.as_deref())?;
-        let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.id, self.binary_name
-            ))
-        })?;
+        let binary =
+            crate::common::resolve_binary(&self.binary, &self.binary_name).ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.id, self.binary_name
+                ))
+            })?;
         let session_arg = resume.as_ref().map(|handle| {
             handle
                 .native_handle
@@ -988,23 +991,7 @@ impl AgentClient for PiClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        if handle.provider != self.id && handle.provider != "pi" {
-            return Err(AgentsError::stale_session_handle(
-                &self.id,
-                format!("Pi cannot resume a '{}' session handle", handle.provider),
-            ));
-        }
-        let session = handle
-            .native_handle
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(handle.session_id.as_str());
-        if session.trim().is_empty() {
-            return Err(AgentsError::stale_session_handle(
-                &self.id,
-                "Pi resume handle is empty; start a fresh Pi session",
-            ));
-        }
+        crate::common::resume_handle_id(&self.id, Some("pi"), "Pi", handle, true)?;
         self.spawn_session(overrides, Some(handle.clone())).await
     }
 
@@ -1044,7 +1031,7 @@ impl AgentClient for PiClient {
     }
 
     async fn is_available(&self) -> bool {
-        self.binary.is_some()
+        crate::common::resolve_binary(&self.binary, &self.binary_name).is_some()
     }
 }
 
@@ -1723,10 +1710,6 @@ impl AgentSession for PiSession {
                 Err(e)
             }
         }
-    }
-
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, "pi"))
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {

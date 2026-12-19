@@ -346,7 +346,9 @@ impl MspTransport {
 
 /// A Muse client.
 pub struct MspClient {
-    binary: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary: Mutex<Option<PathBuf>>,
     args: Vec<String>,
 }
 
@@ -355,7 +357,7 @@ impl MspClient {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         MspClient {
-            binary: find_binary("muse"),
+            binary: Mutex::new(find_binary("muse")),
             // TS defaults: sandbox disabled, workspace trust enabled.
             args: vec![
                 "serve".to_string(),
@@ -368,7 +370,7 @@ impl MspClient {
     /// Build a client around an explicit command (tests use a mock script).
     pub fn with_command(binary: PathBuf, args: Vec<String>) -> Self {
         MspClient {
-            binary: Some(binary),
+            binary: Mutex::new(Some(binary)),
             args,
         }
     }
@@ -465,7 +467,7 @@ impl AgentClient for MspClient {
             None,
         )?;
         validate_msp_mode(config.mode_id.as_deref())?;
-        let binary = self.binary.clone().ok_or_else(|| {
+        let binary = crate::common::resolve_binary(&self.binary, "muse").ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
             )
@@ -555,7 +557,9 @@ impl AgentClient for MspClient {
             None,
         )?;
         validate_msp_mode(overrides.mode_id.as_deref())?;
-        let binary = self.binary.clone().ok_or_else(|| {
+        // Foreign/blank handles are stale before any spawn.
+        let session_id = crate::common::resume_handle_id("muse", None, "Muse", handle, false)?;
+        let binary = crate::common::resolve_binary(&self.binary, "muse").ok_or_else(|| {
             AgentsError::ProviderUnavailable(
                 "provider 'muse' CLI binary 'muse' not found on PATH".to_string(),
             )
@@ -570,7 +574,7 @@ impl AgentClient for MspClient {
             &mut incoming,
             transport.command_timeout(
                 "session/resume",
-                json!({ "sessionId": handle.session_id, "config": { "mcpServers": [] } }),
+                json!({ "sessionId": session_id, "config": { "mcpServers": [] } }),
                 crate::SETUP_RPC_TIMEOUT,
             ),
         )
@@ -645,7 +649,7 @@ impl AgentClient for MspClient {
     }
 
     async fn is_available(&self) -> bool {
-        self.binary.is_some()
+        crate::common::resolve_binary(&self.binary, "muse").is_some()
     }
 }
 
@@ -1164,10 +1168,6 @@ impl AgentSession for MspSession {
         }
     }
 
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, "muse"))
-    }
-
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // The orchestrator passes its own turn id
         // (`turn-<agent>-<gen>`), never this session's native id;
@@ -1372,6 +1372,24 @@ mod tests {
             !matches!(err, AgentsError::InvalidConfig(_)),
             "default mode must pass validation: {err:?}"
         );
+        // Foreign/blank resume handles are stale before spawn.
+        for handle in [
+            PersistenceHandle {
+                provider: "claude".into(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            },
+            PersistenceHandle {
+                provider: "muse".into(),
+                session_id: " ".into(),
+                native_handle: None,
+                metadata: None,
+            },
+        ] {
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{handle:?}: {err:?}");
+        }
     }
 
     #[tokio::test]

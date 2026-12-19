@@ -290,6 +290,21 @@ fn mock_models(provider: &str) -> Vec<AgentModelDefinition> {
     }]
 }
 
+/// Reject a model the mock catalog does not declare. The
+/// catalog is complete (`mock-1` only, the default), so an
+/// undeclared or blank id recorded as the session model
+/// claimed a selection nothing applied — the same rule
+/// `validate_mock_thinking` applies to thinking options.
+fn validate_mock_model(provider: &str, model: Option<&str>) -> Result<()> {
+    crate::common::validate_model_not_blank(provider, model)?;
+    match model {
+        None | Some("mock-1") => Ok(()),
+        Some(model) => Err(AgentsError::InvalidConfig(format!(
+            "unknown model '{model}' for provider '{provider}' (known: mock-1)"
+        ))),
+    }
+}
+
 /// Reject a thinking selection the mock catalog does not
 /// declare. Blank/absent selects nothing and passes.
 fn validate_mock_thinking(provider: &str, thinking_option_id: Option<&str>) -> Result<()> {
@@ -348,6 +363,7 @@ impl AgentClient for MockClient {
             Some(&crate::common::models_catalog(&mock_models(&self.provider))),
         )?;
         crate::common::validate_mode(&self.provider, &mock_modes(), config.mode_id.as_deref())?;
+        validate_mock_model(&self.provider, config.model.as_deref())?;
         self.recorder
             .created_configs
             .lock()
@@ -386,6 +402,8 @@ impl AgentClient for MockClient {
             Some(&crate::common::models_catalog(&mock_models(&self.provider))),
         )?;
         crate::common::validate_mode(&self.provider, &mock_modes(), overrides.mode_id.as_deref())?;
+        validate_mock_model(&self.provider, overrides.model.as_deref())?;
+        crate::common::resume_handle_id(&self.provider, Some("mock"), "Mock", handle, false)?;
         let mut config = overrides.clone();
         config.cwd = handle
             .metadata
@@ -628,11 +646,6 @@ impl AgentSession for MockSession {
         })
     }
 
-    async fn start_turn(&self, prompt: &str) -> Result<String> {
-        let _ = prompt;
-        Ok(crate::common::mint_turn(&self.state.turn_counter, "mock"))
-    }
-
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // Idle guard (same contract as the real providers): a
         // steer with no running turn is not accepted and not
@@ -700,6 +713,7 @@ impl AgentSession for MockSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        validate_mock_model(&self.provider, model_id)?;
         *self.state.model.lock().unwrap() = model_id
             .map(str::to_string)
             .or_else(|| Some("mock-1".to_string()));
@@ -860,8 +874,14 @@ mod tests {
                 }
             }
             seen.push((turn_id.unwrap(), message_id.unwrap()));
-            // start_turn ids are opaque but must also never repeat.
-            assert_ne!(session.start_turn(prompt).await.unwrap(), seen[0].0);
+            // No background-turn surface is wired: start_turn
+            // refuses typed instead of minting an id for a
+            // prompt it dropped.
+            let err = session.start_turn(prompt).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::StartTurnUnsupported { .. }),
+                "{err:?}"
+            );
         }
         assert!(seen[0].0.starts_with("mock-turn-1-"), "{seen:?}");
         assert!(seen[1].0.starts_with("mock-turn-1-"), "{seen:?}");
@@ -1020,6 +1040,51 @@ mod tests {
             session.get_runtime_info().await.unwrap().thinking_option_id,
             None
         );
+        // Undeclared/blank model rejects at create/resume
+        // against the complete mock catalog (`mock-1`/None
+        // only); foreign/blank resume handles are stale.
+        let handle = PersistenceHandle {
+            provider: "mock".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        for model in ["mock-9", "", "  "] {
+            let bad_model = AgentSessionConfig {
+                model: Some(model.into()),
+                ..config.clone()
+            };
+            for err in [
+                client.create_session(&bad_model).await.err().unwrap(),
+                client
+                    .resume_session(&handle, &bad_model)
+                    .await
+                    .err()
+                    .unwrap(),
+            ] {
+                assert!(
+                    matches!(err, AgentsError::InvalidConfig(_)),
+                    "{model:?}: {err:?}"
+                );
+            }
+        }
+        for bad_handle in [
+            PersistenceHandle {
+                provider: "claude".into(),
+                ..handle.clone()
+            },
+            PersistenceHandle {
+                session_id: " ".into(),
+                ..handle.clone()
+            },
+        ] {
+            let err = client
+                .resume_session(&bad_handle, &config)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.is_stale_session_handle(), "{bad_handle:?}: {err:?}");
+        }
         // Unknown mode rejects at create/resume/set_mode
         // against the mock's own catalog modes.
         let bad = AgentSessionConfig {
@@ -1054,7 +1119,21 @@ mod tests {
             session.get_runtime_info().await.unwrap().model.as_deref(),
             Some("mock-1")
         );
-        session.set_model(Some("mock-9")).await.unwrap();
+        // The mock catalog is complete (`mock-1` only): an
+        // undeclared or blank model refuses instead of being
+        // stamped as applied, stamp untouched.
+        for bad in [Some("mock-9"), Some(""), Some("  ")] {
+            let err = session.set_model(bad).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)),
+                "{bad:?}: {err:?}"
+            );
+            assert_eq!(
+                session.get_runtime_info().await.unwrap().model.as_deref(),
+                Some("mock-1")
+            );
+        }
+        session.set_model(Some("mock-1")).await.unwrap();
         session.set_model(None).await.unwrap();
         assert_eq!(
             session.get_runtime_info().await.unwrap().model.as_deref(),

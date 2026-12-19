@@ -2066,6 +2066,10 @@ impl AgentClient for OpenCodeClient {
         // resumed session is handed out stamped with it.
         let effective_model = self.effective_model(overrides);
         validate_model_shape(&self.id, effective_model.as_deref())?;
+        // Foreign/blank handles are stale before serve is
+        // spawned for them.
+        let session_id =
+            crate::common::resume_handle_id(&self.id, Some("opencode"), "OpenCode", handle, false)?;
         let http = self.ensure_http(&overrides.cwd).await?;
         let resolved = resolve_model_body(&self.id, &http, effective_model.as_deref(), None)
             .await?
@@ -2078,7 +2082,7 @@ impl AgentClient for OpenCodeClient {
         let (status, value, _parse_guard) = http
             .request(
                 "GET",
-                &session_path(&handle.session_id, ""),
+                &session_path(&session_id, ""),
                 None,
                 Some(DEFAULT_TIMEOUT),
             )
@@ -2086,16 +2090,19 @@ impl AgentClient for OpenCodeClient {
         if !(200..300).contains(&status) {
             // Only 404 is a stale handle (fresh fallback);
             // 401/403/5xx are auth/config/server failures and
-            // must propagate, not mask as a fresh session.
+            // must propagate, not mask as a fresh session —
+            // and the wording must not claim the session is
+            // gone when serve merely refused or failed.
+            let outcome = if status == 404 {
+                "no longer exists"
+            } else {
+                "could not be resumed"
+            };
             let message = match http_error_excerpt(&value) {
-                Some(excerpt) => format!(
-                    "session {} no longer exists (HTTP {status}): {excerpt}",
-                    handle.session_id
-                ),
-                None => format!(
-                    "session {} no longer exists (HTTP {status})",
-                    handle.session_id
-                ),
+                Some(excerpt) => {
+                    format!("session {session_id} {outcome} (HTTP {status}): {excerpt}")
+                }
+                None => format!("session {session_id} {outcome} (HTTP {status})"),
             };
             return Err(if status == 404 {
                 AgentsError::stale_session_handle(&self.id, message)
@@ -2103,7 +2110,7 @@ impl AgentClient for OpenCodeClient {
                 AgentsError::provider(&self.id, message)
             });
         }
-        Ok(self.session(overrides, handle.session_id.clone(), http, resolved))
+        Ok(self.session(overrides, session_id, http, resolved))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -3622,13 +3629,6 @@ impl AgentSession for OpenCodeSession {
         result
     }
 
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(
-            &self.turn_counter,
-            &self.provider_id,
-        ))
-    }
-
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // Idle guard: prompt_async on an idle session starts a
         // turn nobody is streaming, so the steered text would
@@ -4390,16 +4390,28 @@ mod tests {
         assert!(err.contains("HTTP 500"), "{err}");
         assert!(err.contains("410 deprecated (plain text)"), "{err}");
 
-        // Resume path: 503 stays a provider error, with excerpt.
+        // Resume path: 503 stays a provider error (not a
+        // stale handle), with excerpt, and the wording must
+        // not claim the session is gone.
         let handle = crate::common::persistence_handle("opencode".into(), "ses_gone".into());
         let err = client
             .resume_session(&handle, &config)
             .await
             .err()
-            .expect("resume must fail")
-            .to_string();
-        assert!(err.contains("HTTP 503"), "{err}");
+            .expect("resume must fail");
+        assert!(!err.is_stale_session_handle(), "{err:?}");
+        let err = err.to_string();
+        assert!(err.contains("could not be resumed (HTTP 503)"), "{err}");
+        assert!(!err.contains("no longer exists"), "{err}");
         assert!(err.contains("resume store exploded"), "{err}");
+        // Foreign/blank handles are stale before any request.
+        for bad in [
+            crate::common::persistence_handle("claude".into(), "ses_1".into()),
+            crate::common::persistence_handle("opencode".into(), " ".into()),
+        ] {
+            let err = client.resume_session(&bad, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{bad:?}: {err:?}");
+        }
 
         // Permission reply path.
         let err = session
