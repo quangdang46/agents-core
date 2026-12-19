@@ -1770,6 +1770,136 @@ impl Drop for QueueMutationGuard {
     }
 }
 
+/// RAII reopen for the queue hold a rewind takes before
+/// interrupting a running turn. A rewind is not a Stop: the
+/// queue must end as it was found, so when it was not held
+/// before, the rewind holds it itself (before the interrupt,
+/// so no queued row dispatches into the settling turn),
+/// captures the hold episode, and reopens on completion —
+/// success, refusal, or provider failure alike. Dropping
+/// the rewind future before that explicit reopen (handler
+/// abort on a non-detached path, panic) used to strand the
+/// queue held until a direct prompt happened by; on drop
+/// while armed this spawns the reopen instead. The episode
+/// check keeps both paths from undoing a later hold: if the
+/// queue was reopened and held again (a Stop after a direct
+/// prompt) while the rewind ran, the episode moved and the
+/// reopen is skipped. The spawned reopen re-persists after
+/// any detached hold sync from the aborted future (the
+/// queue sync gate orders the two), so the durable mirror
+/// ends reopened too.
+struct RewindQueueReopenGuard {
+    core: AgentsCore,
+    agent_id: String,
+    /// Hold episode this guard owns; `None` until the hold
+    /// lands (an abort before it held nothing and the drop
+    /// must reopen nothing).
+    hold_epoch: Option<u64>,
+    runtime: Option<tokio::runtime::Handle>,
+    armed: bool,
+}
+
+impl RewindQueueReopenGuard {
+    fn new(core: &AgentsCore, agent_id: &str) -> Self {
+        RewindQueueReopenGuard {
+            core: core.clone(),
+            agent_id: agent_id.to_string(),
+            hold_epoch: None,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
+        }
+    }
+
+    /// Hold the queue and capture the episode, persist +
+    /// publish the hold. A queue entry that vanished (or was
+    /// already held by someone else in the race since the
+    /// caller's held check) is not ours to reopen: the guard
+    /// disarms instead of capturing a foreign episode.
+    async fn hold(&mut self) {
+        let epoch = {
+            let mut queues = self.core.inner.queues.lock().await;
+            match queues.get_mut(&self.agent_id) {
+                Some(q) if !q.is_held() => {
+                    q.hold();
+                    Some(q.hold_epoch())
+                }
+                _ => None,
+            }
+        };
+        match epoch {
+            Some(epoch) => {
+                self.hold_epoch = Some(epoch);
+                self.core.persist_queue_logged(&self.agent_id).await;
+                self.core.publish_queue_changed(&self.agent_id);
+            }
+            None => self.armed = false,
+        }
+    }
+
+    /// Explicit reopen on the settling path. Disarms only
+    /// once it completes: an abort at the persist await
+    /// leaves the guard armed for the drop path, whose
+    /// re-persist overwrites any detached sync.
+    async fn reopen_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        Self::reopen_episode(&self.core, &self.agent_id, self.hold_epoch).await;
+        self.armed = false;
+    }
+
+    async fn reopen_episode(core: &AgentsCore, agent_id: &str, hold_epoch: Option<u64>) {
+        let Some(epoch) = hold_epoch else {
+            return;
+        };
+        // Persist even when the queue already reads reopened
+        // in memory: an abort at the explicit reopen's
+        // persist await leaves the durable mirror held, and
+        // this sync (ordered after any detached hold sync by
+        // the queue sync gate) is what overwrites it. Only a
+        // moved episode (a later hold) skips.
+        let reopened = {
+            let mut queues = core.inner.queues.lock().await;
+            match queues.get_mut(agent_id) {
+                Some(q) if q.hold_epoch() == epoch => {
+                    q.reopen();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if reopened {
+            core.persist_queue_logged(agent_id).await;
+            core.publish_queue_changed(agent_id);
+        }
+    }
+}
+
+impl Drop for RewindQueueReopenGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.hold_epoch.is_none() {
+            return;
+        }
+        let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let core = self.core.clone();
+        let agent_id = self.agent_id.clone();
+        let hold_epoch = self.hold_epoch;
+        eprintln!(
+            "warning: rewind for agent {agent_id} dropped before settling; \
+             reopening its queue hold"
+        );
+        handle.spawn(async move {
+            RewindQueueReopenGuard::reopen_episode(&core, &agent_id, hold_epoch).await;
+        });
+    }
+}
+
 /// Test seam: blocks the first queue persist/claim sync that
 /// reaches its blocking closure until released, so a test can
 /// abort the owning future at the persist await and then let
@@ -9682,6 +9812,15 @@ impl AgentsCore {
 
     /// Interrupt the running turn. Idempotent.
     pub async fn interrupt_agent(&self, id: &str) -> Result<bool> {
+        self.interrupt_agent_inner(id, true).await
+    }
+
+    /// [`Self::interrupt_agent`] with the queue hold left to
+    /// the caller: rewind holds the queue itself under its
+    /// RAII reopen guard, so the interrupt's own hold +
+    /// abort-rollback (which re-holds on drop) must not fight
+    /// the guard's reopen.
+    async fn interrupt_agent_inner(&self, id: &str, hold_queue: bool) -> Result<bool> {
         self.require_started()?;
         self.require_writable("interrupt_agent")?;
         // Unknown agent is an error, not a silent "not running":
@@ -9699,14 +9838,16 @@ impl AgentsCore {
             session.interrupt().await?;
         }
         // Hold the queue: messages admitted before the Stop wait until a
-        // direct prompt reopens it.
-        let held_queue = match self.inner.queues.lock().await.get_mut(id) {
-            Some(q) => {
-                q.hold();
-                true
-            }
-            None => false,
-        };
+        // direct prompt reopens it. Skipped when the caller
+        // owns the hold (rewind's reopen guard).
+        let held_queue = hold_queue
+            && match self.inner.queues.lock().await.get_mut(id) {
+                Some(q) => {
+                    q.hold();
+                    true
+                }
+                None => false,
+            };
         // Abort guard before the persist await: an abort
         // re-persists the hold instead of leaving it
         // in-memory only (a restart would reopen the queue
@@ -12165,6 +12306,35 @@ impl AgentsCore {
     /// fork is an owner design decision. A running source refuses
     /// rather than interrupting the parent turn.
     pub async fn fork_agent(&self, id: &str, title: Option<String>) -> Result<AgentRecord> {
+        self.fork_agent_gated(id, title, None).await
+    }
+
+    /// [`Self::fork_agent`] with a commit guard, as a
+    /// multi-commit unit (journal claim, provider fork,
+    /// timeline copy, record publish): the epoch is checked
+    /// before the operation-lock wait, claimed at the
+    /// journal (the first commit) and rechecked immediately
+    /// before the provider fork, before each copy chunk,
+    /// and inside the per-record flock at publish
+    /// (`AgentRegistry::insert_gated`). Eviction/
+    /// attenuation, or a handler abort before the first
+    /// claim, while queued on the lock, journaling, forking
+    /// the provider, or copying therefore publishes no
+    /// forked agent: a refusal after the journal rolls the
+    /// copied timeline and the journal back instead of
+    /// orphaning either (the provider-side fork, once made,
+    /// is the one residue no rollback can recall — it is
+    /// never adopted). Once claimed, the caller's detached
+    /// unit runs to publish or to that rollback even if the
+    /// handler is then aborted, so an abort cannot strand a
+    /// journaled half-copy. `None` is the unguarded
+    /// local/CLI/MCP path.
+    pub async fn fork_agent_gated(
+        &self,
+        id: &str,
+        title: Option<String>,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
         let generation = self.require_started_generation()?;
         self.require_writable("fork_agent")?;
         let record = {
@@ -12195,6 +12365,12 @@ impl AgentsCore {
                 provider: record.provider.clone(),
             });
         }
+        // Recheck (not claim) before the operation-lock wait
+        // and session ensure: an already-evicted/aborted
+        // caller spawns no session and queues for nothing.
+        // The claim at the journal below is the commit point
+        // that catches eviction during the wait itself.
+        check_guard(guard.as_ref())?;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         let session = self.ensure_session(id, generation).await?;
@@ -12210,12 +12386,25 @@ impl AgentsCore {
         // copy below (the source op lock held here keeps it
         // stable), so the whole history is never in memory.
         let (mut chunk, mut cursor) = self.fork_source_chunk(id, ForkSourceCursor::Start).await?;
+        // First commit point: claim before journaling, so
+        // eviction/abort during the lock wait, session
+        // ensure, or first page journals, forks, and copies
+        // nothing.
+        claim_guard(guard.as_ref())?;
         // Journal the forked id before the provider fork and
         // the timeline copy: a crash after this point leaves a
         // journal naming the unpublished timeline scope, which
         // primary startup reconciliation deletes instead of
         // orphaning the copied rows.
         let forked_id = self.claim_fork_journal(id).await?;
+        // Recheck immediately before the provider fork: an
+        // eviction during the journal claim must not fork
+        // the provider conversation under revoked authority.
+        // Refusal rolls the journal back; nothing copied yet.
+        if let Err(e) = claim_guard(guard.as_ref()) {
+            self.clear_fork_journal(&forked_id).await;
+            return Err(e);
+        }
         let handle = match session.fork_current().await {
             Ok(handle) => handle,
             Err(e) => {
@@ -12244,6 +12433,13 @@ impl AgentsCore {
         // silently partial.
         let copy = async {
             loop {
+                // Recheck before each chunk commit (and
+                // before paging the next): eviction during
+                // the provider fork or a long copy refuses
+                // here and the caller discards the partial
+                // timeline + journal instead of publishing
+                // under revoked authority.
+                claim_guard(guard.as_ref())?;
                 if !chunk.is_empty() {
                     self.append_timeline_items_inner(&forked.id, chunk).await?;
                 }
@@ -12263,8 +12459,14 @@ impl AgentsCore {
             self.clear_fork_journal(&forked.id).await;
             return Err(e);
         }
+        // Publish claim inside the per-record flock: an
+        // eviction during the copy or the flock wait refuses
+        // the insert and the rollback below discards the
+        // copied timeline and journal.
         let forked = match self
-            .registry_blocking(move |registry| registry.insert(forked))
+            .registry_blocking_gated(guard, move |registry, guard| {
+                registry.insert_gated(forked, guard)
+            })
             .await
         {
             Ok(forked) => forked,
@@ -12308,6 +12510,36 @@ impl AgentsCore {
     /// left as it was found (the interrupt's hold is undone
     /// unless the queue was already held).
     pub async fn rewind_agent(&self, id: &str, message_id: &str) -> Result<usize> {
+        self.rewind_agent_gated(id, message_id, None).await
+    }
+
+    /// [`Self::rewind_agent`] with a commit guard, as a
+    /// multi-commit unit (intent journal, provider cut,
+    /// handle adopt, row retire): the epoch is checked
+    /// before the interrupt and claimed at the `prepared`
+    /// journal (the first commit) and rechecked immediately
+    /// before the provider cut, before the `provider_done`
+    /// journal, inside the per-record flock at handle
+    /// adopt, and inside the retire. Eviction/attenuation,
+    /// or a handler abort before the first claim, while
+    /// queued on the operation lock, journaling, or cutting
+    /// therefore retires nothing and adopts no handle: a
+    /// refusal after the journal clears it (and reverts an
+    /// adopted handle) so reconciliation cannot complete a
+    /// cut the revoked session no longer owns — the
+    /// provider-side cut, once made, is never adopted and
+    /// the old handle stays valid. Once claimed, the
+    /// caller's detached unit runs to retire or to that
+    /// rollback even if the handler is then aborted. The
+    /// queue hold the interrupt needs is owned by an RAII
+    /// reopen guard either way, so no abort strands it
+    /// held. `None` is the unguarded local/CLI/MCP path.
+    pub async fn rewind_agent_gated(
+        &self,
+        id: &str,
+        message_id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<usize> {
         let generation = self.require_started_generation()?;
         self.require_writable("rewind_agent")?;
         let record = {
@@ -12345,17 +12577,37 @@ impl AgentsCore {
             .get(id)
             .map(|q| q.is_held())
             .unwrap_or(false);
+        // Recheck (not claim) before touching the turn: an
+        // already-evicted/aborted caller interrupts nothing
+        // and holds no queue. The claim at the journal in
+        // `rewind_agent_locked` catches eviction during the
+        // interrupt / operation-lock wait.
+        check_guard(guard.as_ref())?;
+        // The queue hold is ours only when interrupting a
+        // running turn whose queue was not already held; the
+        // RAII guard reopens it on settle, refusal, failure,
+        // or drop of this future (see its doc).
+        let mut queue_guard = (record.last_status == AgentStatus::Running && !held_before)
+            .then(|| RewindQueueReopenGuard::new(self, id));
         if record.last_status == AgentStatus::Running {
-            // Rejected interrupt blocks: propagate, cut nothing.
-            self.interrupt_agent(id).await?;
-        }
-        let result = self.rewind_agent_locked(id, message_id, generation).await;
-        if !held_before {
-            if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
-                q.reopen();
+            if let Some(queue_guard) = &mut queue_guard {
+                queue_guard.hold().await;
             }
-            self.persist_queue_logged(id).await;
-            self.publish_queue_changed(id);
+            // Rejected interrupt blocks: propagate, cut
+            // nothing, and undo our hold first. The interrupt
+            // itself takes no hold (the guard owns it).
+            if let Err(e) = self.interrupt_agent_inner(id, false).await {
+                if let Some(queue_guard) = &mut queue_guard {
+                    queue_guard.reopen_now().await;
+                }
+                return Err(e);
+            }
+        }
+        let result = self
+            .rewind_agent_locked(id, message_id, generation, guard.as_ref())
+            .await;
+        if let Some(queue_guard) = &mut queue_guard {
+            queue_guard.reopen_now().await;
         }
         result
     }
@@ -12764,13 +13016,35 @@ impl AgentsCore {
     }
 
     /// Clear a journaled rewind intent on the blocking pool
-    /// (durable remove = unlink + directory fsync).
-    async fn clear_rewind_intent_async(&self, agent_id: &str) {
-        if let Some(path) = self.rewind_intent_path(agent_id) {
-            let _ = tokio::task::spawn_blocking(move || {
+    /// (durable remove = unlink + directory fsync). Returns
+    /// whether the journal is gone: a gated refusal rolling
+    /// back a `provider_done` intent must know, since a
+    /// surviving journal is completed by reconciliation.
+    async fn clear_rewind_intent_async(&self, agent_id: &str) -> bool {
+        let Some(path) = self.rewind_intent_path(agent_id) else {
+            return false;
+        };
+        matches!(
+            tokio::task::spawn_blocking(move || {
                 agents_fs::atomic_file::remove_file_durable(&path)
             })
-            .await;
+            .await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// Roll back a gated rewind refusal after the journal
+    /// landed: clear the intent so reconciliation cannot
+    /// complete a cut under revoked authority. Best-effort
+    /// like every journal clear, but a surviving
+    /// `provider_done` journal is named in the log instead
+    /// of silently completing later.
+    async fn rollback_rewind_journal(&self, agent_id: &str) {
+        if !self.clear_rewind_intent_async(agent_id).await {
+            eprintln!(
+                "warning: rewind journal for agent {agent_id} could not be cleared \
+                 on authority refusal; reconciliation may complete the cut"
+            );
         }
     }
 
@@ -12865,7 +13139,7 @@ impl AgentsCore {
         };
         if anything_left {
             let retirement_seq = self
-                .retire_rows_from(agent_id, intent.cut_seq, &intent.child_ids, None)
+                .retire_rows_from(agent_id, intent.cut_seq, &intent.child_ids, None, None)
                 .await?;
             self.inner.bus.publish(CoreEvent::TimelineRetirement {
                 agent_id: agent_id.to_string(),
@@ -12922,9 +13196,15 @@ impl AgentsCore {
         id: &str,
         message_id: &str,
         generation: u64,
+        guard: Option<&CommitGuard>,
     ) -> Result<usize> {
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
+        // Recheck before reconciling a prior intent: an
+        // evicted/aborted caller does not trigger completing
+        // that cut either — the journal stays for the next
+        // start or rewind under live authority.
+        check_guard(guard)?;
         // A journaled intent from a crashed/interrupted rewind
         // completes first; its rows are then already retired, so
         // a retry of the same cut answers not-found below.
@@ -12985,7 +13265,20 @@ impl AgentsCore {
             phase: "prepared".to_string(),
             handle: None,
         };
+        // First commit point: claim before journaling, so
+        // eviction/abort during the interrupt, operation-lock
+        // wait, reconcile, cut resolution, or session ensure
+        // journals, cuts, and retires nothing.
+        claim_guard(guard)?;
         self.write_rewind_intent_async(&intent).await?;
+        // Recheck immediately before the provider cut: an
+        // eviction during the journal write must not cut the
+        // provider conversation under revoked authority.
+        // Refusal rolls the journal back; rows untouched.
+        if let Err(e) = claim_guard(guard) {
+            self.rollback_rewind_journal(id).await;
+            return Err(e);
+        }
         // Provider first: a failure here leaves rows untouched.
         let handle = match session.rewind_conversation(&target).await {
             Ok(handle) => handle,
@@ -12994,6 +13287,16 @@ impl AgentsCore {
                 return Err(e);
             }
         };
+        // Recheck before journaling the provider outcome: an
+        // eviction during the cut refuses here, the
+        // `prepared` journal is rolled back, and the cut
+        // handle is never adopted (the old handle stays
+        // valid, rows stay) instead of reconciliation
+        // completing the cut under revoked authority.
+        if let Err(e) = claim_guard(guard) {
+            self.rollback_rewind_journal(id).await;
+            return Err(e);
+        }
         // Journal the provider outcome BEFORE moving the record
         // or the rows: from here a crash is reconciled by
         // completing the cut, never by resuming the cut
@@ -13001,25 +13304,98 @@ impl AgentsCore {
         intent.phase = "provider_done".to_string();
         intent.handle = handle.clone();
         self.write_rewind_intent_async(&intent).await?;
+        // Adopt the cut handle, claiming inside the
+        // per-record flock (`save_gated` on a clone, so a
+        // refusal leaves memory and disk on the old handle).
+        // The pre-adopt persistence/runtime stamp is kept so
+        // a refusal at the retire below can revert the adopt
+        // before clearing the journal. A non-authority adopt
+        // failure (corrupt record) keeps the journal for
+        // reconciliation, as before; only an authority
+        // refusal rolls it back.
+        let mut adopted: Option<(Option<crate::PersistenceHandle>, Option<Option<String>>)> = None;
         if let Some(handle) = handle {
             let owned_id = id.to_string();
-            self.registry_blocking(move |registry| -> Result<()> {
-                if let Some(record) = registry.get_mut(&owned_id) {
+            let adopt = self
+                .registry_blocking_gated(guard.cloned(), move |registry, guard| {
+                    let Some(mut record) = registry.get(&owned_id).cloned() else {
+                        return Ok(None);
+                    };
+                    let previous = (
+                        record.persistence.clone(),
+                        record
+                            .runtime_info
+                            .as_ref()
+                            .map(|info| info.session_id.clone()),
+                    );
                     if let Some(info) = record.runtime_info.as_mut() {
                         info.session_id = Some(handle.session_id.clone());
                     }
                     record.persistence = Some(handle);
                     record.touch();
-                    let snapshot = record.clone();
-                    registry.save(&snapshot)?;
+                    registry.save_gated(&record, guard)?;
+                    Ok::<_, AgentsError>(Some(previous))
+                })
+                .await;
+            match adopt {
+                Ok(previous) => adopted = previous,
+                Err(e) => {
+                    if matches!(e, AgentsError::PermissionDenied(_)) {
+                        self.rollback_rewind_journal(id).await;
+                    }
+                    return Err(e);
                 }
-                Ok(())
-            })
-            .await?;
+            }
         }
-        let retirement_seq = self
-            .retire_rows_from(id, cut_seq, &child_ids, resolved.jsonl_tail)
-            .await?;
+        let retirement_seq = match self
+            .retire_rows_from(id, cut_seq, &child_ids, resolved.jsonl_tail, guard)
+            .await
+        {
+            Ok(seq) => seq,
+            Err(e) => {
+                if matches!(e, AgentsError::PermissionDenied(_)) {
+                    // Authority refusal at the retire claim:
+                    // no row retired. Revert an adopted handle
+                    // to the pre-cut stamp, then clear the
+                    // journal, so neither the record nor
+                    // reconciliation completes the cut. If
+                    // the revert itself fails, the journal
+                    // stays: a consistent completed cut beats
+                    // a record pointing at the cut session
+                    // over the full timeline.
+                    let reverted = match adopted {
+                        Some((persistence, runtime_session)) => {
+                            let owned_id = id.to_string();
+                            self.registry_blocking(move |registry| -> Result<()> {
+                                if let Some(mut record) = registry.get(&owned_id).cloned() {
+                                    record.persistence = persistence;
+                                    if let (Some(info), Some(session_id)) =
+                                        (record.runtime_info.as_mut(), runtime_session)
+                                    {
+                                        info.session_id = session_id;
+                                    }
+                                    record.touch();
+                                    registry.save(&record)?;
+                                }
+                                Ok(())
+                            })
+                            .await
+                            .is_ok()
+                        }
+                        None => true,
+                    };
+                    if reverted {
+                        self.rollback_rewind_journal(id).await;
+                    } else {
+                        eprintln!(
+                            "warning: rewind handle revert for agent {id} failed on \
+                             authority refusal; journal kept for reconciliation"
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
         self.clear_rewind_intent_async(id).await;
         // The interrupted turn settled under the lock; do not
         // leave a stale `running` status behind.
@@ -13061,6 +13437,7 @@ impl AgentsCore {
         cut_seq: u64,
         child_ids: &[String],
         jsonl_tail: Option<JsonlRetireTail>,
+        guard: Option<&CommitGuard>,
     ) -> Result<Option<u64>> {
         // Serialize against in-flight appends for this agent:
         // the mirror rebuild below must not be overwritten by
@@ -13070,8 +13447,16 @@ impl AgentsCore {
         #[cfg(feature = "sqlite")]
         {
             let (id_owned, child_owned) = (id.to_string(), child_ids.to_vec());
+            let retire_guard = guard.cloned();
             if let Some(retired) = self
                 .sqlite_blocking(move |sqlite| {
+                    // Retire claim inside the store lock,
+                    // immediately before rows retire: an
+                    // eviction during handle adopt or the
+                    // timeline/store waits refuses here with
+                    // every row still present, and the caller
+                    // reverts the adopt + journal.
+                    claim_guard(retire_guard.as_ref())?;
                     let head = sqlite.retire_from(&id_owned, cut_seq, &child_owned)?;
                     // Tail-load failure after the durable
                     // retire must not rebuild the mirror from
@@ -13115,6 +13500,9 @@ impl AgentsCore {
                 }
             }
         };
+        // JSONL fallback retire claim, as in the SQLite arm:
+        // refuse before the mirror truncates.
+        claim_guard(guard)?;
         let mut projections = self.inner.projections.lock().await;
         projections.insert(
             id.to_string(),
@@ -26524,6 +26912,12 @@ mod queue_track_tests {
         path: Option<PathBuf>,
         phases_at_call: Vec<Option<String>>,
         targets: Vec<(String, String, Option<usize>)>,
+        /// Authority epoch to bump inside the provider cut,
+        /// simulating eviction landing mid-cut.
+        bump_epoch: Option<Arc<AtomicU64>>,
+        /// (entered, release) gate holding the provider cut
+        /// open so a test can abort the rewind mid-cut.
+        gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     }
 
     /// Fork-journal probe: the test points `home` at the core
@@ -26534,6 +26928,9 @@ mod queue_track_tests {
     struct ForkProbe {
         home: Option<PathBuf>,
         journal_scopes_at_call: Vec<Vec<String>>,
+        /// Authority epoch to bump inside the provider fork,
+        /// simulating eviction landing mid-fork.
+        bump_epoch: Option<Arc<AtomicU64>>,
     }
 
     /// Session whose runs block while `block` is set (interrupt or
@@ -26639,18 +27036,30 @@ mod queue_track_tests {
             // Record the journal exactly as it stands on disk
             // when the provider is called: the core must have
             // awaited the `prepared` write before this point.
-            let mut probe = self.rewind_probe.lock().unwrap();
-            let phase = probe
-                .path
-                .as_deref()
-                .and_then(AgentsCore::read_rewind_intent_at)
-                .map(|intent| intent.phase);
-            probe.phases_at_call.push(phase);
-            probe.targets.push((
-                target.message_id.clone(),
-                target.text.clone(),
-                target.ordinal,
-            ));
+            let gate = {
+                let mut probe = self.rewind_probe.lock().unwrap();
+                let phase = probe
+                    .path
+                    .as_deref()
+                    .and_then(AgentsCore::read_rewind_intent_at)
+                    .map(|intent| intent.phase);
+                probe.phases_at_call.push(phase);
+                probe.targets.push((
+                    target.message_id.clone(),
+                    target.text.clone(),
+                    target.ordinal,
+                ));
+                if let Some(epoch) = &probe.bump_epoch {
+                    epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                probe.gate.clone()
+            };
+            if let Some((entered, release)) = gate {
+                entered.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
             Ok(Some(crate::PersistenceHandle {
                 provider: "mock".into(),
                 session_id: "rewound-session".into(),
@@ -26677,6 +27086,9 @@ mod queue_track_tests {
                         .unwrap_or_default();
                     probe.journal_scopes_at_call.push(scopes);
                 }
+            }
+            if let Some(epoch) = &self.fork_probe.lock().unwrap().bump_epoch {
+                epoch.fetch_add(1, Ordering::SeqCst);
             }
             Ok(crate::PersistenceHandle {
                 provider: "mock".into(),
@@ -28378,6 +28790,204 @@ mod queue_track_tests {
             serde_json::to_string(&mirror).unwrap(),
             serde_json::to_string(&rows).unwrap()
         );
+    }
+
+    fn gated_guard(epoch: &Arc<AtomicU64>) -> CommitGuard {
+        CommitGuard::new(
+            crate::CommitGate::new(),
+            crate::AuthorityEpochSnapshot::capture(epoch.clone()),
+        )
+    }
+
+    async fn append_user_rows(f: &Fixture, rows: &[(&str, &str)]) {
+        for (message_id, text) in rows {
+            f.core
+                .append_timeline_item(
+                    &f.agent_id,
+                    TimelineItem::new(
+                        None,
+                        TimelineKind::UserMessage {
+                            message_id: (*message_id).into(),
+                            text: (*text).into(),
+                        },
+                    ),
+                )
+                .await;
+        }
+    }
+
+    /// Gated rewind: an epoch already moved before the call
+    /// refuses before the interrupt/journal/provider; an
+    /// eviction landing inside the provider cut refuses at
+    /// the `provider_done` recheck and rolls the journal
+    /// back — rows intact, cut handle never adopted, and a
+    /// later ungated rewind still works.
+    #[tokio::test]
+    async fn rewind_gated_epoch_refusal_rolls_back_journal_and_rows() {
+        let f = rewind_fixture().await;
+        append_user_rows(&f, &[("m1", "first"), ("m2", "second")]).await;
+
+        let epoch = Arc::new(AtomicU64::new(1));
+        let guard = gated_guard(&epoch);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = f
+            .core
+            .rewind_agent_gated(&f.agent_id, "m2", Some(guard))
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err:?}");
+        assert!(
+            f.rewind_probe.lock().unwrap().targets.is_empty(),
+            "provider called under revoked authority"
+        );
+        assert!(f.core.read_rewind_intent(&f.agent_id).is_none());
+        assert_eq!(
+            f.core.fork_timeline_rows(&f.agent_id).await.unwrap().len(),
+            2
+        );
+
+        // Eviction inside the provider cut.
+        let epoch = Arc::new(AtomicU64::new(1));
+        f.rewind_probe.lock().unwrap().bump_epoch = Some(epoch.clone());
+        let err = f
+            .core
+            .rewind_agent_gated(&f.agent_id, "m2", Some(gated_guard(&epoch)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err:?}");
+        assert_eq!(f.rewind_probe.lock().unwrap().targets.len(), 1);
+        assert!(
+            f.core.read_rewind_intent(&f.agent_id).is_none(),
+            "journal not rolled back; reconciliation would complete the cut"
+        );
+        assert_eq!(
+            f.core.fork_timeline_rows(&f.agent_id).await.unwrap().len(),
+            2
+        );
+        let record = f.core.snapshot(&f.agent_id).unwrap().record;
+        assert_ne!(
+            record.persistence.as_ref().map(|h| h.session_id.as_str()),
+            Some("rewound-session"),
+            "cut handle adopted under revoked authority"
+        );
+
+        // Rollback left a usable agent: the same cut now lands.
+        f.rewind_probe.lock().unwrap().bump_epoch = None;
+        assert_eq!(f.core.rewind_agent(&f.agent_id, "m2").await.unwrap(), 1);
+        assert_eq!(
+            f.core.fork_timeline_rows(&f.agent_id).await.unwrap().len(),
+            1
+        );
+        f.core.stop().await.unwrap();
+    }
+
+    /// Gated fork: an epoch already moved refuses before
+    /// journal/provider; an eviction inside the provider
+    /// fork refuses before the copy and rolls the journal
+    /// back — no record published, no orphan timeline, and
+    /// a later ungated fork still works.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fork_gated_epoch_refusal_rolls_back_journal_and_timeline() {
+        let f = fork_fixture().await;
+        append_user_rows(&f, &[("m1", "remember alpha")]).await;
+        f.fork_probe.lock().unwrap().home = Some(f.home.clone());
+        let agents_before = f.core.list_snapshots(false, false).len();
+
+        let epoch = Arc::new(AtomicU64::new(1));
+        let guard = gated_guard(&epoch);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = f
+            .core
+            .fork_agent_gated(&f.agent_id, None, Some(guard))
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err:?}");
+        assert!(
+            f.fork_probe
+                .lock()
+                .unwrap()
+                .journal_scopes_at_call
+                .is_empty(),
+            "provider forked under revoked authority"
+        );
+        assert!(fork_journal_scopes(&f.core).await.is_empty());
+        assert_eq!(f.core.list_snapshots(false, false).len(), agents_before);
+
+        // Eviction inside the provider fork.
+        let epoch = Arc::new(AtomicU64::new(1));
+        f.fork_probe.lock().unwrap().bump_epoch = Some(epoch.clone());
+        let err = f
+            .core
+            .fork_agent_gated(&f.agent_id, None, Some(gated_guard(&epoch)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err:?}");
+        let forked_id = f.fork_probe.lock().unwrap().journal_scopes_at_call[0][0].clone();
+        assert!(
+            f.core.snapshot(&forked_id).is_none(),
+            "fork published under revoked authority"
+        );
+        assert_eq!(stored_timeline_len(&f.core, &forked_id).await, 0);
+        assert!(
+            fork_journal_scopes(&f.core).await.is_empty(),
+            "journal not rolled back"
+        );
+        assert_eq!(f.core.list_snapshots(false, false).len(), agents_before);
+
+        f.fork_probe.lock().unwrap().bump_epoch = None;
+        let forked = f.core.fork_agent(&f.agent_id, None).await.unwrap();
+        assert!(f.core.snapshot(&forked.id).is_some());
+        f.core.stop().await.unwrap();
+    }
+
+    /// Aborting a rewind mid-cut (non-detached caller) does
+    /// not strand the queue held: the RAII guard reopens
+    /// the hold episode it took before the interrupt.
+    #[tokio::test]
+    async fn rewind_abort_mid_cut_reopens_queue_hold() {
+        let f = rewind_fixture().await;
+        append_user_rows(&f, &[("m1", "first"), ("m2", "second")]).await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "later").await;
+        assert!(!f.core.queue_snapshot(&f.agent_id).await.unwrap().held);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        f.rewind_probe.lock().unwrap().gate = Some((entered.clone(), release.clone()));
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let rewinding = tokio::spawn(async move { core.rewind_agent(&agent_id, "m2").await });
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst), "provider cut never entered");
+        assert!(
+            f.core.queue_snapshot(&f.agent_id).await.unwrap().held,
+            "rewind did not hold the queue during the cut"
+        );
+        rewinding.abort();
+        let _ = rewinding.await;
+        release.store(true, Ordering::SeqCst);
+        let mut held = true;
+        for _ in 0..200 {
+            held = f.core.queue_snapshot(&f.agent_id).await.unwrap().held;
+            if !held {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!held, "aborted rewind stranded the queue held");
+        f.block.store(false, Ordering::SeqCst);
+        let _ = running.await;
+        f.core.stop().await.unwrap();
     }
 
     #[tokio::test]

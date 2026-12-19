@@ -533,6 +533,12 @@ pub struct MessageQueue {
     /// Held after Stop (or a refused turn start) until a direct prompt
     /// reopens the queue. Held messages are never dropped.
     held: bool,
+    /// Hold-episode counter: increments only on a
+    /// not-held -> held transition, so a caller that held
+    /// the queue for its own operation (rewind's interrupt)
+    /// can tell its episode apart from a later Stop hold
+    /// that landed after a reopen. `reopen` leaves it.
+    hold_epoch: u64,
     /// Running serialized-byte total, maintained incrementally
     /// from entry descriptors on every mutation so admission
     /// never re-serializes the whole queue (quadratic when
@@ -555,6 +561,11 @@ impl MessageQueue {
 
     pub fn is_held(&self) -> bool {
         self.held
+    }
+
+    /// Current hold episode (see the field doc).
+    pub fn hold_epoch(&self) -> u64 {
+        self.hold_epoch
     }
 
     /// Admit a message. Empty text is refused; a duplicate `message_id`
@@ -700,7 +711,10 @@ impl MessageQueue {
 
     /// Hold the queue (Stop): messages stay, dispatch pauses.
     pub fn hold(&mut self) {
-        self.held = true;
+        if !self.held {
+            self.held = true;
+            self.hold_epoch = self.hold_epoch.wrapping_add(1);
+        }
     }
 
     /// Reopen a held queue (direct prompt, explicit Send now, new message).
@@ -868,6 +882,7 @@ impl MessageQueue {
             queue,
             next_seq,
             held,
+            hold_epoch: 0,
             cached_bytes,
         }
     }

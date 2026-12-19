@@ -1019,7 +1019,8 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// persist/remove + map insert/remove, skills
 /// convergence/import, agent archive/delete teardown,
 /// agent metadata/detach/acknowledge/mode/model, workspace
-/// title/pin/metadata/labels) run behind a [`CommitGate`]:
+/// title/pin/metadata/labels, agent timeline-rewind/fork)
+/// run behind a [`CommitGate`]:
 /// aborting the handler while the unit is still queued
 /// cancels it before anything commits, and aborting after
 /// the claim leaves the detached task to run its
@@ -1032,8 +1033,10 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// teardown, mode/model before the provider apply, and the
 /// workspace multi-commit units claim at their first
 /// commit point and recheck the epoch at each later
-/// worktree/workspace commit point (see
-/// `agents_core::CommitGuard`).
+/// worktree/workspace commit point, and agent
+/// timeline-rewind/fork claim at their journal and
+/// recheck before the provider cut/fork and before
+/// retire/publish (see `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -2198,7 +2201,8 @@ fn capture_pairing_issuer_snapshot(
 /// point of no return (agent archive after the operation
 /// lock, agent mode/model before the provider apply, the
 /// worktree commit points of workspace create/archive/
-/// restore): the
+/// restore, the journal/provider/retire/publish points of
+/// agent timeline-rewind/fork): the
 /// grant check and the epoch
 /// capture happen under the same session lock, so an
 /// attenuation/eviction between them cannot leave the
@@ -6928,16 +6932,16 @@ async fn dispatch_admitted_inner(
             // Providers without a wired rewind answer
             // `rewind_unsupported` and retire nothing; an unknown
             // or non-user messageId is `message_not_found`.
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
                 err(
                     out,
@@ -6968,8 +6972,29 @@ async fn dispatch_admitted_inner(
             }
             // Long RPC (spawned by dispatch, capped per
             // connection): interrupting a running turn must not
-            // block this connection's other RPCs.
-            match ctx.core.rewind_agent(&agent_id, &message_id).await {
+            // block this connection's other RPCs. Detached
+            // gated unit: the guard claims at the intent
+            // journal and rechecks before the provider cut,
+            // handle adopt, and retire, so eviction/abort
+            // while queued or cutting retires nothing (the
+            // journal/handle roll back, the queue hold
+            // reopens); after the claim the unit settles
+            // whole instead of stranding a half-cut agent.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let detached_message = message_id.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .rewind_agent_gated(&detached_id, &detached_message, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.timeline.rewind task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(retired) => send(
                     out,
                     rpc_response(
@@ -7007,16 +7032,16 @@ async fn dispatch_admitted_inner(
         "agent.fork.request" => {
             // Fork at current context, native provider fork only
             // (docs/timeline-sync.md). Gate on `features.agentFork`.
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
                 err(
                     out,
@@ -7038,7 +7063,28 @@ async fn dispatch_admitted_inner(
             let Some(title) = opt_str_or_err(body, "title", out, request_id) else {
                 return;
             };
-            match ctx.core.fork_agent(&agent_id, title).await {
+            // Detached gated unit: the guard claims at the
+            // fork journal and rechecks before the provider
+            // fork, each timeline-copy chunk, and inside the
+            // flock at publish, so eviction/abort while
+            // queued, forking, or copying publishes no fork
+            // (copied timeline + journal roll back); after
+            // the claim the unit settles whole instead of
+            // orphaning a journaled half-copy.
+            let detached_core = ctx.core.clone();
+            let detached_id = agent_id.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                detached_core
+                    .fork_agent_gated(&detached_id, title, Some(guard))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(agents_core::AgentsError::Other(
+                    "agent.fork task failed".to_string(),
+                ))
+            });
+            match outcome {
                 Ok(forked) => send(
                     out,
                     rpc_response(
