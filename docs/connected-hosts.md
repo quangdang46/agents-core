@@ -12,7 +12,7 @@
 > checks, `host.probe` and allowlisted `host.call` forwarding with
 > caller-permission intersection (no second hop). > The link manager lives below the daemon in
 > `crates/agents-host-link`, shared by daemon RPCs and MCP routing:
-> the 23 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
+> the 25 `serverId` tools in [mcp.md](mcp.md) accept `serverId` and
 > forward the mapped allowlisted RPC to the host whose identity was
 > pinned by `host.probe` (discover ids with `list_hosts`); an
 > unknown id errors, never falls back to local. For

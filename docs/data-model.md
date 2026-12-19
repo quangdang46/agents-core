@@ -712,9 +712,15 @@ exist at admission, and its `modeId` must be one the provider
 catalog offers when the provider is registered in the creating
 process (agent creation's catalog rule and errors), so a typo
 fails creation instead of every run. An unregistered provider is
-admitted with its mode unchecked beyond cwd existence: the
-provider may register later (plugin providers, a registry the
-creating process does not share), and tick-time agent creation
+admitted with its mode unchecked beyond cwd existence: a
+registry provider may appear later (a custom provider added to
+`agents.providers`, or a registry the creating process does not
+share). A plugin-contributed provider never satisfies this —
+contributed providers are an operator surface that does not
+join the provider registry or the agent lifecycle
+([plugins.md](plugins.md)), so a schedule naming one fails
+every run until the target is recreated with a registry
+provider. Tick-time agent creation
 re-validates provider/mode/cwd plus `providerOptions`,
 `systemPrompt`, and `thinkingOptionId`, recording a failed run
 if the provider never appears or the mode is still unknown. Optional strings (`name`, and

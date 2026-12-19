@@ -9968,5 +9968,64 @@ mod cli_doc_tests {
         assert!(providers_lib.contains("opencode-acp"));
         assert!(providers_lib.contains("registered unproven"));
         assert!(!providers_lib.contains("CLI-based providers: Claude Code"));
+
+        // Loop 57 docs honesty: plugin-example timeouts split
+        // by kind (30s prompt vs 540s long vs 60s usage list),
+        // connected-host tool count, daemon-client create/prompt,
+        // glossary fork/hook, queue attachments/senderKind/
+        // guidance/promote payload, schedule plugin provider,
+        // architecture permission exceptions.
+        assert!(plugin_readme.contains("provider session runs and worktree"));
+        assert!(plugin_readme.contains("create/remove/restore after 540s"));
+        assert!(plugin_readme.contains("one 60s total deadline"));
+        assert!(!plugin_readme.contains("contribution calls after 30s"));
+        let provider_template =
+            include_str!("../../../plugin-examples/provider-template/README.md");
+        assert!(provider_template.contains("540s session-run timeout"));
+        assert!(!provider_template.contains("30s request timeout"));
+        assert!(!provider_template.contains("inside the 30s host timeout"));
+        let provider_template_py =
+            include_str!("../../../plugin-examples/provider-template/plugin.py");
+        assert!(provider_template_py.contains("540s session-run timeout"));
+        assert!(!provider_template_py.contains("30s request timeout"));
+        let worktree_readme = include_str!("../../../plugin-examples/worktree-git/README.md");
+        assert!(worktree_readme.contains("540s"));
+        let usage_readme = include_str!("../../../plugin-examples/usage-quota/README.md");
+        assert!(usage_readme.contains("60s total"));
+        assert!(usage_readme.contains("30s timeout"));
+
+        let connected = include_str!("../../../docs/connected-hosts.md");
+        assert!(connected.contains("the 25 `serverId` tools"));
+        assert!(connected.contains("The 25 tools marked `serverId`"));
+        assert!(!connected.contains("23 `serverId` tools"));
+
+        let readme = include_str!("../../../README.md");
+        assert!(readme.contains("With `--create` it instead"));
+        assert!(readme.contains("adding `--prompt TEXT`"));
+        assert!(readme.contains("--create --prompt \"Say hello\""));
+
+        assert!(glossary.contains("at its current context"));
+        assert!(glossary.contains("Native provider fork only"));
+        assert!(!glossary.contains("conversation at a chosen point"));
+        assert!(glossary.contains("`agent.state`, `agent.removed`,"));
+        assert!(glossary.contains("no `before`/`after` position"));
+        assert!(!glossary.contains("subject.operation.position"));
+        assert!(!glossary.contains("declares whether the core waits"));
+
+        let lifecycle = include_str!("../../../docs/agent-lifecycle.md");
+        assert!(lifecycle.contains("there is no attachment upload or storage"));
+        assert!(!lifecycle.contains("Inline images are first saved as uploads"));
+        assert!(!lifecycle.contains("Attachments upload to the host before"));
+        assert!(!lifecycle.contains("draft with its text and attachments"));
+        assert!(lifecycle.contains("optional `senderKind` (`human` | `agent` | `system`"));
+        assert!(lifecycle.contains("status, behavior,\nguidance}"));
+        assert!(lifecycle.contains("queued, status, finalText, error, code, canceled}"));
+
+        assert!(data_model.contains("A plugin-contributed provider never satisfies"));
+        assert!(!data_model.contains("provider may register later (plugin providers"));
+
+        assert!(architecture.contains("`agent.unsubscribe.request`"));
+        assert!(architecture.contains("`daemon.auth.pairing.redeem.request`"));
+        assert!(!architecture.contains("Every RPC and outbound fan-out is permission-gated"));
     }
 }

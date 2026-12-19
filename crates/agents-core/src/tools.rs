@@ -386,7 +386,7 @@ pub fn builtin_tool_catalog() -> ToolCatalog {
         ),
         (
             "schedule_update",
-            "Update a schedule prompt or cron",
+            "Update a schedule name, prompt, cadence (cron/everyMs/timezone), or maxRuns",
             "schedules",
             false,
             false,
@@ -453,6 +453,13 @@ mod tests {
         assert_eq!(hint("run_script"), (false, true));
         assert_eq!(hint("create_agent"), (false, false));
         assert_eq!(hint("schedule_pause"), (false, false));
+        // schedule_update covers name/prompt/cadence/maxRuns
+        // (MCP schema), not just prompt/cron.
+        let update = catalog.get("schedule_update").unwrap();
+        assert_eq!(
+            update.description,
+            "Update a schedule name, prompt, cadence (cron/everyMs/timezone), or maxRuns"
+        );
     }
 
     #[test]

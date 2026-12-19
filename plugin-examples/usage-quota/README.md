@@ -86,6 +86,10 @@ visible to the daemon's `usage.list_reports.request`.
 
 ## Limits
 
+- One usage check answers inside the host's 30s timeout;
+  listing reports across all sources has one 60s total
+  deadline, after which an unfinished source yields an
+  error entry instead of holding the list open.
 - Manual numbers only; nothing measures real consumption.
 - Read-modify-write is locked within the plugin process, so
   concurrent `record-usage` calls through the daemon do not

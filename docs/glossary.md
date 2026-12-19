@@ -63,8 +63,16 @@ here. UI labels belong to UI consumers and are not defined in this repo.
 - **Steer** — Sending a message into a running turn instead of queueing
   it for the next one.
 - **Fork** — Creating a new agent that continues from an existing agent's
-  conversation at a chosen point.
+  conversation at its current context (not a chosen earlier point:
+  that is **rewind**, which cuts the source conversation back).
+  Native provider fork only — a provider without one refuses
+  typed (`fork_unsupported`), there is no handoff-seed fallback,
+  a running source refuses until its turn settles, and the fork
+  is not stamped as a subagent of the source.
 - **Attachment** — A file or image supplied with a prompt.
+  Not supported by this host today: a non-empty
+  `images`/`attachments` field is refused with
+  `attachments_unsupported` (no upload or storage).
 - **Schedule** — A persisted cron-like trigger that starts or messages an
   agent. A **heartbeat** is a schedule that messages an existing agent.
 - **Workspace script** — A named entry in the workspace's own
@@ -89,9 +97,14 @@ here. UI labels belong to UI consumers and are not defined in this repo.
 - **Plugin** — An extension that contributes behavior through the
   any-language process plugin runtime (`crates/agents-plugins`, stdio
   JSON-RPC). See [plugins.md](plugins.md).
-- **Hook** — A plugin lifecycle handler named
-  `subject.operation.position` with `before` or `after`; each hook
-  declares whether the core waits for it.
+- **Hook** — A plugin lifecycle handler for one of the three
+  daemon-emitted events — `agent.state`, `agent.removed`,
+  `agent.attention` — declared by name in the plugin's
+  `initialize` result. There is no `before`/`after` position and
+  no wait/blocking choice: delivery is decoupled from client
+  fan-out (bounded queue, drops rather than blocks), needs the
+  `workspace.read` grant, and any other hook name fails plugin
+  startup. See [plugins.md](plugins.md).
 - **Usage source** / **Usage report** — A plugin-registered source of
   provider usage data, and one settled report from it. **Check usage**
   is the action that refreshes a report.

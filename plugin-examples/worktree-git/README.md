@@ -92,6 +92,9 @@ agents plugin worktree restore worktree-git \
 
 ## Limits
 
+- Create/remove/restore each answer inside the host's 540s
+  worktree-manager timeout (not the 30s tool/hook timeout);
+  a git operation still running then fails that request.
 - No PR checkout, no submodule/LFS handling beyond what
   `git worktree add` does, no branch deletion on remove (the
   branch stays; delete it yourself).

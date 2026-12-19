@@ -8,7 +8,8 @@ Honest scope: a contributed provider is an **operator
 surface**, not part of the agent lifecycle. It does not join
 the built-in provider registry, `session run` creates no agent
 record, nothing streams, and the result is one settled object
-returned inside the host's 30s request timeout. If you need a
+returned inside the host's 540s session-run timeout (status
+and catalog keep the 30s prompt timeout). If you need a
 provider agents can actually run on, that is a built-in
 provider (docs/providers.md), not a plugin.
 
@@ -85,7 +86,8 @@ unknown `model` is an explicit error, not a silent fallback.
 Replace `run_session()` in `plugin.py`: call your API with
 `urllib`, map the response to `{status, text}`, and return
 errors as JSON-RPC errors with a useful message. Keep the call
-inside the 30s host timeout. Read any API key from a file path
+inside the 540s host session-run timeout (status/catalog:
+30s). Read any API key from a file path
 named in settings — manifest `env` rejects secret-bearing keys
 and the daemon strips its own secrets from the plugin
 environment, so there is no supported way to inject a secret

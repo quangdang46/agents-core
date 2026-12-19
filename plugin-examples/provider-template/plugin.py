@@ -7,7 +7,8 @@ A contributed provider is an operator surface: status, catalog,
 and one settled session run. It does not join the built-in
 provider registry or the agent lifecycle -- no agent record is
 created, nothing streams, and the session result is a single
-object returned within the host's 30s request timeout.
+object returned within the host's 540s session-run timeout
+(status/catalog keep the 30s prompt timeout).
 
 Replace run_session() with a real API call to make this yours.
 """
@@ -263,7 +264,7 @@ class ProviderTemplate(Plugin):
             raise PluginError(
                 -32602, "settings.replyPrefix must be a string")
         # TODO(real provider): call your API here. Keep it inside
-        # the host's 30s request timeout, return one settled
+        # the host's 540s session-run timeout, return one settled
         # object, and read any API key from a file path named in
         # settings -- manifest env rejects secret-bearing keys and
         # the daemon strips its own secrets from the environment.
