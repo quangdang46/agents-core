@@ -12,7 +12,7 @@
 use crate::agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
 };
-use crate::commit_gate::{claim_guard, CommitGuard};
+use crate::commit_gate::{check_guard, claim_guard, CommitGuard};
 use crate::config::{resolve_catalog_refresh_timeout, CoreConfig, DaemonConfig};
 use crate::config_store::{ConfigPatchResult, ConfigView, DaemonConfigStore};
 use crate::error::{AgentsError, Result};
@@ -2881,11 +2881,31 @@ impl AgentsCore {
         F: FnOnce(&mut WorkspaceRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.workspace_blocking_gated(None, move |workspaces, _guard| op(workspaces))
+            .await
+    }
+
+    /// [`Self::workspace_blocking`] carrying a commit guard
+    /// into the blocking closure. The guard is deliberately
+    /// not claimed here: claiming before the closure would
+    /// still precede the registry flock wait (up to 10s)
+    /// inside the mutator, so the gated registry mutators
+    /// claim it inside the flock, after the disk refresh and
+    /// validation and before any mutation (see
+    /// `WorkspaceRegistry::set_workspace_title_gated`). The
+    /// caller runs this as a detached unit, so aborting
+    /// while queued cancels the still-pending claim and
+    /// aborting after it cannot strand the write.
+    async fn workspace_blocking_gated<T, F>(&self, commit_guard: Option<CommitGuard>, op: F) -> T
+    where
+        F: FnOnce(&mut WorkspaceRegistry, Option<&CommitGuard>) -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let guard = self.inner.workspaces.lock().await;
         let registry = guard.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut registry = registry.lock().expect("workspace registry lock poisoned");
-            op(&mut registry)
+            op(&mut registry, commit_guard.as_ref())
         })
         .await
         .expect("workspace blocking task panicked");
@@ -2951,8 +2971,27 @@ impl AgentsCore {
         F: FnOnce(&mut AgentRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.registry_blocking_gated(None, move |registry, _guard| op(registry))
+            .await
+    }
+
+    /// [`Self::registry_blocking`] carrying a commit guard
+    /// into the blocking closure, claimed by the gated
+    /// registry mutators (`save_gated`/`remove_gated`)
+    /// inside the per-record flock — not here, where the
+    /// flock wait would still follow the claim. Callers
+    /// mutate a cloned record and save it gated, so a
+    /// refusal leaves the in-memory record untouched.
+    async fn registry_blocking_gated<T, F>(&self, commit_guard: Option<CommitGuard>, op: F) -> T
+    where
+        F: FnOnce(&mut AgentRegistry, Option<&CommitGuard>) -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let guard = self.inner.registry_order.write().await;
-        let result = Self::registry_blocking_on(self.inner.registry.clone(), op).await;
+        let result = Self::registry_blocking_on(self.inner.registry.clone(), move |registry| {
+            op(registry, commit_guard.as_ref())
+        })
+        .await;
         drop(guard);
         result
     }
@@ -9505,11 +9544,24 @@ impl AgentsCore {
     }
 
     async fn set_attention(&self, id: &str, attention: Option<AttentionReason>) -> Result<()> {
+        self.set_attention_gated(id, attention, None).await
+    }
+
+    async fn set_attention_gated(
+        &self,
+        id: &str,
+        attention: Option<AttentionReason>,
+        guard: Option<CommitGuard>,
+    ) -> Result<()> {
         let owned_id = id.to_string();
         let bus = self.inner.bus.clone();
-        self.registry_blocking(move |registry| {
-            let record = registry
-                .get_mut(&owned_id)
+        self.registry_blocking_gated(guard, move |registry, guard| {
+            // Clone-mutate-save: a gated refusal inside the
+            // record flock leaves the in-memory record as it
+            // was, not acknowledged-but-unpersisted.
+            let mut record = registry
+                .get(&owned_id)
+                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             match attention {
                 Some(reason) => {
@@ -9523,8 +9575,7 @@ impl AgentsCore {
                 }
             }
             record.touch();
-            let snapshot = record.clone();
-            registry.save(&snapshot)?;
+            registry.save_gated(&record, guard)?;
             bus.publish(CoreEvent::Attention {
                 agent_id: owned_id,
                 reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
@@ -9536,8 +9587,20 @@ impl AgentsCore {
 
     /// Acknowledge attention (deliberate focus / interaction with the chat).
     pub async fn acknowledge_attention(&self, id: &str) -> Result<()> {
+        self.acknowledge_attention_gated(id, None).await
+    }
+
+    /// [`Self::acknowledge_attention`] with a commit guard
+    /// claimed inside the per-record flock (see
+    /// `AgentRegistry::save_gated`): eviction/attenuation/
+    /// abort while queued on the flock acknowledges nothing.
+    pub async fn acknowledge_attention_gated(
+        &self,
+        id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<()> {
         self.require_writable("acknowledge_attention")?;
-        self.set_attention(id, None).await
+        self.set_attention_gated(id, None, guard).await
     }
 
     /// Interrupt the running turn. Idempotent.
@@ -11331,9 +11394,34 @@ impl AgentsCore {
     /// Serialized against turn/switch dispatch for the same agent
     /// by the operation lock (a running turn is interrupted first).
     pub async fn archive_agent(&self, id: &str) -> Result<AgentRecord> {
+        self.archive_agent_gated(id, None).await
+    }
+
+    /// [`Self::archive_agent`] with a commit guard. The
+    /// claim point is after the operation lock is held and
+    /// the agent is known to exist, immediately before the
+    /// cascade/session teardown — the point of no return,
+    /// not the later record save: claiming inside that
+    /// save's flock would let a session evicted while
+    /// queued on the operation lock (or the flock) close
+    /// the session, detach/archive children, and clear
+    /// permissions/queue under revoked authority and only
+    /// then refuse, stranding a half-torn-down agent. The
+    /// interrupt that must precede the operation lock is
+    /// preceded by a non-claiming recheck instead. Once
+    /// claimed, the caller's detached unit runs the whole
+    /// teardown (children included, unguarded post-claim)
+    /// to completion even if the handler is then aborted
+    /// or the session evicted: that eviction linearizes
+    /// after the archive decision.
+    pub async fn archive_agent_gated(
+        &self,
+        id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
         let cascade = self.archive_cascade_snapshot().await;
         let mut visiting = std::collections::HashSet::new();
-        self.archive_agent_visiting(id, &mut visiting, &cascade)
+        self.archive_agent_visiting(id, &mut visiting, &cascade, guard.as_ref())
             .await
     }
 
@@ -11375,6 +11463,7 @@ impl AgentsCore {
         id: &str,
         visiting: &mut std::collections::HashSet<String>,
         cascade: &ArchiveCascade,
+        guard: Option<&CommitGuard>,
     ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("archive_agent")?;
@@ -11385,9 +11474,21 @@ impl AgentsCore {
                 "agent parent cycle detected at '{id}'"
             )));
         }
+        // Unknown agent refuses before any effect, and the
+        // guard is rechecked (not claimed) before the
+        // interrupt: an already-evicted/aborted caller does
+        // not stop the turn either.
+        if !cascade.workspaces.contains_key(id) {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
+        check_guard(guard)?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
+        // Claim before teardown (see `archive_agent_gated`):
+        // eviction/abort during the operation-lock wait
+        // archives nothing and tears nothing down.
+        claim_guard(guard)?;
         self.archive_agent_locked(id, visiting, cascade).await
     }
 
@@ -11410,7 +11511,8 @@ impl AgentsCore {
             if open_tab || child_ws != workspace_id {
                 self.detach_agent(&child_id).await?;
             } else {
-                let _ = Box::pin(self.archive_agent_visiting(&child_id, visiting, cascade)).await;
+                let _ =
+                    Box::pin(self.archive_agent_visiting(&child_id, visiting, cascade, None)).await;
             }
         }
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
@@ -11473,12 +11575,22 @@ impl AgentsCore {
     /// Detach a subagent: remove the parent and open-tab labels. The agent
     /// keeps its cwd/workspace and behaves like a root agent.
     pub async fn detach_agent(&self, id: &str) -> Result<()> {
+        self.detach_agent_gated(id, None).await
+    }
+
+    /// [`Self::detach_agent`] with a commit guard claimed
+    /// inside the per-record flock (see
+    /// `AgentRegistry::save_gated`): eviction/attenuation/
+    /// abort while queued on the flock detaches nothing,
+    /// in memory or on disk (clone-mutate-save).
+    pub async fn detach_agent_gated(&self, id: &str, guard: Option<CommitGuard>) -> Result<()> {
         self.require_writable("detach_agent")?;
         let owned_id = id.to_string();
         let bus = self.inner.bus.clone();
-        self.registry_blocking(move |registry| {
-            let record = registry
-                .get_mut(&owned_id)
+        self.registry_blocking_gated(guard, move |registry, guard| {
+            let mut record = registry
+                .get(&owned_id)
+                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             label_remove_both(&mut record.labels, "parent-agent-id");
             record
@@ -11488,8 +11600,7 @@ impl AgentsCore {
                 .labels
                 .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
             record.touch();
-            let snapshot = record.clone();
-            registry.save(&snapshot)?;
+            registry.save_gated(&record, guard)?;
             bus.publish(CoreEvent::AgentState { agent_id: owned_id });
             Ok(())
         })
@@ -11508,15 +11619,38 @@ impl AgentsCore {
     /// orphaned timeline/queue rows for a gone agent, never a
     /// hollow record whose history was deleted under it.
     pub async fn delete_agent(&self, id: &str) -> Result<AgentRecord> {
+        self.delete_agent_gated(id, None).await
+    }
+
+    /// [`Self::delete_agent`] with a commit guard claimed
+    /// inside the per-record flock, immediately before the
+    /// record files are unlinked (see
+    /// `AgentRegistry::remove_gated`): a session
+    /// evicted/attenuated, or a handler aborted, while the
+    /// delete queued on the operation lock or the flock
+    /// deletes nothing and the agent stays intact (the
+    /// pre-lock interrupt is preceded by a non-claiming
+    /// recheck, as in archive). Once claimed, the caller's
+    /// detached unit runs the session/queue/timeline
+    /// teardown below to completion instead of stranding
+    /// residue behind a removed record.
+    pub async fn delete_agent_gated(
+        &self,
+        id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("delete_agent")?;
+        check_guard(guard.as_ref())?;
         self.interrupt_if_running(id).await;
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         let record = {
             let owned_id = id.to_string();
-            self.registry_blocking(move |registry| registry.remove(&owned_id))
-                .await?
+            self.registry_blocking_gated(guard, move |registry, guard| {
+                registry.remove_gated(&owned_id, guard)
+            })
+            .await?
         };
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
@@ -11614,6 +11748,26 @@ impl AgentsCore {
     /// config, `last_mode_id`, and runtime stamp untouched;
     /// an option equal to the target preset passes.
     pub async fn set_mode(&self, id: &str, mode_id: &str) -> Result<()> {
+        self.set_mode_gated(id, mode_id, None).await
+    }
+
+    /// [`Self::set_mode`] with a commit guard claimed after
+    /// catalog/offline validation and immediately before
+    /// the provider apply (or, offline, before the persist):
+    /// a session evicted/attenuated, or a handler aborted,
+    /// during the catalog fetch applies nothing live and
+    /// persists nothing. Once claimed, the caller's
+    /// detached unit runs apply + persist to completion, so
+    /// abort/eviction after the claim cannot leave the live
+    /// session on a mode the record never persisted (or the
+    /// reverse). A provider refusal after the claim still
+    /// persists nothing, as before.
+    pub async fn set_mode_gated(
+        &self,
+        id: &str,
+        mode_id: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<()> {
         self.require_writable("set_mode")?;
         if mode_id.trim().is_empty() {
             return Err(AgentsError::InvalidConfig(
@@ -11648,14 +11802,21 @@ impl AgentsCore {
         };
         validate_known_mode(&provider, &known_modes, Some(mode_id))?;
         match session {
-            Some(session) => session.set_mode(mode_id).await?,
-            None => self.validate_offline_set_mode(&record, mode_id).await?,
+            Some(session) => {
+                claim_guard(guard.as_ref())?;
+                session.set_mode(mode_id).await?
+            }
+            None => {
+                self.validate_offline_set_mode(&record, mode_id).await?;
+                claim_guard(guard.as_ref())?;
+            }
         }
         let owned_id = id.to_string();
         let owned_mode = mode_id.to_string();
         self.registry_blocking(move |registry| {
-            let record = registry
-                .get_mut(&owned_id)
+            let mut record = registry
+                .get(&owned_id)
+                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             record.last_mode_id = Some(owned_mode.clone());
             record.config.get_or_insert_with(Default::default).mode_id = Some(owned_mode.clone());
@@ -11663,8 +11824,7 @@ impl AgentsCore {
                 info.mode_id = Some(owned_mode);
             }
             record.touch();
-            let snapshot = record.clone();
-            registry.save(&snapshot)
+            registry.save(&record)
         })
         .await
     }
@@ -11682,6 +11842,22 @@ impl AgentsCore {
     /// the cleared config applies the default at the next
     /// create/resume.
     pub async fn set_model(&self, id: &str, model_id: Option<&str>) -> Result<()> {
+        self.set_model_gated(id, model_id, None).await
+    }
+
+    /// [`Self::set_model`] with a commit guard claimed
+    /// after the existence check and immediately before
+    /// the provider apply (or, offline, before the
+    /// persist), as in [`Self::set_mode_gated`]: eviction/
+    /// attenuation/abort before the claim applies and
+    /// persists nothing; after it, the caller's detached
+    /// unit completes apply + persist together.
+    pub async fn set_model_gated(
+        &self,
+        id: &str,
+        model_id: Option<&str>,
+        guard: Option<CommitGuard>,
+    ) -> Result<()> {
         self.require_writable("set_model")?;
         if let Some(model) = model_id {
             if model.trim().is_empty() {
@@ -11701,6 +11877,7 @@ impl AgentsCore {
         }
         let mut effective_model = model_id.map(str::to_string);
         let mut live_runtime = None;
+        claim_guard(guard.as_ref())?;
         if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
             session.set_model(model_id).await?;
             // Stamp what the session reports applied (the
@@ -11714,8 +11891,9 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let owned_model = model_id.map(str::to_string);
         self.registry_blocking(move |registry| {
-            let record = registry
-                .get_mut(&owned_id)
+            let mut record = registry
+                .get(&owned_id)
+                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             record.config.get_or_insert_with(Default::default).model = owned_model;
             match &mut record.runtime_info {
@@ -11727,8 +11905,7 @@ impl AgentsCore {
                 None => record.runtime_info = live_runtime,
             }
             record.touch();
-            let snapshot = record.clone();
-            registry.save(&snapshot)
+            registry.save(&record)
         })
         .await
     }
@@ -13243,11 +13420,28 @@ impl AgentsCore {
         workspace_id: &str,
         title: Option<&str>,
     ) -> Result<Workspace> {
+        self.set_workspace_title_gated(workspace_id, title, None)
+            .await
+    }
+
+    /// [`Self::set_workspace_title`] with a commit guard
+    /// claimed inside the workspace registry flock (see
+    /// `WorkspaceRegistry::set_workspace_title_gated` and
+    /// [`Self::workspace_blocking_gated`]): eviction/
+    /// attenuation/abort while queued commits nothing. The
+    /// metadata/pin/label gated variants below claim the
+    /// same way; unguarded wrappers keep CLI/local trust.
+    pub async fn set_workspace_title_gated(
+        &self,
+        workspace_id: &str,
+        title: Option<&str>,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("set_workspace_title")?;
         let workspace_id = workspace_id.to_string();
         let title = title.map(str::to_string);
-        self.workspace_blocking(move |workspaces| {
-            workspaces.set_workspace_title(&workspace_id, title.as_deref())
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.set_workspace_title_gated(&workspace_id, title.as_deref(), guard)
         })
         .await
     }
@@ -13257,10 +13451,22 @@ impl AgentsCore {
         workspace_id: &str,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Workspace> {
+        self.set_workspace_metadata_gated(workspace_id, metadata, None)
+            .await
+    }
+
+    /// [`Self::set_workspace_metadata`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn set_workspace_metadata_gated(
+        &self,
+        workspace_id: &str,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("set_workspace_metadata")?;
         let workspace_id = workspace_id.to_string();
-        self.workspace_blocking(move |workspaces| {
-            workspaces.set_workspace_metadata(&workspace_id, metadata)
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.set_workspace_metadata_gated(&workspace_id, metadata, guard)
         })
         .await
     }
@@ -13272,10 +13478,22 @@ impl AgentsCore {
         workspace_id: &str,
         pinned: bool,
     ) -> Result<Workspace> {
+        self.set_workspace_pinned_gated(workspace_id, pinned, None)
+            .await
+    }
+
+    /// [`Self::set_workspace_pinned`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn set_workspace_pinned_gated(
+        &self,
+        workspace_id: &str,
+        pinned: bool,
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("set_workspace_pinned")?;
         let workspace_id = workspace_id.to_string();
-        self.workspace_blocking(move |workspaces| {
-            workspaces.set_workspace_pinned(&workspace_id, pinned)
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.set_workspace_pinned_gated(&workspace_id, pinned, guard)
         })
         .await
     }
@@ -13288,11 +13506,24 @@ impl AgentsCore {
     }
 
     pub async fn create_workspace_label(&self, name: &str, color: &str) -> Result<WorkspaceLabel> {
+        self.create_workspace_label_gated(name, color, None).await
+    }
+
+    /// [`Self::create_workspace_label`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn create_workspace_label_gated(
+        &self,
+        name: &str,
+        color: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.require_writable("create_workspace_label")?;
         let name = name.to_string();
         let color = color.to_string();
-        self.workspace_blocking(move |workspaces| workspaces.create_label(&name, &color))
-            .await
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.create_label_gated(&name, &color, guard)
+        })
+        .await
     }
 
     /// Edit a label in one commit (rename rewrites assignments
@@ -13303,21 +13534,46 @@ impl AgentsCore {
         new_name: Option<&str>,
         new_color: Option<&str>,
     ) -> Result<WorkspaceLabel> {
+        self.update_workspace_label_gated(name, new_name, new_color, None)
+            .await
+    }
+
+    /// [`Self::update_workspace_label`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn update_workspace_label_gated(
+        &self,
+        name: &str,
+        new_name: Option<&str>,
+        new_color: Option<&str>,
+        guard: Option<CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.require_writable("update_workspace_label")?;
         let name = name.to_string();
         let new_name = new_name.map(str::to_string);
         let new_color = new_color.map(str::to_string);
-        self.workspace_blocking(move |workspaces| {
-            workspaces.update_label(&name, new_name.as_deref(), new_color.as_deref())
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.update_label_gated(&name, new_name.as_deref(), new_color.as_deref(), guard)
         })
         .await
     }
 
     pub async fn delete_workspace_label(&self, name: &str) -> Result<WorkspaceLabel> {
+        self.delete_workspace_label_gated(name, None).await
+    }
+
+    /// [`Self::delete_workspace_label`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn delete_workspace_label_gated(
+        &self,
+        name: &str,
+        guard: Option<CommitGuard>,
+    ) -> Result<WorkspaceLabel> {
         self.require_writable("delete_workspace_label")?;
         let name = name.to_string();
-        self.workspace_blocking(move |workspaces| workspaces.delete_label(&name))
-            .await
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.delete_label_gated(&name, guard)
+        })
+        .await
     }
 
     /// Replace one workspace's label assignment wholesale
@@ -13328,11 +13584,23 @@ impl AgentsCore {
         workspace_id: &str,
         names: &[String],
     ) -> Result<Workspace> {
+        self.set_workspace_labels_gated(workspace_id, names, None)
+            .await
+    }
+
+    /// [`Self::set_workspace_labels`] gated (see
+    /// [`Self::set_workspace_title_gated`]).
+    pub async fn set_workspace_labels_gated(
+        &self,
+        workspace_id: &str,
+        names: &[String],
+        guard: Option<CommitGuard>,
+    ) -> Result<Workspace> {
         self.require_writable("set_workspace_labels")?;
         let workspace_id = workspace_id.to_string();
         let names = names.to_vec();
-        self.workspace_blocking(move |workspaces| {
-            workspaces.set_workspace_labels(&workspace_id, &names)
+        self.workspace_blocking_gated(guard, move |workspaces, guard| {
+            workspaces.set_workspace_labels_gated(&workspace_id, &names, guard)
         })
         .await
     }
@@ -13345,18 +13613,33 @@ impl AgentsCore {
         id: &str,
         metadata: std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<AgentRecord> {
+        self.set_agent_metadata_gated(id, metadata, None).await
+    }
+
+    /// [`Self::set_agent_metadata`] with a commit guard
+    /// claimed inside the per-record flock (see
+    /// `AgentRegistry::save_gated`): eviction/attenuation/
+    /// abort while queued on the flock replaces nothing,
+    /// in memory or on disk (clone-mutate-save), and the
+    /// state publish below only follows a claimed commit.
+    pub async fn set_agent_metadata_gated(
+        &self,
+        id: &str,
+        metadata: std::collections::HashMap<String, serde_json::Value>,
+        guard: Option<CommitGuard>,
+    ) -> Result<AgentRecord> {
         self.require_writable("set_agent_metadata")?;
         let owned_id = id.to_string();
         let snapshot = self
-            .registry_blocking(move |registry| -> Result<AgentRecord> {
-                let record = registry
-                    .get_mut(&owned_id)
+            .registry_blocking_gated(guard, move |registry, guard| -> Result<AgentRecord> {
+                let mut record = registry
+                    .get(&owned_id)
+                    .cloned()
                     .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
                 record.metadata = metadata;
                 record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
-                Ok(snapshot)
+                registry.save_gated(&record, guard)?;
+                Ok(record)
             })
             .await?;
         self.inner.bus.publish(CoreEvent::AgentState {
@@ -15785,6 +16068,7 @@ mod idle_collection_tests {
         /// clear lands on its catalog default, like the
         /// real drivers.
         model: std::sync::Mutex<Option<String>>,
+        mode: std::sync::Mutex<Option<String>>,
     }
 
     impl FakeBehavior {
@@ -15854,7 +16138,7 @@ mod idle_collection_tests {
                 session_id: None,
                 model: self.behavior.model.lock().unwrap().clone(),
                 thinking_option_id: None,
-                mode_id: None,
+                mode_id: self.behavior.mode.lock().unwrap().clone(),
                 extra: None,
             })
         }
@@ -15872,9 +16156,10 @@ mod idle_collection_tests {
                 .collect())
         }
         async fn get_current_mode(&self) -> Result<Option<String>> {
-            Ok(None)
+            Ok(self.behavior.mode.lock().unwrap().clone())
         }
-        async fn set_mode(&self, _m: &str) -> Result<()> {
+        async fn set_mode(&self, m: &str) -> Result<()> {
+            *self.behavior.mode.lock().unwrap() = Some(m.to_string());
             Ok(())
         }
         async fn set_model(&self, m: Option<&str>) -> Result<()> {
@@ -17447,6 +17732,345 @@ mod idle_collection_tests {
             None
         );
         core2.stop().await.unwrap();
+    }
+
+    /// Gated agent/workspace mutations queued on their flock
+    /// (or, for archive, the operation lock) commit nothing
+    /// when the issuing session is evicted (epoch bump) or
+    /// its handler aborted (gate cancel) during the wait, and
+    /// mode/model with a stale epoch apply nothing live.
+    /// Current-epoch gated calls still commit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gated_agent_workspace_mutations_refused_when_evicted_or_aborted_during_wait() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        core.create_workspace_label("Keep", "red").await.unwrap();
+
+        let epoch = Arc::new(AtomicU64::new(0));
+        let guard = |epoch: &Arc<AtomicU64>| {
+            Some(CommitGuard::new(
+                CommitGate::new(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ))
+        };
+        let hold_workspace_flock = |home: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &home.join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        let record_path = core.inner.registry.read().unwrap().path_for(&record);
+        let hold_record_flock = |path: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(path),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        async fn wait_queued() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        // Workspace title, evicted during the registry flock.
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, wid, g) = (core.clone(), workspace.workspace_id.clone(), guard(&epoch));
+            tokio::spawn(async move {
+                core.set_workspace_title_gated(&wid, Some("revoked"), g)
+                    .await
+            })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(
+            core.list_workspaces(true).await[0].title,
+            None,
+            "evicted title.set committed"
+        );
+
+        // Workspace metadata, evicted during the flock.
+        let held = hold_workspace_flock(home.path());
+        let task = {
+            let (core, wid, g) = (core.clone(), workspace.workspace_id.clone(), guard(&epoch));
+            tokio::spawn(async move {
+                core.set_workspace_metadata_gated(
+                    &wid,
+                    [("k".to_string(), serde_json::json!("v"))]
+                        .into_iter()
+                        .collect(),
+                    g,
+                )
+                .await
+            })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(core.list_workspaces(true).await[0].metadata.is_empty());
+
+        // Workspace pin, handler aborted during the flock.
+        let held = hold_workspace_flock(home.path());
+        let gate = CommitGate::new();
+        let task = {
+            let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            tokio::spawn(async move { core.set_workspace_pinned_gated(&wid, true, g).await })
+        };
+        wait_queued().await;
+        gate.cancel_if_pending(); // handler abort
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(core.list_workspaces(true).await[0].pinned_at.is_none());
+
+        // Label create/set/update/delete, each evicted
+        // during the flock.
+        for round in 0..4 {
+            let held = hold_workspace_flock(home.path());
+            let (c, wid, g) = (core.clone(), workspace.workspace_id.clone(), guard(&epoch));
+            let task = tokio::spawn(async move {
+                match round {
+                    0 => c
+                        .create_workspace_label_gated("Revoked", "blue", g)
+                        .await
+                        .map(|_| ()),
+                    1 => c
+                        .set_workspace_labels_gated(&wid, &["Keep".to_string()], g)
+                        .await
+                        .map(|_| ()),
+                    2 => c
+                        .update_workspace_label_gated("Keep", Some("Renamed"), None, g)
+                        .await
+                        .map(|_| ()),
+                    _ => c.delete_workspace_label_gated("Keep", g).await.map(|_| ()),
+                }
+            });
+            wait_queued().await;
+            epoch.fetch_add(1, Ordering::SeqCst);
+            drop(held);
+            assert_eq!(
+                task.await.unwrap().unwrap_err().wire_code(),
+                "permission_denied",
+                "label round {round}"
+            );
+        }
+        let labels = core.list_workspace_labels().await;
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].name, "Keep");
+        assert!(core.list_workspaces(true).await[0].labels.is_none());
+
+        // Agent metadata, evicted during the record flock:
+        // neither memory nor disk changes.
+        let held = hold_record_flock(&record_path);
+        let task = {
+            let (core, id, g) = (core.clone(), record.id.clone(), guard(&epoch));
+            tokio::spawn(async move {
+                core.set_agent_metadata_gated(
+                    &id,
+                    [("k".to_string(), serde_json::json!("v"))]
+                        .into_iter()
+                        .collect(),
+                    g,
+                )
+                .await
+            })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(core
+            .snapshot(&record.id)
+            .unwrap()
+            .record
+            .metadata
+            .is_empty());
+
+        // Detach, handler aborted during the record flock.
+        let before = core.snapshot(&record.id).unwrap().record.updated_at;
+        let held = hold_record_flock(&record_path);
+        let gate = CommitGate::new();
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            tokio::spawn(async move { core.detach_agent_gated(&id, g).await })
+        };
+        wait_queued().await;
+        gate.cancel_if_pending();
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(core.snapshot(&record.id).unwrap().record.updated_at, before);
+
+        // Acknowledge, evicted during the record flock.
+        core.set_attention(&record.id, Some(crate::agent::AttentionReason::Finished))
+            .await
+            .unwrap();
+        let held = hold_record_flock(&record_path);
+        let task = {
+            let (core, id, g) = (core.clone(), record.id.clone(), guard(&epoch));
+            tokio::spawn(async move { core.acknowledge_attention_gated(&id, g).await })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(
+            core.snapshot(&record.id).unwrap().record.requires_attention,
+            Some(true)
+        );
+
+        // Mode/model with an epoch that moved before the
+        // claim: nothing applies live, nothing persists.
+        let stale = guard(&epoch);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            core.set_mode_gated(&record.id, "plan", stale)
+                .await
+                .unwrap_err()
+                .wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(*behavior.mode.lock().unwrap(), None);
+        let stale = guard(&epoch);
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            core.set_model_gated(&record.id, Some("mock-9"), stale)
+                .await
+                .unwrap_err()
+                .wire_code(),
+            "permission_denied"
+        );
+        assert_eq!(*behavior.model.lock().unwrap(), None);
+        let snap = core.snapshot(&record.id).unwrap();
+        assert_eq!(snap.record.last_mode_id, None);
+        assert_eq!(
+            snap.record.config.as_ref().and_then(|c| c.model.clone()),
+            None
+        );
+
+        // Archive, evicted while queued on the operation
+        // lock: no teardown, not archived.
+        let op_lock = core.agent_op_lock(&record.id).await;
+        let op_held = op_lock.lock().await;
+        let task = {
+            let (core, id, g) = (core.clone(), record.id.clone(), guard(&epoch));
+            tokio::spawn(async move { core.archive_agent_gated(&id, g).await })
+        };
+        wait_queued().await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(op_held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(core
+            .snapshot(&record.id)
+            .unwrap()
+            .record
+            .archived_at
+            .is_none());
+        assert!(!behavior.closed.load(Ordering::SeqCst));
+
+        // Delete, aborted while queued on the record flock:
+        // record and file survive.
+        let held = hold_record_flock(&record_path);
+        let gate = CommitGate::new();
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            let g = Some(CommitGuard::new(
+                gate.clone(),
+                AuthorityEpochSnapshot::capture(epoch.clone()),
+            ));
+            tokio::spawn(async move { core.delete_agent_gated(&id, g).await })
+        };
+        wait_queued().await;
+        gate.cancel_if_pending();
+        drop(held);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().wire_code(),
+            "permission_denied"
+        );
+        assert!(core.snapshot(&record.id).is_some());
+        assert!(record_path.exists());
+
+        // Positive controls: current-epoch gated calls commit.
+        core.set_workspace_title_gated(&workspace.workspace_id, Some("kept"), guard(&epoch))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.list_workspaces(true).await[0].title.as_deref(),
+            Some("kept")
+        );
+        core.set_mode_gated(&record.id, "plan", guard(&epoch))
+            .await
+            .unwrap();
+        core.set_model_gated(&record.id, Some("mock-9"), guard(&epoch))
+            .await
+            .unwrap();
+        assert_eq!(behavior.mode.lock().unwrap().as_deref(), Some("plan"));
+        assert_eq!(behavior.model.lock().unwrap().as_deref(), Some("mock-9"));
+        core.archive_agent_gated(&record.id, guard(&epoch))
+            .await
+            .unwrap();
+        assert!(core
+            .snapshot(&record.id)
+            .unwrap()
+            .record
+            .archived_at
+            .is_some());
+        core.delete_agent_gated(&record.id, guard(&epoch))
+            .await
+            .unwrap();
+        assert!(core.snapshot(&record.id).is_none());
+        core.stop().await.unwrap();
     }
 }
 

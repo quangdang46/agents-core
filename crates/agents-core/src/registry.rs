@@ -6,6 +6,7 @@
 //! Timeline rows live separately (see [`crate::timeline::TimelineStore`]).
 
 use crate::agent::AgentRecord;
+use crate::commit_gate::{claim_guard, CommitGuard};
 use crate::error::{AgentsError, Result};
 use crate::ids::project_dir_name_from_cwd;
 use std::collections::{HashMap, HashSet};
@@ -488,6 +489,20 @@ impl AgentRegistry {
     /// two must not be conflated, or one bad write blanks the
     /// agent everywhere.
     pub fn save(&mut self, record: &AgentRecord) -> Result<()> {
+        self.save_gated(record, None)
+    }
+
+    /// [`Self::save`] with a commit guard claimed inside the
+    /// per-record flock, after the disk conflict/corrupt/
+    /// deleted checks and immediately before the persist:
+    /// a session evicted/attenuated, or a handler aborted,
+    /// while this save queued on the flock (up to 10s)
+    /// persists nothing (`permission_denied`) and memory
+    /// rolls back to the durable baseline, exactly as on a
+    /// persist failure — callers that mutated a clone leave
+    /// the in-memory record untouched either way. `None` is
+    /// the unguarded local/CLI/MCP path.
+    pub fn save_gated(&mut self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
         if !self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
         }
@@ -513,6 +528,18 @@ impl AgentRegistry {
                 return Err(AgentsError::AgentNotFound(record.id.clone()));
             }
             DiskRecord::Missing => {}
+        }
+        // Claim inside the flock. A refusal restores the
+        // in-memory entry as it was before this call (a
+        // caller that mutated it in place does not keep a
+        // change its revoked session never committed).
+        if let Err(e) = claim_guard(guard) {
+            if let Some(json) = self.baseline.get(&record.id).cloned() {
+                if let Ok(baseline) = serde_json::from_value::<AgentRecord>(json) {
+                    self.agents.insert(record.id.clone(), baseline);
+                }
+            }
+            return Err(e);
         }
         if let Err(e) = self.persist(record) {
             // Roll memory back to the last durable baseline:
@@ -547,6 +574,18 @@ impl AgentRegistry {
     /// before the in-memory entry, so a failed removal leaves
     /// the agent fully present instead of memory-gone/file-left.
     pub fn remove(&mut self, id: &str) -> Result<AgentRecord> {
+        self.remove_gated(id, None)
+    }
+
+    /// [`Self::remove`] with a commit guard claimed inside
+    /// the per-record flock, after the disk conflict check
+    /// and immediately before the files are unlinked: a
+    /// session evicted/attenuated, or a handler aborted,
+    /// while the delete queued on the operation lock or the
+    /// flock removes nothing (`permission_denied`) and the
+    /// agent stays intact. Once claimed, the caller's
+    /// detached unit owns the teardown that follows.
+    pub fn remove_gated(&mut self, id: &str, guard: Option<&CommitGuard>) -> Result<AgentRecord> {
         let record = self
             .agents
             .get(id)
@@ -558,6 +597,7 @@ impl AgentRegistry {
                 return Err(self.conflict(*disk));
             }
         }
+        claim_guard(guard)?;
         for path in [self.path_for(&record), self.legacy_path_for(&record)] {
             match agents_fs::atomic_file::remove_file_durable(&path) {
                 Ok(()) => {}

@@ -2,8 +2,10 @@
 //! multi-step mutations, shared by the core and transports.
 //!
 //! A mutation whose commit can queue behind a cross-process
-//! flock (schedule/hosts/config 10s, skills 60s) or another
-//! lock cannot rely on the caller's permission check alone: the issuing session may be
+//! flock (schedule/hosts/config/workspace/agent-record 10s,
+//! skills 60s) or another lock (agent operation lock, provider
+//! catalog/apply) cannot rely on the caller's permission check
+//! alone: the issuing session may be
 //! evicted/attenuated, or its handler aborted, while the
 //! commit waits on a blocking thread abort cannot recall.
 //! Two signals, checked at the commit point inside the flock
@@ -60,6 +62,10 @@ impl CommitGate {
         } else {
             false
         }
+    }
+
+    fn is_pending(&self) -> bool {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) == CommitPhase::Pending
     }
 
     /// Cancel a still-pending commit (handler drop/abort).
@@ -157,12 +163,43 @@ impl CommitGuard {
         }
         Ok(())
     }
+
+    /// Pre-commit recheck without claiming, for an effect
+    /// that must precede the claim point (archive/delete
+    /// interrupt a running turn before they can take the
+    /// operation lock the claim waits behind): refuses when
+    /// the handler already aborted or the epoch already
+    /// moved, so that effect does not run under authority
+    /// that ended before it started. The later [`Self::claim`]
+    /// remains the commit point; an eviction landing between
+    /// the check and the effect linearizes after the effect.
+    pub fn check(&self) -> Result<()> {
+        if let Some(gate) = &self.gate {
+            if !gate.is_pending() {
+                return Err(authority_changed());
+            }
+        }
+        if let Some(authority) = &self.authority {
+            if !authority.is_current() {
+                return Err(authority_changed());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Claim an optional guard (`None` is unguarded local trust).
 pub(crate) fn claim_guard(guard: Option<&CommitGuard>) -> Result<()> {
     match guard {
         Some(guard) => guard.claim(),
+        None => Ok(()),
+    }
+}
+
+/// [`CommitGuard::check`] for an optional guard.
+pub(crate) fn check_guard(guard: Option<&CommitGuard>) -> Result<()> {
+    match guard {
+        Some(guard) => guard.check(),
         None => Ok(()),
     }
 }

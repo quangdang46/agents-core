@@ -184,19 +184,29 @@ queue-withdraw, awaited on the reader, abort-registered the
 same way) and bumps its
 admission generation, so work dispatched
 before eviction cannot complete a mutation after it. Auth-store,
-schedule, skills, host-registry, and config commits additionally
-recheck the caller's authority under their flock immediately
-before writing/removing, since abort cannot recall a started
-blocking write and the flock wait itself is part of the window a
-revocation can land in: a schedule
+schedule, skills, host-registry, config, workspace-registry, and
+agent-record commits additionally recheck the caller's authority
+under their flock immediately before writing/removing, since abort
+cannot recall a started blocking write and the flock wait itself
+is part of the window a revocation can land in: a schedule
 create/update/pause/resume/delete queued on its flock, a skills
 save-selection/reconcile/uninstall/import-legacy queued on
 `skills.lock`, a host add/update/remove queued on the
-`hosts.json` flock, or a `daemon.config.update` queued on the
-config serialize lock or the `config.json` flock, when the
-session is evicted or attenuated commits nothing. Once the claim
-lands inside the flock, the detached post-commit steps (link
-invalidate, provider reload) still run to completion.
+`hosts.json` flock, a `daemon.config.update` queued on the
+config serialize lock or the `config.json` flock, a workspace
+title/pin/metadata or label create/update/delete/set queued on
+the workspace registry flock, or an agent metadata/detach/
+attention-acknowledge/delete queued on the per-record flock,
+when the session is evicted or attenuated commits nothing.
+Agent archive claims at its point of no return instead — after
+the operation lock, before cascade/session teardown — and agent
+mode/model claim before the provider apply, so an eviction during
+the operation-lock wait or catalog fetch tears nothing down and
+applies nothing live. Once the claim lands, the detached
+post-commit steps (link invalidate, provider reload, revoke
+eviction, archive/delete teardown, mode/model persist) still run
+to completion, so aborting the handler after the claim cannot
+strand them.
 
 ## Resources
 

@@ -2653,8 +2653,27 @@ impl AuthManager {
         credential_id: &str,
         authority: Option<&CommitAuthority>,
     ) -> AuthResult<bool> {
+        self.revoke_credential_gated(credential_id, authority, None)
+    }
+
+    /// `revoke_credential_guarded` plus a commit gate
+    /// claimed inside the store flock (see
+    /// `with_store_gated`): the daemon runs revoke +
+    /// response + session eviction as one detached unit,
+    /// so aborting the handler while queued on the flock
+    /// revokes nothing, and aborting after the claim still
+    /// evicts instead of leaving the revoked credential's
+    /// sessions live until the revalidation tick. The gate
+    /// claims even for an unknown/already-revoked id, as
+    /// the eviction decision rides on this result.
+    pub(crate) fn revoke_credential_gated(
+        &self,
+        credential_id: &str,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+    ) -> AuthResult<bool> {
         let now = now_secs();
-        self.with_store_guarded(authority, |store| {
+        self.with_store_gated(authority, gate, |store| {
             let found = match store
                 .credentials
                 .iter_mut()
@@ -2702,8 +2721,19 @@ impl AuthManager {
         principal_id: &str,
         authority: Option<&CommitAuthority>,
     ) -> AuthResult<bool> {
+        self.revoke_principal_gated(principal_id, authority, None)
+    }
+
+    /// `revoke_principal_guarded` plus a commit gate, as in
+    /// [`Self::revoke_credential_gated`].
+    pub(crate) fn revoke_principal_gated(
+        &self,
+        principal_id: &str,
+        authority: Option<&CommitAuthority>,
+        gate: Option<&Arc<CommitGate>>,
+    ) -> AuthResult<bool> {
         let now = now_secs();
-        self.with_store_guarded(authority, |store| {
+        self.with_store_gated(authority, gate, |store| {
             let found = match store
                 .principals
                 .iter_mut()
