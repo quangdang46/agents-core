@@ -24,6 +24,16 @@
 //!   A moved value at commit refuses the write (covers owner
 //!   sessions, which have no principal row to revalidate).
 //!
+//! Multi-commit mutations (workspace create/archive/restore)
+//! claim at their first commit point and re-claim at each
+//! later commit point: the gate claim is idempotent once
+//! claimed, so a handler abort after the first claim still
+//! lets the detached unit finish (or roll back), while the
+//! epoch recheck at each later point refuses — and the
+//! caller rolls back the earlier steps — when the session
+//! was evicted/attenuated between commit points instead of
+//! completing the remaining commits under revoked authority.
+//!
 //! [`CommitGuard`] bundles the pair. `None` at a call site is
 //! the unguarded local/CLI/MCP path (filesystem trust, no
 //! issuing session).
@@ -64,8 +74,26 @@ impl CommitGate {
         }
     }
 
-    fn is_pending(&self) -> bool {
-        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) == CommitPhase::Pending
+    /// Claim for a [`CommitGuard`]: the first claim moves
+    /// `Pending` to `Committing`; later claims of an already
+    /// claimed gate also pass (the epoch recheck in
+    /// [`CommitGuard::claim`] is what refuses a multi-commit
+    /// unit whose session was evicted between commit
+    /// points). `false` only when cancelled before any claim.
+    fn claim_or_check(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
+            CommitPhase::Pending => {
+                *phase = CommitPhase::Committing;
+                true
+            }
+            CommitPhase::Committing => true,
+            CommitPhase::Cancelled => false,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) == CommitPhase::Cancelled
     }
 
     /// Cancel a still-pending commit (handler drop/abort).
@@ -141,18 +169,24 @@ impl CommitGuard {
         }
     }
 
-    /// Claim the commit point: claim the gate first, then
+    /// Claim a commit point: claim the gate first, then
     /// recheck the epoch. Claiming first means an eviction
     /// landing after the claim but before the epoch recheck
     /// is still caught by the recheck, and an eviction after
     /// the recheck linearizes after this commit (the detached
-    /// unit runs its post-commit steps to completion). A
-    /// refusal is `permission_denied`: the issuing authority
-    /// ended, or its handler aborted, before anything
-    /// persisted.
+    /// unit runs its post-commit steps to completion, or
+    /// rolls back at the next commit point's recheck). A
+    /// multi-commit unit claims at every commit point: the
+    /// first claim takes the gate (a later handler abort no
+    /// longer cancels the detached unit), later claims pass
+    /// the gate and recheck the epoch, so eviction between
+    /// commit points refuses the remaining commits instead
+    /// of completing them under revoked authority. A refusal
+    /// is `permission_denied`: the issuing authority ended,
+    /// or its handler aborted before the first claim.
     pub fn claim(&self) -> Result<()> {
         if let Some(gate) = &self.gate {
-            if !gate.claim() {
+            if !gate.claim_or_check() {
                 return Err(authority_changed());
             }
         }
@@ -164,18 +198,23 @@ impl CommitGuard {
         Ok(())
     }
 
-    /// Pre-commit recheck without claiming, for an effect
-    /// that must precede the claim point (archive/delete
-    /// interrupt a running turn before they can take the
-    /// operation lock the claim waits behind): refuses when
-    /// the handler already aborted or the epoch already
+    /// Recheck without claiming, for an effect that must
+    /// precede a claim point (archive/delete interrupt a
+    /// running turn before they can take the operation lock
+    /// the claim waits behind; a multi-commit unit checks
+    /// before its first commit and before each worktree /
+    /// workspace commit point): refuses when the handler
+    /// already aborted before any claim or the epoch already
     /// moved, so that effect does not run under authority
-    /// that ended before it started. The later [`Self::claim`]
-    /// remains the commit point; an eviction landing between
-    /// the check and the effect linearizes after the effect.
+    /// that ended before it started. An already-claimed gate
+    /// passes (the abort that matters is the one before the
+    /// first claim); the epoch recheck still applies. The
+    /// later [`Self::claim`] remains the commit point; an
+    /// eviction landing between the check and the effect
+    /// linearizes after the effect.
     pub fn check(&self) -> Result<()> {
         if let Some(gate) = &self.gate {
-            if !gate.is_pending() {
+            if gate.is_cancelled() {
                 return Err(authority_changed());
             }
         }
@@ -247,5 +286,27 @@ mod tests {
         // Unguarded local path always claims.
         assert!(claim_guard(None).is_ok());
         assert!(CommitGuard::default().claim().is_ok());
+    }
+
+    #[test]
+    fn guard_reclaims_at_later_commit_points_and_rechecks_epoch() {
+        // Multi-commit unit: the first claim takes the gate,
+        // a handler abort after it cannot cancel, and later
+        // claims pass while the epoch is current...
+        let epoch = Arc::new(AtomicU64::new(3));
+        let gate = CommitGate::new();
+        let guard = CommitGuard::new(gate.clone(), AuthorityEpochSnapshot::capture(epoch.clone()));
+        assert!(guard.check().is_ok());
+        assert!(guard.claim().is_ok());
+        gate.cancel_if_pending();
+        assert!(guard.check().is_ok(), "post-claim abort must not cancel");
+        assert!(guard.claim().is_ok(), "second commit point re-claims");
+        // ...but an eviction between commit points refuses
+        // the next claim/check so the caller rolls back
+        // instead of committing the rest under revoked
+        // authority.
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(guard.check().is_err());
+        assert_eq!(guard.claim().unwrap_err().wire_code(), "permission_denied");
     }
 }

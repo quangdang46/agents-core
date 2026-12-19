@@ -195,17 +195,28 @@ save-selection/reconcile/uninstall/import-legacy queued on
 `hosts.json` flock, a `daemon.config.update` queued on the
 config serialize lock or the `config.json` flock, a workspace
 title/pin/metadata or label create/update/delete/set queued on
-the workspace registry flock, or an agent metadata/detach/
+the workspace registry flock, or an agent create/metadata/detach/
 attention-acknowledge/delete queued on the per-record flock,
 when the session is evicted or attenuated commits nothing.
 Agent archive claims at its point of no return instead — after
 the operation lock, before cascade/session teardown — and agent
 mode/model claim before the provider apply, so an eviction during
 the operation-lock wait or catalog fetch tears nothing down and
-applies nothing live. Once the claim lands, the detached
-post-commit steps (link invalidate, provider reload, revoke
-eviction, archive/delete teardown, mode/model persist) still run
-to completion, so aborting the handler after the claim cannot
+applies nothing live. The multi-commit workspace mutations
+(`workspace.create`, `workspace.archive`, `workspace.unarchive`,
+`workspace.recovery.restore`) run as detached gated units: the
+epoch is checked before the first commit and rechecked at each
+worktree/workspace commit point (project/receipt, plugin or
+native worktree, workspace record, agent cascade, worktree
+removal/recreation), with the gate claimed at the first commit
+point. Eviction between commit points refuses the remaining
+commits and rolls back (worktree/receipt removed, stamped agents
+unarchived, a recreated checkout removed) instead of stranding an
+orphan worktree or a half-archive/restore. Once a claim lands,
+the detached post-commit steps (link invalidate, provider reload,
+revoke eviction, archive/delete teardown, mode/model persist,
+workspace create/archive/restore completion) still run to
+completion, so aborting the handler after the claim cannot
 strand them.
 
 ## Resources

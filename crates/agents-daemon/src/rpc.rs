@@ -1015,19 +1015,25 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// Detached multi-step mutations (config patch + reload,
 /// password/credential/principal revoke commit + eviction,
 /// host registry + invalidate, agent create + initial turn,
-/// schedule persist/remove + map insert/remove, skills
+/// workspace create/archive/unarchive/restore, schedule
+/// persist/remove + map insert/remove, skills
 /// convergence/import, agent archive/delete teardown,
 /// agent metadata/detach/acknowledge/mode/model, workspace
 /// title/pin/metadata/labels) run behind a [`CommitGate`]:
 /// aborting the handler while the unit is still queued
 /// cancels it before anything commits, and aborting after
 /// the claim leaves the detached task to run its
-/// post-commit steps to completion instead of stranding
-/// them. Auth-store, schedule, skills, host-registry,
-/// config, workspace-registry, and agent-record mutations
-/// claim the gate inside the flock; archive claims after
-/// its operation lock before teardown, mode/model before
-/// the provider apply (see `agents_core::CommitGuard`).
+/// post-commit steps to completion (or roll back at the
+/// next commit point's epoch recheck) instead of stranding
+/// them half-applied. Auth-store, schedule, skills,
+/// host-registry, config, workspace-registry, and
+/// agent-record mutations claim the gate inside the flock;
+/// agent archive claims after its operation lock before
+/// teardown, mode/model before the provider apply, and the
+/// workspace multi-commit units claim at their first
+/// commit point and recheck the epoch at each later
+/// worktree/workspace commit point (see
+/// `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -1070,6 +1076,270 @@ where
     T: Send + 'static,
 {
     run_detached_commit(move |gate| op(agents_core::CommitGuard::new(gate, epoch))).await
+}
+
+/// Validated `workspace.create` fields carried into the
+/// detached gated commit unit. Validation, preflight, and
+/// worktree-manager existence checks stay in the handler
+/// (no side effects); everything that commits runs here.
+struct WorkspaceCreateCommit {
+    cwd: String,
+    background: Option<bool>,
+    idempotency_key: Option<String>,
+    kind: agents_core::WorkspaceKind,
+    plugin_id: Option<String>,
+    slug: Option<String>,
+    ref_name: Option<String>,
+    project_id: Option<String>,
+    action: Option<String>,
+    body: Value,
+    caller: HashSet<String>,
+}
+
+/// Core error to the `workspace.create` wire code/message:
+/// idempotency conflicts keep their typed codes, everything
+/// else keeps the per-operation fallback.
+fn workspace_create_core_error(error: agents_core::AgentsError) -> (&'static str, String) {
+    let code = match &error {
+        agents_core::AgentsError::MessageIdConflict { .. }
+        | agents_core::AgentsError::RequestOutcomeUnknown { .. } => error.wire_code(),
+        _ => core_error_code(&error, "workspace_create_failed"),
+    };
+    (code, error.to_string())
+}
+
+/// The committing half of `workspace.create`, run as one
+/// detached gated unit: epoch-checked before the first
+/// commit, claimed at the project find-or-create inside
+/// the registry flock (or at the receipt journal /
+/// worktree / workspace record when a project id was
+/// supplied), and rechecked at the plugin/native worktree
+/// commit point and at the workspace record inside its
+/// flock. Eviction/attenuation (or a handler abort before
+/// the first claim) while queued on a flock, cutting a
+/// worktree, or waiting on a plugin manager therefore
+/// records no workspace and rolls the worktree/receipt
+/// back instead of orphaning either; a handler abort
+/// after the first claim lets the unit finish recording
+/// the workspace.
+async fn workspace_create_commit(
+    ctx: RpcContext,
+    commit: WorkspaceCreateCommit,
+    guard: agents_core::CommitGuard,
+) -> Result<Value, (&'static str, String)> {
+    guard.check().map_err(workspace_create_core_error)?;
+    // projectId selects an existing project on this daemon;
+    // omission opens (find-or-create) the project rooted at
+    // cwd, which is what a routed caller on another host can
+    // meaningfully ask for.
+    let project_id = match commit.project_id {
+        Some(id) => id,
+        None => ctx
+            .core
+            .create_project_gated(&commit.cwd, Some(guard.clone()))
+            .await
+            .map(|project| project.project_id)
+            .map_err(workspace_create_core_error)?,
+    };
+    // Opt-in plugin worktree manager: naming
+    // `worktreeManagerPluginId` routes creation through
+    // that plugin first; the workspace record is created
+    // at the path the manager settled on. Without the
+    // field, creation is the plain record path as before.
+    if let Some(plugin_id) = &commit.plugin_id {
+        // kind/daemon.manage/worktreeRequest shape and
+        // manager existence were validated in the handler,
+        // before any side effect.
+        let mut request = match commit.body.get("worktreeRequest") {
+            None | Some(Value::Null) => json!({ "cwd": commit.cwd, "action": "create" }),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err((
+                    "invalid_request",
+                    "worktreeRequest must be an object".to_string(),
+                ));
+            }
+        };
+        if let Some(obj) = request.as_object_mut() {
+            obj.entry("cwd".to_string())
+                .or_insert_with(|| json!(commit.cwd));
+            obj.entry("action".to_string())
+                .or_insert_with(|| json!("create"));
+            for field in ["worktreeSlug", "refName"] {
+                if let Some(value) = commit.body.get(field) {
+                    obj.entry(field.to_string())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+        // Worktree commit point: claim immediately before
+        // the manager cuts the checkout. Eviction during
+        // the manager call is caught at the workspace
+        // record below and rolls the checkout back.
+        guard.claim().map_err(workspace_create_core_error)?;
+        let result = ctx
+            .plugins
+            .worktree_create(plugin_id, request, &commit.caller)
+            .await
+            .map_err(|e| {
+                (
+                    plugin_error_code(&e, "workspace_create_failed"),
+                    plugin_error_message(&e),
+                )
+            })?;
+        let path = ["worktreeRoot", "cwd", "path"].iter().find_map(|key| {
+            result
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.to_string())
+        });
+        let Some(path) = path else {
+            return Err((
+                "workspace_create_failed",
+                "worktree manager result has no worktreeRoot/cwd/path".to_string(),
+            ));
+        };
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("worktreeManagerPluginId".to_string(), json!(plugin_id));
+        return match ctx
+            .core
+            .create_workspace_detailed_with_background_gated(
+                &project_id,
+                path.clone(),
+                commit.kind,
+                Some(path.clone()),
+                metadata,
+                commit.background,
+                None,
+                Some(guard),
+            )
+            .await
+        {
+            Ok(workspace) => Ok(json!({
+                "workspace": agents_core::workspace_wire_json(&workspace),
+                "worktree": result,
+            })),
+            Err(e) => {
+                // The manager already cut the worktree; a
+                // failed record write (including an epoch
+                // refusal after eviction) must not orphan
+                // it. Best-effort remove (only managers
+                // advertising hasRemove can), and say so
+                // when the rollback itself fails.
+                let rollback = ctx
+                    .plugins
+                    .worktree_remove(
+                        plugin_id,
+                        json!({ "worktreeRoot": path.clone(), "cwd": path }),
+                        &commit.caller,
+                    )
+                    .await;
+                let (code, message) = workspace_create_core_error(e);
+                let message = match rollback {
+                    Ok(_) => message,
+                    Err(rollback_error) => {
+                        format!("{message}; worktree rollback failed: {rollback_error}")
+                    }
+                };
+                Err((code, message))
+            }
+        };
+    }
+    // Native worktree: kind worktree + worktreeSlug and no
+    // plugin manager cuts a core-owned git worktree.
+    // Without a slug the record-only path below keeps
+    // meaning "worktree already on disk".
+    if commit.kind == agents_core::WorkspaceKind::Worktree {
+        if let Some(slug) = &commit.slug {
+            let action = commit
+                .action
+                .clone()
+                .unwrap_or_else(|| "branch-off".to_string());
+            let action = if action == "checkout-branch" {
+                "checkout".to_string()
+            } else {
+                action
+            };
+            // With an idempotency key the native path
+            // journals the receipt before `git worktree
+            // add` (background included in the payload
+            // hash); without one it is the plain create.
+            let workspace = match &commit.idempotency_key {
+                Some(key) => ctx
+                    .core
+                    .create_native_worktree_workspace_idempotent_gated(
+                        &project_id,
+                        &commit.cwd,
+                        slug,
+                        commit.ref_name.as_deref(),
+                        &action,
+                        commit.background,
+                        None,
+                        key,
+                        Some(guard),
+                    )
+                    .await
+                    .map(|(workspace, _duplicate)| workspace),
+                None => {
+                    ctx.core
+                        .create_native_worktree_workspace_with_background_gated(
+                            &project_id,
+                            &commit.cwd,
+                            slug,
+                            commit.ref_name.as_deref(),
+                            &action,
+                            commit.background,
+                            None,
+                            Some(guard),
+                        )
+                        .await
+                }
+            }
+            .map_err(workspace_create_core_error)?;
+            return Ok(json!({
+                "workspace": agents_core::workspace_wire_json(&workspace)
+            }));
+        }
+    }
+    let workspace = match &commit.idempotency_key {
+        // Background is part of the idempotent payload: a
+        // retry with a different value conflicts instead of
+        // mutating the first workspace.
+        Some(key) => ctx
+            .core
+            .create_workspace_detailed_idempotent_gated(
+                &project_id,
+                commit.cwd,
+                commit.kind,
+                None,
+                std::collections::HashMap::new(),
+                commit.background,
+                None,
+                key,
+                Some(guard),
+            )
+            .await
+            .map(|(workspace, _duplicate)| workspace),
+        None => {
+            ctx.core
+                .create_workspace_detailed_with_background_gated(
+                    &project_id,
+                    commit.cwd,
+                    commit.kind,
+                    None,
+                    std::collections::HashMap::new(),
+                    commit.background,
+                    None,
+                    Some(guard),
+                )
+                .await
+        }
+    }
+    .map_err(workspace_create_core_error)?;
+    Ok(json!({
+        "workspace": agents_core::workspace_wire_json(&workspace)
+    }))
 }
 
 /// One `daemon.config.update`: sparse patch plus, for a patch
@@ -1639,13 +1909,8 @@ fn plugin_error_code(error: &agents_plugins::PluginError, fallback: &'static str
     }
 }
 
-fn plugin_rpc_error(
-    out: &Out,
-    request_id: Option<&str>,
-    fallback: &'static str,
-    error: &agents_plugins::PluginError,
-) {
-    let message = match error {
+fn plugin_error_message(error: &agents_plugins::PluginError) -> String {
+    match error {
         agents_plugins::PluginError::PermissionDenied { message, .. } => message.clone(),
         agents_plugins::PluginError::Rpc {
             code: -32602,
@@ -1653,12 +1918,20 @@ fn plugin_rpc_error(
             ..
         } => message.clone(),
         _ => error.to_string(),
-    };
+    }
+}
+
+fn plugin_rpc_error(
+    out: &Out,
+    request_id: Option<&str>,
+    fallback: &'static str,
+    error: &agents_plugins::PluginError,
+) {
     err(
         out,
         request_id,
         plugin_error_code(error, fallback),
-        &message,
+        &plugin_error_message(error),
     );
 }
 
@@ -1836,10 +2109,13 @@ async fn capture_commit_authority(
 /// commit point inside a flock (schedule create/update/
 /// pause/resume/delete, skills save-selection/reconcile/
 /// uninstall/import-legacy, host add/update/remove,
-/// daemon.config.update, agent metadata/detach/acknowledge/
-/// delete, workspace title/pin/metadata/labels) or at its
+/// daemon.config.update, agent create/metadata/detach/
+/// acknowledge/delete, workspace create/archive/unarchive/
+/// restore/title/pin/metadata/labels) or at its
 /// point of no return (agent archive after the operation
-/// lock, agent mode/model before the provider apply): the
+/// lock, agent mode/model before the provider apply, the
+/// worktree commit points of workspace create/archive/
+/// restore): the
 /// grant check and the epoch
 /// capture happen under the same session lock, so an
 /// attenuation/eviction between them cannot leave the
@@ -5516,16 +5792,16 @@ async fn dispatch_admitted_inner(
             );
         }
         "agent.create.request" => {
-            if !require_any(
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(provider) = req_str(body, "provider") else {
                 err(
                     out,
@@ -5756,30 +6032,36 @@ async fn dispatch_admitted_inner(
                 }
             };
             // Create + initial-turn registration as one
-            // detached unit, gate claimed before creating:
-            // aborting the handler after the agent committed
-            // but before `spawn_long_rpc` registered the
-            // prompt used to lose the prompt (a retry then
-            // duplicated the agent). Abort before the claim
-            // creates nothing; abort after it still registers
-            // the turn, whose own admission-generation check
-            // in `spawn_long_rpc` refuses it if the session
-            // was evicted meanwhile.
+            // detached gated unit: the guard claims at the
+            // record insert inside its flock (at the receipt
+            // journal first, with an idempotency key), not
+            // before creation starts, so eviction/attenuation
+            // or a handler abort during validation or the
+            // flock wait creates nothing instead of committing
+            // the record after eviction. Aborting the handler
+            // after the agent committed but before
+            // `spawn_long_rpc` registered the prompt used to
+            // lose the prompt (a retry then duplicated the
+            // agent); abort after the claim still registers
+            // the turn in the detached unit, whose own
+            // admission-generation check in `spawn_long_rpc`
+            // refuses it if the session was evicted meanwhile.
             let detached_ctx = ctx.clone();
             let detached_session = session.clone();
-            let created = run_detached_commit(move |gate| async move {
-                if !gate.claim() {
-                    return Err(agents_core::AgentsError::Other(
-                        "agent.create cancelled before create commit".to_string(),
-                    ));
-                }
+            let created = run_detached_gated(epoch, move |guard| async move {
                 let record = match &idempotency_key {
                     Some(key) => detached_ctx
                         .core
-                        .create_agent_idempotent(config, key)
+                        .create_agent_idempotent_gated(config, key, Some(guard))
                         .await
                         .map(|(record, _duplicate)| record)?,
-                    None => detached_ctx.core.agents().create(config).await?,
+                    None => {
+                        detached_ctx
+                            .core
+                            .agents()
+                            .create_gated(config, Some(guard))
+                            .await?
+                    }
                 };
                 let agent_id = record.id.clone();
                 if let (Some(prompt), Some((permits, inbound_guard))) = (prompt, detached_admission)
@@ -7965,9 +8247,27 @@ async fn dispatch_admitted_inner(
             } else {
                 &[PERM_WORKSPACE_MANAGE, PERM_HUB_EXECUTE]
             };
-            if !require_any(session, out, request_id, allowed).await {
-                return;
-            }
+            // Archive/unarchive/restore are multi-commit
+            // mutations (agent cascade, workspace record,
+            // worktree removal/recreation): capture the epoch
+            // atomically with the grant check and run them
+            // as detached gated units, so eviction/abort
+            // while queued on the lane or a flock commits
+            // nothing, eviction between commit points rolls
+            // back, and abort after the first claim completes
+            // instead of stranding a half-archive/restore.
+            // Inspect is a read and stays inline.
+            let epoch = if inspect {
+                if !require_any(session, out, request_id, allowed).await {
+                    return;
+                }
+                None
+            } else {
+                match capture_epoch_snapshot(session, out, request_id, allowed).await {
+                    Some(epoch) => Some(epoch),
+                    None => return,
+                }
+            };
             let Some(workspace_id) = req_str(body, "workspaceId") else {
                 err(
                     out,
@@ -7977,22 +8277,38 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let rpc_name = msg_type.trim_end_matches(".request");
+            let rpc_name = msg_type.trim_end_matches(".request").to_string();
             let result = if inspect {
                 ctx.core.workspace_recovery_inspect(&workspace_id).await
-            } else if msg_type == "workspace.archive.request" {
-                ctx.core
-                    .archive_workspace(&workspace_id)
-                    .await
-                    .map(|workspace| json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
             } else {
-                ctx.core
-                    .restore_workspace(&workspace_id)
-                    .await
-                    .map(|workspace| json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
+                let epoch = epoch.expect("mutation epoch captured above");
+                let detached_ctx = ctx.clone();
+                let archive = msg_type == "workspace.archive.request";
+                run_detached_gated(epoch, move |guard| async move {
+                    let workspace = if archive {
+                        detached_ctx
+                            .core
+                            .archive_workspace_gated(&workspace_id, Some(guard))
+                            .await?
+                    } else {
+                        detached_ctx
+                            .core
+                            .restore_workspace_gated(&workspace_id, Some(guard))
+                            .await?
+                    };
+                    Ok(json!({
+                        "workspace": agents_core::workspace_wire_json(&workspace)
+                    }))
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(agents_core::AgentsError::Other(
+                        "workspace archive/restore task failed".to_string(),
+                    ))
+                })
             };
             match result {
-                Ok(payload) => send(out, rpc_response(rpc_name, request_id, payload)),
+                Ok(payload) => send(out, rpc_response(&rpc_name, request_id, payload)),
                 Err(e) => {
                     let code = core_error_code(&e, "workspace_recovery_failed");
                     err(out, request_id, code, &e.to_string())
@@ -8000,16 +8316,23 @@ async fn dispatch_admitted_inner(
             }
         }
         "workspace.create.request" => {
-            if !require_any(
+            // Epoch captured atomically with the grant check;
+            // the committing half runs as a detached gated
+            // unit below (the plugin path's additional
+            // `daemon.manage` gate is checked during
+            // validation, and any attenuation after this
+            // capture bumps the epoch the commit points
+            // recheck).
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(cwd) = req_str(body, "cwd") else {
                 err(
                     out,
@@ -8344,265 +8667,41 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             }
-            // projectId selects an existing project on this daemon;
-            // omission opens (find-or-create) the project rooted at
-            // cwd, which is what a routed caller on another host can
-            // meaningfully ask for.
-            let project_id = match project_id_field {
-                Some(id) => id,
-                None => match ctx.core.create_project(&cwd).await {
-                    Ok(project) => project.project_id,
-                    Err(e) => {
-                        err(
-                            out,
-                            request_id,
-                            core_error_code(&e, "workspace_create_failed"),
-                            &e.to_string(),
-                        );
-                        return;
-                    }
-                },
+            // Everything that commits (project find-or-create,
+            // receipt journal, plugin/native worktree,
+            // workspace record) runs as one detached gated
+            // unit: aborting the handler after the first
+            // claim completes the create instead of stranding
+            // a project/worktree with no workspace, and
+            // eviction between commit points rolls back.
+            let caller: HashSet<String> = session.lock().await.permissions.clone();
+            let commit = WorkspaceCreateCommit {
+                cwd,
+                background,
+                idempotency_key,
+                kind,
+                plugin_id: plugin_id_field,
+                slug: slug_field,
+                ref_name: ref_name_field,
+                project_id: project_id_field,
+                action: action_field,
+                body: body.clone(),
+                caller,
             };
-            // Opt-in plugin worktree manager: naming
-            // `worktreeManagerPluginId` routes creation through
-            // that plugin first; the workspace record is created
-            // at the path the manager settled on. Without the
-            // field, creation is the plain record path as before.
-            if let Some(plugin_id) = &plugin_id_field {
-                // kind/daemon.manage/worktreeRequest shape and
-                // manager existence were validated above,
-                // before any side effect.
-                let mut request = match body.get("worktreeRequest") {
-                    None | Some(Value::Null) => json!({ "cwd": cwd, "action": "create" }),
-                    Some(v) if v.is_object() => v.clone(),
-                    Some(_) => {
-                        err(
-                            out,
-                            request_id,
-                            "invalid_request",
-                            "worktreeRequest must be an object",
-                        );
-                        return;
-                    }
-                };
-                if let Some(obj) = request.as_object_mut() {
-                    obj.entry("cwd".to_string()).or_insert_with(|| json!(cwd));
-                    obj.entry("action".to_string())
-                        .or_insert_with(|| json!("create"));
-                    for field in ["worktreeSlug", "refName"] {
-                        if let Some(value) = body.get(field) {
-                            obj.entry(field.to_string())
-                                .or_insert_with(|| value.clone());
-                        }
-                    }
-                }
-                let caller: HashSet<String> = session.lock().await.permissions.clone();
-                let result = match ctx
-                    .plugins
-                    .worktree_create(plugin_id, request, &caller)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(e) => {
-                        plugin_rpc_error(out, request_id, "workspace_create_failed", &e);
-                        return;
-                    }
-                };
-                let path = ["worktreeRoot", "cwd", "path"].iter().find_map(|key| {
-                    result
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .filter(|v| !v.trim().is_empty())
-                        .map(|v| v.to_string())
-                });
-                let Some(path) = path else {
-                    err(
-                        out,
-                        request_id,
-                        "workspace_create_failed",
-                        "worktree manager result has no worktreeRoot/cwd/path",
-                    );
-                    return;
-                };
-                let mut metadata = std::collections::HashMap::new();
-                metadata.insert("worktreeManagerPluginId".to_string(), json!(plugin_id));
-                match ctx
-                    .core
-                    .create_workspace_detailed_with_background(
-                        &project_id,
-                        path.clone(),
-                        kind,
-                        Some(path.clone()),
-                        metadata,
-                        background,
-                        None,
-                    )
-                    .await
-                {
-                    Ok(workspace) => send(
-                        out,
-                        rpc_response(
-                            "workspace.create",
-                            request_id,
-                            json!({ "workspace": agents_core::workspace_wire_json(&workspace), "worktree": result }),
-                        ),
-                    ),
-                    Err(e) => {
-                        // The manager already cut the worktree;
-                        // a failed record write must not orphan
-                        // it. Best-effort remove (only managers
-                        // advertising hasRemove can), and say so
-                        // when the rollback itself fails.
-                        let rollback = ctx
-                            .plugins
-                            .worktree_remove(
-                                plugin_id,
-                                json!({ "worktreeRoot": path.clone(), "cwd": path }),
-                                &caller,
-                            )
-                            .await;
-                        let message = match rollback {
-                            Ok(_) => e.to_string(),
-                            Err(rollback_error) => {
-                                format!("{e}; worktree rollback failed: {rollback_error}")
-                            }
-                        };
-                        err(
-                            out,
-                            request_id,
-                            core_error_code(&e, "workspace_create_failed"),
-                            &message,
-                        );
-                    }
-                }
-                return;
-            }
-            // Native worktree: kind worktree + worktreeSlug and
-            // no plugin manager cuts a core-owned git worktree.
-            // Without a slug the record-only path below keeps
-            // meaning "worktree already on disk".
-            if kind == agents_core::WorkspaceKind::Worktree {
-                if let Some(slug) = &slug_field {
-                    let action = action_field
-                        .clone()
-                        .unwrap_or_else(|| "branch-off".to_string());
-                    let action = if action == "checkout-branch" {
-                        "checkout".to_string()
-                    } else {
-                        action
-                    };
-                    // With an idempotency key the native path
-                    // journals the receipt before `git worktree
-                    // add` (background included in the payload
-                    // hash); without one it is the plain create
-                    // plus the background set below.
-                    let native_created = match &idempotency_key {
-                        Some(key) => ctx
-                            .core
-                            .create_native_worktree_workspace_idempotent(
-                                &project_id,
-                                &cwd,
-                                slug,
-                                ref_name_field.as_deref(),
-                                &action,
-                                background,
-                                None,
-                                key,
-                            )
-                            .await
-                            .map(|(workspace, _duplicate)| workspace),
-                        None => {
-                            ctx.core
-                                .create_native_worktree_workspace_with_background(
-                                    &project_id,
-                                    &cwd,
-                                    slug,
-                                    ref_name_field.as_deref(),
-                                    &action,
-                                    background,
-                                    None,
-                                )
-                                .await
-                        }
-                    };
-                    match native_created {
-                        Ok(workspace) => send(
-                            out,
-                            rpc_response(
-                                "workspace.create",
-                                request_id,
-                                json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
-                            ),
-                        ),
-                        Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                            err(out, request_id, e.wire_code(), &e.to_string())
-                        }
-                        Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
-                            err(out, request_id, e.wire_code(), &e.to_string())
-                        }
-                        Err(e) => err(
-                            out,
-                            request_id,
-                            core_error_code(&e, "workspace_create_failed"),
-                            &e.to_string(),
-                        ),
-                    }
-                    return;
-                }
-            }
-            let created = match &idempotency_key {
-                // Background is part of the idempotent payload:
-                // a retry with a different value conflicts
-                // instead of mutating the first workspace.
-                Some(key) => ctx
-                    .core
-                    .create_workspace_detailed_idempotent(
-                        &project_id,
-                        cwd,
-                        kind,
-                        None,
-                        std::collections::HashMap::new(),
-                        background,
-                        None,
-                        key,
-                    )
-                    .await
-                    .map(|(workspace, _duplicate)| workspace),
-                None => {
-                    ctx.core
-                        .create_workspace_detailed_with_background(
-                            &project_id,
-                            cwd,
-                            kind,
-                            None,
-                            std::collections::HashMap::new(),
-                            background,
-                            None,
-                        )
-                        .await
-                }
-            };
+            let detached_ctx = ctx.clone();
+            let created = run_detached_gated(epoch, move |guard| {
+                workspace_create_commit(detached_ctx, commit, guard)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err((
+                    "workspace_create_failed",
+                    "workspace.create task failed".to_string(),
+                ))
+            });
             match created {
-                Ok(workspace) => send(
-                    out,
-                    rpc_response(
-                        "workspace.create",
-                        request_id,
-                        json!({ "workspace": agents_core::workspace_wire_json(&workspace) }),
-                    ),
-                ),
-                Err(e @ agents_core::AgentsError::MessageIdConflict { .. }) => {
-                    err(out, request_id, e.wire_code(), &e.to_string())
-                }
-                Err(e @ agents_core::AgentsError::RequestOutcomeUnknown { .. }) => {
-                    err(out, request_id, e.wire_code(), &e.to_string())
-                }
-                Err(e) => err(
-                    out,
-                    request_id,
-                    core_error_code(&e, "workspace_create_failed"),
-                    &e.to_string(),
-                ),
+                Ok(payload) => send(out, rpc_response("workspace.create", request_id, payload)),
+                Err((code, message)) => err(out, request_id, code, &message),
             }
         }
         "agent.skills.get_status.request" => {
@@ -13236,6 +13335,364 @@ mod bounds_tests {
         )
         .await;
         assert!(ctx.core.snapshot_async(&record.id).await.is_none());
+        let _ = ctx.core.stop().await;
+    }
+
+    /// Workspace create/archive/unarchive/restore as
+    /// detached gated units: abort/evict while queued on
+    /// the workspace flock commits nothing (or rolls the
+    /// agent cascade / native worktree back), and abort
+    /// after the first claim completes instead of stranding
+    /// a half-create/archive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_create_archive_restore_abort_or_evict_during_flock_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = ctx.core.create_project(&cwd).await.unwrap();
+        let workspace = ctx
+            .core
+            .create_workspace(
+                &project.project_id,
+                cwd.clone(),
+                agents_core::WorkspaceKind::Directory,
+            )
+            .await
+            .unwrap();
+        let record = ctx
+            .core
+            .create_agent(agents_core::AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: cwd.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let record_path = {
+            let mut found = None;
+            for entry in std::fs::read_dir(home.path().join("agents")).unwrap() {
+                let candidate = entry.unwrap().path().join(format!("{}.json", record.id));
+                if candidate.exists() {
+                    found = Some(candidate);
+                }
+            }
+            found.expect("record file")
+        };
+        let fresh_session = || {
+            Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                permissions: [
+                    PERM_WORKSPACE_WRITE.to_string(),
+                    PERM_WORKSPACE_MANAGE.to_string(),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }))
+        };
+        let spawn_rpc = |ctx: &RpcContext,
+                         session: &Arc<Mutex<SessionState>>,
+                         msg_type: &'static str,
+                         body: Value| {
+            let (ctx, session) = (ctx.clone(), session.clone());
+            let out = Out::channel(1 << 20).out;
+            tokio::spawn(async move {
+                dispatch_admitted_inner(&ctx, &session, &out, msg_type, Some("r-ws-gated"), &body)
+                    .await
+            })
+        };
+        let hold_workspace_flock = |home: &std::path::Path| {
+            agents_fs::file_lock::FileLock::acquire(
+                &home.join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap()
+        };
+        async fn settle() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+
+        // workspace.create aborted/evicted while the record
+        // queues on the registry flock: no workspace.
+        for abort in [true, false] {
+            let session = fresh_session();
+            let held = hold_workspace_flock(home.path());
+            let handler = spawn_rpc(
+                &ctx,
+                &session,
+                "workspace.create.request",
+                json!({
+                    "cwd": cwd,
+                    "projectId": project.project_id,
+                    "kind": "directory",
+                }),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if abort {
+                handler.abort();
+                assert!(handler.await.unwrap_err().is_cancelled());
+                drop(held);
+                settle().await;
+            } else {
+                evict_session_state(&session).await;
+                drop(held);
+                handler.await.unwrap();
+            }
+            assert_eq!(
+                ctx.core.list_workspaces(true).await.len(),
+                1,
+                "workspace.create abort={abort} recorded a workspace"
+            );
+        }
+
+        // workspace.archive aborted while the cascade stamp
+        // queues on the agent record flock (pre-claim):
+        // agent and workspace stay active.
+        {
+            let session = fresh_session();
+            let held = agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&record_path),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+            let handler = spawn_rpc(
+                &ctx,
+                &session,
+                "workspace.archive.request",
+                json!({ "workspaceId": workspace.workspace_id }),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            drop(held);
+            settle().await;
+            assert!(!ctx.core.list_workspaces(true).await[0].is_archived());
+            assert!(
+                ctx.core
+                    .snapshot_async(&record.id)
+                    .await
+                    .unwrap()
+                    .record
+                    .archived_at
+                    .is_none(),
+                "aborted archive cascaded into the agent"
+            );
+        }
+
+        // workspace.archive evicted after the cascade, while
+        // the workspace record queues on the registry
+        // flock: the epoch recheck refuses the record and
+        // rolls the stamped agent back.
+        {
+            let session = fresh_session();
+            let held = hold_workspace_flock(home.path());
+            let handler = spawn_rpc(
+                &ctx,
+                &session,
+                "workspace.archive.request",
+                json!({ "workspaceId": workspace.workspace_id }),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            evict_session_state(&session).await;
+            drop(held);
+            handler.await.unwrap();
+            assert!(
+                !ctx.core.list_workspaces(true).await[0].is_archived(),
+                "evicted archive recorded the workspace"
+            );
+            assert!(
+                ctx.core
+                    .snapshot_async(&record.id)
+                    .await
+                    .unwrap()
+                    .record
+                    .archived_at
+                    .is_none(),
+                "evicted archive left the cascade agent archived"
+            );
+        }
+
+        // Positive archive, then unarchive aborted and
+        // restore evicted while the record queues on the
+        // flock: everything stays archived.
+        {
+            let session = fresh_session();
+            let out = Out::channel(1 << 20).out;
+            dispatch_admitted_inner(
+                &ctx,
+                &session,
+                &out,
+                "workspace.archive.request",
+                Some("r-archive-ok"),
+                &json!({ "workspaceId": workspace.workspace_id }),
+            )
+            .await;
+            assert!(ctx.core.list_workspaces(true).await[0].is_archived());
+        }
+        for (abort, msg_type) in [
+            (true, "workspace.unarchive.request"),
+            (false, "workspace.recovery.restore.request"),
+        ] {
+            let session = fresh_session();
+            let held = hold_workspace_flock(home.path());
+            let handler = spawn_rpc(
+                &ctx,
+                &session,
+                msg_type,
+                json!({ "workspaceId": workspace.workspace_id }),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if abort {
+                handler.abort();
+                assert!(handler.await.unwrap_err().is_cancelled());
+                drop(held);
+                settle().await;
+            } else {
+                evict_session_state(&session).await;
+                drop(held);
+                handler.await.unwrap();
+            }
+            assert!(
+                ctx.core.list_workspaces(true).await[0].is_archived(),
+                "{msg_type} abort={abort} unarchived the workspace"
+            );
+            assert!(
+                ctx.core
+                    .snapshot_async(&record.id)
+                    .await
+                    .unwrap()
+                    .record
+                    .archived_at
+                    .is_some(),
+                "{msg_type} abort={abort} unarchived the agent"
+            );
+        }
+        // Positive restore completes record + agent.
+        {
+            let session = fresh_session();
+            let out = Out::channel(1 << 20).out;
+            dispatch_admitted_inner(
+                &ctx,
+                &session,
+                &out,
+                "workspace.recovery.restore.request",
+                Some("r-restore-ok"),
+                &json!({ "workspaceId": workspace.workspace_id }),
+            )
+            .await;
+            assert!(!ctx.core.list_workspaces(true).await[0].is_archived());
+            assert!(ctx
+                .core
+                .snapshot_async(&record.id)
+                .await
+                .unwrap()
+                .record
+                .archived_at
+                .is_none());
+        }
+
+        // Native workspace.create: eviction after the git
+        // add, while the record queues on the flock, rolls
+        // the checkout back; abort after the claim completes
+        // the record instead of orphaning the checkout.
+        let repo_dir = home.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo_dir.join("f.txt"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "init",
+        ]);
+        let repo = repo_dir.to_string_lossy().into_owned();
+        let repo_project = ctx.core.create_project(&repo).await.unwrap();
+        for abort in [false, true] {
+            let slug = if abort {
+                "feat-rpc-abort"
+            } else {
+                "feat-rpc-evict"
+            };
+            let root = home.path().join("worktrees").join(slug);
+            let session = fresh_session();
+            let held = hold_workspace_flock(home.path());
+            let handler = spawn_rpc(
+                &ctx,
+                &session,
+                "workspace.create.request",
+                json!({
+                    "cwd": repo,
+                    "projectId": repo_project.project_id,
+                    "kind": "worktree",
+                    "worktreeSlug": slug,
+                }),
+            );
+            for _ in 0..500 {
+                if root.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(root.exists(), "native worktree {slug} was not cut");
+            if abort {
+                handler.abort();
+                assert!(handler.await.unwrap_err().is_cancelled());
+                drop(held);
+                // Detached unit records the workspace.
+                for _ in 0..500 {
+                    if ctx
+                        .core
+                        .list_workspaces(true)
+                        .await
+                        .iter()
+                        .any(|w| w.branch.as_deref() == Some(slug))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert!(
+                    ctx.core
+                        .list_workspaces(true)
+                        .await
+                        .iter()
+                        .any(|w| w.branch.as_deref() == Some(slug)),
+                    "post-claim abort stranded the native worktree"
+                );
+                assert!(root.exists());
+            } else {
+                evict_session_state(&session).await;
+                drop(held);
+                handler.await.unwrap();
+                assert!(
+                    !root.exists(),
+                    "evicted native create orphaned its worktree"
+                );
+                assert!(
+                    ctx.core
+                        .list_workspaces(true)
+                        .await
+                        .iter()
+                        .all(|w| w.branch.as_deref() != Some(slug)),
+                    "evicted native create recorded a workspace"
+                );
+            }
+        }
         let _ = ctx.core.stop().await;
     }
 
