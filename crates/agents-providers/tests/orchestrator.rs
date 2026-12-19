@@ -570,7 +570,7 @@ async fn create_mock_a(core: &AgentsCore) -> agents_core::AgentRecord {
         .create(AgentSessionConfig {
             provider: "mock-a".into(),
             cwd: "/tmp".into(),
-            model: Some("a-1".into()),
+            model: Some("mock-1".into()),
             mode_id: Some("plan".into()),
             thinking_option_id: Some("low".into()),
             ..Default::default()
@@ -620,7 +620,7 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
             &agent.id,
             "mock-b",
             ProviderSwitchSettings {
-                model: Some("b-1".into()),
+                model: Some("mock-1".into()),
                 ..Default::default()
             },
             "switch prompt",
@@ -669,7 +669,7 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
     let b_configs = b.created_configs();
     assert_eq!(b_configs.len(), 1);
     assert_eq!(b_configs[0].provider, "mock-b");
-    assert_eq!(b_configs[0].model.as_deref(), Some("b-1"));
+    assert_eq!(b_configs[0].model.as_deref(), Some("mock-1"));
     assert_eq!(b_configs[0].mode_id, None);
     assert_eq!(b_configs[0].thinking_option_id, None);
 
@@ -678,7 +678,7 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
     assert_eq!(snapshot.record.provider, "mock-b");
     assert_eq!(
         snapshot.record.config.as_ref().unwrap().model.as_deref(),
-        Some("b-1")
+        Some("mock-1")
     );
     assert_eq!(snapshot.record.last_mode_id, None);
     let persistence = snapshot.record.persistence.clone().unwrap();
@@ -705,8 +705,8 @@ async fn provider_switch_divider_handoff_marker_and_record_flip() {
         } => {
             assert_eq!(from_provider, "mock-a");
             assert_eq!(to_provider, "mock-b");
-            assert_eq!(from_model.as_deref(), Some("a-1"));
-            assert_eq!(to_model.as_deref(), Some("b-1"));
+            assert_eq!(from_model.as_deref(), Some("mock-1"));
+            assert_eq!(to_model.as_deref(), Some("mock-1"));
             assert_eq!(
                 from_session_id.as_deref(),
                 Some(a.closed_sessions()[0].as_str())
@@ -740,7 +740,7 @@ async fn provider_switch_same_provider_applies_settings_plain_prompt() {
             &agent.id,
             "mock-a",
             ProviderSwitchSettings {
-                model: Some("a-2".into()),
+                model: Some("mock-1".into()),
                 mode_id: Some("default".into()),
                 thinking_option_id: Some("high".into()),
             },
@@ -756,13 +756,13 @@ async fn provider_switch_same_provider_applies_settings_plain_prompt() {
     assert_eq!(a.created_configs().len(), 1);
     assert!(a.closed_sessions().is_empty());
     assert_eq!(a.modes_set.lock().unwrap().len(), 1);
-    assert_eq!(a.models_set.lock().unwrap()[0].1.as_deref(), Some("a-2"));
+    assert_eq!(a.models_set.lock().unwrap()[0].1.as_deref(), Some("mock-1"));
     // Thinking applied to the live session, not just stamped.
     assert_eq!(a.thinking_set.lock().unwrap()[0].1.as_deref(), Some("high"));
     let snapshot = core.snapshot(&agent.id).unwrap();
     assert_eq!(snapshot.record.provider, "mock-a");
     let config = snapshot.record.config.unwrap();
-    assert_eq!(config.model.as_deref(), Some("a-2"));
+    assert_eq!(config.model.as_deref(), Some("mock-1"));
     assert_eq!(config.mode_id.as_deref(), Some("default"));
     assert_eq!(config.thinking_option_id.as_deref(), Some("high"));
     assert_eq!(snapshot.record.last_mode_id.as_deref(), Some("default"));

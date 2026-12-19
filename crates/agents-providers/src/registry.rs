@@ -162,6 +162,91 @@ fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride
     });
 }
 
+/// Validate the configured catalog (`models` /
+/// `additionalModels`) before it publishes: a blank or
+/// duplicate model id, more than one `isDefault: true` in
+/// one list, or a blank/duplicate `thinkingOptions` id on a
+/// model is a config error the entry diagnoses on (listing
+/// unavailable) instead of publishing a catalog whose
+/// default/selection semantics are ambiguous — a blank id
+/// can never be selected, a duplicate shadows its twin in
+/// every id lookup, and two defaults leave the effective
+/// default to whichever lookup runs first. Duplicates
+/// across the two lists are the documented
+/// `additionalModels` merge (same id updates in place), and
+/// an `additionalModels` default overriding the `models`
+/// default is likewise documented, so both validate per
+/// list, not across.
+fn catalog_config_error(id: &str, over: &ProviderOverride) -> Option<String> {
+    for (field, models) in [
+        ("models", &over.models),
+        ("additionalModels", &over.additional_models),
+    ] {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut defaults: Vec<&str> = Vec::new();
+        for (i, model) in models.iter().enumerate() {
+            let model_id = model.id();
+            if model_id.trim().is_empty() {
+                return Some(format!(
+                    "provider '{id}': '{field}[{i}].id' must not be blank; \
+                     the entry is not registered as written — give the \
+                     model an id or remove it (docs/custom-providers.md)"
+                ));
+            }
+            if seen.contains(&model_id) {
+                return Some(format!(
+                    "provider '{id}': duplicate model id '{model_id}' in \
+                     '{field}'; the entry is not registered as written — \
+                     keep one entry per model id (docs/custom-providers.md)"
+                ));
+            }
+            seen.push(model_id);
+            if model.is_default() == Some(true) {
+                defaults.push(model_id);
+            }
+            if let Some(options) = model.thinking_options() {
+                let mut seen_options: Vec<&str> = Vec::new();
+                for (j, option) in options.iter().enumerate() {
+                    if option.id.trim().is_empty() {
+                        return Some(format!(
+                            "provider '{id}': \
+                             '{field}[{i}].thinkingOptions[{j}].id' must not \
+                             be blank; the entry is not registered as \
+                             written — give the thinking option an id or \
+                             remove it (docs/custom-providers.md)"
+                        ));
+                    }
+                    if seen_options.contains(&option.id.as_str()) {
+                        return Some(format!(
+                            "provider '{id}': duplicate thinking option id \
+                             '{}' on model '{model_id}' in '{field}'; the \
+                             entry is not registered as written — keep one \
+                             entry per thinking option id \
+                             (docs/custom-providers.md)",
+                            option.id
+                        ));
+                    }
+                    seen_options.push(&option.id);
+                }
+            }
+        }
+        if defaults.len() > 1 {
+            return Some(format!(
+                "provider '{id}': '{field}' marks more than one model \
+                 isDefault ({}) — only one default model can apply; \
+                 the entry is not registered as written \
+                 (docs/custom-providers.md)",
+                defaults
+                    .iter()
+                    .map(|model_id| format!("'{model_id}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    None
+}
+
 /// Configured `models` as catalog definitions, in config order:
 /// label/description/thinkingOptions map through, an explicit
 /// `isDefault` wins, otherwise the first configured model is the
@@ -169,6 +254,11 @@ fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride
 /// leaks to a custom endpoint that may not serve it, dogfood
 /// loop 8).
 fn configured_models(id: &str, over: &ProviderOverride) -> Vec<AgentModelDefinition> {
+    // An explicit default anywhere wins outright: flagging
+    // the first model too (the no-explicit-default rule)
+    // published two defaults, and `default_model` picked
+    // the first — not the one the config marked.
+    let any_explicit_default = over.models.iter().any(|m| m.is_default() == Some(true));
     over.models
         .iter()
         .enumerate()
@@ -179,7 +269,7 @@ fn configured_models(id: &str, over: &ProviderOverride) -> Vec<AgentModelDefinit
             is_selectable: Some(true),
             label: m.label().to_string(),
             description: m.description().map(str::to_string),
-            is_default: Some(m.is_default().unwrap_or(i == 0)),
+            is_default: Some(m.is_default().unwrap_or(!any_explicit_default && i == 0)),
             context_window_max_tokens: None,
             thinking_options: m.thinking_options(),
             default_thinking_option_id: m.default_thinking_option_id(),
@@ -403,8 +493,10 @@ pub fn builtin_registry() -> ProviderRegistry {
 ///
 /// An entry that cannot register as written (invalid id, unknown
 /// `extends`, `extends: "acp"` without a command, an empty
-/// `command`, a near-miss typo key, a field the base never
-/// consumes (mock/muse launch fields, mock models,
+/// `command`, a near-miss typo key, an invalid catalog
+/// config (blank/duplicate model or thinking-option ids,
+/// multiple `isDefault` models in one list), a field the
+/// base never consumes (mock/muse launch fields, mock models,
 /// `options.rpcTimeoutMs` off Pi), the unwired `omp`) is
 /// skipped — a typo must not take the daemon down — but recorded
 /// as a [`ProviderDiagnostic`] on the registry instead of
@@ -572,6 +664,10 @@ fn registry_with_discovered_claude_models(
                 );
                 continue;
             }
+        }
+        if let Some(error) = catalog_config_error(id, over) {
+            diagnostic(&mut registry, id, over, error);
+            continue;
         }
         if extends == "omp" {
             // Documented upstream as a built-in, but the OMP
@@ -1914,6 +2010,113 @@ mod tests {
             diagnostics["typo-model"].contains("'models[].isdefault' (did you mean 'isDefault'?)")
         );
         assert!(!diagnostics.contains_key("future"));
+    }
+
+    #[test]
+    fn invalid_catalog_config_diagnoses_instead_of_publishing() {
+        // Blank/duplicate model ids, multiple defaults in
+        // one list, and blank/duplicate thinking-option ids
+        // publish an ambiguous catalog; each entry diagnoses
+        // and lists unavailable instead. The documented
+        // cross-list shapes still register: an
+        // additionalModels entry updating a models id, and
+        // its isDefault overriding the models default.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "blank-model": { "extends": "claude", "models": ["xxx", "  "] },
+            "dup-model": { "extends": "claude", "models": ["xxx", { "id": "xxx", "label": "Again" }] },
+            "multi-default": {
+                "extends": "claude",
+                "models": [
+                    { "id": "xxx", "isDefault": true },
+                    { "id": "yyy", "isDefault": true }
+                ]
+            },
+            "blank-thinking": {
+                "extends": "claude",
+                "models": [{ "id": "xxx", "thinkingOptions": [{ "id": "" }] }]
+            },
+            "dup-thinking": {
+                "extends": "claude",
+                "additionalModels": [{
+                    "id": "xxx",
+                    "thinkingOptions": [{ "id": "high" }, { "id": "high", "label": "Higher" }]
+                }]
+            },
+            "dup-additional": {
+                "extends": "claude",
+                "additionalModels": ["xxx", "xxx"]
+            },
+            "merge-ok": {
+                "extends": "claude",
+                "models": [{ "id": "xxx", "isDefault": true }],
+                "additionalModels": [{ "id": "xxx", "label": "Relabeled" }, { "id": "yyy", "isDefault": true }]
+            }
+        })));
+        for id in [
+            "blank-model",
+            "dup-model",
+            "multi-default",
+            "blank-thinking",
+            "dup-thinking",
+            "dup-additional",
+        ] {
+            assert!(registry.get(id).is_none(), "{id} must not register");
+        }
+        assert!(registry.get("merge-ok").is_some());
+        let diagnostics: HashMap<&str, &str> = registry
+            .diagnostics()
+            .iter()
+            .map(|d| (d.provider.as_str(), d.error.as_str()))
+            .collect();
+        assert!(
+            diagnostics["blank-model"].contains("'models[1].id' must not be blank"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["dup-model"].contains("duplicate model id 'xxx' in 'models'"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["multi-default"].contains("more than one model isDefault ('xxx', 'yyy')"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["blank-thinking"]
+                .contains("'models[0].thinkingOptions[0].id' must not be blank"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["dup-thinking"]
+                .contains("duplicate thinking option id 'high' on model 'xxx'"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics["dup-additional"]
+                .contains("duplicate model id 'xxx' in 'additionalModels'"),
+            "{diagnostics:?}"
+        );
+        assert!(!diagnostics.contains_key("merge-ok"));
+    }
+
+    #[tokio::test]
+    async fn explicit_default_model_is_the_only_default() {
+        // The first-model default rule applies only when no
+        // model is marked: an explicit default later in the
+        // list must not publish alongside a flagged first.
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "picked": {
+                "extends": "claude",
+                "models": ["xxx", { "id": "yyy", "isDefault": true }]
+            }
+        })));
+        let catalog = registry
+            .get("picked")
+            .unwrap()
+            .fetch_catalog()
+            .await
+            .unwrap();
+        assert_eq!(catalog.models[0].is_default, Some(false));
+        assert_eq!(catalog.models[1].is_default, Some(true));
     }
 
     #[test]

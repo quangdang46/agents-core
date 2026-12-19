@@ -220,6 +220,14 @@ pub enum AgentsError {
     #[error("provider '{provider}' does not support native fork")]
     ForkUnsupported { provider: String },
 
+    /// The provider session has no background-turn surface:
+    /// `start_turn` would drop the prompt, so the trait
+    /// default refuses instead of minting a turn id for a
+    /// turn that never runs. Turns run through `run`.
+    /// Wire code `start_turn_unsupported`.
+    #[error("provider '{provider}' does not support start_turn; run the turn through run")]
+    StartTurnUnsupported { provider: String },
+
     /// No active timeline row carries the rewind target id.
     #[error("rewind target message not found: {message_id}")]
     RewindMessageNotFound { message_id: String },
@@ -328,6 +336,7 @@ impl AgentsError {
             AgentsError::RewindNotApplied => "rewind_not_applied",
             AgentsError::RewindUnsupported { .. } => "rewind_unsupported",
             AgentsError::ForkUnsupported { .. } => "fork_unsupported",
+            AgentsError::StartTurnUnsupported { .. } => "start_turn_unsupported",
             AgentsError::RewindMessageNotFound { .. } => "message_not_found",
             AgentsError::RewindAmbiguous { .. } => "rewind_ambiguous",
             AgentsError::Io(_) => "io_error",
@@ -407,6 +416,7 @@ impl AgentsError {
             | AgentsError::RewindNotApplied
             | AgentsError::RewindUnsupported { .. }
             | AgentsError::ForkUnsupported { .. }
+            | AgentsError::StartTurnUnsupported { .. }
             | AgentsError::RewindAmbiguous { .. }
             | AgentsError::Io(_)
             | AgentsError::Serde(_)
@@ -462,6 +472,7 @@ impl AgentsError {
             "rewind_not_applied" => ("rewind_not_applied", 1),
             "rewind_unsupported" => ("rewind_unsupported", 1),
             "fork_unsupported" => ("fork_unsupported", 1),
+            "start_turn_unsupported" => ("start_turn_unsupported", 1),
             "message_not_found" => ("message_not_found", 3),
             "rewind_ambiguous" => ("rewind_ambiguous", 1),
             "io_error" => ("io_error", 1),
@@ -552,6 +563,9 @@ mod wire_code_tests {
                 provider: "mock".into(),
             },
             E::ForkUnsupported {
+                provider: "mock".into(),
+            },
+            E::StartTurnUnsupported {
                 provider: "mock".into(),
             },
             E::RewindMessageNotFound {

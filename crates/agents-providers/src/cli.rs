@@ -245,7 +245,9 @@ pub(crate) fn builtin_modes(base_id: &str) -> Vec<AgentMode> {
 pub struct CliProviderClient {
     spec: ProviderSpec,
     capabilities: AgentCapabilityFlags,
-    binary_path: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary_path: Mutex<Option<PathBuf>>,
 }
 
 /// Single capability constructor from the spec: client and
@@ -315,7 +317,7 @@ impl CliProviderClient {
         CliProviderClient {
             spec,
             capabilities,
-            binary_path,
+            binary_path: Mutex::new(binary_path),
         }
     }
 
@@ -323,8 +325,8 @@ impl CliProviderClient {
         &self.spec
     }
 
-    pub fn binary_path(&self) -> Option<&Path> {
-        self.binary_path.as_deref()
+    pub fn binary_path(&self) -> Option<PathBuf> {
+        crate::common::resolve_binary(&self.binary_path, &self.spec.binary)
     }
 }
 
@@ -416,12 +418,14 @@ impl AgentClient for CliProviderClient {
             Some(&crate::common::models_catalog(&self.spec.models)),
         )?;
         crate::common::validate_mode(&self.spec.id, &self.spec.modes, config.mode_id.as_deref())?;
-        let binary = self.binary_path.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.spec.id, self.spec.binary
-            ))
-        })?;
+        crate::common::validate_model_not_blank(&self.spec.id, config.model.as_deref())?;
+        let binary = crate::common::resolve_binary(&self.binary_path, &self.spec.binary)
+            .ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.spec.id, self.spec.binary
+                ))
+            })?;
         Ok(Arc::new(CliSession::new(
             self.spec.clone(),
             binary,
@@ -447,22 +451,33 @@ impl AgentClient for CliProviderClient {
             &self.spec.modes,
             overrides.mode_id.as_deref(),
         )?;
+        crate::common::validate_model_not_blank(&self.spec.id, overrides.model.as_deref())?;
+        // Foreign/blank handles are stale, not a fresh
+        // session silently adopted under another provider's
+        // id (or no id): the fallback is the orchestrator's
+        // stale-handle path, which records it.
+        let session_id = crate::common::resume_handle_id(
+            &self.spec.id,
+            Some(self.spec.base_id),
+            &self.spec.label,
+            handle,
+            false,
+        )?;
         // One-shot CLIs have no interactive resume in v1; a resume degrades
         // to a fresh session carrying the same config (the durable provider
         // history stays in the provider's own session files). Exception:
         // Claude keeps its provider session id from the stream-json run,
         // and `--resume <id>` resumes it in place.
-        let binary = self.binary_path.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.spec.id, self.spec.binary
-            ))
-        })?;
+        let binary = crate::common::resolve_binary(&self.binary_path, &self.spec.binary)
+            .ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.spec.id, self.spec.binary
+                ))
+            })?;
         let session = CliSession::new(self.spec.clone(), binary, overrides.clone());
-        if matches!(self.spec.base_id, "claude" | "codex" | "opencode")
-            && !handle.session_id.is_empty()
-        {
-            session.set_resume_session_id(handle.session_id.clone());
+        if matches!(self.spec.base_id, "claude" | "codex" | "opencode") {
+            session.set_resume_session_id(session_id);
         }
         Ok(Arc::new(session))
     }
@@ -479,7 +494,7 @@ impl AgentClient for CliProviderClient {
     }
 
     async fn is_available(&self) -> bool {
-        self.binary_path.is_some()
+        crate::common::resolve_binary(&self.binary_path, &self.spec.binary).is_some()
     }
 
     fn runnable(&self) -> bool {
@@ -1210,10 +1225,6 @@ impl AgentSession for CliSession {
         }
     }
 
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, &self.spec.id))
-    }
-
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         Ok(false) // one-shot CLIs cannot steer a running turn
     }
@@ -1292,6 +1303,7 @@ impl AgentSession for CliSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        crate::common::validate_model_not_blank(&self.spec.id, model_id)?;
         // One-shot argv is built per turn; clear returns
         // to the catalog default the next turn launches
         // with, matching create/resume with no model.
@@ -1379,6 +1391,68 @@ mod tests {
             ..Default::default()
         };
         assert!(client.create_session(&config).await.is_err());
+        // Blank model is a config error, not unavailable;
+        // foreign/blank resume handles are stale — all
+        // before the binary is even resolved.
+        let blank = AgentSessionConfig {
+            model: Some(" ".into()),
+            ..config.clone()
+        };
+        let err = client.create_session(&blank).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        for handle in [
+            PersistenceHandle {
+                provider: "codex".into(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            },
+            PersistenceHandle {
+                provider: "nope".into(),
+                session_id: "".into(),
+                native_handle: None,
+                metadata: None,
+            },
+        ] {
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{handle:?}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_installed_after_construction_becomes_available() {
+        // The binary resolves once at construction; while it
+        // is missing, is_available/create/resume re-resolve
+        // instead of caching the None forever (installing
+        // the CLI must not need a daemon restart).
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("late-cli");
+        let mut spec = builtin_specs()
+            .into_iter()
+            .find(|spec| spec.base_id == "claude")
+            .unwrap();
+        spec.binary = std::borrow::Cow::Owned(binary.to_string_lossy().into_owned());
+        let client = CliProviderClient::new(spec);
+        assert!(!client.is_available().await);
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            client.create_session(&config).await.err().unwrap(),
+            AgentsError::ProviderUnavailable(_)
+        ));
+        crate::write_mock_script(dir.path(), "late-cli", "#!/bin/sh\nexit 0\n");
+        assert!(client.is_available().await);
+        assert!(client.create_session(&config).await.is_ok());
+        let handle = PersistenceHandle {
+            provider: "claude".into(),
+            session_id: "sess-1".into(),
+            native_handle: None,
+            metadata: None,
+        };
+        assert!(client.resume_session(&handle, &config).await.is_ok());
     }
 
     #[tokio::test]
@@ -1406,6 +1480,13 @@ mod tests {
             Some("xxx")
         );
         session.set_model(Some("yyy")).await.unwrap();
+        // Blank model rejects on the setter, stamp untouched.
+        let err = session.set_model(Some("")).await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(
+            session.get_runtime_info().await.unwrap().model.as_deref(),
+            Some("yyy")
+        );
         session.set_model(None).await.unwrap();
         assert_eq!(
             session.get_runtime_info().await.unwrap().model.as_deref(),

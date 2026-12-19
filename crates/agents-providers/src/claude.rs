@@ -1313,7 +1313,9 @@ pub struct ClaudeClient {
     /// it so reader-death is reachable without a huge line).
     line_cap: usize,
     id: String,
-    binary: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary: Mutex<Option<PathBuf>>,
     binary_name: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -1330,7 +1332,7 @@ impl ClaudeClient {
             parse_budget: agents_core::parse_budget::shared_parse_budget(),
             line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: spec.id.to_string(),
-            binary: crate::process::find_binary(&spec.binary),
+            binary: Mutex::new(crate::process::find_binary(&spec.binary)),
             binary_name: spec.binary.to_string(),
             args: spec.extra_args.clone(),
             env: spec.env.clone(),
@@ -1352,7 +1354,7 @@ impl ClaudeClient {
             line_cap: agents_core::line_reader::MAX_STDIO_LINE_BYTES,
             id: "claude".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
-            binary: Some(binary),
+            binary: Mutex::new(Some(binary)),
             args,
             env: HashMap::new(),
             models: Vec::new(),
@@ -1379,12 +1381,14 @@ impl ClaudeClient {
             Some(&crate::common::models_catalog(&self.models)),
         )?;
         crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
-        let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.id, self.binary_name
-            ))
-        })?;
+        crate::common::validate_model_not_blank(&self.id, config.model.as_deref())?;
+        let binary =
+            crate::common::resolve_binary(&self.binary, &self.binary_name).ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.id, self.binary_name
+                ))
+            })?;
         Ok(Arc::new(ClaudeSession {
             interrupt_grace: self.interrupt_grace,
             steer_grace: self.steer_grace,
@@ -1495,26 +1499,7 @@ impl AgentClient for ClaudeClient {
         handle: &PersistenceHandle,
         overrides: &AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>> {
-        if handle.provider != self.id && handle.provider != "claude" {
-            return Err(AgentsError::stale_session_handle(
-                &self.id,
-                format!(
-                    "Claude cannot resume a '{}' session handle",
-                    handle.provider
-                ),
-            ));
-        }
-        let id = handle
-            .native_handle
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| handle.session_id.clone());
-        if id.trim().is_empty() {
-            return Err(AgentsError::stale_session_handle(
-                &self.id,
-                "Claude resume handle is empty; start a fresh session",
-            ));
-        }
+        let id = crate::common::resume_handle_id(&self.id, Some("claude"), "Claude", handle, true)?;
         Ok(self.make_session(overrides, Some(id))?)
     }
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -1529,7 +1514,7 @@ impl AgentClient for ClaudeClient {
         })
     }
     async fn is_available(&self) -> bool {
-        self.binary.is_some()
+        crate::common::resolve_binary(&self.binary, &self.binary_name).is_some()
     }
 }
 
@@ -2363,13 +2348,6 @@ impl AgentSession for ClaudeSession {
         })
     }
 
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(
-            &self.turn_counter,
-            &self.provider_id,
-        ))
-    }
-
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // `running` is claimed before the child spawns; steer
         // only once the turn loop owns the lines receiver, or
@@ -2458,6 +2436,7 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        crate::common::validate_model_not_blank(&self.provider_id, model_id)?;
         // Clear returns to the catalog default (respawn
         // argv), the same effective model create/resume
         // with no model launches — never bare `None` past
@@ -2858,6 +2837,36 @@ mod tests {
             session.get_current_mode().await.unwrap().as_deref(),
             Some("default")
         );
+        // Blank model rejects at create and on the setter,
+        // stamp untouched (never an empty --model argv).
+        let blank = AgentSessionConfig {
+            model: Some("  ".into()),
+            ..config.clone()
+        };
+        let err = client.create_session(&blank).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        let err = session.set_model(Some("")).await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        // Foreign/blank resume handles are stale, never
+        // adopted under another provider's id or a blank id.
+        for handle in [
+            PersistenceHandle {
+                provider: "codex".into(),
+                session_id: "sess-1".into(),
+                native_handle: None,
+                metadata: None,
+            },
+            PersistenceHandle {
+                provider: "claude".into(),
+                session_id: " ".into(),
+                native_handle: None,
+                metadata: None,
+            },
+        ] {
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{handle:?}: {err:?}");
+        }
     }
 
     #[tokio::test]

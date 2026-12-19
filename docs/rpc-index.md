@@ -383,7 +383,8 @@ creation checking out a branch another worktree holds),
 `skills_error`, `invalid_transition`, `invalid_config`
 (CLI alias spelling; the wire code is `invalid_request`),
 `message_id_conflict`, `agent_request_outcome_unknown`,
-`rewind_unsupported`, `fork_unsupported`, `rate_limited`,
+`rewind_unsupported`, `fork_unsupported`,
+`start_turn_unsupported`, `rate_limited`,
 and per-operation `*_failed` codes for unmapped failures).
 A turn that settles in error is not an `rpc_error`: the
 settled payload (`agent.run`, a dispatched switch/promote)

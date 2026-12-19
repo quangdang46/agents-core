@@ -575,7 +575,9 @@ pub fn turn_failure(params: &Value) -> Option<String> {
 pub struct CodexClient {
     id: String,
     label: String,
-    binary: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary: Mutex<Option<PathBuf>>,
     binary_name: String,
     args: Vec<String>,
     env: HashMap<String, String>,
@@ -635,7 +637,7 @@ impl CodexClient {
         CodexClient {
             id: spec.id.to_string(),
             label: spec.label.to_string(),
-            binary: find_binary(&spec.binary),
+            binary: Mutex::new(find_binary(&spec.binary)),
             binary_name: spec.binary.to_string(),
             args,
             env: spec.env.clone(),
@@ -655,7 +657,7 @@ impl CodexClient {
             id: "codex".to_string(),
             label: "Codex".to_string(),
             binary_name: binary.to_string_lossy().to_string(),
-            binary: Some(binary),
+            binary: Mutex::new(Some(binary)),
             args,
             env: HashMap::new(),
             models: Vec::new(),
@@ -664,8 +666,8 @@ impl CodexClient {
         }
     }
 
-    pub fn binary_path(&self) -> Option<&PathBuf> {
-        self.binary.as_ref()
+    pub fn binary_path(&self) -> Option<PathBuf> {
+        crate::common::resolve_binary(&self.binary, &self.binary_name)
     }
 
     async fn spawn_initialized(
@@ -675,12 +677,13 @@ impl CodexClient {
         Arc<JsonRpcTransport>,
         crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
     )> {
-        let binary = self.binary.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "provider '{}' CLI binary '{}' not found on PATH",
-                self.id, self.binary_name
-            ))
-        })?;
+        let binary =
+            crate::common::resolve_binary(&self.binary, &self.binary_name).ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "provider '{}' CLI binary '{}' not found on PATH",
+                    self.id, self.binary_name
+                ))
+            })?;
         spawn_initialized(&binary, &self.args, &config.cwd, &self.id, &self.env).await
     }
 
@@ -696,7 +699,8 @@ impl CodexClient {
             label: self.label.clone(),
             env: self.env.clone(),
             modes: self.modes.clone(),
-            binary: self.binary.clone().unwrap_or_default(),
+            binary: crate::common::resolve_binary(&self.binary, &self.binary_name)
+                .unwrap_or_default(),
             args: self.args.clone(),
             thread_id: Mutex::new(thread_id),
             transport: Arc::new(Mutex::new(transport)),
@@ -737,6 +741,7 @@ impl CodexClient {
             Some(&crate::common::models_catalog(&self.models)),
         )?;
         crate::common::validate_mode(&self.id, &self.modes, config.mode_id.as_deref())?;
+        crate::common::validate_model_not_blank(&self.id, config.model.as_deref())?;
         let (transport, mut incoming) = self.spawn_initialized(config).await?;
         let mut params = thread_start_params_for_mode(
             config.model.as_deref(),
@@ -873,9 +878,15 @@ impl AgentClient for CodexClient {
             Some(&crate::common::models_catalog(&self.models)),
         )?;
         crate::common::validate_mode(&self.id, &self.modes, overrides.mode_id.as_deref())?;
+        crate::common::validate_model_not_blank(&self.id, overrides.model.as_deref())?;
+        // Foreign/blank handles are stale before any spawn:
+        // resuming another provider's thread id (or a blank
+        // one) must fall back fresh, not thread/resume it.
+        let thread_id =
+            crate::common::resume_handle_id(&self.id, Some("codex"), "Codex", handle, false)?;
         let (transport, mut incoming) = self.spawn_initialized(overrides).await?;
         let resume_params = thread_resume_params_with_thinking(
-            &handle.session_id,
+            &thread_id,
             overrides.mode_id.as_deref(),
             overrides.provider_options.as_ref(),
             overrides.mcp_servers.as_ref(),
@@ -898,7 +909,7 @@ impl AgentClient for CodexClient {
                 &mut incoming,
                 transport.request_timeout(
                     "thread/unarchive",
-                    json!({ "threadId": handle.session_id }),
+                    json!({ "threadId": thread_id }),
                     crate::SETUP_RPC_TIMEOUT,
                 ),
             )
@@ -919,7 +930,7 @@ impl AgentClient for CodexClient {
                 crate::common::resume_rpc_error(&self.id, &e)
             })?;
         }
-        Ok(self.session(overrides, handle.session_id.clone(), transport, incoming))
+        Ok(self.session(overrides, thread_id, transport, incoming))
     }
 
     async fn fetch_catalog(&self) -> Result<ProviderCatalog> {
@@ -934,7 +945,7 @@ impl AgentClient for CodexClient {
     }
 
     async fn is_available(&self) -> bool {
-        self.binary.is_some()
+        crate::common::resolve_binary(&self.binary, &self.binary_name).is_some()
     }
 }
 
@@ -1675,10 +1686,6 @@ impl AgentSession for CodexSession {
         }
     }
 
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, "codex"))
-    }
-
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
         // The orchestrator passes its own turn id
         // (`turn-<agent>-<gen>`), never this session's native id;
@@ -1782,6 +1789,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn set_model(&self, model_id: Option<&str>) -> Result<()> {
+        crate::common::validate_model_not_blank(&self.provider_id, model_id)?;
         // Model rides `turn/start`, so the next turn picks
         // this up live. Clear returns to the catalog
         // default, the same effective model create/resume
@@ -2481,7 +2489,43 @@ done
         session.default_model = None;
         session.set_model(None).await.unwrap();
         assert_eq!(session.get_runtime_info().await.unwrap().model, None);
+        // Blank model rejects on the setter, stamp untouched.
+        let err = session.set_model(Some(" ")).await.unwrap_err();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        assert_eq!(session.get_runtime_info().await.unwrap().model, None);
         session.close().await.unwrap();
+        // Blank model at create and foreign/blank resume
+        // handles reject before any AppServer spawn.
+        let client = CodexClient::with_command(PathBuf::from("/bin/true"), vec![]);
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            model: Some("".into()),
+            ..Default::default()
+        };
+        let err = client.create_session(&config).await.err().unwrap();
+        assert!(matches!(err, AgentsError::InvalidConfig(_)), "{err:?}");
+        let config = AgentSessionConfig {
+            model: None,
+            ..config
+        };
+        for handle in [
+            PersistenceHandle {
+                provider: "claude".into(),
+                session_id: "thread-1".into(),
+                native_handle: None,
+                metadata: None,
+            },
+            PersistenceHandle {
+                provider: "codex".into(),
+                session_id: " ".into(),
+                native_handle: None,
+                metadata: None,
+            },
+        ] {
+            let err = client.resume_session(&handle, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{handle:?}: {err:?}");
+        }
     }
 
     #[tokio::test]

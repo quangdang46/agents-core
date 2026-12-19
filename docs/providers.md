@@ -345,11 +345,14 @@ archive/restore, and re-archiving (or re-restoring) retries the
 hook, so an override must be idempotent; the core record stays
 the authoritative archive state.
 
-`AgentSession` is one live conversation: `run` / `start_turn`,
-`steer_active_turn`, `interrupt`, `close`, mode and model selection,
-pending permissions and `respond_to_permission`, and
-`describe_persistence` — the handle the core stores so the session can be
-resumed after the runtime is closed or the daemon restarts.
+`AgentSession` is one live conversation: `run`, `steer_active_turn`,
+`interrupt`, `close`, mode and model selection, pending permissions
+and `respond_to_permission`, and `describe_persistence` — the handle
+the core stores so the session can be resumed after the runtime is
+closed or the daemon restarts. `start_turn` (background turn) has no
+wired surface on any built-in driver: the trait default refuses with
+`start_turn_unsupported` instead of minting a turn id for a prompt it
+dropped, and turns run through `run`.
 
 Rules that hold for every adapter:
 

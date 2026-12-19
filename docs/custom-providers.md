@@ -36,7 +36,10 @@
 > as written — invalid id, unknown `extends`, `extends: "acp"`
 > without a `command`, an empty `command`, a near-miss typo key
 (`extend`, `enable: false`, `envPassthrough` — the diagnostic
-names the likely key; far unknown keys stay preserved), or
+names the likely key; far unknown keys stay preserved), an
+invalid catalog config (a blank or duplicate model id in
+`models`/`additionalModels`, more than one `isDefault: true`
+model in one list, or a blank/duplicate `thinkingOptions` id), or
 `omp` (below) —
 > is logged by the daemon at startup and listed by
 > `agents provider ls` / `provider.list` as an unavailable
@@ -550,7 +553,7 @@ Override the command used to launch any provider with the `command` field. This 
 }
 ```
 
-The `command` array completely replaces the default command for that provider. The binary must exist on the system — the core checks for its availability and will mark the provider as unavailable if not found.
+The `command` array completely replaces the default command for that provider. The binary must exist on the system — the core checks for its availability and will mark the provider as unavailable if not found. A binary installed after the daemon started is picked up without a restart: availability, session create, and resume re-resolve while the binary is still missing.
 
 ### OMP profiles and Pi-compatible forks
 

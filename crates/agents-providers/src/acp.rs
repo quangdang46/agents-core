@@ -833,7 +833,9 @@ fn acp_capabilities(
 pub struct AcpClient {
     spec: AcpSpec,
     capabilities: AgentCapabilityFlags,
-    binary_path: Option<PathBuf>,
+    /// Resolved at construction; re-resolved while `None`
+    /// (installed since) at is_available/create/resume.
+    binary_path: Mutex<Option<PathBuf>>,
     /// Last real catalog learned from a session's `configOptions`;
     /// `fetch_catalog` serves it once known, synthetic before that.
     catalog_cache: Arc<Mutex<Option<ProviderCatalog>>>,
@@ -865,7 +867,7 @@ impl AcpClient {
         AcpClient {
             spec,
             capabilities: acp_capabilities(false, None, None, false),
-            binary_path,
+            binary_path: Mutex::new(binary_path),
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
             learned_mcp_transports: Arc::new(Mutex::new(None)),
@@ -899,12 +901,13 @@ impl AcpClient {
         crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>,
         AcpLearnedCaps,
     )> {
-        let binary = self.binary_path.clone().ok_or_else(|| {
-            AgentsError::ProviderUnavailable(format!(
-                "ACP agent binary '{}' not found on PATH",
-                self.spec.binary
-            ))
-        })?;
+        let binary = crate::common::resolve_binary(&self.binary_path, &self.spec.binary)
+            .ok_or_else(|| {
+                AgentsError::ProviderUnavailable(format!(
+                    "ACP agent binary '{}' not found on PATH",
+                    self.spec.binary
+                ))
+            })?;
         let mut args: Vec<String> = self.spec.args.iter().map(|s| s.to_string()).collect();
         args.extend(self.spec.extra_args.iter().cloned());
         let (transport, mut incoming) =
@@ -1007,7 +1010,7 @@ impl AcpClient {
         AcpClient {
             spec,
             capabilities: acp_capabilities(false, None, None, false),
-            binary_path: Some(binary_path),
+            binary_path: Mutex::new(Some(binary_path)),
             catalog_cache: Arc::new(Mutex::new(None)),
             learned_capabilities: Arc::new(Mutex::new(None)),
             learned_mcp_transports: Arc::new(Mutex::new(None)),
@@ -1250,16 +1253,7 @@ impl AgentClient for AcpClient {
         // gone) falls back to a fresh session in
         // ensure_session; auth/config/transport errors
         // propagate instead of being masked by a fresh start.
-        let session_id = handle
-            .native_handle
-            .clone()
-            .unwrap_or_else(|| handle.session_id.clone());
-        if session_id.is_empty() {
-            return Err(AgentsError::stale_session_handle(
-                &*self.spec.id,
-                "ACP resume handle has no session id",
-            ));
-        }
+        let session_id = crate::common::resume_handle_id(&self.spec.id, None, "ACP", handle, true)?;
         let (transport, mut incoming, learned) = self.spawn_initialized(overrides).await?;
         // Transport check before the stale-handle check:
         // an unadvertised http/sse server is an invalid
@@ -1385,7 +1379,7 @@ impl AgentClient for AcpClient {
     }
 
     async fn is_available(&self) -> bool {
-        self.binary_path.is_some()
+        crate::common::resolve_binary(&self.binary_path, &self.spec.binary).is_some()
     }
 }
 
@@ -2203,10 +2197,6 @@ impl AgentSession for AcpSession {
                 Err(e)
             }
         }
-    }
-
-    async fn start_turn(&self, _prompt: &str) -> Result<String> {
-        Ok(crate::common::mint_turn(&self.turn_counter, "acp"))
     }
 
     async fn steer_active_turn(&self, _prompt: &str, _expected_turn_id: &str) -> Result<bool> {
@@ -3678,10 +3668,24 @@ done
         assert_eq!(session.id().as_deref(), Some("acp-sess-9"));
         let bad = PersistenceHandle {
             session_id: "nope".into(),
-            ..handle
+            ..handle.clone()
         };
         let err = client.resume_session(&bad, &config).await.err().unwrap();
         assert!(err.is_stale_session_handle(), "{err}");
+        // Foreign/blank handles are stale before any spawn.
+        for bad in [
+            PersistenceHandle {
+                provider: "claude".into(),
+                ..handle.clone()
+            },
+            PersistenceHandle {
+                session_id: " ".into(),
+                ..handle
+            },
+        ] {
+            let err = client.resume_session(&bad, &config).await.err().unwrap();
+            assert!(err.is_stale_session_handle(), "{bad:?}: {err:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
