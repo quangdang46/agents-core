@@ -35,6 +35,11 @@ pub struct AgentRegistry {
     /// `AgentNotFound`. The file is left untouched for manual
     /// recovery; explicit `remove` still deletes it.
     corrupt_ids: HashSet<String>,
+    /// Test seam: `save_gated` attempts (successful or not),
+    /// so settle tests can prove a multi-field mutation
+    /// persists with exactly one save instead of one per field.
+    #[cfg(test)]
+    save_attempts: usize,
 }
 
 /// What one record file on disk actually is. `Missing` and
@@ -55,6 +60,8 @@ impl AgentRegistry {
             agents: HashMap::new(),
             baseline: HashMap::new(),
             corrupt_ids: HashSet::new(),
+            #[cfg(test)]
+            save_attempts: 0,
         }
     }
 
@@ -285,6 +292,8 @@ impl AgentRegistry {
             agents: HashMap::new(),
             baseline: HashMap::new(),
             corrupt_ids: HashSet::new(),
+            #[cfg(test)]
+            save_attempts: 0,
         };
         disk.load_from_disk_without_migration()?;
         let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
@@ -509,6 +518,13 @@ impl AgentRegistry {
         self.save_gated(record, None)
     }
 
+    /// Number of `save_gated` attempts so far (test seam; see
+    /// the `save_attempts` field).
+    #[cfg(test)]
+    pub(crate) fn save_attempts(&self) -> usize {
+        self.save_attempts
+    }
+
     /// [`Self::save`] with a commit guard claimed inside the
     /// per-record flock, after the disk conflict/corrupt/
     /// deleted checks and immediately before the persist:
@@ -520,6 +536,10 @@ impl AgentRegistry {
     /// the in-memory record untouched either way. `None` is
     /// the unguarded local/CLI/MCP path.
     pub fn save_gated(&mut self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.save_attempts += 1;
+        }
         if !self.agents.contains_key(&record.id) {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
         }

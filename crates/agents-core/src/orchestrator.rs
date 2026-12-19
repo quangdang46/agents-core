@@ -10,7 +10,8 @@
 //! built on top — see `PORTING.md`.
 
 use crate::agent::{
-    AgentMode, AgentRecord, AgentStatus, AttentionReason, RuntimeInfo, SerializableConfig,
+    AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
+    SerializableConfig,
 };
 use crate::commit_gate::{check_guard, claim_guard, CommitGuard};
 use crate::config::{resolve_catalog_refresh_timeout, CoreConfig, DaemonConfig};
@@ -2127,60 +2128,50 @@ impl Drop for TurnAbortGuard {
             if !settled {
                 return;
             }
-            let record_running = {
-                let owned_id = agent_id.clone();
-                core.registry_read(move |registry| {
-                    registry
-                        .get(&owned_id)
-                        .map(|record| record.last_status == AgentStatus::Running)
-                })
-                .await
-            };
-            if record_running.is_some() {
-                // One blocking operation for the whole settle:
-                // status save, then error/persistence save,
-                // under one std lock hold, so a concurrent
-                // snapshot never observes the settled status
-                // without its error fields.
-                let owned_id = agent_id.clone();
-                let owned_error = error.clone();
-                let owned_code = code.clone();
-                let owned_session = session.clone();
-                let bus = core.inner.bus.clone();
-                core.registry_blocking(move |registry| {
-                    if record_running == Some(true) {
-                        let status = if success {
-                            AgentStatus::Idle
-                        } else {
-                            AgentStatus::Error
-                        };
-                        let attention = if success {
-                            AttentionReason::Finished
-                        } else {
-                            AttentionReason::Error
-                        };
-                        let _ =
-                            registry_set_status(registry, &bus, &owned_id, status, Some(attention));
-                    }
-                    if let Some(record) = registry.get_mut(&owned_id) {
-                        let mut changed = false;
-                        if let Some(error) = &owned_error {
-                            record.last_error = Some(error.clone());
-                            record.last_error_code =
-                                Some(owned_code.clone().unwrap_or_else(|| "turn_failed".into()));
-                            changed = true;
-                        }
-                        if let Some(handle) = owned_session.describe_persistence() {
-                            record.persistence = Some(handle);
-                            changed = true;
-                        }
-                        if changed {
-                            let snapshot = record.clone();
-                            let _ = registry.save(&snapshot);
-                        }
-                    }
+            // Same one-save settle as the normal path (see
+            // `registry_settle_turn`): the status transition
+            // applies only to a record still `running`, checked
+            // inside the same blocking operation instead of a
+            // separate read that could go stale before the save.
+            // This spawned cleanup has no caller to propagate a
+            // save error to, so it logs it instead of swallowing
+            // it: the record keeps its pre-settle state and a
+            // later settle/recovery can retry, rather than the
+            // agent silently claiming a settle that never
+            // persisted.
+            let owned_id = agent_id.clone();
+            let persistence = session.describe_persistence();
+            let bus = core.inner.bus.clone();
+            let settle_result = core
+                .registry_blocking(move |registry| {
+                    registry_settle_turn(
+                        registry,
+                        &bus,
+                        &owned_id,
+                        TurnSettle {
+                            status: if success {
+                                AgentStatus::Idle
+                            } else {
+                                AgentStatus::Error
+                            },
+                            attention: if success {
+                                AttentionReason::Finished
+                            } else {
+                                AttentionReason::Error
+                            },
+                            error: error.map(|error| (error, code)),
+                            persistence,
+                            status_only_if_running: true,
+                            require_record: false,
+                        },
+                    )
                 })
                 .await;
+            if let Err(e) = settle_result {
+                eprintln!(
+                    "warning: turn settle for agent {agent_id} failed to persist the \
+                     settled record: {e}; the record was left unsettled"
+                );
             }
             // A stop+restart superseded this epoch: settle the
             // agent (above) but do not wake a parent in the new
@@ -2782,23 +2773,15 @@ fn label_remove_both(labels: &mut std::collections::HashMap<String, String>, nam
     labels.remove(&format!("paseo.{name}"));
 }
 
-/// Status transition + save + AgentState publish, run inside
-/// a `registry_blocking` closure. Settle paths that follow
-/// the status save with an error/persistence save call this
-/// from the same closure, so the sequence stays atomic
-/// against readers (the std lock is held throughout) instead
-/// of exposing the intermediate status at a yield point
-/// between two blocking operations.
-fn registry_set_status(
-    registry: &mut AgentRegistry,
-    bus: &EventBus,
-    id: &str,
+/// Status/attention mutation shared by [`registry_set_status`]
+/// and [`registry_settle_turn`], applied to a cloned record so
+/// a failed save never leaves the in-memory record claiming a
+/// transition that did not persist.
+fn apply_status_mutation(
+    record: &mut AgentRecord,
     status: AgentStatus,
     attention: Option<AttentionReason>,
-) -> Result<()> {
-    let record = registry
-        .get_mut(id)
-        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+) {
     record.last_status = status;
     record.last_activity_at = Some(Utc::now());
     if let Some(reason) = attention {
@@ -2810,14 +2793,112 @@ fn registry_set_status(
         }
     }
     record.touch();
-    let snapshot = record.clone();
-    registry.save(&snapshot)?;
-    // Published under the registry lock, as before, so
-    // AgentState events cannot reorder against saves.
+}
+
+/// Status transition + save + AgentState publish, run inside
+/// a `registry_blocking` closure. The publish follows the
+/// save (still under the registry lock, so AgentState events
+/// cannot reorder against saves); a save error propagates
+/// and nothing is published.
+fn registry_set_status(
+    registry: &mut AgentRegistry,
+    bus: &EventBus,
+    id: &str,
+    status: AgentStatus,
+    attention: Option<AttentionReason>,
+) -> Result<()> {
+    let mut record = registry
+        .get(id)
+        .cloned()
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+    apply_status_mutation(&mut record, status, attention);
+    registry.save(&record)?;
     bus.publish(CoreEvent::AgentState {
         agent_id: id.to_string(),
     });
     Ok(())
+}
+
+/// One turn settle's record mutation: settled status and
+/// attention, the failure (`last_error`/`last_error_code`)
+/// when the turn failed, and the provider persistence handle
+/// for resume. See [`registry_settle_turn`].
+struct TurnSettle {
+    status: AgentStatus,
+    attention: AttentionReason,
+    /// `(message, code)`; a missing code settles as
+    /// `turn_failed`, as the per-field saves did.
+    error: Option<(String, Option<String>)>,
+    persistence: Option<PersistenceHandle>,
+    /// Abort-guard settle: only a record still `running`
+    /// takes the status/attention transition (a newer owner
+    /// may already have settled it); error/persistence still
+    /// land on the existing record. The normal settle always
+    /// transitions.
+    status_only_if_running: bool,
+    /// Normal settle: a missing record is `AgentNotFound`,
+    /// as the status save reported. Guard/session-open
+    /// settles treat a deleted record as nothing to settle.
+    require_record: bool,
+}
+
+/// Settle a turn on the agent record with exactly one save:
+/// status/attention, error, and persistence mutate the same
+/// cloned record, which is saved once and only then
+/// published as `AgentState`. The previous sequence saved
+/// per field (status, then error, then persistence) and
+/// swallowed the later saves' errors, so a turn could report
+/// settled while its error/persistence never persisted, and
+/// subscribers could observe the settled status before its
+/// error fields. A save error now propagates to the caller
+/// (normal settle) or is logged by it (abort guard,
+/// session-open failure); nothing is published, and because
+/// the mutation happened on a clone the in-memory record
+/// keeps its pre-settle state (subject to `save`'s own
+/// conflict-refresh / baseline rollback), so a later settle
+/// can retry the whole transition. Returns whether a record
+/// was saved and published; `false` is a missing record
+/// (`require_record` unset) or a guard settle with nothing
+/// left to change.
+fn registry_settle_turn(
+    registry: &mut AgentRegistry,
+    bus: &EventBus,
+    id: &str,
+    settle: TurnSettle,
+) -> Result<bool> {
+    let Some(current) = registry.get(id) else {
+        if settle.require_record {
+            return Err(AgentsError::AgentNotFound(id.to_string()));
+        }
+        return Ok(false);
+    };
+    let mut record = current.clone();
+    let mut changed = false;
+    if !settle.status_only_if_running || record.last_status == AgentStatus::Running {
+        apply_status_mutation(&mut record, settle.status, Some(settle.attention));
+        changed = true;
+    }
+    if let Some((error, code)) = settle.error {
+        record.last_error = Some(error);
+        record.last_error_code = Some(code.unwrap_or_else(|| "turn_failed".into()));
+        changed = true;
+    }
+    if let Some(handle) = settle.persistence {
+        record.persistence = Some(handle);
+        changed = true;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    registry.save(&record)?;
+    // Published under the registry lock, after the save, so
+    // AgentState events cannot reorder against saves and a
+    // subscriber refetching the snapshot sees every settled
+    // field at once.
+    bus.publish(CoreEvent::AgentState {
+        agent_id: id.to_string(),
+    });
+    Ok(true)
 }
 
 /// Stat-only fingerprint of the on-disk registries
@@ -8209,8 +8290,9 @@ impl AgentsCore {
     /// `last_error`/`last_error_code` record the failure with the
     /// same `turn_failed` code a turn-stage failure carries, so
     /// `wait`/`ls` and routed callers report the settled outcome.
-    /// Best-effort persistence, like the turn-failure path: the
-    /// original error propagates either way.
+    /// One save for status/attention/error (see
+    /// `registry_settle_turn`); a save failure is logged, not
+    /// swallowed, and the original error still propagates.
     async fn settle_session_open_failure(&self, id: &str, error: &AgentsError) {
         // No session opened, so nothing pending can be answered
         // through one; drain any stale entry with the settle.
@@ -8231,22 +8313,29 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let owned_error = error.to_string();
         let bus = self.inner.bus.clone();
-        self.registry_blocking(move |registry| {
-            let _ = registry_set_status(
-                registry,
-                &bus,
-                &owned_id,
-                AgentStatus::Error,
-                Some(AttentionReason::Error),
+        let settle_result = self
+            .registry_blocking(move |registry| {
+                registry_settle_turn(
+                    registry,
+                    &bus,
+                    &owned_id,
+                    TurnSettle {
+                        status: AgentStatus::Error,
+                        attention: AttentionReason::Error,
+                        error: Some((owned_error, Some("turn_failed".into()))),
+                        persistence: None,
+                        status_only_if_running: false,
+                        require_record: false,
+                    },
+                )
+            })
+            .await;
+        if let Err(e) = settle_result {
+            eprintln!(
+                "warning: session-open settle for agent {id} failed to persist the \
+                 settled record: {e}; the record was left unsettled"
             );
-            if let Some(record) = registry.get_mut(&owned_id) {
-                record.last_error = Some(owned_error);
-                record.last_error_code = Some("turn_failed".into());
-                let snapshot = record.clone();
-                let _ = registry.save(&snapshot);
-            }
-        })
-        .await;
+        }
     }
 
     /// Execute a single turn where the provider receives `prompt`
@@ -8563,40 +8652,37 @@ impl AgentsCore {
             AgentStatus::Error
         };
         let attention = if success {
-            Some(AttentionReason::Finished)
+            AttentionReason::Finished
         } else {
-            Some(AttentionReason::Error)
+            AttentionReason::Error
         };
-        // One blocking operation for the whole settle (status
-        // save, error save, persistence save in the previous
-        // order), so readers never observe the settled status
-        // without its error fields at a yield between saves.
+        // One save for the whole settle (status/attention,
+        // error, persistence handle for resume on the same
+        // record, then publish; see `registry_settle_turn`).
+        // A save error propagates instead of reporting a
+        // settled turn whose error/persistence never landed;
+        // the turn guard is still armed on that path, so its
+        // drop retries the same settle (and the parent
+        // notice) in the background.
         {
             let owned_id = id.to_string();
-            let owned_failed = failed.clone();
-            let owned_code = failed_code.clone();
-            let owned_session = session.clone();
+            let error = failed.clone().map(|error| (error, failed_code.clone()));
+            let persistence = session.describe_persistence();
             let bus = self.inner.bus.clone();
-            self.registry_blocking(move |registry| -> Result<()> {
-                registry_set_status(registry, &bus, &owned_id, status, attention)?;
-                if let Some(err) = &owned_failed {
-                    if let Some(record) = registry.get_mut(&owned_id) {
-                        record.last_error = Some(err.clone());
-                        record.last_error_code =
-                            Some(owned_code.unwrap_or_else(|| "turn_failed".into()));
-                        let snapshot = record.clone();
-                        let _ = registry.save(&snapshot);
-                    }
-                }
-                // Persist the provider's session handle for resume.
-                if let Some(handle) = owned_session.describe_persistence() {
-                    if let Some(record) = registry.get_mut(&owned_id) {
-                        record.persistence = Some(handle);
-                        let snapshot = record.clone();
-                        let _ = registry.save(&snapshot);
-                    }
-                }
-                Ok(())
+            self.registry_blocking(move |registry| {
+                registry_settle_turn(
+                    registry,
+                    &bus,
+                    &owned_id,
+                    TurnSettle {
+                        status,
+                        attention,
+                        error,
+                        persistence,
+                        status_only_if_running: false,
+                        require_record: true,
+                    },
+                )
             })
             .await?;
         }
@@ -17068,6 +17154,14 @@ mod idle_collection_tests {
         /// real drivers.
         model: std::sync::Mutex<Option<String>>,
         mode: std::sync::Mutex<Option<String>>,
+        /// Hook run at the start of `run` (settle fault
+        /// injection: corrupt the record file mid-turn so the
+        /// settle save fails).
+        on_run: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        /// Report a persistence handle from
+        /// `describe_persistence` (settle must persist it in
+        /// the same save as status/error).
+        persistence: AtomicBool,
     }
 
     impl FakeBehavior {
@@ -17096,6 +17190,9 @@ mod idle_collection_tests {
             _p: &str,
             _e: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
+            if let Some(hook) = self.behavior.on_run.lock().unwrap().clone() {
+                hook();
+            }
             if self.behavior.block_run.load(Ordering::SeqCst) {
                 struct DropFlag(Arc<FakeBehavior>);
                 impl Drop for DropFlag {
@@ -17217,7 +17314,15 @@ mod idle_collection_tests {
             Ok(None)
         }
         fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
-            None
+            self.behavior
+                .persistence
+                .load(Ordering::SeqCst)
+                .then(|| crate::PersistenceHandle {
+                    provider: "mock".into(),
+                    session_id: "fake-session".into(),
+                    native_handle: None,
+                    metadata: None,
+                })
         }
     }
     pub(super) struct FakeClient {
@@ -17834,6 +17939,384 @@ mod idle_collection_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(evicted, "unusable session survived settled cleanup");
+        core.stop().await.unwrap();
+    }
+
+    /// Registry with one `running` record carrying stale
+    /// error/persistence, for the turn-settle helper tests.
+    fn turn_settle_registry() -> (tempfile::TempDir, AgentRegistry, EventBus) {
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = AgentRegistry::new(home.path());
+        let mut record = AgentRecord::new("a1".into(), "mock".into(), "/tmp/work".into());
+        record.last_status = AgentStatus::Running;
+        record.last_error = Some("old error".into());
+        record.last_error_code = Some("old_code".into());
+        record.persistence = Some(PersistenceHandle {
+            provider: "mock".into(),
+            session_id: "old-session".into(),
+            native_handle: None,
+            metadata: None,
+        });
+        registry.insert(record).unwrap();
+        (home, registry, EventBus::new())
+    }
+
+    fn turn_settle_failed() -> TurnSettle {
+        TurnSettle {
+            status: AgentStatus::Error,
+            attention: AttentionReason::Error,
+            error: Some(("boom".into(), None)),
+            persistence: Some(PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "new-session".into(),
+                native_handle: None,
+                metadata: None,
+            }),
+            status_only_if_running: false,
+            require_record: true,
+        }
+    }
+
+    #[test]
+    fn turn_settle_saves_status_attention_error_persistence_once_then_publishes() {
+        let (home, mut registry, bus) = turn_settle_registry();
+        let mut events = bus.subscribe();
+        assert!(registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap());
+        // One save for all four fields, not one per field.
+        assert_eq!(registry.save_attempts(), 1);
+        // Exactly one publish, after the save.
+        let event = events.try_recv().unwrap();
+        assert!(
+            matches!(&event, CoreEvent::AgentState { agent_id } if agent_id == "a1"),
+            "{event:?}"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "settle published more than once"
+        );
+        let record = registry.get("a1").unwrap();
+        assert_eq!(record.last_status, AgentStatus::Error);
+        assert_eq!(record.requires_attention, Some(true));
+        assert_eq!(record.attention_reason, Some(AttentionReason::Error));
+        assert!(record.attention_timestamp.is_some());
+        assert_eq!(record.last_error.as_deref(), Some("boom"));
+        // Missing code defaults as the per-field saves did.
+        assert_eq!(record.last_error_code.as_deref(), Some("turn_failed"));
+        assert_eq!(
+            record.persistence.as_ref().map(|h| h.session_id.as_str()),
+            Some("new-session")
+        );
+        // The single save carried every field to disk.
+        let mut reloaded = AgentRegistry::new(home.path());
+        reloaded.load_from_disk().unwrap();
+        let record = reloaded.get("a1").unwrap();
+        assert_eq!(record.last_status, AgentStatus::Error);
+        assert_eq!(record.last_error.as_deref(), Some("boom"));
+        assert_eq!(
+            record.persistence.as_ref().map(|h| h.session_id.as_str()),
+            Some("new-session")
+        );
+    }
+
+    #[test]
+    fn turn_settle_save_failure_propagates_without_publish_or_partial_record() {
+        // Fault injection: corrupt the record file on disk so
+        // the settle save refuses. The error must surface, no
+        // AgentState may publish, and neither memory nor disk
+        // may claim the settled fields.
+        let (_home, mut registry, bus) = turn_settle_registry();
+        let path = registry.path_for(registry.get("a1").unwrap());
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        let mut events = bus.subscribe();
+        let err =
+            registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap_err();
+        assert!(
+            matches!(err, AgentsError::AgentRecordCorrupt { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            registry.save_attempts(),
+            1,
+            "one failed attempt, no retries"
+        );
+        assert!(events.try_recv().is_err(), "failed settle published");
+        let record = registry.get("a1").unwrap();
+        assert_eq!(record.last_status, AgentStatus::Running);
+        assert_eq!(record.last_error.as_deref(), Some("old error"));
+        assert_eq!(
+            record.persistence.as_ref().map(|h| h.session_id.as_str()),
+            Some("old-session")
+        );
+        assert_eq!(record.requires_attention, None);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{not json",
+            "corrupt file left for recovery, not overwritten"
+        );
+        // Repair the file: the same settle retries cleanly and
+        // lands whole, proving the failure left it retryable
+        // instead of half-settled.
+        std::fs::write(&path, &original).unwrap();
+        assert!(registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap());
+        assert_eq!(registry.save_attempts(), 2);
+        assert!(events.try_recv().is_ok(), "retry settle did not publish");
+        let record = registry.get("a1").unwrap();
+        assert_eq!(record.last_status, AgentStatus::Error);
+        assert_eq!(record.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn turn_settle_guard_mode_and_missing_record() {
+        // Guard mode on a record a newer owner already settled:
+        // status/attention stay, error/persistence still land
+        // in the same single save.
+        let (_home, mut registry, bus) = turn_settle_registry();
+        registry.get_mut("a1").unwrap().last_status = AgentStatus::Idle;
+        let mut settle = turn_settle_failed();
+        settle.status_only_if_running = true;
+        settle.require_record = false;
+        assert!(registry_settle_turn(&mut registry, &bus, "a1", settle).unwrap());
+        assert_eq!(registry.save_attempts(), 1);
+        let record = registry.get("a1").unwrap();
+        assert_eq!(record.last_status, AgentStatus::Idle);
+        assert_eq!(record.requires_attention, None);
+        assert_eq!(record.last_error.as_deref(), Some("boom"));
+        assert_eq!(
+            record.persistence.as_ref().map(|h| h.session_id.as_str()),
+            Some("new-session")
+        );
+
+        // Guard mode with nothing left to change: no save, no
+        // publish.
+        let (_home, mut registry, bus) = turn_settle_registry();
+        registry.get_mut("a1").unwrap().last_status = AgentStatus::Idle;
+        let mut events = bus.subscribe();
+        let settle = TurnSettle {
+            status: AgentStatus::Idle,
+            attention: AttentionReason::Finished,
+            error: None,
+            persistence: None,
+            status_only_if_running: true,
+            require_record: false,
+        };
+        assert!(!registry_settle_turn(&mut registry, &bus, "a1", settle).unwrap());
+        assert_eq!(registry.save_attempts(), 0);
+        assert!(events.try_recv().is_err());
+
+        // Missing record: guard/session-open mode settles
+        // nothing; the normal settle reports AgentNotFound.
+        let settle = TurnSettle {
+            status: AgentStatus::Idle,
+            attention: AttentionReason::Finished,
+            error: None,
+            persistence: None,
+            status_only_if_running: true,
+            require_record: false,
+        };
+        assert!(!registry_settle_turn(&mut registry, &bus, "gone", settle).unwrap());
+        let err =
+            registry_settle_turn(&mut registry, &bus, "gone", turn_settle_failed()).unwrap_err();
+        assert!(matches!(err, AgentsError::AgentNotFound(_)), "{err:?}");
+        assert_eq!(registry.save_attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn turn_settle_save_failure_propagates_from_run_agent_and_recovers() {
+        // Fault injection on the normal settle path: the
+        // provider succeeds but corrupts the record file
+        // mid-turn, so the settle save fails. `run_agent` must
+        // report the persistence failure instead of a settled
+        // success, the armed turn guard retries the settle in
+        // the background (and logs its failure), and the
+        // record stays `running` — never falsely settled —
+        // until the file is repaired and a later turn settles.
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Warmup turn: session exists and no persistence is
+        // recorded yet, so the fault turn's save attempts are
+        // exactly running-status + settle + guard retry.
+        core.run_agent(&record.id, "warmup").await.unwrap();
+        behavior.persistence.store(true, Ordering::SeqCst);
+        let path = core.inner.registry.read().unwrap().path_for(&record);
+        let saved = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        {
+            let path = path.clone();
+            let saved = saved.clone();
+            *behavior.on_run.lock().unwrap() = Some(Arc::new(move || {
+                let mut saved = saved.lock().unwrap();
+                if saved.is_none() {
+                    *saved = Some(std::fs::read(&path).unwrap());
+                    std::fs::write(&path, "{not json").unwrap();
+                }
+            }));
+        }
+        let attempts = |core: &AgentsCore| core.inner.registry.read().unwrap().save_attempts();
+        let baseline = attempts(&core);
+        let err = core.run_agent(&record.id, "hi").await.unwrap_err();
+        assert!(err.to_string().contains("corrupt"), "{err}");
+        // Running-status save + one settle attempt in
+        // `run_agent`, then the dropped guard's one retry.
+        let mut retried = false;
+        for _ in 0..200 {
+            if attempts(&core) >= baseline + 3 {
+                retried = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(retried, "guard did not retry the failed settle");
+        // Wait out the guard cleanup (it holds the op lock).
+        let lock = core.agent_op_lock(&record.id).await;
+        drop(lock.lock().await);
+        assert_eq!(
+            attempts(&core),
+            baseline + 3,
+            "running save + one settle attempt + one guard retry"
+        );
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Running);
+        assert!(
+            snapshot.record.persistence.is_none(),
+            "persistence claimed without persisting"
+        );
+        // Repair the record file to its pre-corruption bytes
+        // (the `running` record the baseline expects); the
+        // next turn settles normally, persistence included.
+        *behavior.on_run.lock().unwrap() = None;
+        std::fs::write(&path, saved.lock().unwrap().clone().unwrap()).unwrap();
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Idle);
+        assert_eq!(
+            snapshot
+                .record
+                .persistence
+                .as_ref()
+                .map(|h| h.session_id.as_str()),
+            Some("fake-session")
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_abort_guard_settle_save_failure_leaves_record_retryable() {
+        // Fault injection on the guard settle: corrupt the
+        // record file, drop an armed guard with a failure
+        // outcome, and the cleanup must make exactly one save
+        // attempt, log the failure, and leave the record
+        // `running` with its old fields. After repair, a
+        // second guard settle lands status/error/attention.
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        behavior.persistence.store(true, Ordering::SeqCst);
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        // Open a fresh turn in machine + record, as a running
+        // turn the guard owns.
+        let generation = {
+            let mut machines = core.inner.machines.lock().await;
+            let machine = machines.get_mut(&record.id).unwrap();
+            machine.start_turn().unwrap();
+            machine.run_generation
+        };
+        core.set_status(&record.id, AgentStatus::Running, None)
+            .await
+            .unwrap();
+        let session = core
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(&record.id)
+            .cloned()
+            .expect("session live after turn");
+        let path = core.inner.registry.read().unwrap().path_for(&record);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        let attempts = |core: &AgentsCore| core.inner.registry.read().unwrap().save_attempts();
+        let baseline = attempts(&core);
+        let core_generation = core.current_generation().unwrap();
+        let drop_guard = |core: &AgentsCore| {
+            let mut guard = TurnAbortGuard::new(
+                core,
+                &record.id,
+                generation,
+                core_generation,
+                session.clone(),
+            );
+            guard.mark_provider_finished();
+            guard.set_outcome(false, Some("boom".into()), Some("turn_failed".into()));
+            drop(guard);
+        };
+        drop_guard(&core);
+        let mut attempted = false;
+        for _ in 0..200 {
+            if attempts(&core) > baseline {
+                attempted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(attempted, "guard settle made no save attempt");
+        let lock = core.agent_op_lock(&record.id).await;
+        drop(lock.lock().await);
+        assert_eq!(
+            attempts(&core),
+            baseline + 1,
+            "guard settle saved more than once"
+        );
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Running);
+        assert!(snapshot.record.last_error.is_none());
+        // Repair and retry: the whole settle lands in one save.
+        std::fs::write(&path, &original).unwrap();
+        drop_guard(&core);
+        let mut settled = false;
+        for _ in 0..200 {
+            let snapshot = core.snapshot(&record.id).unwrap();
+            if snapshot.record.last_status == AgentStatus::Error {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(settled, "guard settle did not land after repair");
+        assert_eq!(attempts(&core), baseline + 2);
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_error.as_deref(), Some("boom"));
+        assert_eq!(
+            snapshot.record.last_error_code.as_deref(),
+            Some("turn_failed")
+        );
+        assert_eq!(
+            snapshot.record.attention_reason,
+            Some(AttentionReason::Error)
+        );
         core.stop().await.unwrap();
     }
 
