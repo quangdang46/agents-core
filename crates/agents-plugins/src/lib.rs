@@ -4433,6 +4433,29 @@ impl PluginManager {
     /// races an in-progress shutdown loses to it instead of
     /// resurrecting the plugin past the shutdown.
     pub async fn restart(&self, id: &str) -> Result<PluginInfo> {
+        self.restart_gated(id, None).await
+    }
+
+    /// [`Self::restart`] behind a commit guard (the daemon
+    /// `plugin.restart` path): the guard is claimed after
+    /// queueing on the lifecycle lock, before the old
+    /// generation is stopped, again before seeding settings
+    /// and before the fresh generation spawns, and again
+    /// after `initialize` — so
+    /// a session evicted/attenuated (epoch moved) or a
+    /// handler aborted before the first claim (gate
+    /// cancelled) while the restart queued, stopped the old
+    /// generation, or initialized never leaves a fresh
+    /// generation running under revoked authority. A refusal
+    /// before the old generation stops leaves it untouched;
+    /// a later refusal stops the plugin terminally (no
+    /// auto-respawn under the revoked authority) and reports
+    /// `permission_denied`, mirroring the reload path.
+    pub async fn restart_gated(
+        &self,
+        id: &str,
+        commit_guard: Option<agents_core::CommitGuard>,
+    ) -> Result<PluginInfo> {
         let process = self.get(id).await?;
         // Failed entry with a manifest: fall through and
         // respawn it. Source/manifest-failed entry: nothing to
@@ -4457,6 +4480,12 @@ impl PluginManager {
                 message: "plugin manager is shutting down".to_string(),
             });
         }
+        // First commit point: stopping the old generation.
+        // Nothing above touched it (terminal flag, restart
+        // budget, exposures all still the old generation's),
+        // so a refusal here — authority ended while queued
+        // on the lifecycle lock — leaves it running as-is.
+        Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")?;
         process.terminal.store(false, Ordering::SeqCst);
         process.inner.lock().await.auto_restarts.clear();
         // The old generation's exposures die with it; clear
@@ -4464,13 +4493,37 @@ impl PluginManager {
         // its reservation into the new generation.
         self.clear_exposures_for(&process.id);
         shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
+        // Epoch recheck before seeding settings (stopping
+        // the old generation awaited since the first claim):
+        // authority that ended during the stop must not seed
+        // or spawn; the plugin stays stopped terminally.
+        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(e);
+        }
         // A settings-seed failure is retryable here too.
         if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
+        // Epoch recheck at the spawn point (stopping the old
+        // generation and seeding settings awaited since the
+        // first claim): a refusal leaves the plugin stopped
+        // terminally, so auto-respawn cannot revive it under
+        // the revoked authority.
+        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(e);
+        }
         process.restart_count.fetch_add(1, Ordering::SeqCst);
         self.spawn_and_initialize_locked(&process).await?;
+        // Authority ended during initialize: stop the fresh
+        // generation instead of reporting a restart the
+        // session no longer had authority to commit.
+        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(e);
+        }
         self.reopen_hook_worker(epoch_at_entry);
         Ok(process.info().await)
     }
@@ -4597,30 +4650,39 @@ impl PluginManager {
         }
     }
 
-    fn authority_changed_error(plugin: &str) -> PluginError {
+    fn authority_changed_error(plugin: &str, operation: &str) -> PluginError {
         PluginError::PermissionDenied {
             plugin: plugin.to_string(),
-            message: "session authority changed before the plugin reload committed".to_string(),
+            message: format!("session authority changed before the plugin {operation} committed"),
         }
     }
 
-    /// Claim one reload commit point (see
+    /// Claim one restart/reload commit point (see
+    /// [`Self::restart_gated`] and
     /// [`Self::replace_registration_gated`]).
-    fn claim_reload_guard(plugin: &str, guard: Option<&agents_core::CommitGuard>) -> Result<()> {
+    fn claim_commit_guard(
+        plugin: &str,
+        guard: Option<&agents_core::CommitGuard>,
+        operation: &str,
+    ) -> Result<()> {
         match guard {
             Some(guard) => guard
                 .claim()
-                .map_err(|_| Self::authority_changed_error(plugin)),
+                .map_err(|_| Self::authority_changed_error(plugin, operation)),
             None => Ok(()),
         }
     }
 
     /// Recheck without claiming, before any commit point.
-    fn check_reload_guard(plugin: &str, guard: Option<&agents_core::CommitGuard>) -> Result<()> {
+    fn check_commit_guard(
+        plugin: &str,
+        guard: Option<&agents_core::CommitGuard>,
+        operation: &str,
+    ) -> Result<()> {
         match guard {
             Some(guard) => guard
                 .check()
-                .map_err(|_| Self::authority_changed_error(plugin)),
+                .map_err(|_| Self::authority_changed_error(plugin, operation)),
             None => Ok(()),
         }
     }
@@ -4649,7 +4711,7 @@ impl PluginManager {
         // session was evicted/attenuated or its handler
         // aborted: refuse before reading the manifest or
         // touching the running generation.
-        Self::check_reload_guard(expected_id, commit_guard)?;
+        Self::check_commit_guard(expected_id, commit_guard, "reload")?;
         let manifest_file = manifest_path(directory);
         let text =
             agents_core::read_to_string_capped(&manifest_file, agents_core::MAX_MANIFEST_BYTES)
@@ -4707,7 +4769,7 @@ impl PluginManager {
         // First commit point: stopping the old generation.
         // Manifest validation above stays side-effect free, so
         // a refusal here leaves the running plugin alone.
-        Self::claim_reload_guard(expected_id, commit_guard)?;
+        Self::claim_commit_guard(expected_id, commit_guard, "reload")?;
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
             self.clear_exposures_for(expected_id);
@@ -4762,7 +4824,7 @@ impl PluginManager {
         // replacement: authority that ended while the old
         // generation stopped must not seed settings or spawn.
         // The stopped old registration stays visible.
-        Self::claim_reload_guard(expected_id, commit_guard)?;
+        Self::claim_commit_guard(expected_id, commit_guard, "reload")?;
         process.log("reloaded: registration replaced from re-read config/manifest".to_string());
         {
             // Compare-and-swap insert: replace only the exact
@@ -4789,7 +4851,7 @@ impl PluginManager {
         // queued on the registry lock since the last claim):
         // a refusal leaves the replacement registered and
         // stopped, unseeded and unspawned.
-        Self::claim_reload_guard(expected_id, commit_guard)?;
+        Self::claim_commit_guard(expected_id, commit_guard, "reload")?;
         if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
@@ -4808,7 +4870,7 @@ impl PluginManager {
         // Epoch recheck at the spawn point (settings seeding
         // awaited since the insert): same terminal stop as
         // the shutdown branch, registration stays stopped.
-        if let Err(e) = Self::claim_reload_guard(expected_id, commit_guard) {
+        if let Err(e) = Self::claim_commit_guard(expected_id, commit_guard, "reload") {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
             return Err(e);
         }
@@ -4823,7 +4885,7 @@ impl PluginManager {
         // Authority ended during initialize: stop the fresh
         // generation instead of reporting a reload the
         // session no longer had authority to commit.
-        if let Err(e) = Self::claim_reload_guard(expected_id, commit_guard) {
+        if let Err(e) = Self::claim_commit_guard(expected_id, commit_guard, "reload") {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
             return Err(e);
         }
@@ -11004,6 +11066,103 @@ for line in sys.stdin:
         assert_eq!(spawn_count(&dir), 2);
         assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
         assert_no_live_spawned_pids(&dir).await;
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_restart_epoch_move_while_queued_leaves_old_generation() {
+        // Authority ending while the restart queues on the
+        // lifecycle lock: the claim after the queue refuses
+        // before the old generation is touched, so it keeps
+        // running (and answering) under its own generation;
+        // a current guard then restarts normally.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let guard = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        // Hold the lifecycle lock so the restart is queued
+        // behind it when the epoch moves.
+        let process = manager.get("test-plugin").await.unwrap();
+        let lifecycle = process.lifecycle.lock().await;
+        let restart = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart_gated("test-plugin", Some(guard)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(lifecycle);
+        let err = restart.await.unwrap().unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 1, "stale-epoch restart spawned");
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+        assert_eq!(manager.list().await[0].restart_count, 0);
+        manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&dir), 1, "old generation was replaced");
+
+        let current = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let info = manager
+            .restart_gated("test-plugin", Some(current))
+            .await
+            .unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_restart_epoch_move_during_initialize_stops_new_generation() {
+        // Authority ending while the fresh generation
+        // initializes: the post-initialize claim refuses and
+        // the fresh generation is stopped terminally instead
+        // of being reported (and left running) under revoked
+        // authority; no auto-respawn revives it.
+        let dir = write_plugin("slow-init-pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let guard = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let restart = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart_gated("test-plugin", Some(guard)).await })
+        };
+        // Old generation stopped, fresh one initializing (0.8s).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = restart.await.unwrap().unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert_no_live_spawned_pids(&dir).await;
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2, "terminal stop auto-respawned");
         manager.shutdown_all().await;
     }
 

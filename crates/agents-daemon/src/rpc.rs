@@ -1039,7 +1039,8 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// convergence/import, agent archive/delete teardown,
 /// agent metadata/detach/acknowledge/mode/model, workspace
 /// title/pin/metadata/labels, agent timeline-rewind/fork,
-/// plugin reload resolve + registration replace)
+/// plugin reload resolve + registration replace, plugin
+/// restart stop + respawn)
 /// run behind a [`CommitGate`]:
 /// aborting the handler while the unit is still queued
 /// cancels it before anything commits, and aborting after
@@ -1056,10 +1057,12 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// worktree/workspace commit point, and agent
 /// timeline-rewind/fork claim at their journal and
 /// recheck before the provider cut/fork and before
-/// retire/publish, and plugin reload claims before stopping
+/// retire/publish, plugin reload claims before stopping
 /// the old generation and rechecks before registering,
-/// spawning, and after initialize (see
-/// `agents_core::CommitGuard`).
+/// spawning, and after initialize, and plugin restart
+/// claims after its lifecycle queue before stopping the
+/// old generation and rechecks before spawning and after
+/// initialize (see `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -11087,9 +11090,18 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.restart.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            // Epoch snapshot captured atomically with the
+            // daemon.manage grant check, like `plugin.reload`:
+            // the restart queues on the plugin's lifecycle
+            // lock and its initialize can take the plugin's
+            // full startup time, so eviction/attenuation
+            // landing in either window must refuse the spawn
+            // instead of completing under revoked authority.
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -11099,8 +11111,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.plugins.restart(&plugin_id).await {
-                Ok(info) => send(
+            // Detached gated unit: aborting this handler
+            // before the restart claims (still queued on the
+            // lifecycle lock) cancels it with the old
+            // generation untouched; aborting after the claim
+            // lets it finish or roll back at the next epoch
+            // recheck instead of stranding a half-restarted
+            // plugin.
+            let restart_ctx = ctx.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                restart_ctx
+                    .plugins
+                    .restart_gated(&plugin_id, Some(guard))
+                    .await
+            })
+            .await;
+            match outcome {
+                Ok(Ok(info)) => send(
                     out,
                     rpc_response(
                         "plugin.restart",
@@ -11108,7 +11135,13 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
+                Ok(Err(e)) => plugin_rpc_error(out, request_id, "plugin_error", &e),
+                Err(join_error) => err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("plugin.restart task failed: {join_error}"),
+                ),
             }
         }
 

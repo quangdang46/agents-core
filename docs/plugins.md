@@ -722,7 +722,13 @@ typed `plugins_disabled` error (CLI exit `2`), never
   registration — and the insert only ever replaces the exact
   registration the reload shut down, so a racing start or
   reload is never overwritten into an orphan process. `plugin.restart.request` by
-  contrast respawns the already-loaded manifest/grants.
+  contrast respawns the already-loaded manifest/grants,
+  behind the same authority epoch: losing `daemon.manage`
+  while a restart queues or its fresh generation
+  initializes refuses it (`permission_denied`) — before the
+  old generation stops it keeps running untouched, after
+  that the plugin is left stopped instead of completing
+  the respawn under revoked authority.
 - `plugin.stop.request` stops one plugin terminally: no auto-respawn
   until an explicit `plugin.restart.request` revives it. Stop is
   idempotent and daemon-backed from the CLI (`agents plugin stop`).
