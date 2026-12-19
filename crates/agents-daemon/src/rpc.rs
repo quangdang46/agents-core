@@ -27,6 +27,9 @@
 //! mutations (`schedule.create/update/pause/resume/delete`) need
 //! `automation.manage|hub.execute` — `workspace.write` alone does
 //! not manage automation (docs/permissions.md);
+//! `workspace.script.run` needs `workspace.write` only (no
+//! `hub.execute` alternative: arbitrary `package.json`
+//! script execution, like `agent.delete`);
 //! `workspace.pin.set` and label mutations
 //! (`workspace.labels.create/update/delete/set`) need
 //! `workspace.manage`, `workspace.labels.list` needs
@@ -5270,6 +5273,7 @@ fn is_long_rpc(msg_type: &str) -> bool {
                 | "host.call.request"
                 | "host.probe.request"
                 | "workspace.git.status.request"
+                | "workspace.script.run.request"
                 | "workspace.create.request"
                 // Workspace archive/unarchive/recovery cascade
                 // into agent archive/teardown, git worktree
@@ -8363,6 +8367,72 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     core_error_code(&e, "workspace_git_status_failed"),
+                    &e.to_string(),
+                ),
+            }
+        }
+        "workspace.script.run.request" => {
+            // Arbitrary code execution in the workspace
+            // directory: workspace.write only, no hub.execute
+            // alternative (agent.delete parity). Gate on
+            // server_info.features.workspaceScriptRun. Long
+            // RPC: the script settles under the core 120s
+            // bound on a blocking thread, and eviction/abort
+            // drops the handler future, which cancels the
+            // script's process group (core CancelOnDrop).
+            if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
+                return;
+            }
+            let Some(workspace_id) = req_str(body, "workspaceId") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.script.run requires 'workspaceId'",
+                );
+                return;
+            };
+            let Some(script) = req_str(body, "script") else {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "workspace.script.run requires 'script'",
+                );
+                return;
+            };
+            // Bound both echoed/looked-up fields before any
+            // execution: a blank or oversize name is a
+            // malformed request, never a manifest lookup.
+            for (field, value) in [("workspaceId", &workspace_id), ("script", &script)] {
+                if value.trim().is_empty()
+                    || value.len() > 256
+                    || value.chars().any(|c| c.is_control())
+                {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        &format!(
+                            "workspace.script.run '{field}' must be 1..=256 bytes without control characters"
+                        ),
+                    );
+                    return;
+                }
+            }
+            match ctx.core.run_workspace_script(&workspace_id, &script).await {
+                Ok(result) => {
+                    let mut payload = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+                    payload["workspaceId"] = json!(workspace_id);
+                    send(
+                        out,
+                        rpc_response("workspace.script.run", request_id, payload),
+                    );
+                }
+                Err(e) => err(
+                    out,
+                    request_id,
+                    core_error_code(&e, "workspace_script_run_failed"),
                     &e.to_string(),
                 ),
             }
@@ -14623,6 +14693,7 @@ mod hostlink_daemon_tests {
             "host.call.request",
             "host.probe.request",
             "workspace.git.status.request",
+            "workspace.script.run.request",
             // Slow mutations that used to head-of-line block the
             // connection reader (and sibling virtual channels).
             "workspace.create.request",
@@ -14695,6 +14766,149 @@ mod hostlink_daemon_tests {
         ] {
             assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_script_run_gates_on_workspace_write_only() {
+        // workspace.script.run is arbitrary code execution:
+        // workspace.write runs it, workspace.read and
+        // hub.execute alone are denied (no hub alternative),
+        // and unknown workspace/script keep their taxonomy.
+        let home = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_dir.path().join("package.json"),
+            r#"{"scripts":{"hello":"echo hello-from-script","fail":"exit 3"}}"#,
+        )
+        .unwrap();
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let cwd = ws_dir.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(
+                &project.project_id,
+                cwd,
+                agents_core::WorkspaceKind::Directory,
+            )
+            .await
+            .unwrap();
+        let ctx = RpcContext {
+            core,
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: Arc::new(AuthManager::new(home.path().to_path_buf(), None)),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        async fn dispatch(ctx: &RpcContext, permissions: &[&str], body: Value) -> Value {
+            let session = Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                permissions: permissions.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            }));
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(
+                ctx,
+                &session,
+                &channel.out,
+                "workspace.script.run.request",
+                Some("req-1"),
+                &body,
+            )
+            .await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected script.run reply, got {other:?}"),
+            }
+        }
+        let wid = workspace.workspace_id.clone();
+        let ok = dispatch(
+            &ctx,
+            &[PERM_WORKSPACE_WRITE],
+            json!({ "workspaceId": wid, "script": "hello" }),
+        )
+        .await;
+        assert_eq!(ok["type"], "workspace.script.run.response", "{ok}");
+        assert_eq!(ok["payload"]["workspaceId"], wid);
+        assert_eq!(ok["payload"]["success"], true);
+        assert_eq!(ok["payload"]["exitCode"], 0);
+        assert!(
+            ok["payload"]["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("hello-from-script"),
+            "{ok}"
+        );
+        // Non-zero exit settles as a result, not an rpc_error.
+        let failed = dispatch(
+            &ctx,
+            &[PERM_WORKSPACE_WRITE],
+            json!({ "workspaceId": wid, "script": "fail" }),
+        )
+        .await;
+        assert_eq!(failed["payload"]["success"], false, "{failed}");
+        assert_eq!(failed["payload"]["exitCode"], 3);
+        for permissions in [
+            vec![PERM_WORKSPACE_READ],
+            vec![PERM_HUB_EXECUTE],
+            vec![PERM_WORKSPACE_MANAGE],
+        ] {
+            let denied = dispatch(
+                &ctx,
+                &permissions,
+                json!({ "workspaceId": wid, "script": "hello" }),
+            )
+            .await;
+            assert_eq!(
+                denied["error"]["code"], "permission_denied",
+                "{permissions:?}: {denied}"
+            );
+        }
+        let unknown_ws = dispatch(
+            &ctx,
+            &[PERM_WORKSPACE_WRITE],
+            json!({ "workspaceId": "no-such-workspace", "script": "hello" }),
+        )
+        .await;
+        assert_eq!(unknown_ws["error"]["code"], "workspace_not_found");
+        let unknown_script = dispatch(
+            &ctx,
+            &[PERM_WORKSPACE_WRITE],
+            json!({ "workspaceId": wid, "script": "nope" }),
+        )
+        .await;
+        assert_eq!(unknown_script["error"]["code"], "invalid_request");
+        let blank = dispatch(
+            &ctx,
+            &[PERM_WORKSPACE_WRITE],
+            json!({ "workspaceId": wid, "script": "  " }),
+        )
+        .await;
+        assert_eq!(blank["error"]["code"], "invalid_request");
     }
 
     #[tokio::test]

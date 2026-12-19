@@ -212,7 +212,7 @@ schema, and fails if the table's tool set, required arguments,
 | `promote_queued_message` | `agentId`, `messageId` | yes | destructive |
 | `respond_to_permission` | `agentId`, `requestId`, `behavior` | yes | destructive |
 | `rewind_agent` | `agentId`, `messageId` | yes | destructive |
-| `run_script` | `workspaceId`, `script` | no | destructive |
+| `run_script` | `workspaceId`, `script` | yes | destructive |
 | `schedule_create` | `prompt` | yes | — |
 | `schedule_delete` | `scheduleId` | yes | destructive |
 | `schedule_list` | — | yes | read-only |
@@ -299,7 +299,14 @@ Notes on individual tools:
   discovery surface for `serverId` values.
 - `run_script` runs a named `package.json` script in a workspace
   (`sh -c`, 120s bound, capped output); the script name must exist
-  in the manifest before anything executes.
+  in the manifest before anything executes. With `serverId` it
+  forwards `workspace.script.run` to that host (the
+  `workspaceId` names a destination workspace;
+  `workspace.write` in caller and link alike) and the result
+  carries the local key set plus `serverId`. A non-zero script
+  exit is a settled result (`success: false`, `exitCode`), not
+  a tool error, on both paths. The same operation is the CLI
+  `workspace run-script <workspace-id> <script>`.
 - `schedule_create` / `schedule_update` `timezone` is UTC
   only (`UTC`, `Etc/UTC`, `GMT`, `Etc/GMT`); cron next-run
   computes UTC, so other zones are refused, not reinterpreted.

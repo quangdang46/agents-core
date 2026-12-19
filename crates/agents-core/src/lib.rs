@@ -70,6 +70,7 @@ pub mod timeline;
 pub mod tools;
 pub mod workspace;
 pub mod workspace_git;
+pub mod workspace_script;
 
 pub use agent::{
     AgentMode, AgentRecord, AgentStatus, AttentionReason, PersistenceHandle, RuntimeInfo,
@@ -129,6 +130,10 @@ pub use workspace::{
     WorkspaceKind, WorkspaceLabel,
 };
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
+pub use workspace_script::{
+    run_workspace_script, WorkspaceScriptResult, WORKSPACE_SCRIPT_OUTPUT_CAP,
+    WORKSPACE_SCRIPT_TIMEOUT,
+};
 
 pub use hosts::{
     load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView,

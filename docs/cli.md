@@ -165,6 +165,7 @@ as a positional, so its paths below omit it; see
 | `workspace metadata` | daemon if it holds home |
 | `workspace pin` | in-process |
 | `workspace restore` | daemon if it holds home |
+| `workspace run-script` | daemon if it holds home |
 | `workspace status` | daemon if it holds home |
 | `workspace title` | daemon if it holds home |
 | `workspace unpin` | in-process |
@@ -359,6 +360,23 @@ other failures keep the daemon handler's per-operation code
 `workspace_title_set_failed`,
 `workspace_metadata_update_failed`) at exit `1`, local and
 routed alike.
+
+`workspace run-script <workspace-id> <script>` runs a named
+`package.json` script in the workspace (daemon
+`workspace.script.run`, `workspace.write` only; MCP
+`run_script` parity): routed through the daemon when it holds
+the home, otherwise run in a read-only core (the script
+mutates workspace files, never core state). The script name
+must exist in the manifest before anything executes; the run
+is bounded at 120s with capped stdout/stderr. Human mode
+prints the script's stdout (sanitized) and its stderr on
+stderr; `--json` prints `{workspaceId, script, command,
+exitCode, success, stdout, stderr}` on both paths. A non-zero
+script exit prints the same output and exits `1` (the
+script's own code stays in `exitCode`); an unknown workspace
+is exit `3` (`workspace_not_found`) and an unknown or blank
+script is exit `2` (`invalid_config`), local and routed
+alike.
 
 `daemon config get` and `daemon config update '<json
 patch>'` are `daemon.config.get` / `daemon.config.update`.

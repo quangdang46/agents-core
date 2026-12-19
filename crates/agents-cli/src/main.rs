@@ -1138,6 +1138,22 @@ enum WorkspaceCommands {
         /// Workspace id to show git status for (from `workspace ls`).
         workspace_id: String,
     },
+    /// Run a named `package.json` script in a workspace
+    /// (daemon `workspace.script.run`): routed through the
+    /// running daemon when it holds the home, otherwise run
+    /// in-process. The script name must exist in the
+    /// manifest; output is capped and the run is bounded
+    /// at 120s. Human mode prints the script's stdout (and
+    /// stderr on stderr); `--json` prints
+    /// `{workspaceId, script, command, exitCode, success,
+    /// stdout, stderr}`. A non-zero script exit prints the
+    /// same output and exits 1.
+    RunScript {
+        /// Workspace id whose script runs (from `workspace ls`).
+        workspace_id: String,
+        /// Named `package.json` script to run.
+        script: String,
+    },
     /// Pin a workspace to the top of the sidebar (`pinnedAt`).
     Pin {
         /// Workspace id to pin (from `workspace ls`).
@@ -3204,6 +3220,7 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("workspace metadata", "daemon if it holds home"),
     ("workspace pin", "in-process"),
     ("workspace restore", "daemon if it holds home"),
+    ("workspace run-script", "daemon if it holds home"),
     ("workspace status", "daemon if it holds home"),
     ("workspace title", "daemon if it holds home"),
     ("workspace unpin", "in-process"),
@@ -6450,6 +6467,81 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             }
             Ok(())
         }
+        Commands::Workspace(WorkspaceCommands::RunScript {
+            workspace_id,
+            script,
+        }) => {
+            // Blank/oversize fields are usage errors before
+            // routing, matching the daemon bound, so neither
+            // path runs a manifest lookup on a malformed name.
+            for (field, value) in [("workspace-id", &workspace_id), ("script", &script)] {
+                if value.trim().is_empty()
+                    || value.len() > 256
+                    || value.chars().any(|c| c.is_control())
+                {
+                    return Err(agents_core::AgentsError::InvalidConfig(format!(
+                        "workspace run-script {field} must be 1..=256 bytes without control characters"
+                    )));
+                }
+            }
+            // Routed when the daemon holds the home (its
+            // workspace.write gate and eviction-cancel apply);
+            // the routed deadline covers the core 120s script
+            // bound plus admission. Locally the script runs
+            // in a read-only core: it mutates workspace
+            // files, never core state.
+            let payload = if let Some(payload) = routed(
+                &home,
+                &daemon_url,
+                "workspace.script.run",
+                serde_json::json!({"workspaceId": workspace_id, "script": script}),
+                180,
+            )
+            .await?
+            {
+                payload
+            } else {
+                let core = build_core(home, StartMode::ReadOnly).await?;
+                let result = core
+                    .run_workspace_script(&workspace_id, &script)
+                    .await
+                    .map_err(|error| local_operation_error(error, "workspace_script_run_failed"))?;
+                let mut payload =
+                    serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({}));
+                payload["workspaceId"] = serde_json::json!(workspace_id);
+                payload
+            };
+            if json_mode {
+                print_json(true, &payload);
+            } else {
+                // Script output is untrusted terminal text:
+                // sanitized like final text, stdout to stdout
+                // and stderr to stderr.
+                let stdout = payload["stdout"].as_str().unwrap_or_default();
+                if !stdout.is_empty() {
+                    write_stdout(&display_text(stdout));
+                    if !stdout.ends_with('\n') {
+                        write_stdout("\n");
+                    }
+                }
+                let stderr = payload["stderr"].as_str().unwrap_or_default();
+                if !stderr.is_empty() {
+                    eprint!("{}", display_text(stderr));
+                    if !stderr.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
+            }
+            // A settled non-zero script exit is a failed
+            // command (exit 1, like a turn that settled in
+            // error), with the output above already printed
+            // on both paths; the script's own code stays in
+            // the --json `exitCode` field.
+            if payload["success"].as_bool() != Some(true) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Commands::Workspace(WorkspaceCommands::Ls { all, background }) => {
             let core = build_core(home, StartMode::ReadOnly).await?;
             let workspaces = core.list_workspaces_filtered(all, background).await;
@@ -7786,6 +7878,7 @@ mod cli_taxonomy_tests {
                 "workspace.metadata.update",
                 "workspace_metadata_update_failed",
             ),
+            ("workspace.script.run", "workspace_script_run_failed"),
         ] {
             let routed = E::Other(format!(
                 "daemon holds this home but routing {rpc} failed ({code}: boom); \

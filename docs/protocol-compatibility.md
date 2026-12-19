@@ -123,6 +123,7 @@ struct fields and `Default` values from `protocol.rs`):
 | `hostMultiplexing` | `true` |
 | `workspaceGitStatus` | `true` |
 | `workspaceFileObservation` | `true` |
+| `workspaceScriptRun` | `true` |
 | `workspaceTitleSet` | `true` |
 | `workspacePinSet` | `true` |
 | `workspaceLabels` | `true` |

@@ -24,7 +24,7 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 | `tunnel.manage`     | Connected-host registrations: `host.add/update/remove/probe/call` (but not `host.list`, which is `daemon.read`) |
 | `access.manage`     | Pairing invitations, principal listing/revocation, and credential revocation (self-revoke excepted, below) |
 | `workspace.read`    | Agent/workspace listing, agent logs and queue listing, timeline subscriptions, workspace git status, label listing, workspace recovery inspection, schedule listing (as one alternative), and forge pull/merge-request reads, facts, and polling |
-| `workspace.write`   | Agent create/prompt/control/queue mutation/rewind/fork/delete, agent metadata update, `workspace.create` (see the owner note below), and forge issue create/close |
+| `workspace.write`   | Agent create/prompt/control/queue mutation/rewind/fork/delete, agent metadata update, `workspace.create` (see the owner note below), `workspace.script.run`, and forge issue create/close |
 | `workspace.manage`  | Workspace archive/unarchive/recovery restore, title, pin, metadata, and the shared label catalog/assignments |
 | `automation.manage` | Schedule create/update/pause/resume/delete, and schedule listing (as one alternative) |
 | `hub.execute`       | An alternative grant for ordinary agent/workspace/schedule operations (create/prompt/control, workspace create/archive/title/recovery, schedule list/mutation). It is not a Hub relationship: no Hub enrollment or wire connection exists in this core today (see [hub.md](hub.md)) |
@@ -46,6 +46,15 @@ declared `requiredPermissions` (see [plugins.md](plugins.md)).
 Agents use workspace authority. An agent can execute code and mutate
 the workspace through its provider, so separate write permissions
 would claim an isolation boundary the daemon cannot enforce.
+
+`workspace.script.run.request` is gated `workspace.write` only,
+with no `hub.execute` alternative: it executes a named
+`package.json` script from the workspace manifest (`sh -c`,
+120s bound, capped output; gate on
+`server_info.features.workspaceScriptRun`), which is arbitrary
+code execution in the workspace directory, the same reason
+`agent.delete` takes no hub alternative. Host-link forwarding
+needs `workspace.write` in caller and link alike.
 
 `workspace.create.request` is gated `workspace.write|hub.execute`
 (plus `daemon.manage` when `worktreeManagerPluginId` is set), not

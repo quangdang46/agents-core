@@ -209,6 +209,11 @@ pub struct ServerFeatures {
     pub workspace_git_status: bool,
     #[serde(default)]
     pub workspace_file_observation: bool,
+    /// `workspace.script.run.request` (`workspace.write` only;
+    /// arbitrary `package.json` script execution, no
+    /// `hub.execute` alternative).
+    #[serde(default)]
+    pub workspace_script_run: bool,
     /// `workspace.title.set.request` (`workspace.manage|hub.execute`).
     #[serde(default)]
     pub workspace_title_set: bool,
@@ -370,6 +375,7 @@ impl Default for ServerFeatures {
             connected_hosts: true,
             host_multiplexing: true,
             workspace_git_status: true,
+            workspace_script_run: true,
             workspace_file_observation: true,
             workspace_title_set: true,
             workspace_pin_set: true,
@@ -698,6 +704,7 @@ mod tests {
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);
         assert_eq!(payload["features"]["providerSwitch"], true);
         assert_eq!(payload["features"]["timelineRewind"], true);
+        assert_eq!(payload["features"]["workspaceScriptRun"], true);
         for flag in [
             "agentMessageQueue",
             "agentQueueTrack",
