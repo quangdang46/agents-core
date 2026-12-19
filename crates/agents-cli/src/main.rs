@@ -30,7 +30,8 @@ use std::time::Duration;
     name = "agents",
     version,
     about = "Headless agent orchestration core CLI",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_help = "Examples:\n  agents run --provider mock \"summarize this repo\"\n  agents ls\n  agents status\n  agents daemon start\n  agents completion bash"
 )]
 struct Cli {
     /// Core home directory (state: agents/, projects/, schedules/,
@@ -195,6 +196,7 @@ enum Commands {
         mcp_servers: Option<String>,
     },
     /// List agents.
+    #[command(visible_alias = "list")]
     Ls {
         /// Include archived agents.
         #[arg(short, long)]
@@ -306,12 +308,20 @@ enum Commands {
     /// Queue-track commands against the running daemon (the
     /// daemon owns the live queue; a secondary in-process core
     /// would read its own empty one). Needs `agents daemon start`.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents queue list <agent-id>\n  agents queue promote <agent-id> <message-id>"
+    )]
     Queue(QueueCommands),
     /// Respond to a pending permission request in the running
     /// daemon (live sessions belong to the daemon; needs
     /// `agents daemon start`).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents permission respond <agent-id> <request-id> --behavior allow"
+    )]
     Permission(PermissionCommands),
     /// Rewind an agent's conversation to before a user message
     /// (its timeline message id; see `agents logs`). Providers
@@ -333,6 +343,7 @@ enum Commands {
         title: Option<String>,
     },
     /// Delete an agent entirely.
+    #[command(visible_alias = "remove")]
     Delete {
         /// Agent id to delete.
         agent_id: String,
@@ -394,7 +405,11 @@ enum Commands {
         agent_id: String,
     },
     /// Attention commands for an agent.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents attention acknowledge <agent-id>"
+    )]
     Attention(AttentionCommands),
     /// Wait until an agent settles (idle/error/closed) or the timeout elapses.
     Wait {
@@ -406,36 +421,77 @@ enum Commands {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(0..=31_622_400))]
         timeout_secs: u64,
     },
-    /// Show core status: home, counts, providers.
+    /// Show core status: home, counts, providers, and whether
+    /// a daemon holds this home (with its listen address when
+    /// the discovery record verifies).
     Status,
+    /// Print a shell completion script for `agents` to stdout
+    /// (bash, elvish, fish, powershell, or zsh). Static: reads
+    /// no home and contacts no daemon; `--json` does not apply.
+    Completion {
+        /// Shell to generate completions for.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Daemon commands (WebSocket daemon; see crates/agents-daemon).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents daemon start\n  agents daemon stop\n  agents daemon pair --permissions viewer"
+    )]
     Daemon(DaemonCommands),
     /// Provider commands.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents provider ls\n  agents provider doctor"
+    )]
     Provider(ProviderCommands),
     /// Workspace commands.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents workspace ls\n  agents workspace create .\n  agents workspace pin <workspace-id>"
+    )]
     Workspace(WorkspaceCommands),
     /// Schedule commands.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents schedule ls\n  agents schedule create --prompt \"check CI\" --every-ms 3600000 --provider mock --cwd ."
+    )]
     Schedule(ScheduleCommands),
     /// Plugin commands (any-language process plugins, docs/plugins.md).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin ls\n  agents plugin validate ./my-plugin"
+    )]
     Plugin(PluginCommands),
     /// Connected-host registry commands (docs/connected-hosts.md).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents host ls\n  agents host probe <registration-id>"
+    )]
     Host(HostCommands),
     /// Skills selection commands (same controller as the daemon
     /// `agent.skills.*` RPCs; source `$AGENTS_SKILLS_SOURCE` or
     /// `<home>/skills-source`). Runs in this process; the
     /// `skills.lock` flock serializes it against a daemon
     /// reconcile on the same home.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents skills status\n  agents skills reconcile"
+    )]
     Skills(SkillsCommands),
     /// Forge commands (parity with daemon `forge.*` RPCs; the
     /// same repo/host/number trust gate runs before any forge
     /// CLI is spawned).
+    #[command(
+        after_help = "Examples:\n  agents forge github pr view --repo owner/repo --number 1\n  agents forge github issue create --repo owner/repo --title \"bug\""
+    )]
     Forge {
         /// github | gitlab | gitea
         #[arg(value_parser = ["github", "gitlab", "gitea"])]
@@ -462,6 +518,7 @@ enum AttentionCommands {
 enum QueueCommands {
     /// List an agent's queued messages (held state, dispatching
     /// rows included).
+    #[command(visible_alias = "ls")]
     List {
         /// Agent id whose queue to list.
         agent_id: String,
@@ -494,10 +551,18 @@ enum QueueCommands {
 #[derive(Subcommand)]
 enum ForgeCommands {
     /// Pull/merge request operations.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents forge github pr view --repo owner/repo --number 1\n  agents forge github pr merge --repo owner/repo --number 1"
+    )]
     Pr(ForgePrCommands),
     /// Issue operations.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents forge github issue create --repo owner/repo --title \"bug\"\n  agents forge github issue close --repo owner/repo --number 1"
+    )]
     Issue(ForgeIssueCommands),
 }
 
@@ -687,6 +752,7 @@ enum PermissionCommands {
 #[derive(Subcommand)]
 enum HostCommands {
     /// List registered hosts (credentials never shown).
+    #[command(visible_alias = "list")]
     Ls,
     /// Register a host (direct WebSocket, or SSH transport;
     /// routed through the daemon when it holds the home, so a
@@ -755,6 +821,7 @@ enum HostCommands {
     /// Remove a registration by id (routed through the daemon
     /// when it holds the home, so its cached link closes;
     /// otherwise direct registry update).
+    #[command(visible_alias = "delete")]
     Remove {
         /// Registration id from `host ls` (not the serverId).
         registration_id: String,
@@ -782,6 +849,7 @@ enum PluginCommands {
         force: bool,
     },
     /// Start configured plugins, list them with tools/hooks, stop them.
+    #[command(visible_alias = "list")]
     Ls,
     /// Call one plugin tool with JSON arguments.
     Call {
@@ -795,16 +863,32 @@ enum PluginCommands {
     },
     /// Plugin settings (persisted; a running daemon plugin sees
     /// them on its next host.settings.get).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin settings get <plugin-id>\n  agents plugin settings set <plugin-id> '{}'"
+    )]
     Settings(PluginSettingsCommands),
     /// Contributed usage sources.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin usage check <plugin-id> <source-id>\n  agents plugin usage reports"
+    )]
     Usage(PluginUsageCommands),
     /// Contributed provider surface.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin provider status <plugin-id> <provider-id>\n  agents plugin provider catalog <plugin-id> <provider-id>"
+    )]
     Provider(PluginProviderCommands),
     /// Contributed worktree manager.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin worktree create <plugin-id> '<json request>'"
+    )]
     Worktree(PluginWorktreeCommands),
     /// Logs from the running daemon's plugin (daemon-backed).
     Logs {
@@ -829,7 +913,11 @@ enum PluginCommands {
         plugin_id: String,
     },
     /// Tunnel providers in the running daemon (daemon-backed).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents plugin tunnel status <plugin-id> <provider-id>\n  agents plugin tunnel open <plugin-id> <provider-id> --id web --port 3000"
+    )]
     Tunnel(PluginTunnelCommands),
 }
 
@@ -943,6 +1031,7 @@ enum PluginWorktreeCommands {
         request: String,
     },
     /// Remove a plugin-managed worktree.
+    #[command(visible_alias = "delete")]
     Remove {
         /// Plugin id contributing the worktree manager.
         plugin_id: String,
@@ -978,6 +1067,13 @@ enum DaemonCommands {
         #[arg(long)]
         unsafe_disable_auth: bool,
     },
+    /// Stop the daemon holding this home (Unix): SIGTERM, but
+    /// only after its identity verifies (home flock held, pid
+    /// records and discovery agree, discovery serverId matches
+    /// this home, and on Linux the pid holds the home lock and
+    /// runs `agents-daemon`). An unverified holder is refused,
+    /// never signalled. No daemon is a reported no-op.
+    Stop,
     /// Create a pairing invitation code (shown once; single-use,
     /// expiring). Operates on the auth store in the daemon home, so it
     /// works while the daemon runs.
@@ -1017,10 +1113,18 @@ enum DaemonCommands {
     /// decides restart-required, and a providers patch
     /// reloads the live registry); otherwise applied to the
     /// file directly for the next start.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents daemon config get\n  agents daemon config update '{\"daemon\":{\"listen\":\"127.0.0.1:6768\"}}'"
+    )]
     Config(DaemonConfigCommands),
     /// Set/clear the persisted daemon password (never via argv).
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(
+        subcommand,
+        arg_required_else_help = true,
+        after_help = "Examples:\n  agents daemon password set --password-env AGENTS_DAEMON_PASSWORD\n  agents daemon password clear"
+    )]
     Password(DaemonPasswordCommands),
     /// List paired principals and their credentials (no secrets).
     Principals,
@@ -1081,6 +1185,7 @@ enum DaemonPasswordCommands {
 #[derive(Subcommand)]
 enum ProviderCommands {
     /// List providers and their availability.
+    #[command(visible_alias = "list")]
     Ls,
     /// Show one provider's catalog: models, modes, availability.
     /// A catalog entry carrying an `error` (broken config,
@@ -1106,6 +1211,7 @@ enum ProviderCommands {
 #[derive(Subcommand)]
 enum WorkspaceCommands {
     /// List workspaces.
+    #[command(visible_alias = "list")]
     Ls {
         /// Include archived workspaces (hidden by default;
         /// daemon `workspace.list` includeArchived parity).
@@ -1154,12 +1260,16 @@ enum WorkspaceCommands {
         /// Named `package.json` script to run.
         script: String,
     },
-    /// Pin a workspace to the top of the sidebar (`pinnedAt`).
+    /// Pin a workspace to the top of the sidebar (`pinnedAt`;
+    /// daemon `workspace.pin.set`): routed through the running
+    /// daemon when it holds the home.
     Pin {
         /// Workspace id to pin (from `workspace ls`).
         workspace_id: String,
     },
-    /// Clear a workspace's pin (`pinnedAt: null`).
+    /// Clear a workspace's pin (`pinnedAt: null`; daemon
+    /// `workspace.pin.set`): routed through the running daemon
+    /// when it holds the home.
     Unpin {
         /// Workspace id to unpin (from `workspace ls`).
         workspace_id: String,
@@ -1192,6 +1302,11 @@ enum WorkspaceCommands {
         metadata: String,
     },
     /// Shared host-local label catalog and assignments.
+    /// Mutations route through the daemon when it holds the
+    /// home; `labels ls` reads in-process.
+    #[command(
+        after_help = "Examples:\n  agents workspace labels ls\n  agents workspace labels create bug --color red\n  agents workspace labels set <workspace-id> bug"
+    )]
     Labels {
         #[command(subcommand)]
         command: LabelCommands,
@@ -1240,8 +1355,11 @@ enum WorkspaceCommands {
 #[command(arg_required_else_help = true)]
 enum LabelCommands {
     /// List the shared label catalog.
+    #[command(visible_alias = "list")]
     Ls,
-    /// Create a label (name is normalized; unique case-insensitively).
+    /// Create a label (name is normalized; unique
+    /// case-insensitively; daemon `workspace.labels.create`):
+    /// routed through the running daemon when it holds the home.
     Create {
         /// Label name (normalized; unique case-insensitively).
         name: String,
@@ -1250,7 +1368,9 @@ enum LabelCommands {
         color: String,
     },
     /// Rename and/or recolour a label in one commit; a rename
-    /// rewrites every assignment.
+    /// rewrites every assignment (daemon
+    /// `workspace.labels.update`): routed through the running
+    /// daemon when it holds the home.
     Update {
         /// Current label name.
         name: String,
@@ -1262,12 +1382,17 @@ enum LabelCommands {
         #[arg(long, value_parser = ["violet", "sky", "emerald", "orange", "pink", "indigo", "teal", "red", "amber", "blue"])]
         color: Option<String>,
     },
-    /// Delete a label and strip it from every assignment.
+    /// Delete a label and strip it from every assignment
+    /// (daemon `workspace.labels.delete`): routed through the
+    /// running daemon when it holds the home.
+    #[command(visible_alias = "remove")]
     Delete {
         /// Label name to delete (stripped from assignments).
         name: String,
     },
-    /// Replace a workspace's assignment (no names clears it).
+    /// Replace a workspace's assignment (no names clears it;
+    /// daemon `workspace.labels.set`): routed through the
+    /// running daemon when it holds the home.
     Set {
         /// Workspace id whose label assignment to replace.
         workspace_id: String,
@@ -1395,6 +1520,7 @@ enum ScheduleCommands {
         id: String,
     },
     /// Delete a schedule.
+    #[command(visible_alias = "remove")]
     Delete {
         /// Schedule id to delete (from `schedule ls`).
         id: String,
@@ -1592,7 +1718,8 @@ async fn agent_snapshot_payload(
     }
 }
 
-/// One workspace-setting operation (title/metadata) in the
+/// One workspace-setting operation (title/metadata/pin/
+/// labels-set) in the
 /// daemon RPC shape `{workspace: …}`: routed when the
 /// daemon holds the home, otherwise local; `fallback` is
 /// the daemon handler's per-operation error code.
@@ -1618,6 +1745,34 @@ where
     Ok(serde_json::json!({ "workspace": agents_core::workspace_wire_json(&workspace) }))
 }
 
+/// One label-catalog mutation (create/update/delete) in the
+/// CLI's bare-label shape: routed through the daemon when it
+/// holds the home (its `{label, labels}` RPC payload unwraps
+/// to the label the local path prints), otherwise local;
+/// `fallback` is the daemon handler's per-operation code.
+async fn routed_or_local_label_payload<F, Fut>(
+    home: &std::path::Path,
+    daemon_url: &str,
+    rpc: &str,
+    params: serde_json::Value,
+    fallback: &'static str,
+    local: F,
+) -> Result<serde_json::Value, agents_core::AgentsError>
+where
+    F: FnOnce(AgentsCore) -> Fut,
+    Fut:
+        std::future::Future<Output = Result<agents_core::WorkspaceLabel, agents_core::AgentsError>>,
+{
+    if let Some(payload) = routed(home, daemon_url, rpc, params, 40).await? {
+        return Ok(payload["label"].clone());
+    }
+    let core = build_core(home.to_path_buf(), StartMode::Secondary).await?;
+    let label = local(core)
+        .await
+        .map_err(|error| local_operation_error(error, fallback))?;
+    Ok(serde_json::to_value(&label).unwrap_or(serde_json::Value::Null))
+}
+
 /// Does a daemon hold this home (exclusive flock on
 /// `paseo.pid`)? Live-agent mutations must then route through
 /// it: a secondary core has no live session/queue, so e.g.
@@ -1630,6 +1785,207 @@ fn daemon_holds_home(home: &std::path::Path) -> bool {
     ["agents-core.pid", "paseo.pid"]
         .iter()
         .any(|name| agents_fs::file_lock::is_exclusively_locked(&home.join(name)).unwrap_or(true))
+}
+
+/// The pid named by the home pid-file record
+/// (`agents-core.pid`, else legacy `paseo.pid`), when a
+/// record parses. Diagnostic only — the flock is the
+/// authority (see `daemon_holds_home`).
+fn pid_file_pid(home: &std::path::Path) -> Option<u32> {
+    ["agents-core.pid", "paseo.pid"].iter().find_map(|name| {
+        let text = agents_core::read_to_string_capped(&home.join(name), 4096).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+        u32::try_from(record.get("pid")?.as_u64()?).ok()
+    })
+}
+
+/// The discovery record, trusted only while the home flock
+/// is held and its pid matches the pid-file record, so a
+/// stale file from a crashed daemon is never followed —
+/// the one trust rule URL resolution, `status`, and
+/// `daemon stop` share.
+fn trusted_discovery(home: &std::path::Path) -> Option<agents_daemon::discovery::DaemonDiscovery> {
+    if !daemon_holds_home(home) {
+        return None;
+    }
+    let found = agents_daemon::discovery::read_discovery(home)?;
+    (pid_file_pid(home) == Some(found.pid)).then_some(found)
+}
+
+/// Daemon presence for `agents status`: `running` is the
+/// home flock (a probe error fails closed, like routing);
+/// `listen` is the trusted discovery address, `null` when
+/// no daemon runs or its discovery record does not verify
+/// (held flock, missing/mismatched record — running, but
+/// the address is not claimed). On non-Unix there is no
+/// flock, so this reports not-running (the documented
+/// platform limitation routing shares).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonStatus {
+    running: bool,
+    listen: Option<String>,
+}
+
+fn daemon_status(home: &std::path::Path) -> DaemonStatus {
+    let running = daemon_holds_home(home);
+    let listen = if running {
+        trusted_discovery(home).map(|found| found.listen.to_string())
+    } else {
+        None
+    };
+    DaemonStatus { running, listen }
+}
+
+/// Human `status` daemon line value.
+fn daemon_status_line(status: &DaemonStatus) -> String {
+    match (status.running, &status.listen) {
+        (true, Some(listen)) => format!("running ({})", display_field(listen)),
+        (true, None) => "running (listen unknown)".to_string(),
+        (false, _) => "not running".to_string(),
+    }
+}
+
+/// Identity-verified daemon for `daemon stop`: `Ok(None)`
+/// when no daemon holds the home, `Ok(Some((pid, listen)))`
+/// only when every record agrees — flock held, discovery
+/// readable, every present pid record naming the discovery
+/// pid, discovery `serverId` matching this home's identity
+/// (the `AGENTS_CORE_SERVER_ID`/`PASEO_SERVER_ID` override
+/// or the `server-id` file), and on Linux the pid actually
+/// holding a home pid lock with an `agents-daemon` argv[0]
+/// (pid reuse must not signal an unrelated process). Any
+/// disagreement is a refusal naming the reason, never a
+/// signal. Unix only: no flock/SIGTERM elsewhere.
+fn verified_daemon(
+    home: &std::path::Path,
+) -> Result<Option<(u32, String)>, agents_core::AgentsError> {
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        Err(agents_core::AgentsError::Other(
+            "daemon stop is not supported on this platform (no home flock or SIGTERM);              stop the daemon process manually"
+                .to_string(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        if !daemon_holds_home(home) {
+            return Ok(None);
+        }
+        let refuse = |reason: &str| {
+            agents_core::AgentsError::Other(format!(
+                "a daemon holds this home but its identity could not be verified                  ({reason}); refusing to signal it — check `agents status` and stop                  the process manually if it is the daemon"
+            ))
+        };
+        let found = agents_daemon::discovery::read_discovery(home)
+            .ok_or_else(|| refuse("no readable daemon-listen.json discovery record"))?;
+        let pid = found.pid;
+        if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return Err(refuse("discovery pid is not a single other process"));
+        }
+        // Every present pid record must parse and agree; at
+        // least one must name the discovery pid.
+        let mut named = false;
+        for name in ["agents-core.pid", "paseo.pid"] {
+            match agents_core::read_to_string_capped(&home.join(name), 4096) {
+                Ok(text) => {
+                    let record_pid = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|record| {
+                            record
+                                .get("pid")
+                                .and_then(|pid| pid.as_u64())
+                                .and_then(|pid| u32::try_from(pid).ok())
+                        });
+                    match record_pid {
+                        Some(record_pid) if record_pid == pid => named = true,
+                        _ => return Err(refuse("pid records do not agree with discovery")),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(refuse("a pid record is unreadable")),
+            }
+        }
+        if !named {
+            return Err(refuse("no pid record names the discovery pid"));
+        }
+        // The discovery serverId must be this home's identity.
+        if found.server_id.is_empty() {
+            return Err(refuse("discovery record carries no serverId"));
+        }
+        let env_id = ["AGENTS_CORE_SERVER_ID", "PASEO_SERVER_ID"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let file_id = agents_core::read_to_string_capped(&home.join("server-id"), 4096)
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if env_id.as_deref() != Some(found.server_id.as_str())
+            && file_id.as_deref() != Some(found.server_id.as_str())
+        {
+            return Err(refuse(
+                "discovery serverId does not match this home's server identity",
+            ));
+        }
+        // Linux: the pid must hold a home pid lock and run
+        // the daemon binary. Where /proc is unavailable the
+        // flock + agreeing records above are the check.
+        if std::path::Path::new("/proc").exists() {
+            let cmdline = std::fs::File::open(format!("/proc/{pid}/cmdline")).and_then(|file| {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                file.take(64 * 1024).read_to_end(&mut buf)?;
+                Ok(buf)
+            });
+            let argv0 = match cmdline {
+                Ok(cmdline) => cmdline
+                    .split(|b| *b == 0)
+                    .next()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .unwrap_or_default(),
+                Err(_) => return Err(refuse("daemon process cmdline is unreadable")),
+            };
+            let argv0_name = std::path::Path::new(&argv0)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if argv0_name != "agents-daemon" {
+                return Err(refuse("discovery pid does not run agents-daemon"));
+            }
+            if !pid_holds_home_lock(pid, home) {
+                return Err(refuse("discovery pid does not hold the home lock"));
+            }
+        }
+        Ok(Some((pid, found.listen.to_string())))
+    }
+}
+
+/// Linux identity check for `daemon stop`: does `pid` hold
+/// an open fd on a home pid file (same device+inode)? The
+/// flock holder keeps that fd for its whole lifetime, so
+/// this ties the pid to this home, not just to a record.
+#[cfg(unix)]
+fn pid_holds_home_lock(pid: u32, home: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let lock_ids: Vec<(u64, u64)> = ["agents-core.pid", "paseo.pid"]
+        .iter()
+        .filter_map(|name| std::fs::metadata(home.join(name)).ok())
+        .map(|meta| (meta.dev(), meta.ino()))
+        .collect();
+    if lock_ids.is_empty() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        std::fs::read_link(entry.path())
+            .ok()
+            .and_then(|target| std::fs::metadata(target).ok())
+            .is_some_and(|meta| lock_ids.contains(&(meta.dev(), meta.ino())))
+    })
 }
 
 /// Resolve daemon URL: flag/env > trusted discovery file >
@@ -1665,26 +2021,17 @@ fn resolve_daemon_url(
         daemon_client::validate_explicit_daemon_url(url)?;
         return Ok(url.to_string());
     }
-    if daemon_holds_home(home) {
-        if let Some(found) = agents_daemon::discovery::read_discovery(home) {
-            let pid_record = ["agents-core.pid", "paseo.pid"].iter().find_map(|name| {
-                let text = agents_core::read_to_string_capped(&home.join(name), 4096).ok()?;
-                let record: serde_json::Value = serde_json::from_str(&text).ok()?;
-                record.get("pid").and_then(|pid| pid.as_u64())
-            });
-            if pid_record == Some(u64::from(found.pid)) {
-                let ip = found.listen.ip();
-                if ip.is_unspecified() || ip.is_loopback() {
-                    let host = if ip.is_unspecified() {
-                        "127.0.0.1".to_string()
-                    } else if ip.is_ipv6() {
-                        format!("[{ip}]")
-                    } else {
-                        ip.to_string()
-                    };
-                    return Ok(format!("ws://{host}:{}", found.listen.port()));
-                }
-            }
+    if let Some(found) = trusted_discovery(home) {
+        let ip = found.listen.ip();
+        if ip.is_unspecified() || ip.is_loopback() {
+            let host = if ip.is_unspecified() {
+                "127.0.0.1".to_string()
+            } else if ip.is_ipv6() {
+                format!("[{ip}]")
+            } else {
+                ip.to_string()
+            };
+            return Ok(format!("ws://{host}:{}", found.listen.port()));
         }
     }
     let listen = AgentsCore::new(CoreConfig::new(home.to_path_buf()))
@@ -2930,13 +3277,40 @@ fn status_json(
     agents: usize,
     running: usize,
     providers: &[String],
+    daemon: &DaemonStatus,
 ) -> serde_json::Value {
     serde_json::json!({
         "home": home.to_string_lossy(),
         "agents": agents,
         "running": running,
         "providers": providers,
+        "daemon": {
+            "running": daemon.running,
+            "listen": daemon.listen,
+        },
     })
+}
+
+/// Shell completion script for `agents`, generated from the
+/// clap tree so it can never drift from the real commands
+/// (aliases included). Static output: no home, no daemon.
+fn print_completion(shell: clap_complete::Shell) {
+    let mut command = Cli::command();
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "agents", &mut script);
+    write_stdout(&String::from_utf8_lossy(&script));
+}
+
+/// The completion request in a parsed command, if any:
+/// answered in `main` before home/daemon-URL resolution,
+/// like help — a bad `$AGENTS_CORE_HOME` or
+/// `$AGENTS_DAEMON_URL` must not break generating a script
+/// that reads neither.
+fn completion_shell(command: &Option<Commands>) -> Option<clap_complete::Shell> {
+    match command {
+        Some(Commands::Completion { shell }) => Some(*shell),
+        _ => None,
+    }
 }
 
 /// Bare `forge` / `forge <name>` help, printed before any
@@ -3094,6 +3468,10 @@ async fn main() {
         outln!();
         return;
     }
+    if let Some(shell) = completion_shell(&cli.command) {
+        print_completion(shell);
+        return;
+    }
     let json_mode = cli.json;
     let home = match CoreConfig::resolve_home_arg(cli.home.clone()) {
         Ok(home) => home,
@@ -3133,6 +3511,7 @@ async fn main() {
 const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("archive", "daemon if it holds home"),
     ("attention acknowledge", "daemon if it holds home"),
+    ("completion", "in-process"),
     ("create", "daemon if it holds home"),
     ("daemon config get", "daemon if it holds home"),
     ("daemon config update", "daemon if it holds home"),
@@ -3142,6 +3521,7 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("daemon principals", "in-process"),
     ("daemon revoke", "in-process"),
     ("daemon start", "in-process"),
+    ("daemon stop", "in-process"),
     ("delete", "daemon if it holds home"),
     ("detach", "daemon if it holds home"),
     ("forge issue close", "in-process"),
@@ -3211,19 +3591,19 @@ const EXPECTED_ROUTING: &[(&str, &str)] = &[
     ("workspace archive", "daemon if it holds home"),
     ("workspace create", "daemon if it holds home"),
     ("workspace inspect", "in-process"),
-    ("workspace labels create", "in-process"),
-    ("workspace labels delete", "in-process"),
+    ("workspace labels create", "daemon if it holds home"),
+    ("workspace labels delete", "daemon if it holds home"),
     ("workspace labels ls", "in-process"),
-    ("workspace labels set", "in-process"),
-    ("workspace labels update", "in-process"),
+    ("workspace labels set", "daemon if it holds home"),
+    ("workspace labels update", "daemon if it holds home"),
     ("workspace ls", "in-process"),
     ("workspace metadata", "daemon if it holds home"),
-    ("workspace pin", "in-process"),
+    ("workspace pin", "daemon if it holds home"),
     ("workspace restore", "daemon if it holds home"),
     ("workspace run-script", "daemon if it holds home"),
     ("workspace status", "daemon if it holds home"),
     ("workspace title", "daemon if it holds home"),
-    ("workspace unpin", "in-process"),
+    ("workspace unpin", "daemon if it holds home"),
 ];
 
 async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
@@ -5569,13 +5949,24 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 .filter(|s| s.record.last_status == agents_core::AgentStatus::Running)
                 .count();
             let providers = core.providers().await;
+            let daemon = daemon_status(&home);
             if json_mode {
-                print_json(true, &status_json(&home, agents.len(), running, &providers));
+                print_json(
+                    true,
+                    &status_json(&home, agents.len(), running, &providers, &daemon),
+                );
             } else {
                 outln!("home:      {}", display_field(&home.display()));
                 outln!("agents:    {} ({} running)", agents.len(), running);
                 outln!("providers: {}", display_list(&providers));
+                outln!("daemon:    {}", daemon_status_line(&daemon));
             }
+            Ok(())
+        }
+        Commands::Completion { shell } => {
+            // Answered in `main` before home/daemon-URL
+            // resolution; this arm keeps `run` total.
+            print_completion(shell);
             Ok(())
         }
         Commands::Daemon(DaemonCommands::Start {
@@ -5650,6 +6041,67 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 Ok(())
             }
+        }
+        Commands::Daemon(DaemonCommands::Stop) => {
+            match verified_daemon(&home)? {
+                None => {
+                    if json_mode {
+                        print_json(
+                            true,
+                            &serde_json::json!({
+                                "stopped": false,
+                                "running": false,
+                                "pid": null,
+                                "listen": null,
+                            }),
+                        );
+                    } else {
+                        outln!("daemon not running");
+                    }
+                }
+                Some((pid, listen)) => {
+                    // Re-verify immediately before signalling:
+                    // the holder must not have changed since
+                    // the first check.
+                    if verified_daemon(&home)? != Some((pid, listen.clone())) {
+                        return Err(agents_core::AgentsError::Other(
+                            "the daemon holding this home changed while verifying it;                              retry `agents daemon stop`"
+                                .to_string(),
+                        ));
+                    }
+                    if !signal_worker(pid) {
+                        return Err(agents_core::AgentsError::Other(format!(
+                            "could not signal daemon pid {pid} (it may already be gone)"
+                        )));
+                    }
+                    // The daemon shuts down cleanly on SIGTERM;
+                    // stopped means the home flock is released,
+                    // not merely that the signal was delivered.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    while daemon_holds_home(&home) {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(agents_core::AgentsError::Other(format!(
+                                "sent SIGTERM to daemon pid {pid} but it still holds                                  this home after 30s; check `agents status`"
+                            )));
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if json_mode {
+                        print_json(
+                            true,
+                            &serde_json::json!({
+                                "stopped": true,
+                                "running": false,
+                                "pid": pid,
+                                "listen": listen,
+                            }),
+                        );
+                    } else {
+                        outln!("daemon stopped (pid {pid}, {})", display_field(&listen));
+                    }
+                }
+            }
+            Ok(())
         }
         Commands::Daemon(DaemonCommands::Pair {
             permissions,
@@ -6744,22 +7196,42 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Pin { workspace_id }) => {
-            let core = build_core(home, StartMode::Secondary).await?;
-            let ws = core.set_workspace_pinned(&workspace_id, true).await?;
+            // Routed when the daemon holds the home (it
+            // publishes the change); `--json` keeps the bare
+            // workspace shape on both paths, unwrapping the
+            // RPC `{workspace}` payload.
+            let local_workspace_id = workspace_id.clone();
+            let payload = routed_or_local_workspace_payload(
+                &home,
+                &daemon_url,
+                "workspace.pin.set",
+                serde_json::json!({"workspaceId": &workspace_id, "pinned": true}),
+                "workspace_pin_set_failed",
+                |core| async move { core.set_workspace_pinned(&local_workspace_id, true).await },
+            )
+            .await?;
             if json_mode {
-                print_json(true, &ws);
+                print_json(true, &payload["workspace"]);
             } else {
-                outln!("{}  pinned", display_field(&ws.workspace_id));
+                outln!("{}  pinned", display_field(&workspace_id));
             }
             Ok(())
         }
         Commands::Workspace(WorkspaceCommands::Unpin { workspace_id }) => {
-            let core = build_core(home, StartMode::Secondary).await?;
-            let ws = core.set_workspace_pinned(&workspace_id, false).await?;
+            let local_workspace_id = workspace_id.clone();
+            let payload = routed_or_local_workspace_payload(
+                &home,
+                &daemon_url,
+                "workspace.pin.set",
+                serde_json::json!({"workspaceId": &workspace_id, "pinned": false}),
+                "workspace_pin_set_failed",
+                |core| async move { core.set_workspace_pinned(&local_workspace_id, false).await },
+            )
+            .await?;
             if json_mode {
-                print_json(true, &ws);
+                print_json(true, &payload["workspace"]);
             } else {
-                outln!("{}  unpinned", display_field(&ws.workspace_id));
+                outln!("{}  unpinned", display_field(&workspace_id));
             }
             Ok(())
         }
@@ -6859,16 +7331,32 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         }
                     }
                 }
+                // Mutations route through the daemon when it
+                // holds the home (title/metadata parity: the
+                // daemon publishes and its catalog is live);
+                // `--json` keeps the bare label/workspace
+                // shape on both paths. `labels ls` above stays
+                // an in-process read.
                 LabelCommands::Create { name, color } => {
-                    let core = build_core(home, StartMode::Secondary).await?;
-                    let label = core.create_workspace_label(&name, &color).await?;
+                    let (local_name, local_color) = (name.clone(), color.clone());
+                    let label = routed_or_local_label_payload(
+                        &home,
+                        &daemon_url,
+                        "workspace.labels.create",
+                        serde_json::json!({"name": &name, "color": &color}),
+                        "workspace_labels_create_failed",
+                        |core| async move {
+                            core.create_workspace_label(&local_name, &local_color).await
+                        },
+                    )
+                    .await?;
                     if json_mode {
                         print_json(true, &label);
                     } else {
                         outln!(
                             "{}  {}",
-                            display_field(&label.name),
-                            display_field(&label.color)
+                            display_field(label["name"].as_str().unwrap_or_default()),
+                            display_field(label["color"].as_str().unwrap_or_default())
                         );
                     }
                 }
@@ -6877,42 +7365,99 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     new_name,
                     color,
                 } => {
-                    let core = build_core(home, StartMode::Secondary).await?;
-                    let label = core
-                        .update_workspace_label(&name, new_name.as_deref(), color.as_deref())
-                        .await?;
+                    let (local_name, local_new_name, local_color) =
+                        (name.clone(), new_name.clone(), color.clone());
+                    let label = routed_or_local_label_payload(
+                        &home,
+                        &daemon_url,
+                        "workspace.labels.update",
+                        serde_json::json!({
+                            "name": &name,
+                            "newName": &new_name,
+                            "color": &color,
+                        }),
+                        "workspace_labels_update_failed",
+                        |core| async move {
+                            core.update_workspace_label(
+                                &local_name,
+                                local_new_name.as_deref(),
+                                local_color.as_deref(),
+                            )
+                            .await
+                        },
+                    )
+                    .await?;
                     if json_mode {
                         print_json(true, &label);
                     } else {
                         outln!(
                             "{}  {}",
-                            display_field(&label.name),
-                            display_field(&label.color)
+                            display_field(label["name"].as_str().unwrap_or_default()),
+                            display_field(label["color"].as_str().unwrap_or_default())
                         );
                     }
                 }
                 LabelCommands::Delete { name } => {
-                    let core = build_core(home, StartMode::Secondary).await?;
-                    let label = core.delete_workspace_label(&name).await?;
+                    let local_name = name.clone();
+                    let label = routed_or_local_label_payload(
+                        &home,
+                        &daemon_url,
+                        "workspace.labels.delete",
+                        serde_json::json!({"name": &name}),
+                        "workspace_labels_delete_failed",
+                        |core| async move { core.delete_workspace_label(&local_name).await },
+                    )
+                    .await?;
                     if json_mode {
                         print_json(true, &label);
                     } else {
-                        outln!("{}  deleted", display_field(&label.name));
+                        outln!(
+                            "{}  deleted",
+                            display_field(label["name"].as_str().unwrap_or_default())
+                        );
                     }
                 }
                 LabelCommands::Set {
                     workspace_id,
                     names,
                 } => {
-                    let core = build_core(home, StartMode::Secondary).await?;
-                    let ws = core.set_workspace_labels(&workspace_id, &names).await?;
+                    // The daemon caps one set at 1024 entries;
+                    // refuse before routing so the local path
+                    // gives the same usage error.
+                    if names.len() > 1024 {
+                        return Err(agents_core::AgentsError::InvalidConfig(
+                            "workspace labels set accepts at most 1024 label names".into(),
+                        ));
+                    }
+                    let (local_workspace_id, local_names) = (workspace_id.clone(), names.clone());
+                    let payload = routed_or_local_workspace_payload(
+                        &home,
+                        &daemon_url,
+                        "workspace.labels.set",
+                        serde_json::json!({"workspaceId": &workspace_id, "labels": &names}),
+                        "workspace_labels_set_failed",
+                        |core| async move {
+                            core.set_workspace_labels(&local_workspace_id, &local_names)
+                                .await
+                        },
+                    )
+                    .await?;
                     if json_mode {
-                        print_json(true, &ws);
+                        print_json(true, &payload["workspace"]);
                     } else {
+                        let labels: Vec<String> = payload["workspace"]["labels"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         outln!(
                             "{}  {}",
-                            display_field(&ws.workspace_id),
-                            display_list(ws.labels.as_deref().unwrap_or(&[]))
+                            display_field(&workspace_id),
+                            display_list(&labels)
                         );
                     }
                 }
@@ -8492,13 +9037,56 @@ mod cli_taxonomy_tests {
             let home = PathBuf::from(std::ffi::OsString::from_vec(vec![
                 b'/', b'h', 0xff, b'/', b'x',
             ]));
-            let doc = status_json(&home, 2, 1, &["mock".to_string()]);
+            let daemon = DaemonStatus {
+                running: true,
+                listen: Some("127.0.0.1:6767".to_string()),
+            };
+            let doc = status_json(&home, 2, 1, &["mock".to_string()], &daemon);
             assert_eq!(doc["home"], serde_json::json!("/h\u{fffd}/x"));
             assert_eq!(doc["agents"], 2);
             assert_eq!(doc["running"], 1);
+            assert_eq!(
+                doc["daemon"],
+                serde_json::json!({"running": true, "listen": "127.0.0.1:6767"})
+            );
         }
-        let doc = status_json(std::path::Path::new("/home/u"), 0, 0, &[]);
+        let doc = status_json(
+            std::path::Path::new("/home/u"),
+            0,
+            0,
+            &[],
+            &DaemonStatus {
+                running: false,
+                listen: None,
+            },
+        );
         assert_eq!(doc["home"], serde_json::json!("/home/u"));
+        assert_eq!(
+            doc["daemon"],
+            serde_json::json!({"running": false, "listen": null})
+        );
+        // Human daemon line spellings.
+        assert_eq!(
+            daemon_status_line(&DaemonStatus {
+                running: true,
+                listen: Some("127.0.0.1:6767".into())
+            }),
+            "running (127.0.0.1:6767)"
+        );
+        assert_eq!(
+            daemon_status_line(&DaemonStatus {
+                running: true,
+                listen: None
+            }),
+            "running (listen unknown)"
+        );
+        assert_eq!(
+            daemon_status_line(&DaemonStatus {
+                running: false,
+                listen: None
+            }),
+            "not running"
+        );
     }
 
     #[test]
@@ -9028,6 +9616,190 @@ mod cli_doc_tests {
         );
     }
 
+    /// Aliases are consistent: every `ls` answers to `list`
+    /// (and `queue list` to `ls`), every `delete` to `remove`
+    /// and every `remove` to `delete`, all visible in help.
+    #[test]
+    fn list_remove_aliases_are_consistent() {
+        fn walk(command: &clap::Command, path: &str, bad: &mut Vec<String>) {
+            for sub in command
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+            {
+                let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+                let want = match sub.get_name() {
+                    "ls" => Some("list"),
+                    "list" => Some("ls"),
+                    "delete" => Some("remove"),
+                    "remove" => Some("delete"),
+                    _ => None,
+                };
+                if let Some(want) = want {
+                    if !aliases.contains(&want) {
+                        bad.push(format!(
+                            "{path} {}: missing visible alias {want}",
+                            sub.get_name()
+                        ));
+                    }
+                }
+                walk(sub, &format!("{path} {}", sub.get_name()), bad);
+            }
+        }
+        let mut bad = Vec::new();
+        walk(&Cli::command(), "agents", &mut bad);
+        assert!(bad.is_empty(), "alias drift:\n{}", bad.join("\n"));
+        // The aliases parse to the canonical commands.
+        for args in [
+            vec!["agents", "list"],
+            vec!["agents", "remove", "a1"],
+            vec!["agents", "queue", "ls", "a1"],
+            vec!["agents", "workspace", "list"],
+            vec!["agents", "workspace", "labels", "list"],
+            vec!["agents", "workspace", "labels", "remove", "bug"],
+            vec!["agents", "schedule", "remove", "s1"],
+            vec!["agents", "host", "delete", "h1"],
+            vec!["agents", "provider", "list"],
+            vec!["agents", "plugin", "list"],
+            vec!["agents", "plugin", "worktree", "delete", "p", "{}"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    /// Top-level and every group command carry an `Examples:`
+    /// after-help block; a new group without one fails here.
+    #[test]
+    fn top_and_groups_have_examples() {
+        fn walk(command: &clap::Command, path: &str, bad: &mut Vec<String>) {
+            let is_group = command
+                .get_subcommands()
+                .any(|sub| sub.get_name() != "help");
+            if is_group {
+                let after = command
+                    .get_after_long_help()
+                    .or_else(|| command.get_after_help())
+                    .map(|text| text.to_string())
+                    .unwrap_or_default();
+                if !after.contains("Examples:") || !after.contains("agents ") {
+                    bad.push(format!("{path}: no Examples after_help"));
+                }
+            }
+            for sub in command
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+            {
+                walk(sub, &format!("{path} {}", sub.get_name()), bad);
+            }
+        }
+        let mut bad = Vec::new();
+        walk(&Cli::command(), "agents", &mut bad);
+        assert!(bad.is_empty(), "examples drift:\n{}", bad.join("\n"));
+    }
+
+    /// `completion <shell>` parses for every shell, rejects
+    /// others, and generates a script naming the real tree.
+    #[test]
+    fn completion_shells_generate() {
+        for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+            let cli = Cli::try_parse_from(["agents", "completion", shell]).unwrap();
+            assert!(completion_shell(&cli.command).is_some(), "{shell}");
+            let mut command = Cli::command();
+            let mut script = Vec::new();
+            clap_complete::generate(
+                completion_shell(&cli.command).unwrap(),
+                &mut command,
+                "agents",
+                &mut script,
+            );
+            let script = String::from_utf8(script).unwrap();
+            assert!(script.contains("agents"), "{shell}");
+            assert!(script.contains("workspace"), "{shell}: {script:.200}");
+            assert!(script.contains("completion"), "{shell}");
+        }
+        assert!(Cli::try_parse_from(["agents", "completion", "tcsh"]).is_err());
+        assert!(Cli::try_parse_from(["agents", "completion"]).is_err());
+    }
+
+    /// Daemon presence from flock + trusted discovery, and
+    /// `daemon stop` identity refusals: stale records never
+    /// read as running, a held flock with unverified records
+    /// reads running/listen-unknown and refuses to signal.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_status_flock_discovery_and_stop_refusals() {
+        let home = std::env::temp_dir().join(format!(
+            "agents-cli-daemon-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let pid = std::process::id();
+        let write_discovery = |record_pid: u32, server_id: &str| {
+            std::fs::write(
+                home.join("daemon-listen.json"),
+                serde_json::json!({
+                    "version": 1,
+                    "pid": record_pid,
+                    "listen": "127.0.0.1:6767",
+                    "serverId": server_id,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        // Stale discovery + pid record, no flock: not running,
+        // stop is the no-op, never a signal to the named pid.
+        write_discovery(pid, "srv-1");
+        std::fs::write(
+            home.join("agents-core.pid"),
+            serde_json::json!({"pid": pid}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            daemon_status(&home),
+            DaemonStatus {
+                running: false,
+                listen: None
+            }
+        );
+        assert_eq!(verified_daemon(&home).unwrap(), None);
+
+        // Hold the flock like a daemon, records agreeing:
+        // running with the discovery listen.
+        let mut lock = agents_fs::file_lock::FileLock::try_acquire(&home.join("agents-core.pid"))
+            .unwrap()
+            .unwrap();
+        lock.write_contents(serde_json::json!({"pid": pid}).to_string().as_bytes())
+            .unwrap();
+        assert_eq!(
+            daemon_status(&home),
+            DaemonStatus {
+                running: true,
+                listen: Some("127.0.0.1:6767".to_string())
+            }
+        );
+        // But stop still refuses: this test process is not an
+        // agents-daemon and the server identity does not
+        // verify — and nothing is signalled (we are alive).
+        let err = verified_daemon(&home).unwrap_err();
+        assert!(err.to_string().contains("refusing to signal"), "{err}");
+        // Discovery pid mismatch: running, listen unknown.
+        write_discovery(pid + 1, "srv-1");
+        assert_eq!(
+            daemon_status(&home),
+            DaemonStatus {
+                running: true,
+                listen: None
+            }
+        );
+        assert!(verified_daemon(&home).is_err());
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Grep-level honesty pins for doc statements that were
     /// wrong against the code (loop 49 audit): each corrected
     /// claim stays, each false claim stays out. Behavioural
@@ -9095,7 +9867,15 @@ mod cli_doc_tests {
             "Human `plugin ls` prints the lowercase status spelling",
             "with empty output reports `null`, never",
             "`broken (exit 1)` for a nonzero",
-            "`status --json` prints `{home, agents, running, providers}`",
+            "`status --json` prints `{home, agents, running, providers,",
+            "daemon: {running, listen}}`",
+            "`daemon stop` (Unix) stops the daemon holding this home",
+            "An unverified holder is",
+            "`agents completion <bash|elvish|fish|powershell|zsh>` prints a",
+            "every `ls` also answers to",
+            "`workspace.pin.set` /",
+            "bare",
+            "`{name, color}` label",
             "a corrupt `server-id` / invalid `AGENTS_CORE_SERVER_ID`",
             "an OS bind",
             "forge` and `agents forge <name>` print forge help and exit",

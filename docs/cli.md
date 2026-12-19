@@ -72,12 +72,28 @@ moves a command between classes.
 `agents forge <github|gitlab|gitea> pr|issue ...` takes the forge
 as a positional, so its paths below omit it; see
 [forge-providers.md](forge-providers.md) for the forge matrix.
+The table lists canonical names: every `ls` also answers to
+`list` (and `queue list` to `ls`), and every `delete` also
+answers to `remove` (and every `remove` to `delete`) — visible
+aliases, shown in `--help`, with no behavior difference.
+`agents completion <bash|elvish|fish|powershell|zsh>` prints a
+shell completion script generated from the clap tree (aliases
+included) to stdout; it is static — it reads no home and
+contacts no daemon, so a bad `$AGENTS_CORE_HOME` or
+`$AGENTS_DAEMON_URL` does not break it, and `--json` does not
+apply. Redirect it where your shell loads completions, e.g.
+```bash
+agents completion bash > \
+  ~/.local/share/bash-completion/completions/agents
+```
+Top-level and group `--help` end with an `Examples:` block.
 
 <!-- cli-commands:begin -->
 | Command | Routing |
 | --- | --- |
 | `archive` | daemon if it holds home |
 | `attention acknowledge` | daemon if it holds home |
+| `completion` | in-process |
 | `create` | daemon if it holds home |
 | `daemon config get` | daemon if it holds home |
 | `daemon config update` | daemon if it holds home |
@@ -87,6 +103,7 @@ as a positional, so its paths below omit it; see
 | `daemon principals` | in-process |
 | `daemon revoke` | in-process |
 | `daemon start` | in-process |
+| `daemon stop` | in-process |
 | `delete` | daemon if it holds home |
 | `detach` | daemon if it holds home |
 | `forge issue close` | in-process |
@@ -156,19 +173,19 @@ as a positional, so its paths below omit it; see
 | `workspace archive` | daemon if it holds home |
 | `workspace create` | daemon if it holds home |
 | `workspace inspect` | in-process |
-| `workspace labels create` | in-process |
-| `workspace labels delete` | in-process |
+| `workspace labels create` | daemon if it holds home |
+| `workspace labels delete` | daemon if it holds home |
 | `workspace labels ls` | in-process |
-| `workspace labels set` | in-process |
-| `workspace labels update` | in-process |
+| `workspace labels set` | daemon if it holds home |
+| `workspace labels update` | daemon if it holds home |
 | `workspace ls` | in-process |
 | `workspace metadata` | daemon if it holds home |
-| `workspace pin` | in-process |
+| `workspace pin` | daemon if it holds home |
 | `workspace restore` | daemon if it holds home |
 | `workspace run-script` | daemon if it holds home |
 | `workspace status` | daemon if it holds home |
 | `workspace title` | daemon if it holds home |
-| `workspace unpin` | in-process |
+| `workspace unpin` | daemon if it holds home |
 <!-- cli-commands:end -->
 
 ## Create/run flags
@@ -328,19 +345,28 @@ the one cap core/RPC/CLI share): an all-empty list
 `mode <agent-id> <mode-id>`, `model <agent-id>
 <model-id>|--clear`, `metadata <agent-id> '<json object>'`,
 `detach <agent-id>`, `attention acknowledge <agent-id>`,
-`workspace title <workspace-id> <title>|--clear`, and
-`workspace metadata <workspace-id> '<json object>'` are the
+`workspace title <workspace-id> <title>|--clear`,
+`workspace metadata <workspace-id> '<json object>'`,
+`workspace pin|unpin <workspace-id>`, and the label mutations
+`workspace labels create|update|delete|set` are the
 CLI forms of the daemon `agent.mode.set` / `agent.model.set`
 / `agent.metadata.update` / `agent.detach` /
 `agent.attention.acknowledge` / `workspace.title.set` /
-`workspace.metadata.update` RPCs. All route through the
-daemon when it holds the home — a live session applies
+`workspace.metadata.update` / `workspace.pin.set` /
+`workspace.labels.create|update|delete|set` RPCs. All route
+through the daemon when it holds the home — a live session applies
 mode/model there, and the daemon publishes the state change
 — and run in a secondary core otherwise. `--json` prints
 the RPC payload on both paths: `{"agent": …}` (the one
 `agent_wire_json` projection) for the agent commands,
 `{"workspace": …}` (the redacted workspace wire view) for
-the workspace ones. Human output is one line naming the
+the workspace title/metadata ones. Pin/unpin, `labels set`,
+and the label catalog mutations keep their established bare
+shapes on both paths — the bare workspace object, the bare
+`{name, color}` label — unwrapping the RPC
+`{workspace}` / `{label, labels}` payloads when routed.
+`workspace labels ls` stays an in-process read of the shared
+catalog. Human output is one line naming the
 change. `detach` removes a subagent's parent/open-tab
 labels (it keeps its cwd/workspace and behaves like a root
 agent); it is not `run --detach`. `attention acknowledge`
@@ -358,8 +384,13 @@ agent/workspace ids are exit `3`
 other failures keep the daemon handler's per-operation code
 (`agent_lifecycle_failed`, `agent_metadata_update_failed`,
 `workspace_title_set_failed`,
-`workspace_metadata_update_failed`) at exit `1`, local and
-routed alike.
+`workspace_metadata_update_failed`, `workspace_pin_set_failed`,
+`workspace_labels_create|update|delete|set_failed`) at exit
+`1`, local and routed alike; label not-found/invalid keep
+their typed codes and exits (`workspace_label_not_found` `3`,
+`workspace_label_invalid` `2`) on both paths, and
+`labels set` over 1024 names is `invalid_config` (exit `2`)
+before routing, matching the daemon cap.
 
 `workspace run-script <workspace-id> <script>` runs a named
 `package.json` script in the workspace (daemon
@@ -463,10 +494,12 @@ appear alongside the built-ins.
 instead of human text. Foreground `run --json` suppresses the text
 stream so stdout is pure JSON, and `schedule pause|resume|delete
 --json` print the schedule (or `{scheduleId, deleted: true}`)
-instead of the text line. `schedule list` is an alias for
-`schedule ls` (the table lists the canonical name). Exceptions:
-`daemon start` prints plain text regardless, `workspace inspect`
-and `daemon config get` always print pretty JSON, and help/version output (`--help`,
+instead of the text line. `list`/`ls` and `remove`/`delete`
+are visible aliases (see Routing; the table lists canonical
+names). Exceptions: `daemon start` and `completion <shell>`
+print plain text regardless, `workspace inspect` and
+`daemon config get` always print pretty JSON, and
+help/version output (`--help`,
 `--version`, bare/group commands) is plain text exiting `0` even
 with `--json`. Forge commands print their JSON payload with or
 without `--json`, and so do the plugin payload commands:
@@ -478,10 +511,36 @@ without `--json`, and so do the plugin payload commands:
 (`plugin ls|logs|restart|reload|stop` and
 `plugin validate|init` have human text without the flag).
 
-`status --json` prints `{home, agents, running, providers}`
-with `home` always a string: a non-UTF-8 home (a valid path,
-honored byte-for-byte) renders in its lossy
-replacement-character spelling, like human output.
+`status --json` prints `{home, agents, running, providers,
+daemon: {running, listen}}` with `home` always a string: a
+non-UTF-8 home (a valid path, honored byte-for-byte) renders
+in its lossy replacement-character spelling, like human
+output. `daemon.running` is the home flock a daemon holds;
+`daemon.listen` is its bound address (`"127.0.0.1:6767"`) from
+the discovery record, trusted only while the flock is held
+and the discovery pid matches the pid-file record — a stale
+record from a crashed daemon reports `running: false,
+listen: null`, and a held flock whose record does not verify
+reports `running: true, listen: null` rather than claiming an
+address. Human `status` ends with the same fact as a
+`daemon:` line (`running (<listen>)`, `running (listen
+unknown)`, or `not running`). On non-Unix there is no flock,
+so `daemon` reports not-running (the platform limitation
+routing shares).
+
+`daemon stop` (Unix) stops the daemon holding this home: it
+SIGTERMs the pid only after identity verifies — flock held,
+every present pid record agreeing with the discovery pid,
+discovery `serverId` matching this home's identity (the
+`AGENTS_CORE_SERVER_ID`/`PASEO_SERVER_ID` override or the
+`server-id` file), and on Linux the pid holding a home pid
+lock while running `agents-daemon`. An unverified holder is
+refused (exit `1`, nothing signalled); re-verification runs
+immediately before the signal. Success waits for the flock
+to release (30s bound) and prints `{stopped: true, running:
+false, pid, listen}` under `--json`; no daemon is a reported
+no-op (`{stopped: false, running: false, pid: null, listen:
+null}`, exit `0`).
 Routed and local `--json` shapes match: agent documents
 (`create`/`archive`/`fork`/`ls`/`inspect`) are the one core projection
 (`agent_wire_json`) on both paths — local output previously
@@ -621,7 +680,9 @@ The matrix in detail:
   `unknown_branch`): agent
   archive/delete, `permission respond`, and every other
   agent command (mode/model/metadata/detach/attention
-  included), workspace archive/restore/inspect/title/metadata,
+  included), workspace archive/restore/inspect/title/metadata/
+  pin/unpin and `workspace labels set` naming an unknown
+  workspace,
   schedule
   pause/resume/delete/update, host probe/update/remove,
   plugin commands naming an unknown plugin, daemon revoke of
