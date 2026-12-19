@@ -750,6 +750,10 @@ pub struct SessionState {
     /// Per-session forge CLI slots (see MAX_FORGE_PER_SESSION):
     /// one session must not monopolize the daemon-wide forge cap.
     pub forge_slots: Option<Arc<tokio::sync::Semaphore>>,
+    /// Per-session plugin-reload resolve slots (see
+    /// MAX_PLUGIN_RELOAD_PER_SESSION): one session must not
+    /// pin every daemon-wide git-resolve slot.
+    pub plugin_reload_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Bumped on every admission and eviction. A spawned long
     /// RPC captures it at dispatch and rechecks before running:
     /// revocation (or channel close) between dispatch and
@@ -812,6 +816,7 @@ impl std::fmt::Debug for SessionState {
             .field("virtual_channel", &self.virtual_channel)
             .field("long_rpc_slots", &self.long_rpc_slots)
             .field("forge_slots", &self.forge_slots)
+            .field("plugin_reload_slots", &self.plugin_reload_slots)
             .field("admission_generation", &self.admission_generation)
             .field("authority_epoch", &self.authority_epoch)
             .field("long_rpc_tasks", &self.long_rpc_tasks)
@@ -1006,6 +1011,17 @@ pub const MAX_LONG_RPCS_PER_SESSION: usize = 16;
 /// let one session pin all 8 slots for a minute.
 pub const MAX_FORGE_PER_SESSION: usize = 2;
 pub const MAX_FORGE_GLOBAL: usize = 8;
+/// Concurrent `plugin.reload` source resolves per session /
+/// daemon-wide. A git resolve runs up to 300s per git
+/// command on the blocking pool; the long-RPC caps alone
+/// (16/session, 64 global) let reload churn pin that many
+/// clones/fetches, and aborting the handler frees the
+/// long-RPC permits while the blocking git work is still
+/// detached. These dedicated permits move into the blocking
+/// resolve closure, so they release only when the git work
+/// actually exits (see `plugin_reload_gated`).
+pub const MAX_PLUGIN_RELOAD_PER_SESSION: usize = 2;
+pub const MAX_PLUGIN_RELOAD_GLOBAL: usize = 8;
 
 /// Spawned long RPCs in flight daemon-wide, across every
 /// session and virtual channel, before `resource_limit`
@@ -1022,7 +1038,8 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// persist/remove + map insert/remove, skills
 /// convergence/import, agent archive/delete teardown,
 /// agent metadata/detach/acknowledge/mode/model, workspace
-/// title/pin/metadata/labels, agent timeline-rewind/fork)
+/// title/pin/metadata/labels, agent timeline-rewind/fork,
+/// plugin reload resolve + registration replace)
 /// run behind a [`CommitGate`]:
 /// aborting the handler while the unit is still queued
 /// cancels it before anything commits, and aborting after
@@ -1039,7 +1056,10 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// worktree/workspace commit point, and agent
 /// timeline-rewind/fork claim at their journal and
 /// recheck before the provider cut/fork and before
-/// retire/publish (see `agents_core::CommitGuard`).
+/// retire/publish, and plugin reload claims before stopping
+/// the old generation and rechecks before registering,
+/// spawning, and after initialize (see
+/// `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -2200,7 +2220,8 @@ fn capture_pairing_issuer_snapshot(
 /// `notifyOnFinish` persist, workspace
 /// create/archive/unarchive/restore/title/pin/metadata/
 /// labels; plugin.settings.set rechecks the epoch inside
-/// its blocking write closure instead) or at its
+/// its blocking write closure instead, plugin.reload
+/// claims inside the registration replace) or at its
 /// point of no return (agent archive after the operation
 /// lock, agent mode/model before the provider apply, the
 /// worktree commit points of workspace create/archive/
@@ -5195,6 +5216,214 @@ async fn gitea_rpc<F>(
         ),
         Err(e) => err(out, request_id, "forge_error", &e.to_string()),
     }
+}
+
+static PLUGIN_RELOAD_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+/// Acquire per-session (2) then daemon-wide (8) plugin-reload
+/// resolve slots; try-acquire only, past either cap the
+/// caller answers `resource_limit` instead of queueing
+/// behind 300s-per-command git resolves.
+async fn plugin_reload_slots(
+    session: &Arc<Mutex<SessionState>>,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let session_slots = {
+        let mut s = session.lock().await;
+        s.plugin_reload_slots
+            .get_or_insert_with(|| {
+                Arc::new(tokio::sync::Semaphore::new(MAX_PLUGIN_RELOAD_PER_SESSION))
+            })
+            .clone()
+    };
+    let session_permit = session_slots.try_acquire_owned().ok()?;
+    let global_permit = PLUGIN_RELOAD_SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PLUGIN_RELOAD_GLOBAL)))
+        .clone()
+        .try_acquire_owned()
+        .ok()?;
+    Some((session_permit, global_permit))
+}
+
+/// Two config entries are the same reload target only when
+/// every field the resolve/replace consumes is identical:
+/// source shape (`source`/`path`/`url`/`ref`/`subdir`),
+/// `enabled`, the operator grant, the initial settings, and
+/// any unknown keys (a typo introduced mid-resolve must not
+/// be silently ignored by the stale entry).
+fn plugin_reload_entry_matches(
+    expected: &agents_core::PluginSourceConfig,
+    fresh: &agents_core::PluginSourceConfig,
+) -> bool {
+    expected.source == fresh.source
+        && expected.path == fresh.path
+        && expected.url == fresh.url
+        && expected.git_ref == fresh.git_ref
+        && expected.subdir == fresh.subdir
+        && expected.enabled == fresh.enabled
+        && expected.permissions == fresh.permissions
+        && expected.settings == fresh.settings
+        && expected.extra == fresh.extra
+}
+
+/// Validate one `plugin.reload` config read. With
+/// `expected: None` (the read that starts the reload) this
+/// is the entry gate: plugins enabled, entry present and
+/// enabled, no typo'd keys. With `expected: Some(entry)`
+/// (the re-read after source resolution, which can spend
+/// minutes in git clone/fetch) the fresh entry must still
+/// pass that gate *and* be identical to the entry the
+/// source was resolved from: an operator who disabled the
+/// plugin, narrowed its grant, changed its settings, or
+/// pointed it at another source mid-resolve must not get a
+/// fresh generation spawned from the stale wider entry —
+/// the reload refuses and the operator retries against the
+/// config now on disk. `Err` is the wire `(code, message)`.
+fn validate_plugin_reload_config(
+    config: &agents_core::DaemonConfig,
+    plugin_id: &str,
+    expected: Option<&agents_core::PluginSourceConfig>,
+) -> Result<agents_core::PluginSourceConfig, (&'static str, String)> {
+    if !config.plugins_enabled {
+        return Err((
+            "plugins_disabled",
+            "plugins are disabled: set pluginsEnabled=true in config.json".to_string(),
+        ));
+    }
+    let Some(entry) = config.plugins.get(plugin_id).cloned() else {
+        return Err((
+            "plugin_not_found",
+            format!("no plugin '{plugin_id}' in config.json"),
+        ));
+    };
+    if !entry.enabled {
+        return Err((
+            "plugins_disabled",
+            format!("plugin '{plugin_id}' is disabled in config.json"),
+        ));
+    }
+    let typos = entry.typo_keys();
+    if !typos.is_empty() {
+        let detail = typos
+            .iter()
+            .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err((
+            "plugin_error",
+            format!("plugin config has unknown near-miss key(s): {detail}"),
+        ));
+    }
+    if let Some(expected) = expected {
+        if !plugin_reload_entry_matches(expected, &entry) {
+            return Err((
+                "plugin_error",
+                format!(
+                    "plugin '{plugin_id}' config changed during reload; \
+                     retry the reload"
+                ),
+            ));
+        }
+    }
+    Ok(entry)
+}
+
+/// The committing half of `plugin.reload`, run as one
+/// detached gated unit (see `run_detached_gated`): resolve
+/// the source off-executor, re-read config and require the
+/// entry unchanged, recheck the epoch, then replace the
+/// registration behind the same guard (which claims again
+/// inside the replace at its shutdown/register/spawn/
+/// initialize points).
+///
+/// The reload permits move INTO the blocking resolve
+/// closure: aborting the handler cannot recall a started
+/// `spawn_blocking`, so permits held by the async side
+/// would release while the git clone/fetch (300s per
+/// command) is still detached — cap bypass by disconnect
+/// churn. Held in the closure they release only at git
+/// exit. Cancellation rides the handler-side `CancelOnDrop`
+/// guard: abort/drop before the replace claim cancels the
+/// token, and the resolve group-kills the git process
+/// instead of running detached; the gate claim then refuses
+/// the replace either way. Abort after the replace claim
+/// leaves this detached unit to finish (or roll back at
+/// the next epoch recheck) instead of stranding a
+/// half-replaced registration.
+async fn plugin_reload_gated(
+    ctx: RpcContext,
+    plugin_id: String,
+    entry: agents_core::PluginSourceConfig,
+    guard: agents_core::CommitGuard,
+    cancel: agents_core::subprocess::CancelToken,
+    permits: (
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+) -> Result<agents_plugins::PluginInfo, (&'static str, String)> {
+    let authority_changed = || {
+        (
+            "permission_denied",
+            "session authority changed before the plugin reload committed".to_string(),
+        )
+    };
+    // Handler aborted (or session evicted/attenuated) before
+    // this unit started: resolve nothing.
+    guard.check().map_err(|_| authority_changed())?;
+    let home = ctx.core.home().clone();
+    let resolve_id = plugin_id.clone();
+    let resolve_entry = entry.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let _permits = permits;
+        agents_plugins::resolve_plugin_source_with_cancel(
+            &home,
+            &resolve_id,
+            &resolve_entry,
+            Some(cancel),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(agents_plugins::PluginError::Io {
+            plugin: plugin_id.clone(),
+            message: format!("plugin source resolve task: {e}"),
+        })
+    });
+    let directory = resolved.map_err(|e| {
+        (
+            plugin_error_code(&e, "plugin_error"),
+            plugin_error_message(&e),
+        )
+    })?;
+    // Re-read config after the resolve: the entry that was
+    // resolved may no longer be the entry on disk (see
+    // `validate_plugin_reload_config`).
+    let config = ctx
+        .core
+        .load_daemon_config_async()
+        .await
+        .map_err(|e| (core_error_code(&e, "plugin_error"), e.to_string()))?;
+    let fresh = validate_plugin_reload_config(&config, &plugin_id, Some(&entry))?;
+    // Epoch recheck immediately before the replace; the
+    // guard claims again inside it at each commit point.
+    guard.check().map_err(|_| authority_changed())?;
+    ctx.plugins
+        .replace_registration_gated(
+            &directory,
+            &plugin_id,
+            fresh.permissions.as_deref(),
+            fresh.settings.clone(),
+            Some(guard),
+        )
+        .await
+        .map_err(|e| {
+            (
+                plugin_error_code(&e, "plugin_error"),
+                plugin_error_message(&e),
+            )
+        })
 }
 
 /// Parse a `schedule.update` body strictly: a present field with
@@ -10727,9 +10956,17 @@ async fn dispatch_admitted_inner(
         }
 
         "plugin.reload.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            // Epoch snapshot captured atomically with the
+            // daemon.manage grant check: the resolve can spend
+            // minutes in git clone/fetch and the replace queues
+            // per plugin, so eviction/attenuation landing in
+            // either window must refuse the spawn instead of
+            // completing under revoked authority.
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -10742,7 +10979,14 @@ async fn dispatch_admitted_inner(
             // Reload-one: re-read config, refuse disabled /
             // missing / pluginsEnabled=false / typo'd entries,
             // resolve the source off-executor (git clone/fetch),
+            // re-read config and require the entry unchanged,
             // then replace the registration preserving logs.
+            // The resolve + replace run as one detached gated
+            // unit (`plugin_reload_gated`): aborting this
+            // handler before the replace claim cancels the git
+            // resolve (group-kill) and the gate refuses the
+            // replace; aborting after the claim lets the unit
+            // finish or roll back at the next epoch recheck.
             let config = match ctx.core.load_daemon_config_async().await {
                 Ok(config) => config,
                 Err(e) => {
@@ -10755,81 +10999,38 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            if !config.plugins_enabled {
-                err(
-                    out,
-                    request_id,
-                    "plugins_disabled",
-                    "plugins are disabled: set pluginsEnabled=true in config.json",
-                );
-                return;
-            }
-            let Some(entry) = config.plugins.get(&plugin_id).cloned() else {
-                err(
-                    out,
-                    request_id,
-                    "plugin_not_found",
-                    &format!("no plugin '{plugin_id}' in config.json"),
-                );
-                return;
-            };
-            if !entry.enabled {
-                err(
-                    out,
-                    request_id,
-                    "plugins_disabled",
-                    &format!("plugin '{plugin_id}' is disabled in config.json"),
-                );
-                return;
-            }
-            let typos = entry.typo_keys();
-            if !typos.is_empty() {
-                let detail = typos
-                    .iter()
-                    .map(|(written, suggested)| {
-                        format!("'{written}' (did you mean '{suggested}'?)")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                err(
-                    out,
-                    request_id,
-                    "plugin_error",
-                    &format!("plugin config has unknown near-miss key(s): {detail}"),
-                );
-                return;
-            }
-            let home = ctx.core.home().clone();
-            let resolve_id = plugin_id.clone();
-            let resolve_entry = entry.clone();
-            let resolved = tokio::task::spawn_blocking(move || {
-                agents_plugins::resolve_plugin_source(&home, &resolve_id, &resolve_entry)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(agents_plugins::PluginError::Io {
-                    plugin: plugin_id.clone(),
-                    message: format!("plugin source resolve task: {e}"),
-                })
-            });
-            let directory = match resolved {
-                Ok(directory) => directory,
-                Err(e) => {
-                    plugin_rpc_error(out, request_id, "plugin_error", &e);
+            let entry = match validate_plugin_reload_config(&config, &plugin_id, None) {
+                Ok(entry) => entry,
+                Err((code, message)) => {
+                    err(out, request_id, code, &message);
                     return;
                 }
             };
-            match ctx
-                .plugins
-                .replace_registration(
-                    &directory,
-                    &plugin_id,
-                    entry.permissions.as_deref(),
-                    entry.settings.clone(),
-                )
-                .await
-            {
-                Ok(info) => send(
+            let Some(permits) = plugin_reload_slots(session).await else {
+                err(
+                    out,
+                    request_id,
+                    "resource_limit",
+                    "too many concurrent plugin reloads",
+                );
+                return;
+            };
+            // Handler-side cancel guard: dropping this future
+            // (disconnect, eviction, attenuation abort) cancels
+            // the token the blocking resolve captured, so the
+            // git process group is killed and reaped instead
+            // of running detached to its 300s budget. Disarmed
+            // once the detached unit settles normally.
+            let cancel = agents_core::subprocess::CancelToken::new();
+            let mut cancel_guard = agents_core::subprocess::CancelOnDrop::new(cancel.clone());
+            let reload_ctx = ctx.clone();
+            let outcome = run_detached_gated(epoch, move |guard| {
+                plugin_reload_gated(reload_ctx, plugin_id, entry, guard, cancel, permits)
+            })
+            .await;
+            cancel_guard.disarm();
+            match outcome {
+                Ok(Ok(info)) => send(
                     out,
                     rpc_response(
                         "plugin.reload",
@@ -10837,7 +11038,13 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
+                Ok(Err((code, message))) => err(out, request_id, code, &message),
+                Err(join_error) => err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("plugin.reload task failed: {join_error}"),
+                ),
             }
         }
         "server.info.request" => {
@@ -12414,6 +12621,241 @@ mod bounds_tests {
             forge_slots(&other).await.is_some(),
             "another session keeps its own forge slots"
         );
+    }
+
+    #[test]
+    fn plugin_reload_config_reread_requires_identical_enabled_entry() {
+        // The post-resolve re-read: only an identical, still
+        // enabled entry may spawn. Disable / removal /
+        // pluginsEnabled=false keep their typed codes; any
+        // source, grant, settings, or unknown-key change
+        // refuses as config-changed instead of spawning the
+        // stale (possibly wider) entry resolved minutes ago.
+        let entry_json = json!({
+            "source": "git",
+            "url": "https://example.invalid/plugin.git",
+            "ref": "v1",
+            "subdir": "plugins/echo",
+            "enabled": true,
+            "permissions": ["workspace.read", "daemon.read"],
+            "settings": { "level": 1 }
+        });
+        let config = |plugins_enabled: bool, entry: Option<Value>| {
+            let plugins = match entry {
+                Some(entry) => json!({ "echo": entry }),
+                None => json!({}),
+            };
+            serde_json::from_value::<agents_core::DaemonConfig>(json!({
+                "version": 1,
+                "pluginsEnabled": plugins_enabled,
+                "plugins": plugins,
+            }))
+            .unwrap()
+        };
+        let expected =
+            validate_plugin_reload_config(&config(true, Some(entry_json.clone())), "echo", None)
+                .unwrap();
+        // Identical re-read passes and returns the fresh entry.
+        let fresh = validate_plugin_reload_config(
+            &config(true, Some(entry_json.clone())),
+            "echo",
+            Some(&expected),
+        )
+        .unwrap();
+        assert_eq!(fresh.permissions, expected.permissions);
+        assert_eq!(fresh.settings, expected.settings);
+
+        for (plugins_enabled, entry, code) in [
+            (false, Some(entry_json.clone()), "plugins_disabled"),
+            (true, None, "plugin_not_found"),
+        ] {
+            let (got, _) = validate_plugin_reload_config(
+                &config(plugins_enabled, entry),
+                "echo",
+                Some(&expected),
+            )
+            .unwrap_err();
+            assert_eq!(got, code);
+        }
+        let mut disabled = entry_json.clone();
+        disabled["enabled"] = json!(false);
+        let (code, _) =
+            validate_plugin_reload_config(&config(true, Some(disabled)), "echo", Some(&expected))
+                .unwrap_err();
+        assert_eq!(code, "plugins_disabled");
+
+        // Every consumed field changing mid-resolve refuses.
+        for mutate in [
+            |e: &mut Value| e["source"] = json!("directory"),
+            |e: &mut Value| e["path"] = json!("/elsewhere"),
+            |e: &mut Value| e["url"] = json!("https://example.invalid/other.git"),
+            |e: &mut Value| e["ref"] = json!("v2"),
+            |e: &mut Value| e["subdir"] = json!("plugins/other"),
+            // Narrowed grant: the stale entry is wider.
+            |e: &mut Value| e["permissions"] = json!(["workspace.read"]),
+            // Grant dropped entirely (would grant everything
+            // the manifest requests on a fresh reload).
+            |e: &mut Value| {
+                e.as_object_mut().unwrap().remove("permissions");
+            },
+            |e: &mut Value| e["settings"] = json!({ "level": 2 }),
+            |e: &mut Value| {
+                e.as_object_mut().unwrap().remove("settings");
+            },
+            |e: &mut Value| e["futureKey"] = json!(true),
+        ] {
+            let mut changed = entry_json.clone();
+            mutate(&mut changed);
+            let (code, message) = validate_plugin_reload_config(
+                &config(true, Some(changed)),
+                "echo",
+                Some(&expected),
+            )
+            .unwrap_err();
+            assert_eq!(code, "plugin_error", "{message}");
+            assert!(message.contains("config changed"), "{message}");
+        }
+
+        // First-read gate: typo'd entry refuses before resolve.
+        let mut typo = entry_json.clone();
+        typo["permission"] = json!([]);
+        let (code, message) =
+            validate_plugin_reload_config(&config(true, Some(typo)), "echo", None).unwrap_err();
+        assert_eq!(code, "plugin_error");
+        assert!(message.contains("near-miss"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn plugin_reload_slots_cap_and_permits_held_until_git_exits() {
+        // Two reloads resolving against a git endpoint that
+        // accepts and then never answers (clone stuck in
+        // flight): both per-session slots stay spent while
+        // the blocking git work runs, a third reload refuses,
+        // and cancelling the tokens group-kills the git
+        // processes so the reloads settle promptly and the
+        // slots return — abort/disconnect churn cannot free
+        // the permits while git is detached.
+        assert_eq!(MAX_PLUGIN_RELOAD_PER_SESSION, 2);
+        assert_eq!(MAX_PLUGIN_RELOAD_GLOBAL, 8);
+        let home = tempfile::tempdir().unwrap();
+        let hosts = Arc::new(agents_core::HostRegistry::new(home.path()));
+        let ctx = RpcContext {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "srv-test".to_string(),
+            hostname: "host-test".to_string(),
+            auth: Arc::new(AuthManager::new(home.path().to_path_buf(), None)),
+            auth_required: true,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            plugins: Arc::new(agents_plugins::PluginManager::new(
+                None,
+                Some(home.path().to_path_buf()),
+            )),
+            skills: Arc::new(agents_core::SkillsController::new(
+                home.path().to_path_buf(),
+                home.path(),
+                &home.path().join("skills-source"),
+            )),
+            host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                hosts.clone(),
+                "srv-test".to_string(),
+            )),
+            hosts,
+            forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                agents_core::forge_github::PollBudget::default(),
+            )),
+            config_update_lock: Arc::new(Mutex::new(())),
+            eviction_lock: Arc::new(Mutex::new(())),
+            global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+            global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+            global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+        };
+        // Held git endpoint: accept and keep the sockets open
+        // without speaking the git protocol.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let held = std::thread::spawn(move || {
+            let mut sockets = Vec::new();
+            for _ in 0..MAX_PLUGIN_RELOAD_PER_SESSION {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        sockets.push(socket);
+                        let _ = accepted_tx.send(());
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Hold until the test process moves on; the
+            // sockets close when this thread is detached at
+            // test end (git is already cancelled by then).
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(sockets);
+        });
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let mut cancels = Vec::new();
+        let mut tasks = Vec::new();
+        for plugin_id in ["echo-a", "echo-b"] {
+            let permits = plugin_reload_slots(&session)
+                .await
+                .expect("reload slot within cap");
+            let entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+                "source": "git",
+                "url": format!("git://127.0.0.1:{port}/plugin.git"),
+                "enabled": true,
+            }))
+            .unwrap();
+            let guard = agents_core::CommitGuard::new(
+                CommitGate::new(),
+                agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+            );
+            let cancel = agents_core::subprocess::CancelToken::new();
+            cancels.push(cancel.clone());
+            let ctx = ctx.clone();
+            tasks.push(tokio::spawn(async move {
+                plugin_reload_gated(ctx, plugin_id.to_string(), entry, guard, cancel, permits).await
+            }));
+        }
+        // Both git clones are in flight against the held
+        // endpoint; the per-session cap is spent.
+        for _ in 0..MAX_PLUGIN_RELOAD_PER_SESSION {
+            tokio::time::timeout(std::time::Duration::from_secs(30), accepted_rx.recv())
+                .await
+                .expect("git clone connects in time")
+                .expect("git clone connected");
+        }
+        assert!(
+            plugin_reload_slots(&session).await.is_none(),
+            "third reload on one session must refuse while resolves run"
+        );
+        // Handler abort cancels the tokens: git is killed,
+        // reloads settle as cancelled promptly (not 300s),
+        // and only then do the permits return.
+        for cancel in &cancels {
+            cancel.cancel();
+        }
+        for task in tasks {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("cancelled reload settles promptly")
+                .expect("reload task");
+            let (code, message) = outcome.unwrap_err();
+            assert_eq!(code, "plugin_error", "{message}");
+            assert!(message.contains("cancelled"), "{message}");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(permits) = plugin_reload_slots(&session).await {
+                drop(permits);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reload slots never released after git exit"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(held);
     }
 
     #[tokio::test]

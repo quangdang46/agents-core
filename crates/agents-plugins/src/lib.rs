@@ -656,6 +656,26 @@ fn install_error(plugin_id: &str, message: String) -> PluginError {
     }
 }
 
+/// Refuse to start (or continue) a source resolution whose
+/// caller already cancelled: checked at resolve entry and
+/// between the git steps / filesystem commits of a git
+/// install, so a `spawn_blocking` closure that sat queued
+/// past its handler's abort runs no git command and mutates
+/// no checkout. Mid-command cancellation is the bounded
+/// runner's job (see [`run_git`]).
+fn check_resolve_cancelled(
+    plugin_id: &str,
+    cancel: Option<&agents_core::subprocess::CancelToken>,
+) -> Result<()> {
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err(install_error(
+            plugin_id,
+            "plugin source resolve cancelled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Last stderr line, credential-redacted and length-bounded:
 /// git errors echo remote URLs (a planted origin or a redirect
 /// target may carry credentials) and a single line can be
@@ -667,13 +687,23 @@ fn git_stderr_detail(stderr: &str) -> String {
 }
 
 /// Run one `git` argv (never a shell) with terminal prompts disabled
-/// so a credential prompt cannot hang daemon startup.
-fn run_git(plugin_id: &str, args: &[&str]) -> Result<String> {
+/// so a credential prompt cannot hang daemon startup. With a
+/// cancel token the bounded runner checks it before spawn,
+/// while queueing for a git permit, and in its wait loop,
+/// where cancellation group-kills and reaps the git process
+/// (clone/fetch grandchildren included) instead of leaving
+/// it detached for the 300s budget after the caller's abort.
+fn run_git(
+    plugin_id: &str,
+    args: &[&str],
+    cancel: Option<&agents_core::subprocess::CancelToken>,
+) -> Result<String> {
     let args_owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut cmd = agents_core::subprocess::BoundedCommand::new("git", &args_owned);
     // Clone/fetch of a large plugin repo gets the checkout budget;
     // local status/remote calls finish far inside it.
     cmd.timeout = std::time::Duration::from_secs(300);
+    cmd.cancel = cancel.cloned();
     cmd.env_set.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     let output = agents_core::subprocess::run_bounded(cmd)
         .map_err(|e| install_error(plugin_id, format!("run git: {e}")))?;
@@ -813,6 +843,25 @@ pub fn resolve_plugin_source(
     plugin_id: &str,
     entry: &agents_core::PluginSourceConfig,
 ) -> Result<PathBuf> {
+    resolve_plugin_source_with_cancel(core_home, plugin_id, entry, None)
+}
+
+/// [`resolve_plugin_source`] with cooperative cancellation:
+/// the token is checked before any filesystem mutation and
+/// between git steps, and rides into every `git` command
+/// (see [`run_git`]), so aborting the requesting handler
+/// group-kills an in-flight clone/fetch instead of leaving
+/// it running detached on the blocking pool. A checkout
+/// already renamed into place before cancellation landed
+/// stays (it is a valid install of the configured source);
+/// nothing is spawned from it by this call.
+pub fn resolve_plugin_source_with_cancel(
+    core_home: &Path,
+    plugin_id: &str,
+    entry: &agents_core::PluginSourceConfig,
+    cancel: Option<agents_core::subprocess::CancelToken>,
+) -> Result<PathBuf> {
+    check_resolve_cancelled(plugin_id, cancel.as_ref())?;
     match entry.source.as_str() {
         "directory" => {
             if entry.path.is_empty() {
@@ -828,7 +877,7 @@ pub fn resolve_plugin_source(
                 core_home.join(path)
             })
         }
-        "git" => install_git_plugin(core_home, plugin_id, entry),
+        "git" => install_git_plugin(core_home, plugin_id, entry, cancel.as_ref()),
         other => Err(install_error(
             plugin_id,
             format!("plugin source '{other}' is not supported (use 'directory' or 'git')"),
@@ -1050,10 +1099,15 @@ fn is_local_git_config_redirect_key(key: &str) -> bool {
         || subsection("includeif.", &[".path"])
 }
 
-fn reject_local_git_config_redirects(plugin_id: &str, checkout: &str) -> Result<()> {
+fn reject_local_git_config_redirects(
+    plugin_id: &str,
+    checkout: &str,
+    cancel: Option<&agents_core::subprocess::CancelToken>,
+) -> Result<()> {
     let keys = run_git(
         plugin_id,
         &["-C", checkout, "config", "--local", "--list", "--name-only"],
+        cancel,
     )?;
     for key in keys.lines().map(str::trim) {
         if is_local_git_config_redirect_key(key) {
@@ -1072,6 +1126,7 @@ fn install_git_plugin(
     core_home: &Path,
     plugin_id: &str,
     entry: &agents_core::PluginSourceConfig,
+    cancel: Option<&agents_core::subprocess::CancelToken>,
 ) -> Result<PathBuf> {
     if !is_valid_plugin_id(plugin_id) {
         return Err(install_error(
@@ -1096,20 +1151,23 @@ fn install_git_plugin(
         ));
     }
 
+    check_resolve_cancelled(plugin_id, cancel)?;
     let installs = core_home.join("plugin-installs");
     // Private before the sweep or any git work touches it: a
     // symlinked installs dir is refused instead of sweeping
     // or cloning into its target, and a loose one tightens.
     agents_fs::ensure_private_dir(&installs)
         .map_err(|e| install_error(plugin_id, format!("create plugin-installs: {e}")))?;
+    check_resolve_cancelled(plugin_id, cancel)?;
     sweep_orphan_clone_staging(&installs);
     let checkout = installs.join(plugin_id);
     let checkout_str = checkout.display().to_string();
     if checkout.join(".git").exists() {
-        reject_local_git_config_redirects(plugin_id, &checkout_str)?;
+        reject_local_git_config_redirects(plugin_id, &checkout_str, cancel)?;
         let origin = run_git(
             plugin_id,
             &["-C", &checkout_str, "remote", "get-url", "origin"],
+            cancel,
         )?;
         if origin != url {
             // Never echo the origin: an existing checkout's
@@ -1123,7 +1181,11 @@ fn install_git_plugin(
                 ),
             ));
         }
-        let dirty = run_git(plugin_id, &["-C", &checkout_str, "status", "--porcelain"])?;
+        let dirty = run_git(
+            plugin_id,
+            &["-C", &checkout_str, "status", "--porcelain"],
+            cancel,
+        )?;
         if !dirty.is_empty() {
             return Err(install_error(
                 plugin_id,
@@ -1137,6 +1199,7 @@ fn install_git_plugin(
         run_git(
             plugin_id,
             &["-C", &checkout_str, "fetch", "--tags", "--prune", "origin"],
+            cancel,
         )?;
     } else if checkout.exists() {
         return Err(install_error(
@@ -1149,11 +1212,19 @@ fn install_git_plugin(
     } else {
         // Clone beside the target, then rename, so a failed clone
         // never leaves a half-install that blocks the next start.
+        check_resolve_cancelled(plugin_id, cancel)?;
         let staging = installs.join(format!(".{plugin_id}.clone-{}", std::process::id()));
         let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
         let staging_str = staging.display().to_string();
-        let cloned = run_git(plugin_id, &["clone", "--quiet", url, &staging_str]);
+        let cloned = run_git(plugin_id, &["clone", "--quiet", url, &staging_str], cancel);
         if let Err(e) = cloned {
+            let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
+            return Err(e);
+        }
+        // Cancellation landing between clone and rename
+        // installs nothing: drop the staging checkout rather
+        // than committing an install nobody asked for anymore.
+        if let Err(e) = check_resolve_cancelled(plugin_id, cancel) {
             let _ = agents_fs::atomic_file::remove_dir_all_durable(&staging);
             return Err(e);
         }
@@ -1163,6 +1234,7 @@ fn install_git_plugin(
         })?;
     }
 
+    check_resolve_cancelled(plugin_id, cancel)?;
     // Check out the pinned ref, else the remote default branch.
     // A bare branch name resolves to its remote-tracking ref so
     // updates actually move; tags and commits resolve directly.
@@ -1179,6 +1251,7 @@ fn install_git_plugin(
                     "--quiet",
                     &format!("{remote_ref}^{{commit}}"),
                 ],
+                cancel,
             )
             .is_ok();
             if exists {
@@ -1189,6 +1262,7 @@ fn install_git_plugin(
         }
         None => "origin/HEAD".to_string(),
     };
+    check_resolve_cancelled(plugin_id, cancel)?;
     recover_stale_index_lock(plugin_id, &checkout)?;
     run_git(
         plugin_id,
@@ -1200,7 +1274,9 @@ fn install_git_plugin(
             "--detach",
             &target,
         ],
+        cancel,
     )?;
+    check_resolve_cancelled(plugin_id, cancel)?;
 
     let directory = checkout.join(subdir);
     // Symlink containment: a `subdir` symlink (or a symlinked
@@ -4136,6 +4212,38 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
     ) -> Result<PluginInfo> {
+        self.replace_registration_gated(
+            directory,
+            expected_id,
+            operator_grant,
+            initial_settings,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::replace_registration`] behind a commit guard
+    /// (the daemon `plugin.reload` path): the guard is
+    /// checked after queueing on the per-plugin gate and
+    /// claimed at each commit point — before the old
+    /// generation is stopped, before the replacement is
+    /// registered/seeded, before it spawns, and after
+    /// `initialize` — so a session evicted/attenuated (epoch
+    /// moved) or a handler aborted before the first claim
+    /// (gate cancelled) while the reload queued, resolved,
+    /// or initialized never leaves a fresh generation running
+    /// under revoked authority. A refusal before the old
+    /// generation stops leaves it untouched; a later refusal
+    /// stops the replacement terminally and reports
+    /// `permission_denied`, mirroring the shutdown race.
+    pub async fn replace_registration_gated(
+        &self,
+        directory: &Path,
+        expected_id: &str,
+        operator_grant: Option<&[String]>,
+        initial_settings: Option<Value>,
+        commit_guard: Option<agents_core::CommitGuard>,
+    ) -> Result<PluginInfo> {
         // Capture the shutdown epoch at entry, before queueing
         // on the per-plugin gate: a reload issued before a
         // shutdown but serialized behind another reload must
@@ -4161,6 +4269,7 @@ impl PluginManager {
                 operator_grant,
                 initial_settings,
                 epoch_at_entry,
+                commit_guard.as_ref(),
             )
             .await;
         drop(guard);
@@ -4210,6 +4319,34 @@ impl PluginManager {
         }
     }
 
+    fn authority_changed_error(plugin: &str) -> PluginError {
+        PluginError::PermissionDenied {
+            plugin: plugin.to_string(),
+            message: "session authority changed before the plugin reload committed".to_string(),
+        }
+    }
+
+    /// Claim one reload commit point (see
+    /// [`Self::replace_registration_gated`]).
+    fn claim_reload_guard(plugin: &str, guard: Option<&agents_core::CommitGuard>) -> Result<()> {
+        match guard {
+            Some(guard) => guard
+                .claim()
+                .map_err(|_| Self::authority_changed_error(plugin)),
+            None => Ok(()),
+        }
+    }
+
+    /// Recheck without claiming, before any commit point.
+    fn check_reload_guard(plugin: &str, guard: Option<&agents_core::CommitGuard>) -> Result<()> {
+        match guard {
+            Some(guard) => guard
+                .check()
+                .map_err(|_| Self::authority_changed_error(plugin)),
+            None => Ok(()),
+        }
+    }
+
     /// A shutdown began after `epoch_at_entry` (or is still in
     /// progress): the caller must not register or spawn a
     /// generation the shutdown snapshot may never have seen.
@@ -4225,10 +4362,16 @@ impl PluginManager {
         operator_grant: Option<&[String]>,
         initial_settings: Option<Value>,
         epoch_at_entry: u64,
+        commit_guard: Option<&agents_core::CommitGuard>,
     ) -> Result<PluginInfo> {
         if self.shutdown_began_since(epoch_at_entry) {
             return Err(Self::shutting_down_error(expected_id));
         }
+        // Queued behind another reload while the issuing
+        // session was evicted/attenuated or its handler
+        // aborted: refuse before reading the manifest or
+        // touching the running generation.
+        Self::check_reload_guard(expected_id, commit_guard)?;
         let manifest_file = manifest_path(directory);
         let text =
             agents_core::read_to_string_capped(&manifest_file, agents_core::MAX_MANIFEST_BYTES)
@@ -4283,6 +4426,10 @@ impl PluginManager {
             ),
             None => (LogBuffer::default(), 0, 0, TokenBucket::new()),
         };
+        // First commit point: stopping the old generation.
+        // Manifest validation above stays side-effect free, so
+        // a refusal here leaves the running plugin alone.
+        Self::claim_reload_guard(expected_id, commit_guard)?;
         if let Some(old) = &old {
             let _lifecycle = old.lifecycle.lock().await;
             self.clear_exposures_for(expected_id);
@@ -4333,6 +4480,11 @@ impl PluginManager {
         if self.shutdown_began_since(epoch_at_entry) {
             return Err(Self::shutting_down_error(expected_id));
         }
+        // Epoch recheck before registering/seeding the
+        // replacement: authority that ended while the old
+        // generation stopped must not seed settings or spawn.
+        // The stopped old registration stays visible.
+        Self::claim_reload_guard(expected_id, commit_guard)?;
         process.log("reloaded: registration replaced from re-read config/manifest".to_string());
         {
             // Compare-and-swap insert: replace only the exact
@@ -4355,6 +4507,11 @@ impl PluginManager {
             }
             plugins.insert(process.id.clone(), process.clone());
         }
+        // Epoch recheck before seeding settings (the insert
+        // queued on the registry lock since the last claim):
+        // a refusal leaves the replacement registered and
+        // stopped, unseeded and unspawned.
+        Self::claim_reload_guard(expected_id, commit_guard)?;
         if let Err(e) = self.seed_initial_settings(&process).await {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
@@ -4370,6 +4527,13 @@ impl PluginManager {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
             return Err(Self::shutting_down_error(expected_id));
         }
+        // Epoch recheck at the spawn point (settings seeding
+        // awaited since the insert): same terminal stop as
+        // the shutdown branch, registration stays stopped.
+        if let Err(e) = Self::claim_reload_guard(expected_id, commit_guard) {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(e);
+        }
         self.spawn_and_initialize_locked(&process).await?;
         if self.shutdown_began_since(epoch_at_entry) {
             // Shutdown began during initialize; same contract as
@@ -4377,6 +4541,13 @@ impl PluginManager {
             // than reporting a reload already being torn down.
             shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
             return Err(Self::shutting_down_error(expected_id));
+        }
+        // Authority ended during initialize: stop the fresh
+        // generation instead of reporting a reload the
+        // session no longer had authority to commit.
+        if let Err(e) = Self::claim_reload_guard(expected_id, commit_guard) {
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Err(e);
         }
         self.reopen_hook_worker(epoch_at_entry);
         Ok(process.info().await)
@@ -10315,6 +10486,94 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn gated_reload_refuses_moved_epoch_and_cancelled_gate() {
+        // plugin.reload's commit guard: an epoch that moved
+        // (eviction/attenuation) or a gate cancelled by the
+        // handler aborting before the first claim refuses the
+        // replace and leaves the running generation untouched;
+        // a current guard reloads normally.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+
+        let stale = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = manager
+            .replace_registration_gated(dir.path(), "test-plugin", None, None, Some(stale))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 1, "stale-epoch reload spawned");
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+        assert_eq!(manager.list().await[0].restart_count, 0);
+
+        let gate = agents_core::CommitGate::new();
+        gate.cancel_if_pending();
+        let cancelled = agents_core::CommitGuard::new(
+            gate,
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let err = manager
+            .replace_registration_gated(dir.path(), "test-plugin", None, None, Some(cancelled))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 1, "cancelled-gate reload spawned");
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+
+        let current = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let info = manager
+            .replace_registration_gated(dir.path(), "test-plugin", None, None, Some(current))
+            .await
+            .unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(info.restart_count, 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_reload_epoch_move_during_initialize_stops_new_generation() {
+        // Authority ending while the replacement initializes:
+        // the post-initialize claim refuses and the fresh
+        // generation is stopped terminally instead of being
+        // reported (and left running) under revoked authority.
+        let dir = write_plugin("slow-init-pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let guard = agents_core::CommitGuard::new(
+            agents_core::CommitGate::new(),
+            agents_core::AuthorityEpochSnapshot::capture(epoch.clone()),
+        );
+        let reload = {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                manager
+                    .replace_registration_gated(&path, "test-plugin", None, None, Some(guard))
+                    .await
+            })
+        };
+        // Old generation stopped, replacement initializing (0.8s).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = reload.await.unwrap().unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert_no_live_spawned_pids(&dir).await;
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn reload_racing_shutdown_all_does_not_resurrect() {
         // Reload's new generation is still initializing (0.8s)
         // when shutdown_all begins: the reload loses, the
@@ -10732,14 +10991,95 @@ for line in sys.stdin:
         // must error, never return the partial text as complete.
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().to_string_lossy().into_owned();
-        run_git("p", &["-C", &repo, "init", "-b", "main"]).unwrap();
+        run_git("p", &["-C", &repo, "init", "-b", "main"], None).unwrap();
         std::fs::write(dir.path().join("big"), vec![b'x'; 9 * 1024 * 1024]).unwrap();
-        run_git("p", &["-C", &repo, "add", "big"]).unwrap();
-        let err = run_git("p", &["-C", &repo, "show", ":big"]).unwrap_err();
+        run_git("p", &["-C", &repo, "add", "big"], None).unwrap();
+        let err = run_git("p", &["-C", &repo, "show", ":big"], None).unwrap_err();
         assert!(
             err.to_string().contains("stdout truncated"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_with_cancelled_token_runs_no_git_and_mutates_nothing() {
+        // A resolve whose handler aborted while the blocking
+        // closure sat queued: the pre-cancelled token refuses
+        // before any git command or filesystem mutation, for
+        // git and directory sources alike.
+        let home = tempfile::tempdir().unwrap();
+        let token = agents_core::subprocess::CancelToken::new();
+        token.cancel();
+        let git_entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+            "source": "git",
+            "url": "https://example.invalid/plugin.git",
+            "enabled": true
+        }))
+        .unwrap();
+        let err = resolve_plugin_source_with_cancel(
+            home.path(),
+            "test-plugin",
+            &git_entry,
+            Some(token.clone()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            !home.path().join("plugin-installs").exists(),
+            "cancelled resolve created the installs dir"
+        );
+        let dir_entry: agents_core::PluginSourceConfig = serde_json::from_value(json!({
+            "source": "directory",
+            "path": "/nonexistent-plugin",
+            "enabled": true
+        }))
+        .unwrap();
+        let err =
+            resolve_plugin_source_with_cancel(home.path(), "test-plugin", &dir_entry, Some(token))
+                .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn run_git_cancel_kills_in_flight_git_promptly() {
+        // Mid-command cancellation: `git daemon` serves until
+        // killed, standing in for a clone/fetch stuck on the
+        // network. Cancelling the token must group-kill and
+        // reap it promptly, not leave it detached for the
+        // 300s budget.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let token = agents_core::subprocess::CancelToken::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner_token = token.clone();
+        std::thread::spawn(move || {
+            let result = run_git(
+                "p",
+                &[
+                    "daemon",
+                    "--listen=127.0.0.1",
+                    "--port=0",
+                    "--export-all",
+                    &root,
+                ],
+                Some(&runner_token),
+            );
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        // Let git spawn and start serving, then cancel.
+        std::thread::sleep(Duration::from_millis(500));
+        let started = Instant::now();
+        token.cancel();
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("cancelled git settles promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        let err = result.unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
     }
 
     #[test]

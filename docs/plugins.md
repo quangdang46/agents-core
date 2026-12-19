@@ -706,7 +706,18 @@ typed `plugins_disabled` error (CLI exit `2`), never
   manifest, recomputes the grant, and replaces the
   registration preserving logs and restart count. A broken
   new manifest/source leaves the running generation alone
-  and returns the error. Concurrent reloads of one plugin
+  and returns the error. After the resolve the daemon
+  re-reads config.json again and requires the entry to be
+  unchanged and still enabled: disabling the plugin,
+  narrowing its grant, or changing its source/settings
+  while a git resolve is in flight refuses the reload
+  instead of spawning from the stale entry, so retry after
+  editing config mid-reload. Resolves are capped (2 per
+  session, 8 daemon-wide, `resource_limit` past either),
+  and disconnecting or losing `daemon.manage` mid-resolve
+  cancels the git work instead of leaving it detached or
+  completing the replace under revoked authority.
+  Concurrent reloads of one plugin
   serialize per plugin — the second replaces the first's
   registration — and the insert only ever replaces the exact
   registration the reload shut down, so a racing start or
