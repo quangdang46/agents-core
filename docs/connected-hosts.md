@@ -149,9 +149,9 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 
 ## Delegating agents
 
-Agent MCP discovers destination IDs with `list_hosts`. The 23 tools marked `serverId`
-in [mcp.md](mcp.md) — agent create/list/logs/cancel/archive/prompt/switch/queue/rewind/fork,
-permission respond, workspace create/list/status/run-script, and the six schedule tools — accept
+Agent MCP discovers destination IDs with `list_hosts`. The 25 tools marked `serverId`
+in [mcp.md](mcp.md) — agent create/list/inspect/logs/cancel/archive/prompt/switch/queue/rewind/fork,
+provider list, permission respond, workspace create/list/status/run-script, and the six schedule tools — accept
 `serverId`; omission selects the calling daemon. Remote `create_agent` requires `provider` and a `cwd` on the
 destination (`model`/`modeId` are optional and take destination defaults; `workspaceId`,
 when given, is a destination workspace). Caller filesystem defaults apply only on the
@@ -226,8 +226,10 @@ Long RPCs — `agent.run`, `agent.queue.promote`, `agent.provider.switch`,
 into agent teardown and git worktree removal/recreation, `workspace.create`, which may cut
 a native or plugin-managed worktree, `workspace.git.status`, whose destination git
 subprocesses can outlive 30s on a large repository (the CLI allows it 60s routed, and
-600s for `workspace.create`), and `workspace.script.run`, which answers when the
-script settles under its 120s destination bound — have
+600s for `workspace.create`), `workspace.script.run`, which answers when the
+script settles under its 120s destination bound, and `provider.list`, whose
+catalog probes settle under the destination catalog-refresh timeout (120s by
+default) — have
 no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome

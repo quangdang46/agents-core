@@ -71,6 +71,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// under its own 120s destination bound, so a 30s link
 /// deadline would report outcome unknown for a healthy run
 /// and invite a duplicate execution on retry.
+/// `provider.list` catalog probes run under the destination's
+/// catalog-refresh timeout (120s by default), so it is exempt
+/// for the same reason.
 /// Those calls are bounded by the link instead: the keepalive
 /// reader declares the link dead after `keepalive_timeout`
 /// without an inbound frame (pongs count, so a live destination
@@ -90,7 +93,8 @@ fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
         | "workspace.recovery.restore"
         | "workspace.create"
         | "workspace.git.status"
-        | "workspace.script.run" => None,
+        | "workspace.script.run"
+        | "provider.list" => None,
         _ => Some(prompt_deadline),
     }
 }
@@ -541,9 +545,12 @@ pub fn forwarded_rpc_permission(rpc: &str) -> Option<&'static str> {
         }
         "schedule.list" | "schedule.create" | "schedule.update" | "schedule.pause"
         | "schedule.resume" | "schedule.delete" => Some("automation.manage"),
-        "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status" => {
-            Some("daemon.read")
-        }
+        // provider.list is the destination's daemon.read
+        // catalog read (MCP list_providers); forwarding needs
+        // daemon.read in caller and link alike, like the other
+        // daemon.read reads here.
+        "server.info" | "plugin.list" | "plugin.logs" | "agent.skills.get_status"
+        | "provider.list" => Some("daemon.read"),
         _ => None,
     }
 }
@@ -3203,6 +3210,9 @@ mod tests {
             "workspace.git.status",
             // Script settles under its 120s destination bound.
             "workspace.script.run",
+            // Catalog probes settle under the destination's
+            // catalog-refresh timeout (120s default).
+            "provider.list",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
@@ -4571,6 +4581,10 @@ pump(sock, sys.stdout.buffer)
                 "{rpc}"
             );
         }
+        assert_eq!(
+            forwarded_rpc_permission("provider.list"),
+            Some("daemon.read")
+        );
         assert_eq!(forwarded_rpc_permission("host.call"), None);
         assert_eq!(forwarded_rpc_permission("host.add"), None);
         assert_eq!(forwarded_rpc_permission("daemon.auth.password.set"), None);
