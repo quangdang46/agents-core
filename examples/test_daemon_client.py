@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Home-resolution parity tests for daemon-client.py.
+"""Tests for daemon-client.py.
 
-The table mirrors core `resolve_home_from_env`
-(crates/agents-core/src/config.rs) case for case: the
-example must find the same home the CLI/daemon/MCP would,
-or it reads the local credential from the wrong directory.
+Home-resolution parity: the table mirrors core
+`resolve_home_from_env` (crates/agents-core/src/config.rs)
+case for case — the example must find the same home the
+CLI/daemon/MCP would, or it reads the local credential from
+the wrong directory. Plus --subscribe argument validation
+and the event-stream loop against a fake socket (the real
+daemon path is covered by scripts/smoke.sh).
 Run: python3 -m unittest discover -s examples -p 'test_*.py'
 (also run by scripts/smoke.sh).
 """
 
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import pathlib
 import unittest
@@ -138,6 +144,118 @@ class ResolveHomeTest(unittest.TestCase):
         )
         # A non-UTF-8 value is never blank and never tilde.
         self.assertEqual(self.resolve(os.fsdecode(b"\xff")), os.fsdecode(b"\xff"))
+
+
+class SubscribeArgsTest(unittest.TestCase):
+    def assert_usage_error(self, argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                daemon_client.main(argv)
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_subscribe_arg_validation(self):
+        self.assert_usage_error(["--subscribe", ""])
+        self.assert_usage_error(["--subscribe", "x" * 257])
+        self.assert_usage_error(["--max-events", "1"])
+        self.assert_usage_error(["--subscribe", "a1", "--max-events", "0"])
+        self.assert_usage_error(["--subscribe", "a1", "--max-events", "-2"])
+
+
+class FakeWebSocket:
+    """Queued inbound frames; exhaustion is the deadline."""
+
+    def __init__(self, frames):
+        self.frames = list(frames)
+        self.sent = []
+
+    def send_text(self, text):
+        self.sent.append(json.loads(text))
+
+    def recv_text(self):
+        if not self.frames:
+            raise daemon_client.ClientTimeout("timed out waiting for daemon frame")
+        return json.dumps(self.frames.pop(0))
+
+
+def session(message):
+    return {"type": "session", "message": message}
+
+
+class SubscribeStreamTest(unittest.TestCase):
+    def run_stream(self, frames, max_events=None):
+        ws = FakeWebSocket(frames)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = daemon_client.subscribe_stream(ws, "a1", max_events, "req-1")
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        return result, ws, lines
+
+    def ack(self):
+        return session(
+            {
+                "type": "agent.subscribe.response",
+                "requestId": "req-1",
+                "payload": {"agentId": "a1", "subscribed": True, "requestId": "req-1"},
+            }
+        )
+
+    def event(self, kind):
+        return session({"type": kind, "payload": {"agentId": "a1"}})
+
+    def test_ack_then_events_until_max(self):
+        result, ws, lines = self.run_stream(
+            [self.ack(), self.event("agent.update"), self.event("agent.stream.update")],
+            max_events=1,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            ws.sent,
+            [
+                {
+                    "type": "agent.subscribe.request",
+                    "requestId": "req-1",
+                    "agentId": "a1",
+                }
+            ],
+        )
+        self.assertEqual(lines[0]["subscribed"], True)
+        self.assertEqual(lines[1]["type"], "agent.update")
+        self.assertEqual(len(lines), 2)
+
+    def test_event_racing_ahead_of_ack_is_kept_after_it(self):
+        result, _ws, lines = self.run_stream(
+            [self.event("agent.stream.update"), self.ack()],
+            max_events=1,
+        )
+        self.assertEqual(result, 0)
+        self.assertEqual(lines[0]["subscribed"], True)
+        self.assertEqual(lines[1]["type"], "agent.stream.update")
+
+    def test_timeout_after_ack_ends_stream_cleanly(self):
+        result, _ws, lines = self.run_stream([self.ack(), self.event("agent.update")])
+        self.assertEqual(result, 0)
+        self.assertEqual(len(lines), 2)
+
+    def test_timeout_before_ack_is_an_error(self):
+        ws = FakeWebSocket([])
+        with self.assertRaises(daemon_client.ClientTimeout):
+            daemon_client.subscribe_stream(ws, "a1", None, "req-1")
+
+    def test_subscribe_rpc_error_raises(self):
+        ws = FakeWebSocket(
+            [
+                session(
+                    {
+                        "type": "rpc_error",
+                        "requestId": "req-1",
+                        "error": {"code": "permission_denied", "message": "nope"},
+                    }
+                )
+            ]
+        )
+        with self.assertRaises(ClientError) as caught:
+            daemon_client.subscribe_stream(ws, "a1", None, "req-1")
+        self.assertIn("permission_denied", str(caught.exception))
 
 
 if __name__ == "__main__":

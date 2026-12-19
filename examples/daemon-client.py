@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal daemon client example: list agents over WebSocket.
+"""Minimal daemon client example: list agents / stream events.
 
 Standard library only -- the WebSocket framing below is the whole
 client, so this file doubles as a readable sketch of the wire
@@ -10,12 +10,24 @@ local credential from ``<home>/local-credential`` (the same file
 the ``agents`` CLI reads), sends one ``agent.list.request``, and
 prints the response payload as JSON.
 
+With ``--subscribe AGENT_ID`` it instead sends
+``agent.subscribe.request`` for that agent, prints the subscribe
+acknowledgement as one JSON line, then prints each fan-out event
+the daemon pushes for the agent (``agent.stream.update``,
+``agent.update``, ...) as one JSON line per event, flushing as
+they arrive. Streaming ends after ``--max-events`` events, when
+``--timeout`` seconds have elapsed (exit 0), or on Ctrl-C
+(exit 130).
+
 Usage:
 
     # start a daemon first (scratch home/port shown; the defaults
     # are ~/.agents-core and ws://127.0.0.1:6767)
     agents daemon start --home /tmp/agents-home --port 6767 &
     python3 examples/daemon-client.py ws://127.0.0.1:6767 --home /tmp/agents-home
+    # stream one agent's events (id from the list output above)
+    python3 examples/daemon-client.py ws://127.0.0.1:6767 \\
+        --home /tmp/agents-home --subscribe <agent-id> --timeout 60
 
 The local credential is owner-equivalent, so -- like the CLI --
 this example refuses to send it to a non-loopback host. Remote
@@ -45,6 +57,13 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 class ClientError(Exception):
     pass
+
+
+class ClientTimeout(ClientError):
+    """The --timeout deadline elapsed. In subscribe mode that
+    is the normal end of the stream (exit 0) once the
+    subscription is acknowledged; everywhere else it is an
+    error like any other ClientError."""
 
 
 def parse_loopback_ws_url(url):
@@ -252,7 +271,7 @@ class WebSocket:
     def _remaining(self):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise ClientError("timed out waiting for daemon")
+            raise ClientTimeout("timed out waiting for daemon")
         return remaining
 
     def _read_exactly(self, count):
@@ -261,7 +280,7 @@ class WebSocket:
             try:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
-                raise ClientError("timed out waiting for daemon frame")
+                raise ClientTimeout("timed out waiting for daemon frame")
             except (OSError, OverflowError) as e:
                 raise ClientError(f"daemon connection error: {e}")
             if not chunk:
@@ -296,7 +315,7 @@ class WebSocket:
             try:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
-                raise ClientError("timed out waiting for daemon handshake")
+                raise ClientTimeout("timed out waiting for daemon handshake")
             except (OSError, OverflowError) as e:
                 raise ClientError(f"daemon connection error: {e}")
             if not chunk:
@@ -394,9 +413,105 @@ def unwrap(frame):
     return frame
 
 
+def print_json_line(value):
+    # One compact JSON value per line, flushed: a streaming
+    # consumer (pipe, smoke check) sees each event as it
+    # arrives instead of at process exit.
+    print(json.dumps(value, sort_keys=True), flush=True)
+
+
+def raise_for_rpc_error(inner):
+    error = inner.get("error") or {}
+    if not isinstance(error, dict):
+        error = {}
+    raise ClientError(
+        f"{error.get('code', 'rpc_error')}: {error.get('message', '')}"
+    )
+
+
+def list_agents(ws, request_id):
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "agent.list.request",
+                "requestId": request_id,
+                "includeArchived": False,
+            }
+        )
+    )
+    while True:
+        inner = unwrap(recv_json(ws))
+        if not isinstance(inner, dict):
+            continue  # unrelated/non-object broadcast frame
+        if inner.get("requestId") != request_id:
+            continue  # unrelated broadcast/update frame
+        if inner.get("type") == "rpc_error":
+            raise_for_rpc_error(inner)
+        if inner.get("type") == "agent.list.response":
+            print(json.dumps(inner.get("payload"), indent=2, sort_keys=True))
+            return 0
+
+
+def subscribe_stream(ws, agent_id, max_events, request_id):
+    """Subscribe to one agent and print its fan-out events.
+
+    The acknowledgement payload prints first, then one JSON
+    line per event frame. Returns 0 after ``max_events``
+    events (when set) or when the --timeout deadline elapses;
+    a timeout before the acknowledgement is still an error.
+    """
+    ws.send_text(
+        json.dumps(
+            {
+                "type": "agent.subscribe.request",
+                "requestId": request_id,
+                "agentId": agent_id,
+            }
+        )
+    )
+    # The subscription is live before the acknowledgement is
+    # queued, so an event can race ahead of it: hold those
+    # frames and print them after the ack, in arrival order,
+    # instead of dropping them.
+    pending = []
+    while True:
+        inner = unwrap(recv_json(ws))
+        if not isinstance(inner, dict):
+            continue
+        if inner.get("requestId") == request_id:
+            if inner.get("type") == "rpc_error":
+                raise_for_rpc_error(inner)
+            if inner.get("type") == "agent.subscribe.response":
+                print_json_line(inner.get("payload"))
+                break
+            continue
+        if len(pending) >= 1024:
+            raise ClientError("daemon sent over 1024 events before the subscribe ack")
+        pending.append(inner)
+    seen = 0
+    for inner in pending:
+        print_json_line(inner)
+        seen += 1
+        if max_events is not None and seen >= max_events:
+            return 0
+    while max_events is None or seen < max_events:
+        try:
+            inner = unwrap(recv_json(ws))
+        except ClientTimeout:
+            return 0  # stream duration elapsed: normal end
+        if not isinstance(inner, dict):
+            continue
+        if inner.get("requestId") == request_id:
+            continue  # late/duplicate response frame, not an event
+        print_json_line(inner)
+        seen += 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="List agents from a running agents-core daemon."
+        description="List agents from a running agents-core daemon, "
+        "or stream one agent's events with --subscribe."
     )
     parser.add_argument(
         "url",
@@ -412,10 +527,26 @@ def main(argv=None):
         "~/.agents-core; blank env values do not shadow)",
     )
     parser.add_argument(
+        "--subscribe",
+        metavar="AGENT_ID",
+        default=None,
+        help="stream fan-out events for this agent instead of "
+        "listing agents (ack first, then one JSON line per event)",
+    )
+    parser.add_argument(
+        "--max-events",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --subscribe, exit after N events "
+        "(default: stream until --timeout or Ctrl-C)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=10.0,
-        help="overall deadline in seconds (default %(default)s)",
+        help="overall deadline in seconds; with --subscribe it "
+        "bounds the stream duration (default %(default)s)",
     )
     args = parser.parse_args(argv)
     # float() accepts nan/inf: a nan deadline never expires
@@ -423,6 +554,25 @@ def main(argv=None):
     # tracebacks/hangs instead of a usage error.
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
+    subscribe_bytes = None
+    if args.subscribe is not None:
+        try:
+            subscribe_bytes = args.subscribe.encode("utf-8")
+        except UnicodeEncodeError:
+            subscribe_bytes = None  # non-UTF-8 argv: not a daemon id
+    if args.subscribe is not None and (
+        not subscribe_bytes or len(subscribe_bytes) > 256
+    ):
+        # Mirror the daemon's agentId bound as a usage error
+        # instead of a round-trip rpc_error; an empty id would
+        # otherwise read as a typo for the all-agents form,
+        # which this example deliberately does not offer.
+        parser.error("--subscribe requires a non-empty agent id (max 256 bytes)")
+    if args.max_events is not None:
+        if args.subscribe is None:
+            parser.error("--max-events requires --subscribe")
+        if args.max_events <= 0:
+            parser.error("--max-events must be a positive integer")
 
     # Home resolution mirrors the core exactly
     # (`resolve_home` above); a refusal is a usage error
@@ -474,31 +624,11 @@ def main(argv=None):
                     break
 
             request_id = f"daemon-client-example-{os.getpid()}"
-            ws.send_text(
-                json.dumps(
-                    {
-                        "type": "agent.list.request",
-                        "requestId": request_id,
-                        "includeArchived": False,
-                    }
+            if args.subscribe is not None:
+                return subscribe_stream(
+                    ws, args.subscribe, args.max_events, request_id
                 )
-            )
-            while True:
-                inner = unwrap(recv_json(ws))
-                if not isinstance(inner, dict):
-                    continue  # unrelated/non-object broadcast frame
-                if inner.get("requestId") != request_id:
-                    continue  # unrelated broadcast/update frame
-                if inner.get("type") == "rpc_error":
-                    error = inner.get("error") or {}
-                    if not isinstance(error, dict):
-                        error = {}
-                    raise ClientError(
-                        f"{error.get('code', 'rpc_error')}: {error.get('message', '')}"
-                    )
-                if inner.get("type") == "agent.list.response":
-                    print(json.dumps(inner.get("payload"), indent=2, sort_keys=True))
-                    return 0
+            return list_agents(ws, request_id)
         finally:
             ws.close()
     except ClientError as e:
@@ -506,6 +636,8 @@ def main(argv=None):
         return 1
     except BrokenPipeError:
         return 141
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

@@ -179,12 +179,14 @@ Two runnable examples, both exercised by `scripts/smoke.sh` / CI:
 - **Embedded (in-process, Rust)** —
   [`crates/agents-core/examples/embedded.rs`](crates/agents-core/examples/embedded.rs)
   builds a core, registers the provider registry from
-  `agents.providers`, runs one mock agent, and prints its reply.
-  No provider CLI or network needed:
+  `agents.providers`, runs one mock agent while subscribed to
+  its events (`subscribe_agent`), and prints its reply plus the
+  stream-event count. No provider CLI or network needed:
 
   ```bash
   cargo run -p agents-core --example embedded
   # Mock reply to: Say hello
+  # stream events: 4
   ```
 
   With no argument it uses a throwaway home under the system temp
@@ -196,14 +198,21 @@ Two runnable examples, both exercised by `scripts/smoke.sh` / CI:
   to a running daemon, authenticates with the per-run
   `local-credential` from the core home, sends one
   `agent.list.request`, and prints the response payload as JSON.
-  It refuses to send that owner-equivalent credential to a
-  non-loopback host; remote clients pair instead (see the pairing
-  warning above).
+  With `--subscribe <agent-id>` it instead sends
+  `agent.subscribe.request` and streams that agent's fan-out
+  events, one JSON line per event (`--max-events N` and
+  `--timeout` bound the stream). It refuses to send that
+  owner-equivalent credential to a non-loopback host; remote
+  clients pair instead (see the pairing warning above).
 
   ```bash
   agents daemon start &   # or a scratch --home/--port
   python3 examples/daemon-client.py ws://127.0.0.1:6767 --home ~/.agents-core
   # {"agents": [...], "requestId": "..."}
+  python3 examples/daemon-client.py ws://127.0.0.1:6767 --home ~/.agents-core \
+      --subscribe <agent-id> --timeout 60
+  # {"agentId": "...", "requestId": "...", "subscribed": true}
+  # {"payload": {...}, "type": "agent.stream.update"}
   ```
 
 ## Layout

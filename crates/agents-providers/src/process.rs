@@ -323,13 +323,36 @@ pub use agents_core::subprocess::spawn_retrying_etxtbsy;
 /// write. A child that stops reading stdin (wedged tool,
 /// deadlock) otherwise parks the sender forever on a full pipe
 /// — and every later sender behind the stdin lock, including
-/// interrupt/close. The deadline is per chunk, not per frame:
-/// a multi-MiB prompt to a child that keeps reading makes
-/// progress and never trips it. On `TimedOut` the frame may be
-/// partially written, so the caller must kill the child rather
-/// than reuse the stream (the next frame would append to the
+/// interrupt/close. On `TimedOut` the frame may be partially
+/// written, so the caller must kill the child rather than
+/// reuse the stream (the next frame would append to the
 /// partial line and both would be lost).
 pub(crate) const SEND_PROGRESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Minimum average drain rate for one stdin frame, on top of
+/// the per-chunk no-progress deadline above. Per-chunk alone
+/// is a slow-drip hole: a child reading each 64 KiB chunk just
+/// inside the deadline holds the transport's stdin lock for
+/// ~30 s per chunk — hours for a 100 MiB frame — while
+/// interrupt/close frames queue behind it. The total frame
+/// deadline is therefore the chunk deadline (grace for a child
+/// busy before it starts reading) plus the frame length at
+/// this rate: a 100 MiB frame bounds the lock hold to ~130 s,
+/// a small control frame to ~30 s. A child actually reading
+/// a local pipe drains orders of magnitude faster than
+/// 1 MiB/s, so only a wedged or drip-feeding reader trips it.
+pub(crate) const SEND_MIN_RATE_BYTES_PER_SEC: u64 = 1024 * 1024;
+
+/// Total deadline for one frame of `bytes_len` bytes: one
+/// chunk deadline of grace plus the length at
+/// [`SEND_MIN_RATE_BYTES_PER_SEC`].
+pub(crate) fn frame_deadline(
+    bytes_len: usize,
+    chunk_deadline: std::time::Duration,
+) -> std::time::Duration {
+    let rate_micros = (bytes_len as u128 * 1_000_000 / SEND_MIN_RATE_BYTES_PER_SEC as u128) as u64;
+    chunk_deadline + std::time::Duration::from_micros(rate_micros)
+}
 
 pub(crate) async fn write_with_progress_deadline<W>(
     writer: &mut W,
@@ -339,18 +362,69 @@ pub(crate) async fn write_with_progress_deadline<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    write_with_frame_deadline(
+        writer,
+        bytes,
+        chunk_deadline,
+        frame_deadline(bytes.len(), chunk_deadline),
+    )
+    .await
+}
+
+/// [`write_with_progress_deadline`] with the total frame
+/// deadline explicit, so tests can exercise the slow-drip
+/// bound without waiting out the production rate. Each chunk
+/// gets the smaller of the chunk deadline and the time left
+/// in the frame budget; expiry of the frame budget reports
+/// the slow reader, not a stall.
+async fn write_with_frame_deadline<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    chunk_deadline: std::time::Duration,
+    total_deadline: std::time::Duration,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt as _;
-    for chunk in bytes.chunks(64 * 1024) {
-        tokio::time::timeout(chunk_deadline, writer.write_all(chunk))
-            .await
-            .map_err(|_| {
+    let frame_end = tokio::time::Instant::now() + total_deadline;
+    // Remaining frame budget, or the slow-drip error once it
+    // is spent. Checked before each chunk/flush so a frame
+    // that drips to exactly the budget still fails closed
+    // instead of starting one more chunk on a fresh deadline.
+    let remaining = |frame_end: tokio::time::Instant| {
+        frame_end
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "provider stdin write stalled (child not reading)",
+                    "provider stdin write exceeded total frame deadline \
+                     (child reading too slowly)",
                 )
+            })
+    };
+    for chunk in bytes.chunks(64 * 1024) {
+        let budget = chunk_deadline.min(remaining(frame_end)?);
+        tokio::time::timeout(budget, writer.write_all(chunk))
+            .await
+            .map_err(|_| {
+                if tokio::time::Instant::now() >= frame_end {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "provider stdin write exceeded total frame deadline \
+                         (child reading too slowly)",
+                    )
+                } else {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "provider stdin write stalled (child not reading)",
+                    )
+                }
             })??;
     }
-    tokio::time::timeout(chunk_deadline, writer.flush())
+    let budget = chunk_deadline.min(remaining(frame_end)?);
+    tokio::time::timeout(budget, writer.flush())
         .await
         .map_err(|_| {
             std::io::Error::new(
@@ -998,21 +1072,21 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        // A reader that keeps draining: the same large frame
-        // makes progress chunk by chunk and completes, even
-        // though the total transfer outlasts one deadline.
-        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        // A reader that keeps draining above the minimum
+        // rate: a 1 MiB frame makes progress chunk by chunk
+        // and completes inside the scaled frame budget.
+        let (mut writer, mut reader) = tokio::io::duplex(8192);
         let drain = tokio::spawn(async move {
             use tokio::io::AsyncReadExt as _;
             let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
+            let mut chunk = [0u8; 8192];
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 }
-                if buf.len() >= 256 * 1024 {
+                if buf.len() >= 1024 * 1024 {
                     break;
                 }
             }
@@ -1020,12 +1094,116 @@ mod tests {
         });
         write_with_progress_deadline(
             &mut writer,
-            &vec![b'y'; 256 * 1024],
+            &vec![b'y'; 1024 * 1024],
             std::time::Duration::from_millis(500),
         )
         .await
         .unwrap();
-        assert_eq!(drain.await.unwrap(), 256 * 1024);
+        assert_eq!(drain.await.unwrap(), 1024 * 1024);
+    }
+
+    #[test]
+    fn frame_deadline_scales_with_length_at_min_rate() {
+        // One chunk deadline of grace plus length / 1 MiB/s:
+        // a control frame keeps ~the stall bound, the largest
+        // stdio frame (100 MiB) bounds the stdin-lock hold to
+        // ~130 s instead of 30 s per 64 KiB chunk.
+        assert_eq!(
+            frame_deadline(0, SEND_PROGRESS_DEADLINE),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            frame_deadline(1024, SEND_PROGRESS_DEADLINE),
+            std::time::Duration::from_secs(30)
+                + std::time::Duration::from_micros(1024 * 1_000_000 / (1024 * 1024))
+        );
+        assert_eq!(
+            frame_deadline(1024 * 1024, SEND_PROGRESS_DEADLINE),
+            std::time::Duration::from_secs(31)
+        );
+        assert_eq!(
+            frame_deadline(100 * 1024 * 1024, SEND_PROGRESS_DEADLINE),
+            std::time::Duration::from_secs(130)
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_drip_reader_trips_total_frame_deadline() {
+        // The reader keeps draining — every 64 KiB chunk
+        // would finish well inside a generous per-chunk
+        // deadline — but far below the minimum rate. The
+        // total frame deadline must trip and release the
+        // (simulated) stdin lock instead of letting the drip
+        // hold it for the whole transfer (~2.5 s here, hours
+        // at production scale).
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let drain = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut chunk = [0u8; 1024];
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            write_with_frame_deadline(
+                &mut writer,
+                &vec![b'x'; 256 * 1024],
+                // Per-chunk deadline the drip never trips.
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_millis(300),
+            ),
+        )
+        .await
+        .expect("slow drip must not hold the write past the frame deadline")
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("total frame deadline"),
+            "slow drip must report the frame bound, not a stall: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "frame deadline tripped late: {:?}",
+            started.elapsed()
+        );
+        drain.abort();
+        // A reader draining above the minimum rate completes
+        // a frame whose total transfer outlasts one chunk
+        // deadline, inside the scaled frame budget.
+        // 8 KiB per millisecond is ~8 MiB/s: above the
+        // minimum rate, so the scaled frame budget admits it.
+        let (mut writer, mut reader) = tokio::io::duplex(8192);
+        let drain = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if buf.len() >= 1024 * 1024 {
+                    break;
+                }
+            }
+            buf.len()
+        });
+        write_with_frame_deadline(
+            &mut writer,
+            &vec![b'y'; 1024 * 1024],
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(drain.await.unwrap(), 1024 * 1024);
     }
 
     #[test]

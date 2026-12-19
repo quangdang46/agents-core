@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 HOME_DIR="$(mktemp -d)"
 PORT="${AGENTS_SMOKE_PORT:-16767}"
-trap 'kill ${DAEMON_PID:-} 2>/dev/null || true; rm -rf "$HOME_DIR"' EXIT
+trap 'kill ${DAEMON_PID:-} ${SUB_PID:-} 2>/dev/null || true; rm -rf "$HOME_DIR"' EXIT
 "${CARGO:-cargo}" build -q -p agents-cli -p agents-mcp -p agents-daemon
 BIN=target/debug/agents
 mkdir -p "$HOME_DIR/plugins"
@@ -43,7 +43,30 @@ AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json status
 "${CARGO:-cargo}" run -q -p agents-core --example embedded | grep -qx 'Mock reply to: Say hello'
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json plugin ls
-AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" run "smoke" --provider mock --cwd "$PWD"
+AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" --json run "smoke" --provider mock --cwd "$PWD" > "$HOME_DIR/run.json"
+grep -q 'Mock reply to: smoke' "$HOME_DIR/run.json"
+AGENT_ID="$("${PYTHON:-python3}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["agentId"])' "$HOME_DIR/run.json")"
+# Daemon-client --subscribe: ack first, then fan-out events.
+# Poll for the ack line before triggering the next turn so
+# the subscription is live when the event fires (no race),
+# then require at least one streamed event for the agent.
+"${PYTHON:-python3}" examples/daemon-client.py "ws://127.0.0.1:$PORT" --home "$HOME_DIR" \
+  --subscribe "$AGENT_ID" --max-events 1 --timeout 30 > "$HOME_DIR/events.jsonl" &
+SUB_PID=$!
+i=0
+until grep -q '"subscribed": true' "$HOME_DIR/events.jsonl" 2>/dev/null; do
+  i=$((i + 1))
+  if [ "$i" -ge 100 ]; then
+    echo "subscribe ack did not arrive" >&2
+    kill "$SUB_PID" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.2
+done
+AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" run "smoke again" --agent-id "$AGENT_ID" >/dev/null
+wait "$SUB_PID"
+grep -q "\"agentId\": \"$AGENT_ID\"" "$HOME_DIR/events.jsonl"
+grep -Eq '"type": "agent\.(stream\.update|update)"' "$HOME_DIR/events.jsonl"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
