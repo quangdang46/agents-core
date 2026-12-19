@@ -233,7 +233,14 @@ The per-plugin log buffer (`plugin.logs`) is shared by stderr lines,
 host lifecycle lines, and is capped three ways: the last 200 lines,
 64 KiB per line (longer lines are truncated; an over-long stderr
 line becomes a truncation marker), and 4 MiB total, oldest dropped
-first. Malformed stdout lines are counted, logged, and ignored.
+first. Malformed stdout lines (blank lines included) are counted,
+logged, and ignored. Plugin-originated log lines — stderr,
+blank/malformed stdout, `plugin.log`/`plugin.event` — share the
+host-callback token bucket (burst 20, refill 10/second, below):
+past the burst they are suppressed and coalesced into a count the
+next admitted line carries, so a stderr or blank-line flood
+cannot churn the buffer or the reader. Host lifecycle lines are
+never suppressed.
 
 Host → plugin:
 
@@ -337,9 +344,12 @@ are `protocolVersion` and the seven declaration fields:
   `additionalProperties: false` would forbid — or startup
   fails instead of the keyword being silently unenforced.
   Other JSON Schema keywords are not host-enforced; richer
-  validation stays the plugin's job. A tool with no schema
-  accepts any argument object. The shipped examples declare
-  `additionalProperties: false` and reject unknown argument
+  validation stays the plugin's job. Tool arguments are capped
+  at 256 KiB serialized (`-32602` past it, before any respawn)
+  and the tool result at 1 MiB serialized (`-32000` past it; the
+  result is not returned). A tool with no schema
+  accepts any argument object within the cap. The shipped
+  examples declare `additionalProperties: false` and reject unknown argument
   keys plugin-side too, except the echo tools, whose
   arguments are the payload returned unchanged.
 - Tool names, hook names, capabilities, and contribution ids
@@ -460,7 +470,10 @@ sessionId, request}` where the host mints `sessionId` and
 `request` is `{prompt, cwd?, model?, mode?}` (`prompt`
 required, the rest non-empty strings when present). The plugin
 returns one settled object, for example `{status: "completed",
-text: "…"}`; `status`/`text`, when present, must be strings.
+text: "…"}`; `status`/`text`, when present, must be strings. The
+session request is capped at 256 KiB serialized (`-32602` past it,
+before any respawn) and the settled result at 1 MiB serialized
+(`-32000` past it; the result is not returned).
 The host stamps `pluginId`/`providerId`/`sessionId`. Daemon RPC
 `plugin.provider.session.run.request` is `daemon.manage` plus
 the provider permissions. This is an operator surface: a session
@@ -676,8 +689,13 @@ typed `plugins_disabled` error (CLI exit `2`), never
   arrive needs a reader thread plus pending-id correlation —
   see `plugin-examples/reference-python`. Delivery is decoupled
   from client event fan-out: events queue on a bounded worker
-  (64 jobs, `try_send`); a full queue drops the hook event and
-  logs it rather than blocking fan-out. Plugins are invoked
+  (64 jobs, `try_send`); a full queue drops the hook event
+  rather than blocking fan-out. Drops (full queue, no runtime,
+  shutting down) are logged coalesced — the first and every
+  1000th, with the running total. Dispatch during or after
+  daemon shutdown refuses instead of respawning the hook worker
+  past the shutdown; it works again once a plugin next starts
+  or restarts. Plugins are invoked
   concurrently within one event, and one plugin's hook failure
   or slowness does not affect other plugins or client delivery.
 - `plugin.reload.request` (`agents plugin reload <id>`,
