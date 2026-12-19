@@ -624,6 +624,8 @@ impl OpenCodeHttp {
             chunked,
             chunk_remaining: 0,
             pending: Vec::new(),
+            pending_start: 0,
+            pending_scan: 0,
             parse_budget: self.parse_budget.clone(),
         })
     }
@@ -658,6 +660,18 @@ pub struct OpenCodeSseStream {
     chunked: bool,
     chunk_remaining: usize,
     pending: Vec<u8>,
+    /// First unconsumed byte in `pending`. Consumed lines
+    /// advance this instead of draining the front (a drain
+    /// memmoves the whole remainder per line: quadratic on a
+    /// chunk holding many lines); compaction runs only once
+    /// the consumed prefix is at least half the buffer, so
+    /// each byte moves O(1) times.
+    pending_start: usize,
+    /// First byte in `pending` not yet scanned for `\n`.
+    /// Without it every 8 KiB read rescanned the buffered
+    /// partial line from byte 0: quadratic on the long
+    /// cumulative-part lines serve emits.
+    pending_scan: usize,
     parse_budget: Arc<ParseBudget>,
 }
 
@@ -668,11 +682,33 @@ impl OpenCodeSseStream {
             return read_bounded_line(&mut self.reader, MAX_HTTP_BODY_BYTES).await;
         }
         loop {
-            if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.pending.drain(..=pos).collect();
-                return Ok(Some(String::from_utf8_lossy(&line).trim_end().to_string()));
+            if let Some(rel) = self.pending[self.pending_scan..]
+                .iter()
+                .position(|b| *b == b'\n')
+            {
+                let pos = self.pending_scan + rel;
+                let line = String::from_utf8_lossy(&self.pending[self.pending_start..pos])
+                    .trim_end()
+                    .to_string();
+                self.pending_start = pos + 1;
+                self.pending_scan = self.pending_start;
+                if self.pending_start == self.pending.len() {
+                    self.pending.clear();
+                    self.pending_start = 0;
+                    self.pending_scan = 0;
+                    if self.pending.capacity() > 1024 * 1024 {
+                        self.pending.shrink_to_fit();
+                    }
+                } else if self.pending_start >= 8192 && self.pending_start * 2 >= self.pending.len()
+                {
+                    self.pending.drain(..self.pending_start);
+                    self.pending_scan -= self.pending_start;
+                    self.pending_start = 0;
+                }
+                return Ok(Some(line));
             }
-            if self.pending.len() > MAX_HTTP_BODY_BYTES {
+            self.pending_scan = self.pending.len();
+            if self.pending.len() - self.pending_start > MAX_HTTP_BODY_BYTES {
                 return Err(provider_err("SSE line exceeds size cap"));
             }
             if self.chunk_remaining == 0 {
@@ -682,12 +718,11 @@ impl OpenCodeSseStream {
                 let size = parse_chunk_size(&size_line)
                     .ok_or_else(|| provider_err("bad chunked size in event stream"))?;
                 if size == 0 {
-                    return Ok(if self.pending.is_empty() {
+                    let rest = &self.pending[self.pending_start..];
+                    return Ok(if rest.is_empty() {
                         None
                     } else {
-                        Some(
-                            String::from_utf8_lossy(&std::mem::take(&mut self.pending)).to_string(),
-                        )
+                        Some(String::from_utf8_lossy(rest).to_string())
                     });
                 }
                 if size > MAX_HTTP_BODY_BYTES {
@@ -1741,7 +1776,7 @@ impl OpenCodeClient {
             system_prompt: config.system_prompt.clone(),
             pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
-            part_seen: Mutex::new(HashMap::new()),
+            part_seen: Mutex::new(PartTracker::default()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
             resolved_model_body: Mutex::new(resolved_model_body),
@@ -1976,20 +2011,34 @@ const MAX_CHILD_TITLE_BYTES: usize = 512;
 /// Per-turn part/message tracking bounds: a buggy or hostile
 /// serve minting distinct part ids with large cumulative text
 /// otherwise pins unbounded RAM until the turn ends. Past the
-/// caps new parts/messages are not admitted (their events drop,
-/// admitted parts keep emitting exact suffixes).
+/// caps new parts/messages are not admitted (their events drop).
+/// An admitted part that grows past the byte cap emits the
+/// suffix that still fits plus [`PART_TRUNCATION_MARKER`] once,
+/// then stays silent while it keeps growing: silently stopping
+/// mid-part left consumers with truncated text that looked
+/// complete. A later shrink/rewrite of that part resumes
+/// emitting (the marker already told consumers text was lost).
 const MAX_TRACKED_PARTS: usize = 1024;
 const MAX_TRACKED_PART_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACKED_MESSAGES: usize = 4096;
 const MAX_TRACKED_ID_BYTES: usize = 256;
 
-/// No meaningful SSE progress (anything but heartbeat/connected)
-/// and no /message response within this window after the prompt
+/// No meaningful progress within this window after the prompt
 /// is sent: surface a bounded error instead of hanging on a
 /// serve wedged upstream (dogfood: unauthenticated provider
-/// hung >90s with no session.error). Only the first-progress
-/// window is bounded; once progress arrives, long tool runs
-/// are not stall-capped.
+/// hung >90s with no session.error). Meaningful is assistant
+/// text/reasoning, a tool part, a permission ask, or an
+/// admitted child session — NOT the events serve emits before
+/// the upstream call even answers (`session.status`
+/// busy/retry, the user-message echo, the empty assistant
+/// placeholder, foreign sessions on the shared serve). Those
+/// used to count as progress, disarming this abort on the
+/// first retry status while serve retried a 401 internally
+/// and the timeout-less POST /message never returned. The
+/// same window also bounds a retry/error report that arrives
+/// after real progress: meaningful progress clears it, busy
+/// does not (each retry attempt re-emits busy). Long tool
+/// runs and permission waits are not stall-capped.
 const FIRST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// One OpenCode session.
@@ -2028,7 +2077,7 @@ pub struct OpenCodeSession {
     /// full text (not a byte count): a replaced/shrunk part
     /// makes a stored byte offset land inside a multi-byte
     /// character of the new text and slicing panics.
-    part_seen: Mutex<HashMap<String, String>>,
+    part_seen: Mutex<PartTracker>,
     /// Admitted child sessions: child id -> (parent subagent id,
     /// title). Admission requires `session.created` linkage
     /// (`info.parentID` is this session or an admitted child);
@@ -2041,48 +2090,150 @@ pub struct OpenCodeSession {
     resolved_model_body: Mutex<Option<(String, Value)>>,
 }
 
+/// Marker appended once when an admitted part hits the
+/// tracking byte cap (see the cap docs above).
+const PART_TRUNCATION_MARKER: &str = "\n[part text truncated at tracking cap]";
+
+struct TrackedPart {
+    /// Cumulative text already emitted (the full text, not a
+    /// byte count: a replaced/shrunk part makes a stored byte
+    /// offset land inside a multi-byte character of the new
+    /// text and slicing panics). Grown in place by appending
+    /// each suffix, so a part streaming in many cumulative
+    /// updates copies each delta once instead of cloning the
+    /// whole cumulative text per update (quadratic).
+    text: String,
+    /// Cap hit and marker emitted; further growth of the same
+    /// text emits nothing.
+    truncated: bool,
+}
+
+/// Per-turn cumulative-part tracker. `total_bytes` is
+/// maintained incrementally: summing every retained part on
+/// each update was O(parts) per event on top of the clone.
+struct PartTracker {
+    parts: HashMap<String, TrackedPart>,
+    total_bytes: usize,
+    byte_cap: usize,
+}
+
+impl Default for PartTracker {
+    fn default() -> Self {
+        PartTracker {
+            parts: HashMap::new(),
+            total_bytes: 0,
+            byte_cap: MAX_TRACKED_PART_BYTES,
+        }
+    }
+}
+
+impl PartTracker {
+    fn clear(&mut self) {
+        self.parts.clear();
+        self.total_bytes = 0;
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.parts.len()
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+}
+
 /// Unseen suffix of a cumulative part text. Normal growth:
 /// previous text is a prefix, emit the rest. Replacement /
 /// shrink (server rewrote the part): emit only past the
 /// common prefix, on a char boundary — never slice at a stale
 /// byte offset. Identical/shorter-with-prefix emits nothing.
-fn cumulative_suffix(
-    seen: &mut HashMap<String, String>,
-    part_id: &str,
-    text: &str,
-) -> Option<String> {
+/// An admitted part crossing the byte cap emits what fits
+/// plus [`PART_TRUNCATION_MARKER`] once instead of silently
+/// stopping; unadmitted parts past the caps still drop.
+fn cumulative_suffix(seen: &mut PartTracker, part_id: &str, text: &str) -> Option<String> {
     if part_id.len() > MAX_TRACKED_ID_BYTES {
         return None;
     }
-    let previous = seen.get(part_id).cloned().unwrap_or_default();
-    let retained: usize = seen.values().map(|v| v.len()).sum();
-    let projected = retained - previous.len() + text.len();
-    if projected > MAX_TRACKED_PART_BYTES
-        || (!seen.contains_key(part_id) && seen.len() >= MAX_TRACKED_PARTS)
-    {
-        return None;
+    let Some(part) = seen.parts.get_mut(part_id) else {
+        if seen.parts.len() >= MAX_TRACKED_PARTS
+            || text.len() > seen.byte_cap.saturating_sub(seen.total_bytes)
+        {
+            return None;
+        }
+        seen.total_bytes += text.len();
+        seen.parts.insert(
+            part_id.to_string(),
+            TrackedPart {
+                text: text.to_string(),
+                truncated: false,
+            },
+        );
+        return (!text.is_empty()).then(|| text.to_string());
+    };
+    if part.truncated {
+        if text.starts_with(&part.text) {
+            return None;
+        }
+        // Shrunk/rewritten after truncation: resume below.
+        part.truncated = false;
     }
-    if text == previous {
-        return None;
-    }
-    let suffix = if let Some(rest) = text.strip_prefix(&previous) {
-        rest.to_string()
+    // Common prefix length on a char boundary. The growth
+    // fast path is a memcmp; only a rewrite walks chars.
+    let common = if text.starts_with(&part.text) {
+        part.text.len()
+    } else if part.text.starts_with(text) {
+        text.len()
     } else {
         let mut common = 0;
-        for (a, b) in previous.char_indices().zip(text.char_indices()) {
+        for (a, b) in part.text.char_indices().zip(text.char_indices()) {
             if a.1 != b.1 {
                 break;
             }
             common = a.0 + a.1.len_utf8();
         }
-        text[common..].to_string()
+        common
     };
-    seen.insert(part_id.to_string(), text.to_string());
-    if suffix.is_empty() {
-        None
-    } else {
-        Some(suffix)
+    if common == text.len() {
+        // Identical, or shrunk to a prefix of what was emitted.
+        if text.len() < part.text.len() {
+            seen.total_bytes -= part.text.len() - text.len();
+            part.text.truncate(text.len());
+        }
+        return None;
     }
+    let suffix = &text[common..];
+    let projected = seen.total_bytes - part.text.len() + text.len();
+    if projected <= seen.byte_cap {
+        seen.total_bytes = projected;
+        if common == part.text.len() {
+            part.text.push_str(suffix);
+        } else {
+            part.text.clear();
+            part.text.push_str(text);
+        }
+        return Some(suffix.to_string());
+    }
+    // Admitted part crossing the byte cap: emit the suffix
+    // prefix that still fits (char-boundary backed off) plus
+    // the marker, and retain exactly the emitted prefix so
+    // later growth is recognised and stays silent.
+    let remaining = seen.byte_cap.saturating_sub(seen.total_bytes);
+    let mut emit_len = remaining.min(suffix.len());
+    while emit_len > 0 && !suffix.is_char_boundary(emit_len) {
+        emit_len -= 1;
+    }
+    let stored_len = common + emit_len;
+    seen.total_bytes = seen.total_bytes - part.text.len() + stored_len;
+    if common == part.text.len() {
+        part.text.push_str(&suffix[..emit_len]);
+    } else {
+        part.text.clear();
+        part.text.push_str(&text[..stored_len]);
+    }
+    part.truncated = true;
+    let mut out = suffix[..emit_len].to_string();
+    out.push_str(PART_TRUNCATION_MARKER);
+    Some(out)
 }
 
 /// Bounded serve abort shared by interrupt/close and the
@@ -2175,6 +2326,21 @@ impl Drop for OpenCodeRunGuard {
             handle.spawn(abort_turn_bounded(http, session_id, server, dead));
         }
     }
+}
+
+/// One event's bearing on the progress deadline.
+enum Progress {
+    /// Assistant output / tool / permission / child spawn:
+    /// disarms the first-progress window and clears any
+    /// retry-stall watch.
+    Meaningful,
+    /// Serve reported it is retrying / errored upstream:
+    /// starts (or keeps) the stall watch, with the bounded
+    /// detail for the error if the watch expires.
+    Stalled(Option<String>),
+    /// Heartbeat, busy, user echo, placeholder, foreign
+    /// session, anything else: no bearing.
+    None,
 }
 
 impl OpenCodeSession {
@@ -2387,6 +2553,135 @@ impl OpenCodeSession {
                 Some(Duration::from_secs(5)),
             )
             .await;
+    }
+
+    /// Classify one bus event for the first-progress /
+    /// retry-stall deadline (see [`FIRST_PROGRESS_TIMEOUT`]).
+    /// Only own-session and admitted-child events count at
+    /// all: the serve is shared, and a foreign session's
+    /// activity must not keep this turn's deadline disarmed.
+    fn classify_progress(&self, event: &OpenCodeEvent, own_id: &str) -> Progress {
+        if event.event_type == "session.created" {
+            // An admitted child means the model acted (spawned
+            // a subagent); a foreign creation is not progress.
+            let info = event.properties.get("info");
+            let child_id = info.and_then(|i| i.get("id")).and_then(|v| v.as_str());
+            let parent_id = info
+                .and_then(|i| i.get("parentID"))
+                .and_then(|v| v.as_str());
+            let admitted = matches!(child_id, Some(id) if !id.is_empty() && id.len() <= MAX_CHILD_ID_BYTES)
+                && matches!(parent_id, Some(parent) if parent == own_id
+                    || self.children.lock().unwrap().contains_key(parent));
+            return if admitted {
+                Progress::Meaningful
+            } else {
+                Progress::None
+            };
+        }
+        let is_own = event.session_id.as_deref() == Some(own_id);
+        let is_child = event
+            .session_id
+            .as_deref()
+            .is_some_and(|id| self.children.lock().unwrap().contains_key(id));
+        if !is_own && !is_child {
+            return Progress::None;
+        }
+        match event.event_type.as_str() {
+            // Surfaced/auto-replied and waiting on a human or
+            // the tool: progress, and the wait is not capped.
+            "permission.asked" => Progress::Meaningful,
+            "session.status" => {
+                let status = event.properties.get("status");
+                let status_type = status.and_then(|v| {
+                    v.get("type")
+                        .and_then(|t| t.as_str())
+                        .or_else(|| v.as_str())
+                });
+                if status_type == Some("retry") {
+                    // Serve is retrying the upstream call
+                    // (the unauthenticated shape: retry status
+                    // carrying the 401, no session.error, POST
+                    // /message never returns). Start the stall
+                    // watch; keep the bounded/redacted detail
+                    // for the eventual error.
+                    Progress::Stalled(status.and_then(http_error_excerpt))
+                } else {
+                    // busy/idle: emitted before the upstream
+                    // call answers, so not progress.
+                    Progress::None
+                }
+            }
+            "message.part.delta" | "message.part.updated" => {
+                let part = event.properties.get("part");
+                match part.and_then(|v| v.get("type")).and_then(|v| v.as_str()) {
+                    Some("tool") => Progress::Meaningful,
+                    Some("retry") => Progress::Stalled(
+                        part.and_then(|v| v.get("error"))
+                            .and_then(|error| message_error(&json!({ "info": { "error": error } })))
+                            .or_else(|| part.and_then(http_error_excerpt)),
+                    ),
+                    Some("text") | Some("reasoning") => {
+                        let has_text = part
+                            .and_then(|v| v.get("text"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|text| !text.is_empty());
+                        // Updated events also carry the user
+                        // echo part; only assistant parts (delta
+                        // events, admitted-child parts, or a
+                        // known assistant message) are progress.
+                        let is_assistant = is_child
+                            || event.event_type == "message.part.delta"
+                            || part
+                                .and_then(|v| v.get("messageID"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| {
+                                    self.assistant_messages.lock().unwrap().contains(id)
+                                });
+                        if has_text && is_assistant {
+                            Progress::Meaningful
+                        } else {
+                            Progress::None
+                        }
+                    }
+                    // step-start/snapshot/patch/agent parts are
+                    // emitted around the upstream call, not by
+                    // it answering.
+                    _ => Progress::None,
+                }
+            }
+            "message.updated" => {
+                let info = event.properties.get("info");
+                if info.and_then(|v| v.get("role")).and_then(|v| v.as_str()) != Some("assistant") {
+                    return Progress::None;
+                }
+                if let Some(error) = info.and_then(|v| v.get("error")).filter(|e| !e.is_null()) {
+                    return Progress::Stalled(message_error(
+                        &json!({ "info": { "error": error } }),
+                    ));
+                }
+                // The empty assistant placeholder is created
+                // before the upstream call; only carried text
+                // is progress.
+                let has_text = info
+                    .and_then(|v| v.get("parts"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(|v| v.as_str()) == Some("text")
+                                && part
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|text| !text.is_empty())
+                        })
+                    });
+                if has_text {
+                    Progress::Meaningful
+                } else {
+                    Progress::None
+                }
+            }
+            _ => Progress::None,
+        }
     }
 
     /// Map one bus event to core events, accumulating assistant text.
@@ -2917,21 +3212,46 @@ impl AgentSession for OpenCodeSession {
         let mut outcome: Result<()> = Ok(());
         let prompt_sent_at = tokio::time::Instant::now();
         let mut saw_progress = false;
+        // First retry/error report since the last meaningful
+        // progress, and its bounded detail. The deadline runs
+        // from the prompt until first progress, then only
+        // while a retry/error report is outstanding: busy and
+        // retry re-emissions never push it out, so an upstream
+        // 401 serve retries internally (POST /message has no
+        // timeout of its own) still fails bounded.
+        let mut stall_since: Option<tokio::time::Instant> = None;
+        let mut stall_detail: Option<String> = None;
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
                 self.abort_turn_bounded(&session_id).await;
                 outcome = Err(AgentsError::provider(&self.provider_id, "turn interrupted"));
                 break;
             }
-            if !saw_progress && prompt_sent_at.elapsed() >= self.first_progress_timeout {
+            let deadline_since = if saw_progress {
+                stall_since
+            } else {
+                Some(prompt_sent_at)
+            };
+            if deadline_since.is_some_and(|since| since.elapsed() >= self.first_progress_timeout) {
                 self.abort_turn_bounded(&session_id).await;
                 self.dead.store(true, Ordering::SeqCst);
+                let detail = stall_detail
+                    .as_deref()
+                    .map(|detail| format!("; last reported error: {detail}"))
+                    .unwrap_or_default();
                 outcome = Err(AgentsError::provider(
                     &self.provider_id,
-                    format!(
-                        "no progress from OpenCode server within {}s of sending the prompt; aborting (check provider authentication/configuration)",
-                        self.first_progress_timeout.as_secs()
-                    ),
+                    if saw_progress {
+                        format!(
+                            "no progress from OpenCode server within {}s after it reported a retry/error; aborting (check provider authentication/configuration){detail}",
+                            self.first_progress_timeout.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "no progress from OpenCode server within {}s of sending the prompt; aborting (check provider authentication/configuration){detail}",
+                            self.first_progress_timeout.as_secs()
+                        )
+                    },
                 ));
                 break;
             }
@@ -2944,11 +3264,21 @@ impl AgentSession for OpenCodeSession {
                     };
                     match next {
                         Ok(Some(event)) => {
-                            if !matches!(
-                                event.event_type.as_str(),
-                                "server.connected" | "server.heartbeat"
-                            ) {
-                                saw_progress = true;
+                            match self.classify_progress(&event, &session_id) {
+                                Progress::Meaningful => {
+                                    saw_progress = true;
+                                    stall_since = None;
+                                    stall_detail = None;
+                                }
+                                Progress::Stalled(detail) => {
+                                    if stall_since.is_none() {
+                                        stall_since = Some(tokio::time::Instant::now());
+                                    }
+                                    if detail.is_some() {
+                                        stall_detail = detail;
+                                    }
+                                }
+                                Progress::None => {}
                             }
                             if event.event_type == "session.error"
                                 && event.session_id.as_deref() == Some(session_id.as_str())
@@ -3418,7 +3748,7 @@ mod tests {
             system_prompt: None,
             pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
-            part_seen: Mutex::new(HashMap::new()),
+            part_seen: Mutex::new(PartTracker::default()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
             resolved_model_body: Mutex::new(None),
@@ -3486,7 +3816,7 @@ mod tests {
             system_prompt: None,
             pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
-            part_seen: Mutex::new(HashMap::new()),
+            part_seen: Mutex::new(PartTracker::default()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
             resolved_model_body: Mutex::new(None),
@@ -3564,7 +3894,7 @@ mod tests {
             system_prompt: None,
             pending_permissions: Arc::new(Mutex::new(Vec::new())),
             assistant_messages: Mutex::new(std::collections::HashSet::new()),
-            part_seen: Mutex::new(HashMap::new()),
+            part_seen: Mutex::new(PartTracker::default()),
             children: Mutex::new(HashMap::new()),
             first_progress_timeout: FIRST_PROGRESS_TIMEOUT,
             resolved_model_body: Mutex::new(None),
@@ -4036,7 +4366,7 @@ mod tests {
 
     #[test]
     fn cumulative_suffix_never_slices_stale_offset() {
-        let mut seen = HashMap::new();
+        let mut seen = PartTracker::default();
         assert_eq!(
             cumulative_suffix(&mut seen, "p1", "héllo").as_deref(),
             Some("héllo")
@@ -4060,7 +4390,7 @@ mod tests {
 
     #[test]
     fn cumulative_suffix_caps_tracked_parts_and_bytes() {
-        let mut seen = HashMap::new();
+        let mut seen = PartTracker::default();
         for i in 0..MAX_TRACKED_PARTS {
             assert!(cumulative_suffix(&mut seen, &format!("p{i}"), "x").is_some());
         }
@@ -4071,7 +4401,7 @@ mod tests {
             cumulative_suffix(&mut seen, "p0", "xy").as_deref(),
             Some("y")
         );
-        let mut big = HashMap::new();
+        let mut big = PartTracker::default();
         let huge = "x".repeat(MAX_TRACKED_PART_BYTES + 1);
         assert_eq!(cumulative_suffix(&mut big, "p", &huge), None);
         assert!(big.is_empty());
@@ -4079,6 +4409,61 @@ mod tests {
             cumulative_suffix(&mut big, &"i".repeat(MAX_TRACKED_ID_BYTES + 1), "x"),
             None
         );
+    }
+
+    #[test]
+    fn cumulative_suffix_admitted_part_at_byte_cap_marks_truncation_once() {
+        // An admitted part growing past the byte cap used to
+        // return None forever with no signal: consumers saw
+        // truncated text that looked complete. It now emits
+        // what fits plus the marker once, stays silent while
+        // the same text keeps growing, and resumes after a
+        // shrink/rewrite.
+        let mut seen = PartTracker {
+            byte_cap: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p", "abc").as_deref(),
+            Some("abc")
+        );
+        let out = cumulative_suffix(&mut seen, "p", "abcdefghij").unwrap();
+        assert_eq!(out, format!("defgh{PART_TRUNCATION_MARKER}"));
+        assert_eq!(seen.total_bytes, 8);
+        // Further growth of the same text: no repeat marker.
+        assert_eq!(cumulative_suffix(&mut seen, "p", "abcdefghijk"), None);
+        assert_eq!(cumulative_suffix(&mut seen, "p", "abcdefghij"), None);
+        // Shrink resumes emitting exact suffixes.
+        assert_eq!(cumulative_suffix(&mut seen, "p", "ab"), None);
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p", "abcd").as_deref(),
+            Some("cd")
+        );
+        // Multi-byte suffix is backed off to a char boundary
+        // at the cap, never split.
+        let mut seen = PartTracker {
+            byte_cap: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p", "ab").as_deref(),
+            Some("ab")
+        );
+        let out = cumulative_suffix(&mut seen, "p", "ab€€").unwrap();
+        assert_eq!(out, PART_TRUNCATION_MARKER);
+        assert_eq!(seen.total_bytes, 2);
+        // A rewrite crossing the cap also marks, once.
+        let mut seen = PartTracker {
+            byte_cap: 6,
+            ..Default::default()
+        };
+        assert_eq!(
+            cumulative_suffix(&mut seen, "p", "abcdef").as_deref(),
+            Some("abcdef")
+        );
+        let out = cumulative_suffix(&mut seen, "p", "abcXYZW").unwrap();
+        assert_eq!(out, PART_TRUNCATION_MARKER);
+        assert_eq!(cumulative_suffix(&mut seen, "p", "abcXYZWV"), None);
     }
 
     #[test]
@@ -4775,6 +5160,369 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
             "abort sent: {:?}",
             paths.lock().unwrap()
         );
+    }
+
+    /// Mock serve for progress-deadline tests: `/event` plays
+    /// `(delay_ms, payload)` SSE events (repeating the last
+    /// one every 50ms when `repeat_last`), `/message` answers
+    /// `message_body` after `message_delay` or hangs when
+    /// `None`, `/abort` answers 200. Returns the port and the
+    /// recorded request paths.
+    async fn progress_mock_server(
+        events: Vec<(u64, String)>,
+        repeat_last: bool,
+        message_delay: Duration,
+        message_body: Option<String>,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = paths.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let paths = paths_task.clone();
+                let events = events.clone();
+                let message_body = message_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    paths.lock().unwrap().push(path.clone());
+                    if path == "/event" {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                            )
+                            .await;
+                        for (delay, payload) in &events {
+                            tokio::time::sleep(Duration::from_millis(*delay)).await;
+                            if socket
+                                .write_all(format!("data: {payload}\n\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if repeat_last {
+                            if let Some((_, payload)) = events.last() {
+                                loop {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    if socket
+                                        .write_all(format!("data: {payload}\n\n").as_bytes())
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else if path.contains("/abort") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else {
+                        tokio::time::sleep(message_delay).await;
+                        match &message_body {
+                            Some(body) => {
+                                let _ = socket
+                                    .write_all(
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            body.len(),
+                                            body
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                            }
+                            None => {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, paths)
+    }
+
+    #[tokio::test]
+    async fn unauth_retry_and_echo_events_do_not_disarm_first_progress_timeout() {
+        // The unauthenticated shape: serve emits busy, the
+        // user echo, the empty assistant placeholder, then
+        // session.status retry carrying the upstream 401
+        // while it retries internally; POST /message never
+        // returns and no session.error arrives. None of that
+        // (nor a foreign session's text on the shared serve)
+        // is progress: the turn must fail at the deadline
+        // with the 401 detail, send /abort, and not leak a
+        // credential the upstream echoed in the retry message.
+        let fake_key = format!("sk-{}", "fakefakefake1234");
+        let retry = json!({
+            "type": "session.status",
+            "properties": {
+                "sessionID": "ses_1",
+                "status": {
+                    "type": "retry",
+                    "attempt": 1,
+                    "message": format!("401 Unauthorized: invalid api key {fake_key}"),
+                },
+            },
+        })
+        .to_string();
+        let events = vec![
+            (
+                0,
+                json!({"type": "server.connected", "properties": {}}).to_string(),
+            ),
+            (
+                0,
+                json!({
+                    "type": "session.status",
+                    "properties": {"sessionID": "ses_1", "status": {"type": "busy"}},
+                })
+                .to_string(),
+            ),
+            (
+                0,
+                json!({
+                    "type": "message.updated",
+                    "properties": {"sessionID": "ses_1", "info": {"id": "msg_u", "role": "user"}},
+                })
+                .to_string(),
+            ),
+            (
+                0,
+                json!({
+                    "type": "message.part.updated",
+                    "properties": {
+                        "sessionID": "ses_1",
+                        "part": {"id": "prt_u", "messageID": "msg_u", "type": "text", "text": "hi"},
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                0,
+                json!({
+                    "type": "message.updated",
+                    "properties": {"sessionID": "ses_1", "info": {"id": "msg_a", "role": "assistant"}},
+                })
+                .to_string(),
+            ),
+            (
+                0,
+                json!({
+                    "type": "message.part.delta",
+                    "properties": {
+                        "sessionID": "ses_foreign",
+                        "part": {"id": "prt_f", "type": "text", "text": "foreign"},
+                    },
+                })
+                .to_string(),
+            ),
+            (0, retry),
+        ];
+        let (port, paths) = progress_mock_server(events, true, Duration::ZERO, None).await;
+        let mut session = test_session(port, "build", false);
+        session.first_progress_timeout = Duration::from_millis(300);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("unauth turn must settle bounded")
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("no progress"), "{message}");
+        assert!(message.contains("401 Unauthorized"), "{message}");
+        assert!(!message.contains(&fake_key), "{message}");
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
+            "abort sent: {:?}",
+            paths.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn meaningful_progress_disarms_first_progress_timeout() {
+        // Retry noise, then real assistant text inside the
+        // window: the turn may then take longer than the
+        // window to finish (long generation/tool run).
+        let events = vec![
+            (
+                0,
+                json!({
+                    "type": "session.status",
+                    "properties": {
+                        "sessionID": "ses_1",
+                        "status": {"type": "retry", "attempt": 1, "message": "429 slow down"},
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                50,
+                json!({
+                    "type": "message.part.delta",
+                    "properties": {
+                        "sessionID": "ses_1",
+                        "part": {"id": "prt_1", "type": "text", "text": "Hello"},
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                700,
+                json!({
+                    "type": "session.idle",
+                    "properties": {"sessionID": "ses_1"},
+                })
+                .to_string(),
+            ),
+        ];
+        let body = r#"{"info":{"id":"msg_1"},"parts":[{"type":"text","text":"Hello"}]}"#;
+        let (port, _paths) = progress_mock_server(
+            events,
+            false,
+            Duration::from_millis(800),
+            Some(body.to_string()),
+        )
+        .await;
+        let mut session = test_session(port, "build", false);
+        session.first_progress_timeout = Duration::from_millis(300);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let result = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("turn must settle")
+            .unwrap();
+        assert_eq!(result.final_text, "Hello");
+    }
+
+    #[tokio::test]
+    async fn retry_after_progress_stalls_bounded() {
+        // Real progress, then serve drops into retrying a
+        // failing upstream with no further output: the stall
+        // watch bounds it instead of hanging on the
+        // timeout-less POST /message.
+        let events = vec![
+            (
+                0,
+                json!({
+                    "type": "message.part.delta",
+                    "properties": {
+                        "sessionID": "ses_1",
+                        "part": {"id": "prt_1", "type": "text", "text": "working"},
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                50,
+                json!({
+                    "type": "session.status",
+                    "properties": {
+                        "sessionID": "ses_1",
+                        "status": {"type": "retry", "attempt": 2, "message": "401 Unauthorized"},
+                    },
+                })
+                .to_string(),
+            ),
+        ];
+        let (port, paths) = progress_mock_server(events, true, Duration::ZERO, None).await;
+        let mut session = test_session(port, "build", false);
+        session.first_progress_timeout = Duration::from_millis(300);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("retrying turn must settle bounded")
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("no progress"), "{message}");
+        assert!(message.contains("401 Unauthorized"), "{message}");
+        assert!(
+            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
+            "abort sent: {:?}",
+            paths.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_sse_long_line_and_many_lines_parse() {
+        // Chunked SSE: one event line split across many small
+        // chunks (the pending rescan was quadratic on this)
+        // plus several events in a single chunk (the drain
+        // was quadratic on that). Both must parse exactly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let long_text = "x".repeat(200_000);
+        let long_event = json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "ses_1",
+                "part": {"id": "prt_1", "type": "text", "text": long_text},
+            },
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            let line = format!("data: {long_event}\n\n");
+            for piece in line.as_bytes().chunks(1024) {
+                let _ = socket
+                    .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                    .await;
+                let _ = socket.write_all(piece).await;
+                let _ = socket.write_all(b"\r\n").await;
+            }
+            let mut many = String::new();
+            for i in 0..200 {
+                many.push_str(&format!(
+                    "data: {{\"type\":\"server.heartbeat\",\"properties\":{{\"n\":{i}}}}}\n\n"
+                ));
+            }
+            many.push_str(
+                "data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_1\"}}\n\n",
+            );
+            let _ = socket
+                .write_all(format!("{:x}\r\n", many.len()).as_bytes())
+                .await;
+            let _ = socket.write_all(many.as_bytes()).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let http = OpenCodeHttp::new("127.0.0.1", port);
+        let mut stream = http.event_stream().await.unwrap();
+        let first = stream.next_event().await.unwrap().unwrap();
+        assert_eq!(first.event_type, "message.part.updated");
+        assert_eq!(
+            first.properties["part"]["text"].as_str().unwrap().len(),
+            200_000
+        );
+        let mut heartbeats = 0;
+        loop {
+            let event = stream.next_event().await.unwrap().unwrap();
+            if event.event_type == "server.heartbeat" {
+                heartbeats += 1;
+            } else {
+                assert_eq!(event.event_type, "session.idle");
+                break;
+            }
+        }
+        assert_eq!(heartbeats, 200);
     }
 
     #[tokio::test]
