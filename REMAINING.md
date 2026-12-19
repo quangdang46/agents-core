@@ -1,14 +1,50 @@
 # Remaining work
 
-Resumed 2026-12-19; loop 56 stacked on main `f3ecac0`
-(8 units + docs, see Current state). Loop 55 is merged to
-main (`f3ecac0`, PR #717-#729).
+Resumed 2026-12-19; loop 57 stacked on main `1d98909`
+(9 units incl. docs, see Current state). Loop 56 is merged
+to main (`1d98909`, PR #730-#738).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 56 (2026-12-19, stacked on main `f3ecac0`, 8 units
+- Loop 57 (2026-12-19, stacked on main `1d98909`, 9 units
+  incl. docs): bcrypt verify cost capped, stored password
+  hash and top-level extra fields bounded; `plugin.restart`
+  gated on the session authority epoch; plugin host
+  notifications commit against the issuing generation
+  (stale generation sends nothing and consumes no
+  dedupe/rate slot, tunnel open rechecks authority before
+  promoting the reservation, wrong-typed notification
+  fields refuse `-32602`); auth/forge bounds — bearer
+  attempts fall through to password verify only on
+  InvalidCredential (throttled/store/join errors record no
+  password attempt), forge checkout cwd gated at dispatch
+  and in each provider client, poll-budget merges only
+  complete observations from the same-or-newer reset
+  window; turn settle saves the record exactly once and
+  surfaces save failures (publish only after the save, a
+  failed save leaves the pre-settle record retryable);
+  timeline fold linear (one reverse scan, in-place chunk
+  append, amortized mirror compaction) and appends
+  seq-only without cloning the stored item; event bus
+  skips no-receiver retention and weak-lock sweeps are
+  amortized; catalog probes parallel and bounded,
+  missing-binary negative cache, lazy fan-out snapshots;
+  docs honesty — timeouts, counts, queue and permission
+  claims corrected. Tests 1943 passed / 0 failed /
+  2 ignored measured workspace stack head (loop 56
+  baseline 1903); fmt and clippy clean on every loop-57
+  branch. Real 4-provider dogfood NOT claimed (provider
+  key absent) — 0/4 with honest auth failures; the
+  OpenCode unauthenticated missing-env hint was observed
+  in real use. Backlog remaining: timeline batch append;
+  projection global budget; run-result clone; receipt
+  retention TTL (owner); connection-fairness thresholds
+  (owner); owner/design/external list otherwise
+  unchanged.
+- Loop 56 (2026-12-19, merged to main `1d98909` through
+  PR #730-#738, 8 units
   + docs): plugin reload gated on the session epoch with config
   re-read after resolve (entry unchanged and still enabled, or
   the reload refuses), resolve caps (2/session, 8 daemon-wide)
@@ -901,8 +937,8 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1869 passed / 0 failed / 2 ignored (measured workspace,
-  loop 55 stack head; loop 54 baseline 1822).
+- Tests: 1943 passed / 0 failed / 2 ignored (measured workspace,
+  loop 57 stack head; loop 56 baseline 1903).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy is advisory in CI, not a required gate (owner
   decision below).
@@ -941,15 +977,15 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 56 is stacked on main `f3ecac0` (loop 55 baseline
-   1869 tests; loop 56 stack head 1903 measured; the real
-   4-provider dogfood gate is owed by parent — key absent
-   in the coordinator env, not claimed; the OpenCode
-   unauthenticated settle retested bounded ~101-102s
-   exit 1 but detail still `<none>` with no 401 cause,
-   and unit 4 adds the missing-env hint). Backlog:
-   receipt retention TTL (owner) and connection-fairness
-   thresholds (owner).
+   Loop 57 is stacked on main `1d98909` (loop 56 baseline
+   1903 tests; loop 57 stack head 1943 measured; real
+   4-provider dogfood NOT claimed — provider key absent,
+   0/4 honest auth failures, OpenCode unauthenticated
+   missing-env hint observed; parent re-runs the real
+   gate with a key before shipping). Backlog: timeline
+   batch append; projection global budget; run-result
+   clone; receipt retention TTL (owner);
+   connection-fairness thresholds (owner).
 2. Loop-44 audit backlog, if still real on re-check:
    registry/workspace/schedule/config/host sync IO
    (flock + read + fsync) inline under global locks on
