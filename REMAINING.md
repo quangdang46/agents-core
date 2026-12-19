@@ -1,15 +1,65 @@
 # Remaining work
 
-Resumed 2026-12-19; loop 55 stacked on main `6065a89`
-(12 units + docs, see Current state). Loop 54 is merged to
-main (`6065a89`, PR #706-#716).
+Resumed 2026-12-19; loop 56 stacked on main `f3ecac0`
+(8 units + docs, see Current state). Loop 55 is merged to
+main (`f3ecac0`, PR #717-#729).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 55 (2026-12-19, stacked on main `6065a89`, 12 units
-  + docs): OpenCode unauthenticated-retry hang — serve
+- Loop 56 (2026-12-19, stacked on main `f3ecac0`, 8 units
+  + docs): plugin reload gated on the session epoch with config
+  re-read after resolve (entry unchanged and still enabled, or
+  the reload refuses), resolve caps (2/session, 8 daemon-wide)
+  held until the git child exits, and disconnect/authority loss
+  cancelling the git resolve; forwarded and plugin-contribution
+  calls (`host.call`, plugin
+  tool/usage/tunnel/provider/worktree) epoch-gated before
+  serialize and again before queue/write (refusal sends nothing,
+  closes no shared channel), aborted password verifies still
+  record the failure, redaction covers pass/pin/seed/mnemonic
+  keys and webhook URLs; retained solicited host-link replies
+  charge per-link (256 MiB) and process-global (512 MiB) budgets
+  until the consumer drops them, an over-budget reply fails that
+  call alone typed `resource_limit` outcome-unknown with the
+  link up; provider process-death errors carry bounded redacted
+  stderr tails (Codex/ACP/MSP/Pi/OpenCode/Claude),
+  unknown/missing terminal reasons fail naming the bounded value
+  (ACP stopReason, Codex turn.status, Pi length/aborted), and an
+  OpenCode no-progress `<none>` detail names missing env vars as
+  the likely Unauthorized cause; provider honesty — stub
+  `start_turn` refuses `start_turn_unsupported`, missing
+  binaries re-resolve on availability/create/resume so a later
+  install needs no restart, catalog config (blank/duplicate
+  model or thinkingOption ids, multiple defaults) diagnoses
+  instead of publishing, resume handles and blank models
+  validated; MCP announces live catalog changes
+  (`notifications/tools/list_changed`, 2 s fingerprint poll plus
+  announce-ahead-of-response, exactly once, never before
+  initialize), `inspect_agent` and `list_providers` read-only
+  tools, `workspace_status` workspaceId subject, scope/omissions
+  documented; CLI status reports daemon presence (home-lock +
+  trusted discovery), `daemon stop` identity-verified against
+  the home lock, workspace pin/labels route to the daemon
+  holding home, static `completion` for five shells, ls/list and
+  delete/remove aliases, help Examples blocks; CI triggers on
+  docs/** (drift tests read docs),
+  glossary/docker/schedule/OpenCode honesty, random-exclusive
+  embedded-example home, daemon-client create/prompt. Tests 1903
+  passed / 0 failed / 2 ignored measured workspace stack head
+  (loop 55 baseline 1869); fmt --check CI package list and
+  clippy clean on every loop-56 branch. Real 4-provider dogfood
+  NOT claimed (provider key absent) — OpenCode unauthenticated
+  settle retested bounded at ~101-102s with exit 1 (boundedness
+  PASS) but the detail is still `<none>` with no 401 cause
+  named; unit 4 adds the missing-env hint for that case and
+  parent re-runs the real gate before shipping. Backlog
+  remaining: receipt retention TTL (owner); connection-fairness
+  thresholds (owner); owner/design/external list otherwise
+  unchanged.
+- Loop 55 (2026-12-19, merged to main `f3ecac0` through
+  PR #717-#729, 12 units + docs): OpenCode unauthenticated-retry hang — serve
   busy/retry, the user echo, and the empty assistant
   placeholder no longer count as progress, so the 90s
   first-progress abort fires instead of hanging past 180s
@@ -891,12 +941,15 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 55 is stacked on main `6065a89` (loop 54 baseline
-   1822 tests; loop 55 stack head 1869 measured; the real
+   Loop 56 is stacked on main `f3ecac0` (loop 55 baseline
+   1869 tests; loop 56 stack head 1903 measured; the real
    4-provider dogfood gate is owed by parent — key absent
    in the coordinator env, not claimed; the OpenCode
-   unauth hang found in real use is treated in unit 1 and
-   parent-retests with that gate).
+   unauthenticated settle retested bounded ~101-102s
+   exit 1 but detail still `<none>` with no 401 cause,
+   and unit 4 adds the missing-env hint). Backlog:
+   receipt retention TTL (owner) and connection-fairness
+   thresholds (owner).
 2. Loop-44 audit backlog, if still real on re-check:
    registry/workspace/schedule/config/host sync IO
    (flock + read + fsync) inline under global locks on
