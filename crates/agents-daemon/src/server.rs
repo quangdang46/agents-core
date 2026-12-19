@@ -130,6 +130,82 @@ fn idle_expired(
     admitted && now.duration_since(last_inbound) >= IDLE_TIMEOUT
 }
 
+/// Binary frames have no consumer; a few are tolerated for
+/// compat and a flood closes the socket. The budget is a
+/// time window, not a connection-lifetime cap: a long-lived
+/// client that occasionally sends a binary frame must not be
+/// killed for its seventeenth frame hours later, while a
+/// flood inside one window still closes promptly. Within
+/// the window the rate is bounded, so an accepted binary
+/// frame counts as inbound liveness (like a pong) and
+/// refreshes the idle timer instead of letting a peer that
+/// is demonstrably sending look idle-dead.
+const MAX_BINARY_FRAMES_PER_WINDOW: u32 = 16;
+const MAX_BINARY_BYTES_PER_WINDOW: usize = 1024 * 1024;
+const BINARY_FRAME_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct BinaryFrameWindow {
+    window_start: Option<std::time::Instant>,
+    frames: u32,
+    bytes: usize,
+}
+
+impl BinaryFrameWindow {
+    /// Charge one binary frame; `false` = window budget
+    /// exceeded, close the socket.
+    fn charge(&mut self, bytes: usize, now: std::time::Instant) -> bool {
+        let start = *self.window_start.get_or_insert(now);
+        if now.saturating_duration_since(start) >= BINARY_FRAME_WINDOW {
+            self.window_start = Some(now);
+            self.frames = 0;
+            self.bytes = 0;
+        }
+        self.frames = self.frames.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.frames <= MAX_BINARY_FRAMES_PER_WINDOW && self.bytes <= MAX_BINARY_BYTES_PER_WINDOW
+    }
+}
+
+/// Coalesce a repeatable log line (accept-cap refusals): the
+/// first occurrence logs immediately, repeats inside the
+/// window are counted silently, and the first occurrence
+/// after the window logs again with the suppressed count.
+/// Without it, a connect flood against a full daemon wrote
+/// one stderr line per refused connection — unbounded log
+/// volume from an unauthenticated peer.
+struct CoalescedLog {
+    window: Duration,
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl CoalescedLog {
+    fn new(window: Duration) -> Self {
+        CoalescedLog {
+            window,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    /// `Some(suppressed)` = log now, noting that many repeats
+    /// were coalesced since the previous line; `None` =
+    /// suppress this occurrence.
+    fn check(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last_logged {
+            Some(last) if now.saturating_duration_since(last) < self.window => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last_logged = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+}
+
 /// Explicit WebSocket limits matching the settled 100 MiB message
 /// contract (docs/connected-hosts.md) instead of tungstenite's
 /// 64 MiB message / 16 MiB frame defaults, which cut valid routed
@@ -1086,6 +1162,9 @@ impl Daemon {
 
         let handshake = Arc::new(self.handshake_policy().await);
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        // Cap refusals are unauthenticated-peer-driven; log
+        // them coalesced, not one line per refused connect.
+        let mut cap_log = CoalescedLog::new(Duration::from_secs(60));
         let mut conns = tokio::task::JoinSet::new();
         let mut startup_settled = false;
         loop {
@@ -1122,9 +1201,19 @@ impl Daemon {
                     let permit = match connection_slots.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
-                            eprintln!(
-                                "daemon: connection cap {MAX_CONNECTIONS} reached; refusing {addr}"
-                            );
+                            if let Some(suppressed) =
+                                cap_log.check(std::time::Instant::now())
+                            {
+                                if suppressed > 0 {
+                                    eprintln!(
+                                        "daemon: connection cap {MAX_CONNECTIONS} reached; refusing {addr} ({suppressed} similar refusals suppressed)"
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "daemon: connection cap {MAX_CONNECTIONS} reached; refusing {addr}"
+                                    );
+                                }
+                            }
                             drop(stream);
                             continue;
                         }
@@ -1289,6 +1378,11 @@ impl FanoutBackgroundCache {
         self.entries.remove(agent_id)
     }
 
+    /// Cached flag without evicting, if one was learned.
+    fn peek(&self, agent_id: &str) -> Option<bool> {
+        self.entries.get(agent_id).copied()
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -1314,6 +1408,45 @@ impl FanoutBackgroundCache {
             }
             None => false,
         }
+    }
+}
+
+/// Invalidation frame for an `AgentState` event whose snapshot
+/// raced a removal (or any other disappearance): the update is
+/// not dropped silently — clients refetch authoritative state
+/// (`agent.get` / list) instead of keeping a stale replica
+/// row. Additive frame type; clients that do not know it
+/// ignore it and keep the pre-existing behavior, and the
+/// `agent.removed` that follows a real removal still lands.
+fn agent_invalidated_message(agent_id: &str) -> Value {
+    json!({
+        "type": "agent.invalidated",
+        "payload": { "agentId": agent_id, "invalidated": true },
+    })
+}
+
+/// Queue fan-out payload when reading the queue failed: an
+/// invalidation, never a synthesized empty snapshot. An
+/// error (agent gone mid-event, store failure) is not proof
+/// the queue cleared, and clients treating the synthesized
+/// `messages: []` as real dropped held rows from their
+/// replica. With a descriptor the real held/cursor ride
+/// along; without one the cursor is null and `invalidated`
+/// still tells clients to refetch rather than clear.
+fn queue_error_payload(
+    agent_id: &str,
+    descriptor: Option<&agents_core::QueueSnapshotDescriptor>,
+) -> Value {
+    match descriptor {
+        Some(descriptor) => queue_invalidated_json(descriptor),
+        None => json!({
+            "agentId": agent_id,
+            "held": false,
+            "messages": [],
+            "cursor": null,
+            "unchanged": false,
+            "invalidated": true,
+        }),
     }
 }
 
@@ -1400,11 +1533,16 @@ async fn fanout_loop(
                             Some(background)
                         }
                         // Snapshot just came back empty: the
-                        // agent is gone, gate as not background
-                        // instead of snapshotting a second time
-                        // for the same answer. Not cached, so a
-                        // recreated id re-snapshots.
-                        None => Some(false),
+                        // agent is gone (removal race). Gate by
+                        // the cached flag when one was learned;
+                        // unknown gates as background
+                        // (conservative: only capability holders
+                        // see the invalidation/attention for an
+                        // agent whose visibility was never
+                        // learned — a real removal still reaches
+                        // everyone via `agent.removed`). Not
+                        // cached, so a recreated id re-snapshots.
+                        None => Some(background_cache.peek(agent_id).unwrap_or(true)),
                     }
                 }
                 CoreEvent::AgentRemoved { agent_id } => background_cache.evict(agent_id),
@@ -1478,11 +1616,11 @@ async fn fanout_loop(
             // an invalidation from cursor/held/cached bytes
             // alone, never cloning rows for a frame that would
             // overflow a connection's outbound budget and close
-            // it. A queue cleared by delete reads as empty
-            // rather than dropping the event.
+            // it. A read error answers an invalidation (see
+            // `queue_error_payload`), never a synthesized
+            // empty snapshot.
             let (queue_payload, queue_descriptor) = match &event {
                 CoreEvent::QueueChanged { agent_id } => {
-                    let empty = json!({ "agentId": agent_id, "held": false, "messages": [], "cursor": null, "unchanged": false });
                     match core.queue_snapshot_descriptor(agent_id).await {
                         Ok(descriptor) if queue_snapshot_oversize(&descriptor) => {
                             (Some(queue_invalidated_json(&descriptor)), Some(descriptor))
@@ -1492,9 +1630,12 @@ async fn fanout_loop(
                                 Some(queue_snapshot_json_bounded(&snapshot)),
                                 Some(descriptor),
                             ),
-                            Err(_) => (Some(empty), Some(descriptor)),
+                            Err(_) => (
+                                Some(queue_error_payload(agent_id, Some(&descriptor))),
+                                Some(descriptor),
+                            ),
                         },
-                        Err(_) => (Some(empty), None),
+                        Err(_) => (Some(queue_error_payload(agent_id, None)), None),
                     }
                 }
                 _ => (None, None),
@@ -1508,13 +1649,17 @@ async fn fanout_loop(
                     // Reuse the hook snapshot: `agent.update`
                     // previously paid a second `snapshot_async`
                     // for the same record in the same iteration.
-                    let Some(snapshot) = hook_snapshot.take() else {
-                        continue;
-                    };
-                    json!({
-                        "type": "agent.update",
-                        "payload": { "agentId": agent_id, "agent": agent_json(&snapshot) },
-                    })
+                    match hook_snapshot.take() {
+                        Some(snapshot) => json!({
+                            "type": "agent.update",
+                            "payload": { "agentId": agent_id, "agent": agent_json(&snapshot) },
+                        }),
+                        // Snapshot raced a removal: send an
+                        // invalidation instead of dropping the
+                        // update silently (see
+                        // `agent_invalidated_message`).
+                        None => agent_invalidated_message(agent_id),
+                    }
                 }
                 CoreEvent::AgentRemoved { agent_id } => {
                     json!({ "type": "agent.removed", "payload": { "agentId": agent_id } })
@@ -1581,14 +1726,7 @@ async fn fanout_loop(
                 CoreEvent::QueueChanged { agent_id } => {
                     let payload = match &queue_descriptor {
                         Some(descriptor) => queue_invalidated_json(descriptor),
-                        None => json!({
-                            "agentId": agent_id,
-                            "held": false,
-                            "messages": [],
-                            "cursor": null,
-                            "unchanged": false,
-                            "invalidated": true,
-                        }),
+                        None => queue_error_payload(agent_id, None),
                     };
                     Some(
                         serde_json::to_string(&json!({
@@ -1996,11 +2134,10 @@ async fn serve_connection(
         tokio::time::Instant::now() + IDLE_PING_INTERVAL,
         IDLE_PING_INTERVAL,
     );
-    // Binary frames have no consumer; a few are tolerated for
-    // compat, a flood closes the socket instead of resetting
-    // idle forever outside the inbound byte budget.
-    let mut binary_frames: u32 = 0;
-    let mut binary_bytes: usize = 0;
+    // Binary frames have no consumer; a few per window are
+    // tolerated for compat, a flood closes the socket (see
+    // `BinaryFrameWindow`).
+    let mut binary_window = BinaryFrameWindow::default();
     loop {
         let admitted = session.lock().await.authenticated;
         if admitted != limits_raised {
@@ -2039,9 +2176,12 @@ async fn serve_connection(
         };
         let msg = match msg {
             Some(Ok(m)) => {
-                if !matches!(m, Message::Binary(_)) {
-                    last_inbound = tokio::time::Instant::now();
-                }
+                // Any inbound frame is liveness, binary
+                // included: its rate is window-bounded below
+                // (a flood closes the socket), so refreshing
+                // idle here cannot be abused to pin a
+                // connection outside a budget.
+                last_inbound = tokio::time::Instant::now();
                 m
             }
             Some(Err(_)) => break,
@@ -2067,9 +2207,7 @@ async fn serve_connection(
             // daemon) have no Rust consumer yet; ignore a few so a
             // client sending one stays connected, close on flood.
             Message::Binary(payload) => {
-                binary_frames += 1;
-                binary_bytes = binary_bytes.saturating_add(payload.len());
-                if binary_frames > 16 || binary_bytes > 1024 * 1024 {
+                if !binary_window.charge(payload.len(), std::time::Instant::now()) {
                     let _ = tx.send(Outbound::Close(
                         1003,
                         "binary frames are not supported".to_string(),
@@ -3260,5 +3398,104 @@ mod fanout_background_cache_tests {
             2,
             "cap did not clear the old entries"
         );
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_budget_is_a_window_not_a_lifetime_cap() {
+        let start = std::time::Instant::now();
+        let mut window = BinaryFrameWindow::default();
+        // At the frame cap inside one window: accepted.
+        for _ in 0..MAX_BINARY_FRAMES_PER_WINDOW {
+            assert!(window.charge(1, start));
+        }
+        // One more inside the window: flood, close.
+        assert!(!window.charge(1, start));
+        // After the window the budget resets: a long-lived
+        // connection is not killed for lifetime totals.
+        let later = start + BINARY_FRAME_WINDOW;
+        for _ in 0..MAX_BINARY_FRAMES_PER_WINDOW {
+            assert!(window.charge(1, later));
+        }
+        assert!(!window.charge(1, later));
+        // Byte budget binds inside a window too, and also
+        // resets with it.
+        let mut bytes = BinaryFrameWindow::default();
+        assert!(bytes.charge(MAX_BINARY_BYTES_PER_WINDOW, start));
+        assert!(!bytes.charge(1, start));
+        assert!(bytes.charge(MAX_BINARY_BYTES_PER_WINDOW, later));
+    }
+
+    #[test]
+    fn coalesced_log_suppresses_repeats_and_reports_count() {
+        let start = std::time::Instant::now();
+        let mut log = CoalescedLog::new(Duration::from_secs(60));
+        assert_eq!(log.check(start), Some(0), "first occurrence logs");
+        for i in 1..=5 {
+            assert_eq!(
+                log.check(start + Duration::from_secs(i)),
+                None,
+                "repeat inside the window is suppressed"
+            );
+        }
+        assert_eq!(
+            log.check(start + Duration::from_secs(60)),
+            Some(5),
+            "first occurrence after the window logs with the suppressed count"
+        );
+        assert_eq!(
+            log.check(start + Duration::from_secs(61)),
+            None,
+            "the new window suppresses again"
+        );
+        assert_eq!(log.check(start + Duration::from_secs(120)), Some(1));
+    }
+
+    #[test]
+    fn fanout_errors_invalidate_instead_of_synthesizing_empty() {
+        // Agent snapshot race: invalidation frame, not a
+        // dropped update and not a fabricated agent row.
+        let message = agent_invalidated_message("a1");
+        assert_eq!(message["type"], "agent.invalidated");
+        assert_eq!(message["payload"]["agentId"], "a1");
+        assert_eq!(message["payload"]["invalidated"], true);
+        assert!(message["payload"].get("agent").is_none());
+
+        // Queue read error with a descriptor: invalidation
+        // carrying the real held/cursor, so clients refetch
+        // instead of clearing held rows.
+        let descriptor = agents_core::QueueSnapshotDescriptor {
+            agent_id: "a1".to_string(),
+            held: true,
+            cursor: "cursor-1".to_string(),
+            cached_bytes: 10,
+        };
+        let payload = queue_error_payload("a1", Some(&descriptor));
+        assert_eq!(payload["invalidated"], true);
+        assert_eq!(payload["held"], true);
+        assert_eq!(payload["cursor"], "cursor-1");
+        assert_eq!(payload["messages"], json!([]));
+
+        // Without a descriptor the invalidation still marks
+        // itself; it never reads as a real empty snapshot.
+        let payload = queue_error_payload("a1", None);
+        assert_eq!(payload["invalidated"], true);
+        assert_eq!(payload["agentId"], "a1");
+        assert!(payload["cursor"].is_null());
+    }
+
+    #[test]
+    fn background_cache_peek_does_not_evict() {
+        let mut cache = FanoutBackgroundCache::new();
+        assert_eq!(cache.peek("a"), None);
+        cache.observe("a", true);
+        assert_eq!(cache.peek("a"), Some(true));
+        assert_eq!(cache.peek("a"), Some(true), "peek evicted the flag");
+        assert_eq!(cache.evict("a"), Some(true));
+        assert_eq!(cache.peek("a"), None);
     }
 }

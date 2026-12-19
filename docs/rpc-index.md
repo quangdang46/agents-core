@@ -318,6 +318,9 @@ list against the fan-out frame types in
 
 - `agent.stream.update` — live agent output.
 - `agent.update` — agent snapshot changes.
+- `agent.invalidated` — an `agent.update` snapshot raced a
+  removal; refetch authoritative state instead of keeping a
+  stale row.
 - `agent.removed` — agent removed.
 - `agent.queue.changed` — held-queue changes for a subscribed
   agent.
