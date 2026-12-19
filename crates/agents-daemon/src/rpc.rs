@@ -2102,14 +2102,99 @@ async fn capture_commit_authority(
     authority
 }
 
+/// Issuer state a `daemon.auth.pairing.create` mint is
+/// bound to, captured in one session-lock hold.
+struct PairingIssuerSnapshot {
+    issuer: Vec<String>,
+    principal_id: Option<String>,
+    binding: IssuerBinding,
+    authority: crate::auth::CommitAuthority,
+}
+
+/// Capture the pairing issuer's grants, principal, binding,
+/// and commit authority (epoch included) atomically under
+/// the caller's session lock. Capturing the grants/binding
+/// and the epoch in separate lock holds raced attenuation:
+/// an attenuation that kept `access.manage` but dropped
+/// another grant, landing between the two holds, left the
+/// mint validating the requested grant against the old
+/// wide issuer set while the authority epoch was already
+/// the post-attenuation value — so the commit recheck
+/// passed and the invitation carried a grant the session
+/// no longer held. The service-escape guard reads the same
+/// locked state for the same reason. `Err` is the
+/// `permission_denied` message to send.
+fn capture_pairing_issuer_snapshot(
+    s: &SessionState,
+    auth_required: bool,
+    principal_kind: PrincipalKind,
+    requested: Option<&[String]>,
+) -> Result<PairingIssuerSnapshot, &'static str> {
+    // A service session cannot mint another service
+    // principal, nor a device principal carrying
+    // access.manage it could self-redeem to escape the
+    // self-management guard (docs/permissions.md).
+    if s.principal_kind == Some(PrincipalKind::Service)
+        && (principal_kind == PrincipalKind::Service
+            || requested.is_some_and(|p| p.iter().any(|x| x == PERM_ACCESS_MANAGE)))
+    {
+        return Err("service principals cannot create service principals or grant access.manage");
+    }
+    // Bind the invitation to the issuing session's
+    // authority (see IssuerBinding): owner sessions have no
+    // principal row, so without this their codes survived
+    // password rotation, daemon restart, and enabling
+    // auth. A session whose authority cannot be bound
+    // mints nothing — an unbound row would look
+    // CLI/legacy-grandfathered.
+    let binding = match s.auth_kind.as_deref() {
+        Some("password") => s
+            .password_epoch_digest
+            .clone()
+            .map(|digest| IssuerBinding::password(Some(digest))),
+        Some("localCredential") => s
+            .local_credential_hash
+            .clone()
+            .map(IssuerBinding::local_credential),
+        Some("credential") => s.credential_id.clone().map(IssuerBinding::credential),
+        // Auth-disabled admission: hello names it `none`; a
+        // socket admitted at upgrade in that mode has no
+        // auth kind yet. Both are the none marker, and only
+        // while auth is actually disabled.
+        Some("none") => Some(IssuerBinding::none()),
+        None if !auth_required => Some(IssuerBinding::none()),
+        _ => None,
+    };
+    let Some(binding) = binding else {
+        return Err("session authority cannot be bound to a pairing invitation");
+    };
+    if !s.authenticated || !s.has_permission(PERM_ACCESS_MANAGE) {
+        return Err("session authority changed before the mutation committed");
+    }
+    Ok(PairingIssuerSnapshot {
+        issuer: s.permissions.iter().cloned().collect(),
+        principal_id: s.principal_id.clone(),
+        binding,
+        authority: crate::auth::CommitAuthority::new(
+            s.principal_id.clone(),
+            s.credential_id.clone(),
+            vec![PERM_ACCESS_MANAGE.to_string()],
+            agents_core::AuthorityEpochSnapshot::capture(s.authority_epoch.clone()),
+        ),
+    })
+}
+
 /// Permission gate + epoch snapshot for a core mutation that
 /// claims a [`CommitGuard`](agents_core::CommitGuard) at its
 /// commit point inside a flock (schedule create/update/
 /// pause/resume/delete, skills save-selection/reconcile/
 /// uninstall/import-legacy, host add/update/remove,
 /// daemon.config.update, agent create/metadata/detach/
-/// acknowledge/delete, workspace create/archive/unarchive/
-/// restore/title/pin/metadata/labels) or at its
+/// acknowledge/delete, agent.run/agent.prompt
+/// `notifyOnFinish` persist, workspace
+/// create/archive/unarchive/restore/title/pin/metadata/
+/// labels; plugin.settings.set rechecks the epoch inside
+/// its blocking write closure instead) or at its
 /// point of no return (agent archive after the operation
 /// lock, agent mode/model before the provider apply, the
 /// worktree commit points of workspace create/archive/
@@ -2142,6 +2227,34 @@ async fn capture_epoch_snapshot(
         );
     }
     snapshot
+}
+
+/// Persist `agent.run`/`agent.prompt`'s `notifyOnFinish`
+/// as a detached gated unit: the guard claims inside the
+/// per-record flock, so eviction/attenuation/abort while
+/// queued on the flock changes the label neither in
+/// memory nor on disk, and the caller must not admit/run
+/// the turn under the previous setting either.
+async fn persist_notify_on_finish_gated(
+    ctx: &RpcContext,
+    epoch: agents_core::AuthorityEpochSnapshot,
+    agent_id: &str,
+    notify: bool,
+) -> Result<(), agents_core::AgentsError> {
+    let detached_core = ctx.core.clone();
+    let detached_id = agent_id.to_string();
+    run_detached_gated(epoch, move |guard| async move {
+        detached_core
+            .set_notify_on_finish_gated(&detached_id, notify, Some(guard))
+            .await
+            .map(|_| ())
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(agents_core::AgentsError::Other(
+            "notifyOnFinish persist task failed".to_string(),
+        ))
+    })
 }
 
 /// Close every live session matching `pred` (except `exclude`), clearing
@@ -4227,77 +4340,25 @@ async fn handle_pairing_create(
             }
         },
     };
-    // A service session cannot mint another service principal, nor a
-    // device principal carrying access.manage it could self-redeem to
-    // escape the self-management guard (docs/permissions.md).
-    {
+    // Issuer grants, principal, binding, and commit
+    // authority (epoch included) in one session-lock hold:
+    // separate holds raced attenuation (see
+    // `capture_pairing_issuer_snapshot`).
+    let snapshot = {
         let s = session.lock().await;
-        if s.principal_kind == Some(PrincipalKind::Service)
-            && (principal_kind == PrincipalKind::Service
-                || requested
-                    .as_ref()
-                    .is_some_and(|p| p.iter().any(|x| x == PERM_ACCESS_MANAGE)))
-        {
-            err(
-                out,
-                request_id,
-                "permission_denied",
-                "service principals cannot create service principals or grant access.manage",
-            );
+        capture_pairing_issuer_snapshot(&s, ctx.auth_required, principal_kind, requested.as_deref())
+    };
+    let PairingIssuerSnapshot {
+        issuer,
+        principal_id: issuer_principal,
+        binding: issuer_binding,
+        authority,
+    } = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(message) => {
+            err(out, request_id, "permission_denied", message);
             return;
         }
-    }
-    // Bind the invitation to the issuing session's authority
-    // (see IssuerBinding): owner sessions have no principal
-    // row, so without this their codes survived password
-    // rotation, daemon restart, and enabling auth. A session
-    // whose authority cannot be bound mints nothing — an
-    // unbound row would look CLI/legacy-grandfathered.
-    let (issuer, issuer_principal, issuer_binding) = {
-        let s = session.lock().await;
-        let binding = match s.auth_kind.as_deref() {
-            Some("password") => s
-                .password_epoch_digest
-                .clone()
-                .map(|digest| IssuerBinding::password(Some(digest))),
-            Some("localCredential") => s
-                .local_credential_hash
-                .clone()
-                .map(IssuerBinding::local_credential),
-            Some("credential") => s.credential_id.clone().map(IssuerBinding::credential),
-            // Auth-disabled admission: hello names it `none`;
-            // a socket admitted at upgrade in that mode has no
-            // auth kind yet. Both are the none marker, and
-            // only while auth is actually disabled.
-            Some("none") => Some(IssuerBinding::none()),
-            None if !ctx.auth_required => Some(IssuerBinding::none()),
-            _ => None,
-        };
-        (
-            s.permissions.iter().cloned().collect::<Vec<String>>(),
-            s.principal_id.clone(),
-            binding,
-        )
-    };
-    let Some(issuer_binding) = issuer_binding else {
-        err(
-            out,
-            request_id,
-            "permission_denied",
-            "session authority cannot be bound to a pairing invitation",
-        );
-        return;
-    };
-    let Some(authority) = capture_commit_authority(
-        session,
-        out,
-        request_id,
-        &issuer_principal,
-        &[PERM_ACCESS_MANAGE],
-    )
-    .await
-    else {
-        return;
     };
     // Gate claimed inside the store closure: aborting this
     // handler while the mint queues on the flock mints
@@ -6113,16 +6174,19 @@ async fn dispatch_admitted_inner(
             }
         }
         "agent.run.request" => {
-            if !require_any(
+            // Epoch captured atomically with the grant check:
+            // the `notifyOnFinish` persist below claims it
+            // inside the per-record flock.
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId") else {
                 err(
                     out,
@@ -6172,7 +6236,8 @@ async fn dispatch_admitted_inner(
                     }
                     Some(_) => {}
                 }
-                if let Err(e) = ctx.core.set_notify_on_finish(&agent_id, notify).await {
+                if let Err(e) = persist_notify_on_finish_gated(ctx, epoch, &agent_id, notify).await
+                {
                     err(
                         out,
                         request_id,
@@ -6287,16 +6352,19 @@ async fn dispatch_admitted_inner(
             // are covered too (`agent.create.request`
             // `idempotencyKey`), so `agentRequestReceipts` is
             // advertised in server_info.
-            if !require_any(
+            // Epoch captured atomically with the grant check:
+            // the `notifyOnFinish` persist below claims it
+            // inside the per-record flock.
+            let Some(epoch) = capture_epoch_snapshot(
                 session,
                 out,
                 request_id,
                 &[PERM_WORKSPACE_WRITE, PERM_HUB_EXECUTE],
             )
             .await
-            {
+            else {
                 return;
-            }
+            };
             let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
                 err(
                     out,
@@ -6420,7 +6488,8 @@ async fn dispatch_admitted_inner(
             // every later one, until re-enabled) settles under
             // the new setting, never the previous one.
             if let Some(notify) = notify_on_finish {
-                if let Err(e) = ctx.core.set_notify_on_finish(&agent_id, notify).await {
+                if let Err(e) = persist_notify_on_finish_gated(ctx, epoch, &agent_id, notify).await
+                {
                     match e {
                         agents_core::AgentsError::AgentNotFound(ref id) => {
                             err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
@@ -10083,9 +10152,15 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.settings.set.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            // Epoch captured atomically with the grant check
+            // and rechecked inside the settings write
+            // closure: eviction/attenuation while the write
+            // queues on the blocking pool replaces nothing.
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -10096,7 +10171,11 @@ async fn dispatch_admitted_inner(
                 return;
             };
             let settings = body.get("settings").cloned().unwrap_or(Value::Null);
-            match ctx.plugins.set_settings(&plugin_id, settings).await {
+            match ctx
+                .plugins
+                .set_settings_gated(&plugin_id, settings, Some(epoch))
+                .await
+            {
                 Ok(settings) => send(
                     out,
                     rpc_response(
@@ -11953,6 +12032,74 @@ mod bounds_tests {
         )
         .await
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn pairing_issuer_snapshot_grants_binding_epoch_move_together() {
+        // Attenuation keeping access.manage but dropping
+        // daemon.manage: a snapshot taken after it must
+        // carry the attenuated issuer grants (so a mint
+        // requesting daemon.manage fails the subset check)
+        // together with the post-attenuation epoch, and a
+        // snapshot taken before it must stale. Capturing
+        // grants and epoch in separate lock holds could
+        // pair the old wide grants with the new epoch.
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            principal_id: Some("principal-1".into()),
+            credential_id: Some("cred-1".into()),
+            auth_kind: Some("credential".into()),
+            principal_kind: Some(PrincipalKind::Device),
+            permissions: [
+                PERM_ACCESS_MANAGE.to_string(),
+                PERM_DAEMON_MANAGE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        let requested = vec![PERM_DAEMON_MANAGE.to_string()];
+        let before = {
+            let s = session.lock().await;
+            capture_pairing_issuer_snapshot(&s, true, PrincipalKind::Device, Some(&requested))
+                .expect("wide issuer captures")
+        };
+        assert!(before.issuer.iter().any(|p| p == PERM_DAEMON_MANAGE));
+        assert_eq!(before.principal_id.as_deref(), Some("principal-1"));
+        assert_eq!(before.binding.kind, "credential");
+        assert_eq!(
+            before.binding.issuer_credential_id.as_deref(),
+            Some("cred-1")
+        );
+        assert!(before.authority.epoch_is_current());
+
+        session
+            .lock()
+            .await
+            .attenuate(&[PERM_ACCESS_MANAGE.to_string()])
+            .await;
+        assert!(
+            !before.authority.epoch_is_current(),
+            "pre-attenuation snapshot must stale at commit"
+        );
+        let after = {
+            let s = session.lock().await;
+            capture_pairing_issuer_snapshot(&s, true, PrincipalKind::Device, Some(&requested))
+                .expect("attenuated issuer still holds access.manage")
+        };
+        assert_eq!(after.issuer, vec![PERM_ACCESS_MANAGE.to_string()]);
+        assert!(
+            after.authority.epoch_is_current(),
+            "post-attenuation epoch pairs with attenuated grants"
+        );
+
+        // Dropping access.manage itself refuses capture.
+        session.lock().await.attenuate(&[]).await;
+        let s = session.lock().await;
+        assert!(
+            capture_pairing_issuer_snapshot(&s, true, PrincipalKind::Device, Some(&requested))
+                .is_err()
+        );
     }
 
     #[test]
