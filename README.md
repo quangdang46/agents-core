@@ -201,8 +201,17 @@ Two runnable examples, both exercised by `scripts/smoke.sh` / CI:
   With `--subscribe <agent-id>` it instead sends
   `agent.subscribe.request` and streams that agent's fan-out
   events, one JSON line per event (`--max-events N` and
-  `--timeout` bound the stream). It refuses to send that
-  owner-equivalent credential to a non-loopback host; remote
+  `--timeout` bound the stream). With `--create` it instead
+  sends `agent.create.request` (`--provider`, default `mock`;
+  `--cwd`, default the current directory) and prints the
+  create payload as one JSON line; adding `--prompt TEXT`
+  subscribes to the new agent, sends `agent.prompt.request`,
+  prints the prompt acknowledgement, then streams the agent's
+  fan-out events until the turn's terminal stream event (a
+  failed turn exits 1; `--timeout` bounds the whole exchange,
+  so give a real provider more than the 10s default). It
+  refuses to send that owner-equivalent credential to a
+  non-loopback host; remote
   clients pair instead (see the pairing warning above).
 
   ```bash
@@ -213,6 +222,12 @@ Two runnable examples, both exercised by `scripts/smoke.sh` / CI:
       --subscribe <agent-id> --timeout 60
   # {"agentId": "...", "requestId": "...", "subscribed": true}
   # {"payload": {...}, "type": "agent.stream.update"}
+  python3 examples/daemon-client.py ws://127.0.0.1:6767 --home ~/.agents-core \
+      --create --prompt "Say hello"
+  # {"agent": {...}, "requestId": "..."}
+  # {"agentId": "...", "requestId": "...", "subscribed": true}
+  # {"accepted": true, "agentId": "...", "behavior": "...", "guidance": "...", ...}
+  # {"payload": {...}, "type": "agent.stream.update"}  (until turn_completed)
   ```
 
 ## Layout

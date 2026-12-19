@@ -116,7 +116,13 @@ runtime and contribution surfaces, `forge.*` GitHub/GitLab/Gitea clients,
 `daemon.config.get`/`daemon.config.update` (redacted config read and sparse
 patch through the core config store, classified live / restart-required /
 stored-no-consumer; feature `daemonConfig`), and `server.info`.
-Every RPC and outbound fan-out is permission-gated; see
+Every RPC is permission-gated with two named exceptions in
+[rpc-index.md](rpc-index.md): `agent.unsubscribe.request`
+(admission only — an admitted session may drop its own
+subscription) and `daemon.auth.pairing.redeem.request`
+(pre-admission; the pairing code is the secret). Outbound
+fan-out goes only to admitted, subscribed sessions and is
+permission-gated per session; see
 [permissions.md](permissions.md). Stream events flow to subscribers while
 a turn runs.
 
@@ -149,7 +155,8 @@ them.
 
 Daemon authentication is required by default: per-run local credential,
 paired credentials, and an optional daemon password, with
-permission-gated RPCs and fail-closed non-loopback binds. Direct
+permission-gated RPCs (the two exceptions above) and
+fail-closed non-loopback binds. Direct
 WebSocket is still plaintext, so prefer loopback or a tunnel; see
 [permissions.md](permissions.md) and [SECURITY.md](../SECURITY.md).
 

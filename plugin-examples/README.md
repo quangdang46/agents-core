@@ -92,8 +92,14 @@ Each README's try-it says which surface it uses.
 - Plugins are trusted local code running as the daemon user.
   Permissions limit what a plugin can ask the daemon to do;
   they do not sandbox the process.
-- Host requests time out: `initialize` after 10s, tool/hook and
-  contribution calls after 30s. Keep handlers inside that.
+- Host requests time out by kind: `initialize` after 10s;
+  tool/hook, usage check, tunnel, and provider status/catalog
+  after 30s; provider session runs and worktree
+  create/remove/restore after 540s. Listing usage reports
+  across all sources has one 60s total deadline (a source
+  still unfinished then yields an error entry), so a usage
+  check that fits its own 30s can still miss the list. Keep
+  handlers inside the deadline for their kind.
 
 ## Tests
 

@@ -243,8 +243,10 @@ response is `agent.timeline.rewind.response` with
 [timeline-sync.md](timeline-sync.md#rewind-retires-rows).
 
 The queue is saved in `$AGENTS_CORE_HOME/agents-core.db` ([data model](data-model.md#agent-message-queues)),
-and a message is saved before its receipt is sent. Inline images are first saved as uploads, so the
-queue holds references. Until attachment storage lands (owner design), this host refuses a
+and a message is saved before its receipt is sent. The queue
+holds text only — there is no attachment upload or storage,
+and a queued row carries no attachment references. Until
+attachment storage lands (owner design), this host refuses a
 non-empty `images`/`attachments` field on prompt-bearing requests with
 `attachments_unsupported` before any receipt is claimed, instead of silently dropping it;
 absent/`null`/empty stays compatible. Schedule create/update scan
@@ -269,13 +271,18 @@ resume prompt for an agent that restart recovery resumes. A crash can leave a me
 removed, and one not found, or whose history cannot be read, is sent again.
 
 **Prompt receipt wire:** `agent.prompt.request` accepts an optional `messageId` (1–256 bytes),
-`activeTurnBehavior` (`queue` | `steer` | `interrupt`; absent, the sender kind decides), and a
+`activeTurnBehavior` (`queue` | `steer` | `interrupt`; absent, the sender kind decides), an
+optional `senderKind` (`human` | `agent` | `system`; absent/`null` means `human`, and an
+unknown or wrong-typed value is `invalid_request`, never silently read as `human` — the
+kind decides the default behaviour above), and a
 strict-boolean `notifyOnFinish` (applied to the agent before admission, under the same
 `workspace.write|hub.execute` gate as the prompt), and needs `workspace.write|hub.execute`. The daemon awaits admission — queue admission plus the receipt
 claim, and a steer attempt when the behaviour asks for one — then answers
-`agent.prompt.response` with `payload: {agentId, accepted: true, messageId, status, behavior}`,
-where `status` is `queued` (waiting behind a running turn or a held queue), `dispatched` (handed
-to dispatch, or steered into the running turn), or `duplicate`. Without a `messageId` the daemon
+`agent.prompt.response` with `payload: {agentId, accepted: true, messageId, status, behavior,
+guidance}`, where `status` is `queued` (waiting behind a running turn or a held queue),
+`dispatched` (handed to dispatch, or steered into the running turn), or `duplicate`, and
+`guidance` is the admission guidance text above (relayed verbatim by MCP, CLI `--detach`,
+and connected-host forwarding). Without a `messageId` the daemon
 generates the queue id, writes no receipt, and otherwise behaves as before.
 
 With a `messageId`, the core claims a durable receipt in `agents-core.db`
@@ -577,14 +584,20 @@ them: queued prompts, agent messages, finish notifications, and change-request u
 
 The host owns the [queue](#relationships). A queued message therefore
 survives a client reload, is sent with every client closed, and shows on
-every client that views the agent. Attachments upload to the host before
-the message is queued, so any client can open a row's attachments.
+every client that views the agent. Rows are text only: there
+is no attachment upload or storage today, a non-empty
+`images`/`attachments` field is refused with
+`attachments_unsupported` before anything is queued (above),
+and no client can open a row's attachments because a row
+never carries any.
 
 **Queue track wire:** gate on `server_info.features.agentQueueTrack`.
 `agent.queue.list.request` (`workspace.read|hub.execute`) answers
 `agent.queue.list.response` with `payload: {agentId, held, messages, cursor, unchanged}`, the
 rows in dispatch order and dispatching rows included (`dispatching: true`).
-A row is `{messageId, text, sender, behavior, seq, dispatching}` plus
+A row is `{messageId, text, sender, behavior, seq, dispatching}`
+(`sender` is the `senderKind` kind: `human` | `agent` |
+`system`; no attachment fields) plus
 `providerSwitch` on a staged switch. `agent.queue.withdraw.request` and
 `agent.queue.promote.request` (both `workspace.write|hub.execute`) take
 `agentId` + `messageId`; withdraw answers `{agentId, messageId, withdrawn:
@@ -592,7 +605,10 @@ true, message}` with the removed row, and the withdrawn prompt's receipt
 stays spent, so its `messageId` answers `duplicate` instead of
 resubmitting. Promote takes `activeTurnBehavior: "steer"` (the default) or
 `"interrupt"` and answers `{agentId, accepted: true, messageId, behavior,
-queued, status}`: `steer` enters the running turn and stays `queued: true`
+queued, status, finalText, error, code, canceled}` (`finalText`/`error`/`code`
+`null` and `canceled` `false` while still queued; a promote that dispatched
+synchronously and settled carries that turn's outcome, like `agent.run`):
+`steer` enters the running turn and stays `queued: true`
 when the provider cannot steer, `interrupt` cuts the running turn, reopens
 a held queue, and dispatches in queue order so nothing overtakes an older
 row, and a provider-switch row always promotes through the switch path
@@ -647,7 +663,7 @@ Rows take these commands:
 
 - **Send now** promotes the row as `interrupt` when your send behavior setting is `interrupt`, and as `steer` otherwise (including `queue`, where the row is already waiting and Send now should not cancel the turn).
 - **Edit** is offered on your own messages only. It withdraws the row, then replaces the composer
-  draft with its text and attachments, and stages the row's provider switch again. If the host
+  draft with its text (rows carry no attachments to restore), and stages the row's provider switch again. If the host
   already started sending the row, the draft stays as it is.
 - **Cancel** withdraws the row.
 
