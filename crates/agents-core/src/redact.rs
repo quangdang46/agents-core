@@ -29,22 +29,79 @@ fn normalized(key: &str) -> String {
         .collect()
 }
 
+/// Word segments of a key, lowercased: split on
+/// non-alphanumerics and camel humps (`dbPass` ->
+/// `[db, pass]`, `DB_PASS` -> `[db, pass]`, `envPassThrough`
+/// -> `[env, pass, through]`, `bypass` -> `[bypass]`). For
+/// the short secret words (`pass`, `pin`) whose bare suffix
+/// would swallow harmless keys (`compass`, `spin`,
+/// `pinnedAt`), segment position is the careful match.
+fn key_segments(key: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut prev: Option<char> = None;
+    let chars: Vec<char> = key.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            prev = None;
+            continue;
+        }
+        let boundary = match prev {
+            // lower/digit -> upper hump (`dbPass`).
+            Some(p)
+                if (p.is_ascii_lowercase() || p.is_ascii_digit()) && ch.is_ascii_uppercase() =>
+            {
+                true
+            }
+            // Acronym tail (`DBPass`: boundary before `P`).
+            Some(p)
+                if p.is_ascii_uppercase()
+                    && ch.is_ascii_uppercase()
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_lowercase()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if boundary && !current.is_empty() {
+            segments.push(std::mem::take(&mut current));
+        }
+        current.extend(ch.to_lowercase());
+        prev = Some(*ch);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
 /// Whether a JSON object key names a secret value. Suffix
 /// matching catches `authToken`, `clientSecret`, `x-api-key`,
 /// `databaseDsn`, `dbConnectionString`, `accessJwt`,
-/// `webhookSignature`, and the named key kinds config files
+/// `webhookSignature`, `seedPhrase`, `walletMnemonic`,
+/// `webhookUrl` (its path commonly carries the token), and
+/// the named key kinds config files
 /// actually carry (`sshKey`, `deployKey`, `licenseKey`,
 /// `sharedKey`, `hmacKey`, `webhookKey` — a bare `key` or
 /// `publicKey`/`sortKey` is not assumed secret); one-time-code
 /// names (`otp`, `totp`, `hotp`, `otpCode`, `totpSecret`)
 /// match by prefix/suffix. `tokenCount`/`maxTokens` (usage)
-/// and `credentialId` (identifier) do not match. `auth`
+/// and `credentialId` (identifier) do not match. The short
+/// words `pass`/`pin` match by segment, not suffix:
+/// `dbPass`/`userPin`/`pinCode` are secrets, `compass`,
+/// `bypass`, `envPassThrough`, `spin`, and `pinnedAt` are
+/// not. `auth`
 /// matches exactly only: `authKind` (a kind tag) and `author`
 /// (a name) are not secrets, while a bare `auth` value is a
 /// credential blob (`"auth": "Bearer …"`, a basic-auth
 /// string, …).
-pub fn is_secret_key(key: &str) -> bool {
-    let key = normalized(key);
+pub fn is_secret_key(original_key: &str) -> bool {
+    let key = normalized(original_key);
     // One-time codes: `otp`/`totp`/`hotp` alone or as the
     // tail (`backupOtp`), or leading a secret-shaped compound
     // (`otpCode`, `totpSeed`); `totpEnabled` (a flag) is not.
@@ -57,6 +114,22 @@ pub fn is_secret_key(key: &str) -> bool {
                 )
             })
         })
+    {
+        return true;
+    }
+    // Segment-position short words (see `key_segments`):
+    // a trailing `pass`/`pin` segment, a leading `pin`
+    // segment (`pinCode`), or a bare `pin`. The raw key is
+    // needed here — `normalized` has already erased the
+    // segment boundaries.
+    let segments = key_segments(original_key);
+    if segments
+        .last()
+        .is_some_and(|last| last == "pass" || last == "pin")
+        && segments.len() > 1
+        || segments.first().is_some_and(|first| first == "pin")
+            && segments.get(1).is_some_and(|second| second == "code")
+        || key == "pin"
     {
         return true;
     }
@@ -101,6 +174,17 @@ pub fn is_secret_key(key: &str) -> bool {
         "connectionstring",
         "jwt",
         "signature",
+        // Flat (segment-less) spellings of the short words
+        // above, plus recovery phrases and webhook URLs
+        // whose path carries the token.
+        "dbpass",
+        "passcode",
+        "pincode",
+        "seedphrase",
+        "mnemonic",
+        "mnemonicphrase",
+        "webhookurl",
+        "webhookuri",
     ]
     .iter()
     .any(|suffix| key.ends_with(suffix))
@@ -166,10 +250,85 @@ fn percent_decode_name(name: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Redact token-bearing webhook URL paths: Discord
+/// `/api/webhooks/<id>/<token>`, Slack
+/// `hooks.slack.com/services/<team>/<channel>/<token>`
+/// (the whole tail is the credential), and a generic
+/// `/webhook/<long-token>` segment. Ordinary paths
+/// (`/webhooks/github`, `/api/webhooks` listings) stay.
+fn redact_webhook_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let authority_start = scheme_end + 3;
+        let tail = &rest[authority_start..];
+        let authority_len = tail
+            .find(['/', '?', '#', ' ', '\t', '"', '\''])
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_len];
+        let after_authority = &tail[authority_len..];
+        if !after_authority.starts_with('/') {
+            out.push_str(&rest[..authority_start + authority_len]);
+            rest = after_authority;
+            continue;
+        }
+        let path_len = after_authority
+            .find(['?', '#', ' ', '\t', '"', '\''])
+            .unwrap_or(after_authority.len());
+        let path = &after_authority[..path_len];
+        let segments: Vec<&str> = path.split('/').collect();
+        // Segment index ranges to replace, by shape.
+        let mut redact_from: Option<usize> = None;
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host.split(':').next().unwrap_or(host);
+        if host.eq_ignore_ascii_case("hooks.slack.com")
+            && segments.get(1) == Some(&"services")
+            && segments.len() > 2
+        {
+            redact_from = Some(2);
+        } else if let Some(pos) = segments.iter().position(|seg| *seg == "webhooks") {
+            // Discord shape only: `/api/webhooks/<id>/<token>`.
+            if pos > 0 && segments[pos - 1] == "api" && segments.len() > pos + 2 {
+                redact_from = Some(pos + 2);
+            }
+        } else if let Some(pos) = segments.iter().position(|seg| *seg == "webhook") {
+            if let Some(token) = segments.get(pos + 1) {
+                if token.len() >= 20
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    redact_from = Some(pos + 1);
+                }
+            }
+        }
+        out.push_str(&rest[..authority_start + authority_len]);
+        match redact_from {
+            Some(from) => {
+                for (index, segment) in segments.iter().enumerate() {
+                    if index > 0 {
+                        out.push('/');
+                    }
+                    if index >= from && !segment.is_empty() {
+                        out.push_str(REDACTED);
+                    } else {
+                        out.push_str(segment);
+                    }
+                }
+            }
+            None => out.push_str(path),
+        }
+        rest = &after_authority[path_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Redact URL userinfo and secret-named query/fragment
 /// values inside a string, for every URL in it. Non-URL
 /// strings pass through unchanged.
 fn redact_url_secrets(text: &str) -> String {
+    let text = &redact_webhook_paths(text);
     let mut out = text.to_string();
     // Userinfo for each `scheme://authority` occurrence.
     let mut search_from = 0;
@@ -844,5 +1003,63 @@ mod tests {
         assert!(!is_secret_key("totpEnabled"));
         assert!(is_secret_key("ssh-key"));
         assert!(is_secret_key("TOTP"));
+    }
+
+    #[test]
+    fn pass_pin_seed_mnemonic_webhook_url_keys_redacted() {
+        // Assembled fake marker, as above.
+        let fake = concat!("PLA", "NTED");
+        let mut value = json!({
+            "db": { "dbPass": format!("{fake}-DBPASS"), "db_pass": format!("{fake}-DBPASS2") },
+            "account": {
+                "pin": format!("{fake}-PIN"),
+                "userPin": format!("{fake}-USERPIN"),
+                "pinCode": format!("{fake}-PINCODE"),
+                "seedPhrase": format!("{fake}-SEED"),
+                "walletMnemonic": format!("{fake}-MNEMONIC"),
+                "mnemonic": format!("{fake}-MNEMONIC2")
+            },
+            "hook": {
+                "webhookUrl": format!("https://example.com/hook/{fake}-PATH"),
+                "webhookUri": format!("https://example.com/hook/{fake}-PATH2")
+            },
+            "note": format!(
+                "dbPass={fake}-ENV PIN={fake}-ENVPIN seedPhrase: {fake}-TEXT"
+            ),
+            "urls": format!(
+                "https://discord.com/api/webhooks/123456/{fake}-DISCORD                  https://hooks.slack.com/services/T000/B000/{fake}-SLACK                  https://example.com/webhook/{fake}0123456789abcdef                  https://example.com/webhooks/github?mode=fast"
+            ),
+            "meta": {
+                "compass": "north",
+                "bypass": "visible-bypass",
+                "envPassThrough": ["HOME"],
+                "spin": "visible-spin",
+                "pinnedAt": 123,
+                "pinned": true,
+                "webhookUrlConfigured": true,
+                "seedCount": 12
+            }
+        });
+        redact_secret_values(&mut value);
+        let text = value.to_string();
+        assert!(!text.contains(fake), "secret leaked: {text}");
+        assert_eq!(value["meta"]["compass"], "north");
+        assert_eq!(value["meta"]["bypass"], "visible-bypass");
+        assert_eq!(value["meta"]["envPassThrough"][0], "HOME");
+        assert_eq!(value["meta"]["spin"], "visible-spin");
+        assert_eq!(value["meta"]["pinnedAt"], 123);
+        assert_eq!(value["meta"]["seedCount"], 12);
+        assert!(value["urls"].as_str().unwrap().contains("mode=fast"));
+        assert!(
+            value["urls"].as_str().unwrap().contains("/webhooks/github"),
+            "{}",
+            value["urls"]
+        );
+        assert!(is_secret_key("dbPass"));
+        assert!(is_secret_key("pin"));
+        assert!(!is_secret_key("compass"));
+        assert!(!is_secret_key("envPassThrough"));
+        assert!(!is_secret_key("pinnedAt"));
+        assert!(!is_secret_key("spin"));
     }
 }

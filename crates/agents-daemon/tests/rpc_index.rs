@@ -6,7 +6,7 @@
 //! the canonical grant) must match the allowlist in
 //! `agents-host-link`'s `forwarded_rpc_permission`. The permission
 //! column is checked against the `require_any` / `require_all` /
-//! `capture_epoch_snapshot` gate parsed from each dispatch arm
+//! `capture_epoch_snapshot` / `capture_caller_snapshot` gate parsed from each dispatch arm
 //! (combined arms, auth helper arms, and the variable-`allowed`
 //! workspace arm are allowlisted with reasons in the test), and
 //! each row's detail-doc link target must exist. The server-events
@@ -528,9 +528,10 @@ fn perm_consts() -> BTreeMap<String, String> {
 /// One parsed gate: `(all_of, permissions)`. A gate whose
 /// argument is a variable (`allowed`) parses to an empty set;
 /// the caller allowlists those arms explicitly.
-/// `capture_epoch_snapshot` is an any-of gate (it refuses
-/// unless the session holds one of its permissions, then
-/// snapshots the authority epoch), so it parses like
+/// `capture_epoch_snapshot` / `capture_caller_snapshot`
+/// are any-of gates (they refuse unless the session holds
+/// one of their permissions, then snapshot the authority
+/// epoch), so they parse like
 /// `require_any`; arms may carry both (a conditional
 /// `require_any` beside the capture), and the caller unions
 /// every parsed gate.
@@ -540,6 +541,7 @@ fn gates_in(body: &str, consts: &BTreeMap<String, String>) -> Vec<(bool, BTreeSe
         ("require_any(", false),
         ("require_all(", true),
         ("capture_epoch_snapshot(", false),
+        ("capture_caller_snapshot(", false),
     ] {
         let mut rest = body;
         while let Some(start) = rest.find(needle) {
@@ -864,7 +866,7 @@ fn rpc_index_permission_column_matches_dispatch_gates() {
         };
         assert!(
             !gates.is_empty(),
-            "{}: no require_any/require_all/capture_epoch_snapshot gate parsed from its arm",
+            "{}: no require_any/require_all/capture_epoch_snapshot/capture_caller_snapshot gate parsed from its arm",
             row.method
         );
         let gate_perms: BTreeSet<String> = gates

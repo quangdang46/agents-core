@@ -1432,6 +1432,24 @@ impl TunnelReservationGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// The open frame provably never reached the plugin
+    /// (authority-epoch refusal before the write): release
+    /// the slot with no detached close.
+    fn release_without_close(&mut self) {
+        let mut exposures = self
+            .exposures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if exposures
+            .get(&self.exposure_id)
+            .is_some_and(|exposure| !exposure.live)
+        {
+            exposures.remove(&self.exposure_id);
+        }
+        drop(exposures);
+        self.armed = false;
+    }
 }
 
 impl Drop for TunnelReservationGuard {
@@ -1477,6 +1495,9 @@ impl Drop for TunnelReservationGuard {
                     json!({ "providerId": provider_id, "exposureId": exposure_id }),
                     request_timeout,
                     write_timeout,
+                    None,
+                    // Cleanup close: must run even though the
+                    // issuing session is gone.
                     None,
                 )
                 .await;
@@ -2566,6 +2587,7 @@ impl PluginManager {
                                             &response.to_string(),
                                             Duration::from_millis(250),
                                             generation,
+                                            None,
                                         )
                                         .await
                                         .is_err()
@@ -2585,6 +2607,7 @@ impl PluginManager {
                                     &response.to_string(),
                                     Duration::from_millis(250),
                                     generation,
+                                    None,
                                 )
                                 .await
                                 .is_err()
@@ -2635,6 +2658,7 @@ impl PluginManager {
             self.initialize_timeout,
             self.write_timeout,
             Some(generation),
+            None,
         )
         .await;
         // Every failure path tears this generation down, then
@@ -2703,8 +2727,18 @@ impl PluginManager {
         method: &str,
         params: Value,
         timeout: Duration,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<Value> {
-        request_process(process, method, params, timeout, self.write_timeout, None).await
+        request_process(
+            process,
+            method,
+            params,
+            timeout,
+            self.write_timeout,
+            None,
+            authority,
+        )
+        .await
     }
 
     async fn get(&self, id: &str) -> Result<Arc<PluginProcess>> {
@@ -2938,6 +2972,21 @@ impl PluginManager {
         arguments: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.call_tool_gated(plugin_id, tool, arguments, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::call_tool`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn call_tool_gated(
+        &self,
+        plugin_id: &str,
+        tool: &str,
+        arguments: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        let authority = authority.as_ref();
         // Tool arguments are an object (docs/plugins.md);
         // reject before spawn/authorize so a non-object never
         // reaches the plugin as a generic -32000 failure.
@@ -2982,6 +3031,8 @@ impl PluginManager {
         if authoritative {
             authorize(&snapshot)?;
         }
+        // No respawn on behalf of a session already gone.
+        check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         authorize(&Self::current_declarations(&process).await)?;
         let result = self
@@ -2990,6 +3041,7 @@ impl PluginManager {
                 "plugin.tool.call",
                 json!({ "name": tool, "arguments": arguments }),
                 self.request_timeout,
+                authority,
             )
             .await?;
         check_serialized_cap(
@@ -3013,6 +3065,20 @@ impl PluginManager {
         source_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.check_usage_gated(plugin_id, source_id, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::check_usage`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn check_usage_gated(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        let authority = authority.as_ref();
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<()> {
             let source = declared
@@ -3035,6 +3101,7 @@ impl PluginManager {
         if authoritative {
             authorize(&snapshot)?;
         }
+        check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         authorize(&Self::current_declarations(&process).await)?;
         let report = self
@@ -3043,6 +3110,7 @@ impl PluginManager {
                 "plugin.usage.check",
                 json!({ "sourceId": source_id }),
                 self.request_timeout,
+                authority,
             )
             .await?;
         let mut report = match report {
@@ -3083,6 +3151,20 @@ impl PluginManager {
     /// entry in its ordered slot instead of extending the
     /// listing by another per-request timeout.
     pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
+        self.list_usage_reports_gated(caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::list_usage_reports`] behind the issuing
+    /// session's authority epoch: every per-source check
+    /// carries the snapshot, so a session evicted while the
+    /// listing queues writes nothing further (unfinished
+    /// sources report the refusal as their error entry).
+    pub async fn list_usage_reports_gated(
+        &self,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Vec<Value> {
         // One total deadline for the whole listing: per-source
         // request timeouts alone let 32 slow sources per
         // plugin serialize into many minutes.
@@ -3127,9 +3209,10 @@ impl PluginManager {
             .map(|(plugin_id, source_id)| {
                 let plugin_id = plugin_id.clone();
                 let source_id = source_id.clone();
+                let authority = authority.clone();
                 async move {
                     match self
-                        .check_usage(&plugin_id, &source_id, caller_permissions)
+                        .check_usage_gated(&plugin_id, &source_id, caller_permissions, authority)
                         .await
                     {
                         Ok(report) => report,
@@ -3267,6 +3350,7 @@ impl PluginManager {
         plugin_id: &str,
         provider_id: &str,
         caller_permissions: &HashSet<String>,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<(Arc<PluginProcess>, PluginTunnelProvider)> {
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<PluginTunnelProvider> {
@@ -3292,6 +3376,7 @@ impl PluginManager {
         if authoritative {
             authorize(&snapshot)?;
         }
+        check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         let provider = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, provider))
@@ -3334,10 +3419,24 @@ impl PluginManager {
         provider_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.tunnel_status_gated(plugin_id, provider_id, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::tunnel_status`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn tunnel_status_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        let authority = authority.as_ref();
         Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
         Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
         let (process, _provider) = self
-            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .tunnel_provider(plugin_id, provider_id, caller_permissions, authority)
             .await?;
         let result = self
             .request(
@@ -3345,6 +3444,7 @@ impl PluginManager {
                 "plugin.tunnel.status",
                 json!({ "providerId": provider_id }),
                 self.request_timeout,
+                authority,
             )
             .await?;
         Self::stamp_tunnel_result(plugin_id, provider_id, None, result)
@@ -3360,6 +3460,24 @@ impl PluginManager {
         target: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.tunnel_open_gated(plugin_id, provider_id, target, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::tunnel_open`] behind the issuing session's
+    /// authority epoch (see `check_authority`): an epoch
+    /// refusal means the open frame never reached the
+    /// plugin, so the reservation releases without the
+    /// detached close an abort needs.
+    pub async fn tunnel_open_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        target: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        let authority = authority.as_ref();
         Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
         Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
         // Only the sanitized, allowlisted target is forwarded.
@@ -3376,7 +3494,7 @@ impl PluginManager {
             return Err(cap_error());
         }
         let (process, _provider) = self
-            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .tunnel_provider(plugin_id, provider_id, caller_permissions, authority)
             .await?;
         let exposure_id = format!("exp-{}", self.next_exposure.fetch_add(1, Ordering::SeqCst));
         // Reserve the slot atomically with the cap check,
@@ -3416,7 +3534,7 @@ impl PluginManager {
                 armed: true,
             }
         };
-        let result = self
+        let result = match self
             .request(
                 &process,
                 "plugin.tunnel.open",
@@ -3426,8 +3544,22 @@ impl PluginManager {
                     "target": target,
                 }),
                 self.request_timeout,
+                authority,
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                // An epoch refusal is the one error that
+                // proves the open frame was never written:
+                // release the slot without the detached
+                // close (nothing plugin-side to close).
+                if matches!(error, PluginError::PermissionDenied { .. }) {
+                    reservation.release_without_close();
+                }
+                return Err(error);
+            }
+        };
         let stamped =
             Self::stamp_tunnel_result(plugin_id, provider_id, Some(&exposure_id), result)?;
         // Promote the reservation to live. If it is gone, a
@@ -3462,6 +3594,29 @@ impl PluginManager {
         exposure_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.tunnel_close_gated(
+            plugin_id,
+            provider_id,
+            exposure_id,
+            caller_permissions,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::tunnel_close`] behind the issuing session's
+    /// authority epoch (see `check_authority`): an epoch
+    /// refusal writes nothing and the claim guard restores
+    /// the exposure to plain live for a later close.
+    pub async fn tunnel_close_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        exposure_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        let authority = authority.as_ref();
         Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
         Self::validate_contribution_id(plugin_id, "providerId", provider_id)?;
         Self::validate_contribution_id(plugin_id, "exposureId", exposure_id)?;
@@ -3504,7 +3659,7 @@ impl PluginManager {
             }
         };
         let (process, _provider) = match self
-            .tunnel_provider(plugin_id, provider_id, caller_permissions)
+            .tunnel_provider(plugin_id, provider_id, caller_permissions, authority)
             .await
         {
             Ok(pair) => pair,
@@ -3526,6 +3681,7 @@ impl PluginManager {
                 "plugin.tunnel.close",
                 json!({ "providerId": provider_id, "exposureId": exposure_id }),
                 self.request_timeout,
+                authority,
             )
             .await;
         match result {
@@ -3576,6 +3732,7 @@ impl PluginManager {
         provider_id: &str,
         method: &str,
         caller_permissions: &HashSet<String>,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<(Arc<PluginProcess>, PluginProviderContribution)> {
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<PluginProviderContribution> {
@@ -3616,6 +3773,7 @@ impl PluginManager {
         if authoritative {
             authorize(&snapshot)?;
         }
+        check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         let provider = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, provider))
@@ -3628,9 +3786,16 @@ impl PluginManager {
         method: &str,
         params: Value,
         caller_permissions: &HashSet<String>,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<Value> {
         let (process, _provider) = self
-            .provider_contribution(plugin_id, provider_id, method, caller_permissions)
+            .provider_contribution(
+                plugin_id,
+                provider_id,
+                method,
+                caller_permissions,
+                authority,
+            )
             .await?;
         // A session run settles when the turn does, so it gets
         // the long deadline; status/catalog are prompt reads
@@ -3640,7 +3805,9 @@ impl PluginManager {
         } else {
             self.request_timeout
         };
-        let result = self.request(&process, method, params, timeout).await?;
+        let result = self
+            .request(&process, method, params, timeout, authority)
+            .await?;
         let mut result = match result {
             Value::Object(map) => Value::Object(map),
             other => {
@@ -3707,12 +3874,26 @@ impl PluginManager {
         provider_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.provider_status_gated(plugin_id, provider_id, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::provider_status`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn provider_status_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         self.provider_call(
             plugin_id,
             provider_id,
             "plugin.provider.status",
             json!({ "providerId": provider_id }),
             caller_permissions,
+            authority.as_ref(),
         )
         .await
     }
@@ -3726,12 +3907,26 @@ impl PluginManager {
         provider_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.provider_catalog_gated(plugin_id, provider_id, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::provider_catalog`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn provider_catalog_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         self.provider_call(
             plugin_id,
             provider_id,
             "plugin.provider.catalog",
             json!({ "providerId": provider_id }),
             caller_permissions,
+            authority.as_ref(),
         )
         .await
     }
@@ -3748,6 +3943,20 @@ impl PluginManager {
         provider_id: &str,
         request: Value,
         caller_permissions: &HashSet<String>,
+    ) -> Result<Value> {
+        self.provider_session_run_gated(plugin_id, provider_id, request, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::provider_session_run`] behind the issuing
+    /// session's authority epoch (see `check_authority`).
+    pub async fn provider_session_run_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
     ) -> Result<Value> {
         let obj = request.as_object().ok_or_else(|| PluginError::Rpc {
             plugin: plugin_id.to_string(),
@@ -3800,6 +4009,7 @@ impl PluginManager {
                     "request": request,
                 }),
                 caller_permissions,
+                authority.as_ref(),
             )
             .await?;
         if let Some(obj) = result.as_object_mut() {
@@ -3813,6 +4023,7 @@ impl PluginManager {
         plugin_id: &str,
         method: &str,
         caller_permissions: &HashSet<String>,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<(Arc<PluginProcess>, PluginWorktreeManager)> {
         let process = self.get(plugin_id).await?;
         let authorize = |declared: &DeclaredSet| -> Result<PluginWorktreeManager> {
@@ -3851,7 +4062,12 @@ impl PluginManager {
         if authoritative {
             authorize(&snapshot)?;
         }
+        check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
+        // `validate_worktree_create` ends here (no plugin
+        // write follows), so the post-respawn recheck is
+        // its point of no return.
+        check_authority(plugin_id, authority)?;
         let manager = authorize(&Self::current_declarations(&process).await)?;
         Ok((process, manager))
     }
@@ -3862,6 +4078,7 @@ impl PluginManager {
         method: &str,
         request: Value,
         caller_permissions: &HashSet<String>,
+        authority: Option<&agents_core::AuthorityEpochSnapshot>,
     ) -> Result<Value> {
         // Request shape/size first, before authorizing may
         // respawn the plugin: a malformed or attachment-sized
@@ -3911,7 +4128,7 @@ impl PluginManager {
             ));
         }
         let (process, _manager) = self
-            .worktree_manager(plugin_id, method, caller_permissions)
+            .worktree_manager(plugin_id, method, caller_permissions, authority)
             .await?;
         // Worktree create/remove/restore does filesystem/git
         // work that routinely outlives the prompt deadline;
@@ -3922,6 +4139,7 @@ impl PluginManager {
                 method,
                 json!({ "request": request }),
                 self.long_request_timeout,
+                authority,
             )
             .await?;
         let mut result = match result {
@@ -3977,11 +4195,25 @@ impl PluginManager {
         request: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.worktree_create_gated(plugin_id, request, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::worktree_create`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn worktree_create_gated(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         self.worktree_call(
             plugin_id,
             "plugin.worktree.create",
             request,
             caller_permissions,
+            authority.as_ref(),
         )
         .await
     }
@@ -3999,9 +4231,27 @@ impl PluginManager {
         plugin_id: &str,
         caller_permissions: &HashSet<String>,
     ) -> Result<()> {
+        self.validate_worktree_create_gated(plugin_id, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::validate_worktree_create`] behind the
+    /// issuing session's authority epoch: no respawn on
+    /// behalf of a session already gone.
+    pub async fn validate_worktree_create_gated(
+        &self,
+        plugin_id: &str,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<()> {
         Self::validate_contribution_id(plugin_id, "pluginId", plugin_id)?;
-        self.worktree_manager(plugin_id, "plugin.worktree.create", caller_permissions)
-            .await?;
+        self.worktree_manager(
+            plugin_id,
+            "plugin.worktree.create",
+            caller_permissions,
+            authority.as_ref(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -4013,11 +4263,25 @@ impl PluginManager {
         request: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.worktree_remove_gated(plugin_id, request, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::worktree_remove`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn worktree_remove_gated(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         self.worktree_call(
             plugin_id,
             "plugin.worktree.remove",
             request,
             caller_permissions,
+            authority.as_ref(),
         )
         .await
     }
@@ -4030,11 +4294,25 @@ impl PluginManager {
         request: Value,
         caller_permissions: &HashSet<String>,
     ) -> Result<Value> {
+        self.worktree_restore_gated(plugin_id, request, caller_permissions, None)
+            .await
+    }
+
+    /// [`Self::worktree_restore`] behind the issuing session's
+    /// authority epoch (see `check_authority`).
+    pub async fn worktree_restore_gated(
+        &self,
+        plugin_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
         self.worktree_call(
             plugin_id,
             "plugin.worktree.restore",
             request,
             caller_permissions,
+            authority.as_ref(),
         )
         .await
     }
@@ -4919,6 +5197,31 @@ impl Drop for WriteGuard {
     }
 }
 
+/// Epoch predicate for a contribution call issued by a
+/// daemon session: captured atomically with the caller
+/// grants, rechecked before any respawn, before the frame
+/// is serialized, and inside `write_line` after the stdin
+/// lock is taken, immediately before the write. Eviction/
+/// attenuation aborts the handler task, but an abort only
+/// lands at an await point, and this call can queue on the
+/// declaration/inner/stdin locks past the abort — without
+/// the predicate the plugin write (a tool call, tunnel
+/// open, worktree cut, provider session) could still land
+/// under revoked authority. `None` is the unguarded
+/// local/CLI/hook/cleanup path.
+fn check_authority(
+    plugin_id: &str,
+    authority: Option<&agents_core::AuthorityEpochSnapshot>,
+) -> Result<()> {
+    if authority.is_some_and(|snapshot| !snapshot.is_current()) {
+        return Err(PluginError::PermissionDenied {
+            plugin: plugin_id.to_string(),
+            message: "session authority changed before the plugin call was sent".to_string(),
+        });
+    }
+    Ok(())
+}
+
 async fn request_process(
     process: &Arc<PluginProcess>,
     method: &str,
@@ -4926,6 +5229,7 @@ async fn request_process(
     timeout: Duration,
     write_timeout: Duration,
     generation: Option<u64>,
+    authority: Option<&agents_core::AuthorityEpochSnapshot>,
 ) -> Result<Value> {
     let stdin_present = process
         .stdin
@@ -4982,11 +5286,19 @@ async fn request_process(
         process: process.clone(),
         id,
     };
+    // Epoch predicate before serializing the frame (params
+    // can be attachment-sized) and again inside `write_line`
+    // after the stdin lock, immediately before the write:
+    // queueing on either lock is where an eviction lands.
+    if let Err(e) = check_authority(&process.id, authority) {
+        process.remove_pending(id);
+        return Err(e);
+    }
     let line = serde_json::to_string(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
     }))
     .unwrap();
-    if let Err(e) = write_line(process, &line, write_timeout, generation).await {
+    if let Err(e) = write_line(process, &line, write_timeout, generation, authority).await {
         process.remove_pending(id);
         return Err(e);
     }
@@ -5939,6 +6251,7 @@ async fn emit_hook_to_plugins(
                 request_timeout,
                 write_timeout,
                 None,
+                None,
             )
             .await;
             (process.id.clone(), result)
@@ -6202,7 +6515,13 @@ async fn write_line(
     line: &str,
     timeout: Duration,
     generation: u64,
+    authority: Option<&agents_core::AuthorityEpochSnapshot>,
 ) -> Result<()> {
+    // Refuse a stale caller before queueing on the stdin
+    // lock, and recheck under it below: the lock wait (up
+    // to the write timeout behind a wedged writer) is
+    // exactly where an eviction lands.
+    check_authority(&process.id, authority)?;
     // The stdin lock alone serializes frames; `inner` is
     // never held across the write, so a plugin that stopped
     // reading cannot wedge status/shutdown/pending behind
@@ -6232,6 +6551,12 @@ async fn write_line(
             message: "stdin poisoned by a cancelled write".to_string(),
         });
     }
+    // Final epoch predicate, synchronous with the write
+    // below (no await between this check and `write_all`
+    // starting): a refusal here writes nothing, poisons
+    // nothing, and kills nothing — the stream stays usable
+    // for every other caller.
+    check_authority(&process.id, authority)?;
     let Some((_, pid, stdin)) = guard.as_mut() else {
         return Err(PluginError::NotRunning {
             plugin: process.id.clone(),
@@ -6408,6 +6733,7 @@ async fn handle_plugin_line(
                 &response.to_string(),
                 Duration::from_secs(10),
                 generation,
+                None,
             )
             .await;
             return;
@@ -6515,6 +6841,7 @@ async fn handle_plugin_line(
             &response.to_string(),
             Duration::from_secs(10),
             generation,
+            None,
         )
         .await;
         return;
@@ -6890,6 +7217,113 @@ for line in sys.stdin:
         assert_eq!(hooks[0].1.as_ref().unwrap()["payload"]["id"], "a1");
         manager.shutdown_all().await;
         assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn gated_tool_call_refuses_epoch_bump_while_queued_on_stdin() {
+        // The contribution call queues behind the stdin
+        // lock; the issuing session is evicted/attenuated
+        // (epoch bump) while it waits. Releasing the lock
+        // must refuse before serialize/write — the tool
+        // never runs — and the stream stays usable for a
+        // fresh-epoch call.
+        use std::sync::atomic::AtomicU64;
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let process = manager.get("test-plugin").await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let snapshot = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        let stdin_guard = process.stdin.lock().await;
+        let call = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .call_tool_gated(
+                        "test-plugin",
+                        "echo",
+                        json!({"hello": "stale"}),
+                        &perms(&["workspace.read"]),
+                        Some(snapshot),
+                    )
+                    .await
+            })
+        };
+        // Let the call reach the stdin queue, then evict.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(stdin_guard);
+        let err = call.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, PluginError::PermissionDenied { .. }),
+            "stale gated call was not refused: {err}"
+        );
+        assert!(
+            process.lock_pending().is_empty(),
+            "refused call leaked its pending entry"
+        );
+        // Fresh epoch on the same stream succeeds.
+        let fresh = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        let result = manager
+            .call_tool_gated(
+                "test-plugin",
+                "echo",
+                json!({"hello": "fresh"}),
+                &perms(&["workspace.read"]),
+                Some(fresh),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["echo"]["hello"], "fresh");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_tunnel_open_stale_epoch_releases_reservation_without_close() {
+        // Epoch already stale at the write: the open frame
+        // never reaches the plugin, the reserved slot
+        // releases, and no detached close is sent for an
+        // exposure that never opened.
+        use std::sync::atomic::AtomicU64;
+        let dir = write_plugin("tunnel-slow", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let snapshot = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = manager
+            .tunnel_open_gated(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+                Some(snapshot),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
+        assert!(
+            manager.lock_exposures().is_empty(),
+            "stale open leaked its reservation"
+        );
+        assert!(
+            !dir.path().join("tunnel-opened").exists(),
+            "stale open reached the plugin"
+        );
+        // A fresh open still gets a slot and succeeds.
+        let fresh = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        manager
+            .tunnel_open_gated(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+                Some(fresh),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.lock_exposures().len(), 1);
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

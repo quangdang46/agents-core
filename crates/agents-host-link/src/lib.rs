@@ -2102,6 +2102,56 @@ impl HostLinkManager {
         caller_permissions: &HashSet<String>,
         caller_producer: &str,
     ) -> Result<Value, String> {
+        self.call_gated(
+            registration_id,
+            rpc,
+            params,
+            caller_permissions,
+            caller_producer,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::call`] behind the issuing session's authority
+    /// epoch (the daemon `host.call` path): the snapshot was
+    /// captured atomically with the caller grants, and is
+    /// rechecked synchronously after the connect wait,
+    /// before the frame is serialized, and immediately
+    /// before it is queued (`try_send`). Eviction/
+    /// attenuation aborts the handler task, but an abort
+    /// only lands at an await point — a handler already past
+    /// its last await runs the synchronous admission →
+    /// serialize → `try_send` segment to completion, so
+    /// without the predicate a forwarded mutation could
+    /// still queue after its session was evicted. A refusal
+    /// queues nothing and never closes the (shared,
+    /// producer+grant-scoped) virtual channel: other calls
+    /// on it are not this call's to end. `None` is the
+    /// unguarded local/MCP path.
+    pub async fn call_gated(
+        &self,
+        registration_id: &str,
+        rpc: &str,
+        params: Value,
+        caller_permissions: &HashSet<String>,
+        caller_producer: &str,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value, String> {
+        let authority_current = || {
+            authority
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.is_current())
+        };
+        let authority_changed = || {
+            "permission_denied: session authority changed before the forwarded call was sent"
+                .to_string()
+        };
+        // Already stale at entry: refuse before connecting
+        // a link on the dead session's behalf.
+        if !authority_current() {
+            return Err(authority_changed());
+        }
         validate_call_envelope(registration_id, rpc, &params)?;
         let required = forwarded_rpc_permission(rpc)
             .ok_or_else(|| format!("RPC '{rpc}' is not forwardable to a connected host"))?;
@@ -2126,6 +2176,15 @@ impl HostLinkManager {
             }
         }
         let link = self.link_for(registration_id).await?;
+        // The connect wait above is the long await an
+        // eviction can land in: refuse before admission, so
+        // a stale call neither evicts an idle channel nor
+        // queues anything. Rechecked again before serialize
+        // and before `try_send` below (the synchronous
+        // segment an abort cannot interrupt).
+        if !authority_current() {
+            return Err(authority_changed());
+        }
         // Grant intersection: the link principal's authority bounds
         // every routed scope sharing this physical link. A caller
         // grant the link does not hold never reaches the wire.
@@ -2218,6 +2277,14 @@ impl HostLinkManager {
             request_id: request_id.clone(),
         };
         let message = build_forwarded_message(rpc, &request_id, &params);
+        if !authority_current() {
+            // Refused before the eviction close queued:
+            // restore the evicted channel, queue nothing,
+            // and leave this call's own (shared) channel
+            // exactly as it was.
+            link.rollback_admission(&request_id, channel_id.as_deref(), &admission, true);
+            return Err(authority_changed());
+        }
         if let Some((oldest, _generation)) = &admission.evicted {
             let close_frame = json!({
                 "type": "session",
@@ -2278,6 +2345,16 @@ impl HostLinkManager {
         // no await point, so aborting this call at any later
         // await (or while it waits for its reply) cannot leak
         // the reservation.
+        // Epoch predicate before serializing (a maximum-size
+        // frame is real work to spend on a dead session) and
+        // again immediately before `try_send` below: no
+        // await separates that last check from the queueing,
+        // so an eviction that already bumped the epoch
+        // refuses instead of landing the mutation.
+        if !authority_current() {
+            link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
+            return Err(authority_changed());
+        }
         let frame_text = frame.to_string();
         let reservation = match BudgetReservation::reserve(&link.budget, frame_text.len() as i64) {
             Ok(reservation) => reservation,
@@ -2296,6 +2373,11 @@ impl HostLinkManager {
             drop(reservation);
             link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
             return Err("host channel closed (outcome unknown)".to_string());
+        }
+        if !authority_current() {
+            drop(reservation);
+            link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
+            return Err(authority_changed());
         }
         match link.tx.try_send(QueuedFrame {
             message: Message::Text(frame_text.into()),
@@ -3792,6 +3874,71 @@ pump(sock, sys.stdout.buffer)
             }
         }
         assert!(saw_channel, "call must ride a virtual channel");
+        links.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn gated_call_refuses_stale_epoch_without_closing_shared_channel() {
+        // Epoch captured with the caller grants, then the
+        // session is evicted/attenuated (epoch bump) before
+        // the forwarded call queues: nothing is sent, and
+        // the shared producer+grant channel established by
+        // the first call is not closed under other callers —
+        // a fresh-epoch call still rides it.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let (url, _connections, mut events) = fake_host(FakeMode::Multiplex).await;
+        let (links, registration_id) = fast_manager(home.path(), url);
+        let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let snapshot = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        links
+            .call_gated(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+                Some(snapshot.clone()),
+            )
+            .await
+            .unwrap();
+        while events.try_recv().is_ok() {}
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = links
+            .call_gated(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+                Some(snapshot),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("permission_denied:"), "unexpected: {err}");
+        // No envelope, no channel close reached the peer.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                event != "channel" && event != "channel-close" && event != "rpc",
+                "stale gated call sent a frame: {event}"
+            );
+        }
+        // Fresh epoch: same channel, call succeeds.
+        let fresh = agents_core::AuthorityEpochSnapshot::capture(epoch.clone());
+        let result = links
+            .call_gated(
+                &registration_id,
+                "agent.list",
+                json!({}),
+                &caller,
+                "agent:caller-1",
+                Some(fresh),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["agents"], json!([]));
         links.disconnect_all().await;
     }
 

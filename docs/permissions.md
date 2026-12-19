@@ -233,7 +233,14 @@ back — journal cleared, adopted handle reverted, copied fork
 timeline discarded, rewind queue hold reopened — instead of
 retiring rows, adopting a cut handle, or publishing a fork
 under revoked authority; the provider-side cut/fork itself,
-once made, is never adopted. Once a claim lands,
+once made, is never adopted. Forwarded and plugin-contribution
+calls (`host.call`, plugin tool/usage/tunnel/provider/worktree)
+capture grants and epoch atomically and recheck the epoch
+before the frame is serialized and again immediately before it
+is queued/written, since abort only lands at an await point
+and the synchronous send segment would otherwise complete
+after eviction; a refusal sends nothing and closes no shared
+virtual channel. Once a claim lands,
 the detached post-commit steps (link invalidate, provider reload,
 revoke eviction, archive/delete teardown, mode/model persist,
 workspace create/archive/restore completion, rewind
