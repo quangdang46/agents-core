@@ -87,12 +87,12 @@ Other processes sharing the home start secondary or read-only
 the same state and runs explicit operations, but does none of the primary
 recovery above. Read-only additionally creates and migrates nothing — a
 missing home reads as empty, `agents-core.db` opens read-only — and refuses
-every mutation. The CLI maps read commands (`ls`, `logs`, `inspect`,
-`wait`, `status`, `provider ls|catalog|doctor`,
-`workspace ls|inspect`, `workspace labels ls`,
-`schedule ls`) to read-only and other in-process mutations to
-secondary; `wait` reloads state per poll. The injected MCP server
-starts secondary.
+every mutation. The CLI maps in-process read commands (`ls`,
+`logs` without a daemon holding the home, `inspect`, `wait`,
+`status`, `provider ls|catalog|doctor`, `workspace ls|inspect`,
+`workspace labels ls`, `schedule ls`) to read-only and other
+in-process mutations to secondary; `wait` reloads state per
+poll. The injected MCP server starts secondary.
 
 CLI routing classes, the per-command table, and daemon URL
 resolution: [cli.md](cli.md#routing).

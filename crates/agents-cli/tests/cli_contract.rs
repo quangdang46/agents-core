@@ -105,6 +105,16 @@ fn help_text_matches_home_daemon_stop_logs_and_schedule_semantics() {
     let logs = help(&["logs", "--help"]);
     assert!(logs.contains("most recent timeline rows"), "{logs}");
     assert!(logs.contains("Most-recent rows to show"), "{logs}");
+    // agent.logs parity flags are in the help surface.
+    for flag in [
+        "--whole-turns",
+        "--cursor",
+        "--epoch",
+        "--retirement-count",
+        "--direction",
+    ] {
+        assert!(logs.contains(flag), "{flag}: {logs}");
+    }
     let out = agents(home.path(), &["logs", "some-agent", "--limit", "0"]);
     assert_eq!(
         out.status.code(),
@@ -3757,29 +3767,51 @@ fn workspace_ls_all_create_background_project_and_logs_paging() {
     );
     let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let agent_id = run["agentId"].as_str().unwrap().to_string();
-    let out = agents(home.path(), &["--json", "logs", &agent_id]);
-    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let seqs: Vec<u64> = rows
+    // logs --json is the full agent.logs wire payload (object
+    // envelope, not the old bare items array): epoch/window/
+    // reset/gap/hasOlder/hasNewer/retirements ride along.
+    let logs_json = |args: &[&str]| -> (Output, serde_json::Value) {
+        let mut full = vec!["--json", "logs", agent_id.as_str()];
+        full.extend_from_slice(args);
+        let out = agents(home.path(), &full);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+        (out, doc)
+    };
+    let (out, page) = logs_json(&[]);
+    assert!(out.status.success(), "{page}");
+    assert_eq!(page["agentId"], agent_id.as_str(), "{page}");
+    assert_eq!(page["direction"], "tail", "{page}");
+    assert_eq!(page["reset"], false, "{page}");
+    assert_eq!(page["staleCursor"], false, "{page}");
+    assert_eq!(page["gap"], false, "{page}");
+    assert_eq!(page["hasOlder"], false, "{page}");
+    assert_eq!(page["hasNewer"], false, "{page}");
+    assert!(page["retirements"].is_array(), "{page}");
+    assert!(page["rows"].is_array(), "{page}");
+    let epoch = page["epoch"].as_str().expect("epoch").to_string();
+    let retirement_count = page["retirementCount"].as_u64().expect("retirementCount");
+    let seqs: Vec<u64> = page["items"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|r| r["seq"].as_u64())
         .collect();
-    assert!(seqs.len() >= 2, "{rows}");
-    let first = seqs[0];
-    let out = agents(
-        home.path(),
-        &[
-            "--json",
-            "logs",
-            &agent_id,
-            "--after-seq",
-            &first.to_string(),
-        ],
-    );
-    let after: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(seqs.len() >= 2, "{page}");
+    // endSeq/window.maxSeq are the page's seqEnd (a merged
+    // row's items seq is its seqStart, so endSeq >= last seq).
+    assert_eq!(page["window"]["maxSeq"], page["endSeq"], "{page}");
     assert!(
-        after
+        page["endSeq"].as_u64().unwrap() >= *seqs.last().unwrap(),
+        "{page}"
+    );
+    let end_seq = page["endSeq"].as_u64().unwrap();
+    let first = seqs[0];
+    let (out, after) = logs_json(&["--after-seq", &first.to_string()]);
+    assert!(out.status.success(), "{after}");
+    assert_eq!(after["direction"], "after", "{after}");
+    assert!(
+        after["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -3787,27 +3819,249 @@ fn workspace_ls_all_create_background_project_and_logs_paging() {
         "{after}"
     );
     let last = *seqs.last().unwrap();
+    let (out, before) = logs_json(&["--before-seq", &last.to_string(), "--limit", "1"]);
+    assert!(out.status.success(), "{before}");
+    assert_eq!(before["direction"], "before", "{before}");
+    assert_eq!(before["items"].as_array().unwrap().len(), 1, "{before}");
+    assert!(
+        before["items"][0]["seq"].as_u64().unwrap() < last,
+        "{before}"
+    );
+    assert_eq!(before["hasNewer"], true, "{before}");
+    // --cursor JSON with the page's epoch/retirementCount pages
+    // after; --direction before flips it; the epoch flags
+    // compose the same cursor onto a seq flag.
+    let cursor =
+        format!(r#"{{"seq":{first},"epoch":"{epoch}","retirementCount":{retirement_count}}}"#);
+    let (out, via_cursor) = logs_json(&["--cursor", &cursor]);
+    assert!(out.status.success(), "{via_cursor}");
+    assert_eq!(via_cursor["direction"], "after", "{via_cursor}");
+    assert_eq!(via_cursor["reset"], false, "{via_cursor}");
+    assert!(
+        via_cursor["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["seq"].as_u64().unwrap() > first),
+        "{via_cursor}"
+    );
+    let cursor = format!(r#"{{"seq":{last},"epoch":"{epoch}"}}"#);
+    let (out, via_cursor) =
+        logs_json(&["--direction", "before", "--cursor", &cursor, "--limit", "1"]);
+    assert!(out.status.success(), "{via_cursor}");
+    assert_eq!(via_cursor["direction"], "before", "{via_cursor}");
+    assert_eq!(
+        via_cursor["items"].as_array().unwrap().len(),
+        1,
+        "{via_cursor}"
+    );
+    let (out, via_flags) = logs_json(&[
+        "--after-seq",
+        &first.to_string(),
+        "--epoch",
+        &epoch,
+        "--retirement-count",
+        &retirement_count.to_string(),
+    ]);
+    assert!(out.status.success(), "{via_flags}");
+    assert_eq!(via_flags["reset"], false, "{via_flags}");
+    // A stale epoch (JSON or flag) and a stale retirement count
+    // reset to the tail page with staleCursor, never old rows.
+    for args in [
+        vec![
+            "--cursor".to_string(),
+            format!(r#"{{"seq":{first},"epoch":"not-the-epoch"}}"#),
+        ],
+        vec![
+            "--after-seq".to_string(),
+            first.to_string(),
+            "--epoch".to_string(),
+            "not-the-epoch".to_string(),
+        ],
+        vec![
+            "--after-seq".to_string(),
+            first.to_string(),
+            "--epoch".to_string(),
+            epoch.clone(),
+            "--retirement-count".to_string(),
+            (retirement_count + 1).to_string(),
+        ],
+    ] {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (out, stale) = logs_json(&refs);
+        assert!(out.status.success(), "{stale}");
+        assert_eq!(stale["reset"], true, "{stale}");
+        assert_eq!(stale["staleCursor"], true, "{stale}");
+        assert_eq!(stale["epoch"], epoch.as_str(), "{stale}");
+        assert_eq!(stale["endSeq"].as_u64().unwrap(), end_seq, "{stale}");
+    }
+    // Human output names the reset before the rows.
     let out = agents(
         home.path(),
         &[
-            "--json",
             "logs",
             &agent_id,
-            "--before-seq",
-            &last.to_string(),
-            "--limit",
-            "1",
+            "--after-seq",
+            &first.to_string(),
+            "--epoch",
+            "nope",
         ],
     );
-    let before: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
-    assert!(before[0]["seq"].as_u64().unwrap() < last, "{before}");
-    // Conflicting paging flags are a usage error.
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("(cursor reset: stale cursor;"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // --whole-turns extends a 1-row tail to the whole turn.
+    let (out, whole) = logs_json(&["--limit", "1", "--whole-turns"]);
+    assert!(out.status.success(), "{whole}");
+    assert!(
+        whole["items"].as_array().unwrap().len() > 1,
+        "whole turn extends: {whole}"
+    );
+    assert_eq!(whole["items"][0]["type"], "user_message", "{whole}");
+    // Conflicting/malformed paging is a usage error (exit 2,
+    // invalid_config under --json), never a reinterpreted page.
     let out = agents(
         home.path(),
         &["logs", &agent_id, "--after-seq", "1", "--before-seq", "2"],
     );
     assert_eq!(out.status.code(), Some(2));
+    for args in [
+        vec!["--cursor", "nope"],
+        vec!["--cursor", r#"{"epoch":"e"}"#],
+        vec!["--cursor", r#"{"seq":1,"bogus":2}"#],
+        vec!["--direction", "tail", "--cursor", r#"{"seq":1}"#],
+        vec!["--direction", "after"],
+        vec!["--epoch", "e1"],
+    ] {
+        let (out, doc) = logs_json(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {doc}");
+        assert_eq!(doc["code"], "invalid_config", "{args:?}: {doc}");
+    }
+    // Unknown agent stays agent_not_found / exit 3.
+    let out = agents(home.path(), &["--json", "logs", "no-such-agent"]);
+    assert_eq!(out.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+}
+
+/// `logs` routed through a daemon holding the home answers
+/// the same full `agent.logs` envelope as the local path
+/// (epoch/reset/staleCursor/gap/window/hasOlder/hasNewer/
+/// retirements), honors `--cursor`/`--whole-turns`, and keeps
+/// the local error taxonomy: malformed cursor exit 2 before
+/// routing, unknown agent `agent_not_found` exit 3.
+#[test]
+fn routed_logs_envelope_cursor_and_whole_turns_match_local() {
+    let home = TempHome::new();
+    let cwd = home.path().to_str().unwrap().to_string();
+    let out = agents(
+        home.path(),
+        &[
+            "--json",
+            "run",
+            "hello",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent_id = run["agentId"].as_str().unwrap().to_string();
+    let out = agents(home.path(), &["--json", "logs", &agent_id]);
+    assert!(out.status.success());
+    let local: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let tail = routed(&["--json", "logs", &agent_id]);
+    let whole = routed(&["--json", "logs", &agent_id, "--limit", "1", "--whole-turns"]);
+    let stale = routed(&[
+        "--json",
+        "logs",
+        &agent_id,
+        "--cursor",
+        r#"{"seq":1,"epoch":"not-the-epoch","retirementCount":0}"#,
+    ]);
+    let bad_cursor = routed(&["--json", "logs", &agent_id, "--cursor", "nope"]);
+    let unknown = routed(&["--json", "logs", "no-such-agent"]);
+    let human = routed(&["logs", &agent_id]);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    assert!(
+        tail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tail.stderr)
+    );
+    let tail: serde_json::Value = serde_json::from_slice(&tail.stdout).unwrap();
+    // Same envelope as local (no requestId leak), same page.
+    assert!(tail.get("requestId").is_none(), "{tail}");
+    let mut local_keys: Vec<&str> = local
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut routed_keys: Vec<&str> = tail
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    local_keys.sort_unstable();
+    routed_keys.sort_unstable();
+    assert_eq!(routed_keys, local_keys, "{tail} vs {local}");
+    assert_eq!(tail["epoch"], local["epoch"], "{tail}");
+    assert_eq!(tail["items"], local["items"], "{tail}");
+    assert_eq!(tail["window"], local["window"], "{tail}");
+    assert_eq!(tail["reset"], false, "{tail}");
+    assert!(tail["retirements"].is_array(), "{tail}");
+
+    assert!(whole.status.success());
+    let whole: serde_json::Value = serde_json::from_slice(&whole.stdout).unwrap();
+    assert!(
+        whole["items"].as_array().unwrap().len() > 1,
+        "whole turn extends routed: {whole}"
+    );
+    assert_eq!(whole["items"][0]["type"], "user_message", "{whole}");
+
+    assert!(stale.status.success());
+    let stale: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale["reset"], true, "{stale}");
+    assert_eq!(stale["staleCursor"], true, "{stale}");
+    assert_eq!(stale["epoch"], local["epoch"], "{stale}");
+
+    assert_eq!(bad_cursor.status.code(), Some(2));
+    let doc: serde_json::Value = serde_json::from_slice(&bad_cursor.stdout).unwrap();
+    assert_eq!(doc["code"], "invalid_config", "{doc}");
+    assert_eq!(unknown.status.code(), Some(3));
+    let doc: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(doc["code"], "agent_not_found", "{doc}");
+
+    assert!(human.status.success());
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("seq="),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
 }
 
 /// Loop-51 parity bundle, local path: `pluginsEnabled: false`

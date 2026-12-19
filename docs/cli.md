@@ -103,7 +103,7 @@ as a positional, so its paths below omit it; see
 | `host remove` | daemon if it holds home |
 | `host update` | daemon if it holds home |
 | `inspect` | in-process |
-| `logs` | in-process |
+| `logs` | daemon if it holds home |
 | `ls` | in-process |
 | `metadata` | daemon if it holds home |
 | `mode` | daemon if it holds home |
@@ -237,11 +237,43 @@ at `$AGENTS_SKILLS_SOURCE` or `<home>/skills-source`; the
 `skills.lock` flock serializes them against a daemon
 reconcile on the same home.
 
+`logs` is the CLI spelling of daemon `agent.logs` / MCP
+`agent_logs`, routed through the daemon when it holds the home
+and read in-process otherwise, with the same fetch either way.
 `logs --after-seq <seq>` pages forward and
-`logs --before-seq <seq>` pages backward (daemon `agent.logs`
-direction parity; the two conflict). `--after-seq` must be at
-least `1`: `--after-seq 0` is a usage error (exit `2`), never
-the tail page — omit both flags for the most recent rows.
+`logs --before-seq <seq>` pages backward (the two conflict);
+`--after-seq` must be at least `1`:
+`--after-seq 0` is a usage error (exit `2`), never the tail
+page — omit both flags for the most recent rows. `--direction tail|after|before` spells the
+fetch direction out (inferred from the paging flags when
+omitted; `tail` takes no cursor, `after`/`before` require one),
+`--cursor '{"seq":42,"epoch":"…","retirementCount":1}'` pages
+from a cursor a previous page reported (`seq` required,
+integer `>= 0`; unknown fields refuse), and
+`--epoch <epoch>` / `--retirement-count <n>` attach the same
+cursor fields to `--after-seq`/`--before-seq`. A cursor whose
+epoch or retirement count no longer matches (a rewind since
+the page it came from) answers a reset tail page instead of
+pre-rewind rows. `--whole-turns` extends the page to
+whole-turn boundaries and may return more than `--limit` rows.
+Malformed cursor/direction combinations (and an agent id
+over 256 bytes, the RPC bound) are usage errors (exit `2`)
+before routing, identical local and routed; an
+unknown agent is `agent_not_found` (exit `3`) on both paths.
+
+`logs --json` prints the full `agent.logs` wire payload as one
+object — `agentId`, `items`, `rows`, `retirements`, `epoch`,
+`direction`, `reset`, `staleCursor`, `gap`, `window`
+(`minSeq`/`maxSeq`/`nextSeq`), `hasOlder`, `hasNewer`,
+`startSeq`, `endSeq`, `retirementCount` — the MCP
+`agent_logs` key set, identical local and routed. This
+replaces the previous bare `items` array: read rows from
+`.items` (or the projected `.rows`), and build the next
+`--cursor` from `epoch`/`retirementCount` plus `endSeq`. Fields a page omits (the JSONL fallback has no
+`epoch`/`retirementCount`) print as `null`, the reset/gap/
+has-older/has-newer booleans as `false`. Human output prints
+the `items` rows, preceded by a `(cursor reset: …)` line when
+the page reset.
 
 Two RPC fields have no CLI flag, deliberately. Plugin-managed
 worktree creation is RPC-only: `workspace create` takes no
