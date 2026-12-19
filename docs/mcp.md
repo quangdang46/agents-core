@@ -210,7 +210,7 @@ schema, and fails if the table's tool set, required arguments,
 | `list_hosts` | — | no | read-only |
 | `list_workspaces` | — | yes | read-only |
 | `promote_queued_message` | `agentId`, `messageId` | yes | destructive |
-| `respond_to_permission` | `agentId`, `requestId`, `behavior` | no | destructive |
+| `respond_to_permission` | `agentId`, `requestId`, `behavior` | yes | destructive |
 | `rewind_agent` | `agentId`, `messageId` | yes | destructive |
 | `run_script` | `workspaceId`, `script` | no | destructive |
 | `schedule_create` | `prompt` | yes | — |
@@ -228,8 +228,10 @@ schema, and fails if the table's tool set, required arguments,
 A routed result has the local result's key set plus
 `serverId` (e.g. `cancel_agent` answers
 `{agentId, interrupted, serverId}`); destination transport
-keys such as `requestId` never leak, and list rows keep the
-local row keys. `create_agent` / `send_agent_message` also
+keys never leak (`respond_to_permission`'s `requestId` is the
+permission id, mapped from the destination's
+`permissionRequestId`, not transport correlation), and list
+rows keep the local row keys. `create_agent` / `send_agent_message` also
 carry `finishSubscriptionId` when a finish watch was
 registered. `send_agent_message` carries the admission
 `guidance` text on both paths (routed: the destination's,
@@ -311,7 +313,10 @@ Notes on individual tools:
   `thinkingOptionId`, `title`, `systemPrompt`) are refused at
   admission on CLI and daemon RPC too, not only here.
 - `respond_to_permission` requires an explicit `behavior`
-  (`allow`/`deny`); omission is never consent.
+  (`allow`/`deny`); omission is never consent. With
+  `serverId` it forwards `agent.permission.respond` to the
+  host owning the agent and answers the local
+  `{agentId, requestId, followUp}` shape plus `serverId`.
   `selectedActionId` is ACP-only (an offered option on the
   same side as `behavior`; unknown or opposite-kind ids
   refuse) and a deny `message` is delivered only where the
