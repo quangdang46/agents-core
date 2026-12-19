@@ -286,14 +286,42 @@ impl Transaction {
         for (index, root) in manifest.roots.iter().enumerate() {
             for name in &manifest.managed {
                 let skill_dir = Path::new(root).join(name);
-                if skill_dir.is_dir() && !skill_dir.is_symlink() {
-                    agents_fs::atomic_file::remove_dir_all_durable(&skill_dir)
-                        .map_err(|e| io("rollback remove skill", e))?;
-                } else if skill_dir.exists() || skill_dir.is_symlink() {
-                    agents_fs::atomic_file::remove_file_durable(&skill_dir)
-                        .map_err(|e| io("rollback remove skill file", e))?;
+                let is_captured = captured.contains(&(index, name.as_str()));
+                match std::fs::symlink_metadata(&skill_dir) {
+                    Ok(info) if info.is_dir() => {
+                        // Captured original or a directory the
+                        // transaction created: remove either way,
+                        // then restore the backup if there is one.
+                        agents_fs::atomic_file::remove_dir_all_durable(&skill_dir)
+                            .map_err(|e| io("rollback remove skill", e))?;
+                    }
+                    Ok(_) if is_captured => {
+                        // A captured directory was replaced by a
+                        // link/file mid-transaction: remove the
+                        // replacement so the backup can land.
+                        agents_fs::atomic_file::remove_file_durable(&skill_dir)
+                            .map_err(|e| io("rollback remove skill file", e))?;
+                    }
+                    // An uncaptured link or non-directory was
+                    // never captured and sync refuses to write
+                    // through it, so it predates the transaction:
+                    // rollback must not delete what it never owned
+                    // (deleting it would defeat the sync refusal
+                    // that triggered this rollback). Missing (or
+                    // an unstatable parent) needs nothing either.
+                    Ok(_) => {}
+                    Err(e)
+                        if is_captured
+                            && !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) =>
+                    {
+                        return Err(io("rollback stat skill", e));
+                    }
+                    Err(_) => {}
                 }
-                if captured.contains(&(index, name.as_str())) {
+                if is_captured {
                     let backup = dir.join("backup").join(index.to_string()).join(name);
                     if backup.is_dir() {
                         copy_dir(&backup, &skill_dir)?;
@@ -1036,6 +1064,83 @@ mod tests {
         assert!(controller.status().is_err());
         assert!(user.path().join(".agents/skills/alpha/SKILL.md").exists());
         assert!(dir.exists(), "kept for operator repair");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_sync_rollback_preserves_uncaptured_link_and_file() {
+        // Sync refuses a symlinked / non-directory skill dir;
+        // the rollback that refusal triggers must not then
+        // delete the link/file it never captured, while still
+        // removing directories the transaction did create in
+        // the other roots.
+        let (home, user, _s, controller) = fixture();
+        let victim = user.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.md"), "keep").unwrap();
+        let root = user.path().join(".agents/skills");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("alpha")).unwrap();
+        std::fs::write(root.join("beta"), "mine").unwrap();
+        let err = controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(root.join("alpha").is_symlink(), "uncaptured link kept");
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.md")).unwrap(),
+            "keep"
+        );
+        assert!(
+            !victim.join("SKILL.md").exists(),
+            "nothing synced into target"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta")).unwrap(),
+            "mine",
+            "uncaptured non-directory kept"
+        );
+        for other in [".claude/skills", ".gemini/config/skills"] {
+            assert!(
+                !user.path().join(other).join("alpha").exists()
+                    && !user.path().join(other).join("beta").exists(),
+                "transaction-created dirs in {other} rolled back"
+            );
+        }
+        assert!(!home.path().join(TRANSACTION_DIR).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removes_link_replacing_captured_dir_and_restores() {
+        // The uncaptured-link preservation above must not strand
+        // a link that replaced a captured directory
+        // mid-transaction: rollback removes it and restores the
+        // backup, without writing into its target.
+        let (home, user, source, controller) = fixture();
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let victim = user.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.md"), "keep").unwrap();
+        let targets = resolve_skill_targets(user.path(), source.path());
+        let txn = Transaction::begin(home.path(), &targets, None).unwrap();
+        let alpha = user.path().join(".agents/skills/alpha");
+        std::fs::remove_dir_all(&alpha).unwrap();
+        std::os::unix::fs::symlink(&victim, &alpha).unwrap();
+        txn.rollback().unwrap();
+        assert!(!alpha.is_symlink(), "replacement link removed");
+        assert_eq!(
+            std::fs::read_to_string(alpha.join("SKILL.md")).unwrap(),
+            "# alpha\n",
+            "captured backup restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.md")).unwrap(),
+            "keep"
+        );
+        assert!(!victim.join("SKILL.md").exists());
     }
 
     #[test]
