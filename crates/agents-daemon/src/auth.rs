@@ -1440,6 +1440,11 @@ pub struct AuthManager {
     /// asserting nothing committed.
     #[cfg(test)]
     gate_claim_attempts: AtomicU64,
+    /// `verify_password_with_epoch` entries, for
+    /// abort-timing tests: lets a test abort a verify only
+    /// once its blocking closure is actually verifying.
+    #[cfg(test)]
+    verify_entries: AtomicU64,
     /// Password verification limiter. Separate from pairing:
     /// pairing-code guessing must not lock out password login
     /// (or vice versa), and a success on one surface must not
@@ -1473,6 +1478,8 @@ impl AuthManager {
             gated_store_entries: AtomicU64::new(0),
             #[cfg(test)]
             gate_claim_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            verify_entries: AtomicU64::new(0),
             password_limiter: AttemptLimiter::new(),
             pairing_limiter: AttemptLimiter::new(),
             password_hash_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES)),
@@ -1655,6 +1662,11 @@ impl AuthManager {
     #[cfg(test)]
     pub(crate) fn gate_claim_attempts(&self) -> u64 {
         self.gate_claim_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_entries(&self) -> u64 {
+        self.verify_entries.load(Ordering::SeqCst)
     }
 
     pub fn store_path(&self) -> PathBuf {
@@ -2048,6 +2060,8 @@ impl AuthManager {
     /// Verify and report the epoch the proof was checked
     /// against, captured before the slow bcrypt comparison.
     pub fn verify_password_with_epoch(&self, candidate: &str) -> (bool, Option<String>) {
+        #[cfg(test)]
+        self.verify_entries.fetch_add(1, Ordering::SeqCst);
         let epoch = self.password_epoch();
         // The env password is compared directly, not through
         // bcrypt, so the 72-byte bcrypt limit does not apply to
