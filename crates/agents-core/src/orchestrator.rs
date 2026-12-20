@@ -2676,6 +2676,11 @@ struct Inner {
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
+    /// Test-only count of mirror rows deep-cloned by
+    /// `timeline_snapshot`, so settle-path tests can pin
+    /// "count, don't clone" without timing assertions.
+    #[cfg(test)]
+    snapshot_cloned_rows: std::sync::atomic::AtomicUsize,
     /// Per-agent timeline-append lock: serializes one agent's
     /// durable append + mirror fold (seq assignment, JSONL
     /// seed scan, write+sync) without holding the global
@@ -3218,6 +3223,8 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                snapshot_cloned_rows: std::sync::atomic::AtomicUsize::new(0),
                 timeline_locks: Mutex::new(WeakEntryMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
@@ -9179,10 +9186,15 @@ impl AgentsCore {
 
     async fn timeline_snapshot(&self, agent_id: &str) -> Vec<TimelineItem> {
         let projections = self.inner.projections.lock().await;
-        projections
+        let rows = projections
             .get(agent_id)
             .map(|p| p.rows().to_vec())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(test)]
+        self.inner
+            .snapshot_cloned_rows
+            .fetch_add(rows.len(), std::sync::atomic::Ordering::SeqCst);
+        rows
     }
 
     /// JSONL-fallback rows: the durable on-disk rows merged with
@@ -19222,6 +19234,71 @@ mod idle_collection_tests {
         assert_eq!(other[0].seq, 1);
         assert_eq!(core.inner.timelines.max_seq("other-agent").unwrap(), 1);
         core.stop().await.unwrap();
+    }
+
+    /// Seed `rows` distinct tool-call rows (distinct call ids
+    /// fold into distinct mirror rows), run one turn (the turn
+    /// itself appends exactly the user-message row), and
+    /// return (result, rows cloned by `timeline_snapshot`
+    /// during the turn).
+    async fn run_turn_after_seeding_rows(seed_rows: usize) -> (AgentRunResult, usize) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for i in 0..seed_rows {
+            core.append_timeline_item(
+                &record.id,
+                TimelineItem::new(
+                    Some("seed".into()),
+                    TimelineKind::ToolCall {
+                        call_id: format!("seed-call-{i}"),
+                        name: "shell".into(),
+                        input: None,
+                        status: Some("completed".into()),
+                        error: None,
+                    },
+                ),
+            )
+            .await;
+        }
+        core.inner
+            .snapshot_cloned_rows
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let result = core.run_agent(&record.id, "hi").await.unwrap();
+        let cloned = core
+            .inner
+            .snapshot_cloned_rows
+            .load(std::sync::atomic::Ordering::SeqCst);
+        core.stop().await.unwrap();
+        (result, cloned)
+    }
+
+    #[tokio::test]
+    async fn run_result_counts_mirror_without_cloning_it() {
+        // 3 seeded rows + the turn's user-message row = 4.
+        // Settle must count the mirror, not deep-clone it:
+        // the only production reader of the run result's
+        // timeline reads its length.
+        let (result, cloned) = run_turn_after_seeding_rows(3).await;
+        assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
+        assert_eq!(result.timeline.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn run_result_counts_large_mirror_without_cloning_it() {
+        // 299 seeded rows + the turn's user-message row = 300.
+        let (result, cloned) = run_turn_after_seeding_rows(299).await;
+        assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
+        assert_eq!(result.timeline.len(), 300);
     }
 
     #[tokio::test]
