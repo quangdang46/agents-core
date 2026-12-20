@@ -730,4 +730,26 @@ mod tests {
             .commit_status_checks("o/r", "abc12344/statuses")
             .is_err());
     }
+
+    #[test]
+    fn commit_status_checks_rejects_oversized_page() {
+        // Loop 59 L6: the server must not return more
+        // statuses than the requested page size (limit=50);
+        // an oversized page is refused instead of being
+        // trusted into an unbounded checks vector.
+        let statuses: Vec<String> = (0..51)
+            .map(|i| format!(r#"{{"context":"c{i}","status":"success"}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"total_count":51,"statuses":[{}]}}"#,
+            statuses.join(",")
+        );
+        let runner: TeaRunner = Arc::new(move |_args: &[String]| Ok(body.clone()));
+        let client = GiteaClient::with_runner(runner);
+        let err = client.commit_status_checks("o/r", "abc12344").unwrap_err();
+        assert!(
+            err.to_string().contains("page size"),
+            "oversized page refused: {err}"
+        );
+    }
 }

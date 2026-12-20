@@ -4277,6 +4277,55 @@ mod tests {
         assert_eq!(auth.password_epoch(), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn live_ids_do_not_block_behind_queued_mutation() {
+        // Loop 59 M7: store reads (live_ids drives session
+        // eviction) must not queue behind a mutation parked
+        // on the external flock. Reads serve a
+        // fingerprint-validated snapshot; the snapshot
+        // still reflects external writes on the next call.
+        let (auth, _home) = manager();
+        let auth = Arc::new(auth);
+        auth.set_password_hash(Some(format!("$2b$04${}", "e".repeat(53))))
+            .unwrap();
+        // Prime the snapshot.
+        let (principals, credentials) = auth.live_ids().unwrap();
+        assert!(principals.is_empty() && credentials.is_empty());
+        let lock_path = agents_fs::file_lock::lock_path_for(&auth.store_path());
+        let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
+            .unwrap()
+            .expect("flock free");
+        let mutating = {
+            let auth = auth.clone();
+            std::thread::spawn(move || auth.set_password_hash(None))
+        };
+        // Wait until the mutation holds store_lock (its
+        // flock wait), via the gated-entries counter plus
+        // a failed try_lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if auth.store_lock.try_lock().is_err() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "mutation never took store_lock");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(auth.live_ids().map(|(p, c)| (p.len(), c.len())));
+            });
+        }
+        let ids = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("live_ids blocked behind the queued mutation");
+        assert_eq!(ids.unwrap(), (0, 0));
+        drop(held);
+        mutating.join().unwrap().unwrap();
+    }
+
     #[test]
     fn concurrent_managers_lose_no_invitations() {
         // Separate managers on one home (daemon + CLI pair): only

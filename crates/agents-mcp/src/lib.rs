@@ -256,6 +256,36 @@ struct LiveConfigReload {
     /// config entry it resolves against.
     provider_id: Option<String>,
     state: tokio::sync::Mutex<LiveConfigState>,
+    /// Test gate parked in the apply path after the new
+    /// fingerprint is published, before the registry
+    /// replace (loop 59 M8).
+    #[cfg(test)]
+    apply_gate: Option<std::sync::Arc<RefreshApplyGate>>,
+}
+
+/// Parks one refresh in its apply tail until released.
+#[cfg(test)]
+struct RefreshApplyGate {
+    entered: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl RefreshApplyGate {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(RefreshApplyGate {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    async fn wait(&self) {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }
 
 struct LiveConfigState {
@@ -289,6 +319,8 @@ impl LiveConfigReload {
                 },
                 error: None,
             }),
+            #[cfg(test)]
+            apply_gate: None,
         }
     }
 
@@ -381,8 +413,12 @@ impl LiveConfigReload {
             // tool serving is refused below: a removed/
             // disabled provider's idle sessions are evicted
             // instead of lingering behind the refusal.
-            core.replace_provider_registry(registry).await;
             state.fingerprint = Some(fingerprint);
+            #[cfg(test)]
+            if let Some(gate) = &self.apply_gate {
+                gate.wait().await;
+            }
+            core.replace_provider_registry(registry).await;
             if let Some(provider) = unknown_provider {
                 let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
                     format!(
@@ -6784,6 +6820,58 @@ mod tests {
             }),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn live_config_refresh_fast_path_skips_apply_tail() {
+        // Loop 59 M8: once a refresh has published the new
+        // fingerprint, a concurrent refresh with the same
+        // fingerprint returns the published policy without
+        // queueing behind the first refresh's registry
+        // apply tail (session closes).
+        let home = tempfile::tempdir().unwrap();
+        let write_config = |text: &str| {
+            std::fs::write(home.path().join("config.json"), text).unwrap();
+        };
+        write_config(r#"{"version":1}"#);
+        let (_core, executor, _server) = live_config_server(home.path(), "mock").await;
+        // Prime the applied fingerprint.
+        executor.refresh_live_config().await.unwrap();
+        let gate = RefreshApplyGate::new();
+        // Install the gate (test-only field).
+        let executor = {
+            let mut executor =
+                Arc::try_unwrap(executor).unwrap_or_else(|_| panic!("executor uniquely owned"));
+            executor.live_config.as_mut().unwrap().apply_gate = Some(gate.clone());
+            Arc::new(executor)
+        };
+        write_config(r#"{"version":1,"daemon":{"tools":{"groups":{"schedules":false}}}}"#);
+        let applying = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.refresh_live_config().await })
+        };
+        // Wait until the applying refresh parks in its tail.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.entered.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "applying refresh never reached the gate"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let fast = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            executor.refresh_live_config(),
+        )
+        .await
+        .expect("unchanged-fingerprint refresh queued behind the apply tail");
+        fast.unwrap();
+        gate.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        applying.await.unwrap().unwrap();
+        // The published policy is live: schedules disabled.
+        let err = executor.call("schedule_list", json!({})).await.unwrap_err();
+        assert_eq!(err.0, "unknown tool 'schedule_list'");
     }
 
     #[tokio::test]

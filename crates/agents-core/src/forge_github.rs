@@ -936,6 +936,28 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[test]
+    fn run_json_refuses_parse_expansion_past_shared_budget() {
+        // Loop 59 M4: forge subprocess JSON parses charge
+        // the shared parse budget. A number-dense body
+        // whose estimated tree alone passes the whole
+        // budget is refused as resource_limit before
+        // parsing, not parsed into a ~500MiB tree.
+        let mut dense = String::with_capacity(18_000_000);
+        dense.push('[');
+        for _ in 0..8_500_000 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]");
+        let runner: GhRunner = Arc::new(move |_args: &[String]| Ok(dense.clone()));
+        let client = GitHubClient::with_runner(runner);
+        let err = client.repository("o/r").unwrap_err();
+        assert!(
+            matches!(err, crate::AgentsError::ResourceLimit(_)),
+            "dense forge body refused by parse budget: {err}"
+        );
+    }
+
     fn mock_client() -> (GitHubClient, Arc<Mutex<Vec<Vec<String>>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
