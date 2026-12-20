@@ -24766,6 +24766,87 @@ mod start_mode_tests {
     }
 
     #[tokio::test]
+    async fn idle_collect_prunes_retired_client() {
+        // Loop 59 M11: a client retired by registry replace
+        // while its session was live must be pruned when idle
+        // collection closes that last session — not linger
+        // until core stop.
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            shutdown_started.clone(),
+            Arc::new(AtomicBool::new(true)),
+            closes.clone(),
+            active.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        active.store(true, Ordering::SeqCst);
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert_eq!(core.inner.retired_clients.lock().await.len(), 1);
+        active.store(false, Ordering::SeqCst);
+        let owned_id = record.id.clone();
+        core.registry_blocking(move |registry| {
+            registry.mutate_record_for_test(&owned_id, |record| {
+                record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
+                record.updated_at = Utc::now() - chrono::Duration::hours(2);
+            });
+        })
+        .await;
+        assert_eq!(
+            core.collect_idle_runtimes(Utc::now()).await,
+            vec![record.id.clone()]
+        );
+        assert!(
+            shutdown_started.load(Ordering::SeqCst),
+            "retired client pruned when idle collection closed its last session"
+        );
+        assert!(core.inner.retired_clients.lock().await.is_empty());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_prunes_retired_client() {
+        // Loop 59 M11: archiving the last agent backed by a
+        // retired client prunes it (mirrors close_agent).
+        let home = tempfile::tempdir().unwrap();
+        let shutdown_started = Arc::new(AtomicBool::new(false));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(counting_client(
+            shutdown_started.clone(),
+            Arc::new(AtomicBool::new(true)),
+            closes.clone(),
+            active.clone(),
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let record = core.create_agent(mock_config(home.path())).await.unwrap();
+        core.run_agent(&record.id, "hello").await.unwrap();
+        active.store(true, Ordering::SeqCst);
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert_eq!(core.inner.retired_clients.lock().await.len(), 1);
+        active.store(false, Ordering::SeqCst);
+        core.archive_agent(&record.id).await.unwrap();
+        assert!(
+            shutdown_started.load(Ordering::SeqCst),
+            "retired client pruned when archive closed its last session"
+        );
+        assert!(core.inner.retired_clients.lock().await.is_empty());
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn registry_replace_rebuilt_client_kept_while_session_live() {
         // Same provider id rebuilt with an unchanged config
         // fingerprint (both unknown here): the live session is

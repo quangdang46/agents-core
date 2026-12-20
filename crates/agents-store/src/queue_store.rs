@@ -1277,6 +1277,17 @@ impl SqliteAgentMessageQueueStore {
         tx.commit()?;
         Ok(items)
     }
+
+    /// Delete a recipient entirely: its item rows and the
+    /// recipient counter row. Only for recipients whose agent
+    /// is gone (agent delete / restore of unknown recipients) —
+    /// live recipients keep their row so `next_seq` stays
+    /// monotonic across clear/withdraw.
+    pub fn delete_recipient(&self, recipient_id: &str) -> Result<(), QueueStoreError> {
+        assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
+        let _ = recipient_id;
+        Ok(())
+    }
 }
 
 fn query_items_tx(

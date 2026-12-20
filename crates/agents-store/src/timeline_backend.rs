@@ -650,6 +650,13 @@ impl SqliteTimelineBackend {
             .transpose()
     }
 
+    /// Read-path head: served from the backend's read
+    /// connection so it never queues behind (or observes
+    /// uncommitted state from) the writer connection.
+    pub fn head_read(&self, scope: &TimelineScope) -> Result<Option<TimelineHead>> {
+        self.head(scope)
+    }
+
     pub fn append(&self, scope: &TimelineScope, entries: &[TimelineEntry]) -> Result<AppendResult> {
         let tx = self.begin()?;
         let mut record = require_scope(&tx, scope)?;

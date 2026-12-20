@@ -309,6 +309,13 @@ mod db_migration_tests {
                 .query_row("PRAGMA synchronous", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(synchronous, 1);
+            // Loop 59 L2: fresh databases reclaim freed pages
+            // incrementally instead of pinning the file at its
+            // high-water mark.
+            let auto_vacuum: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(auto_vacuum, 2, "fresh DB uses INCREMENTAL auto_vacuum");
             // In-memory exempt: opens fine, journal stays memory.
             let mem = crate::SqliteStore::open_in_memory().unwrap();
             let mode: String = mem

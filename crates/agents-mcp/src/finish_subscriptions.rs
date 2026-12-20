@@ -919,6 +919,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grouped_poll_sweeps_expired_slots_and_releases_charges() {
+        // Loop 59 M10: an expired slot for server A must not pin
+        // its cached payload (and retained-reply charge) until A
+        // happens to poll again — any grouped_poll sweeps expired
+        // slots.
+        let fetch = |label: &'static str| {
+            move || async move { Ok((Arc::new(json!({ "server": label })), None)) }
+        };
+        let _ = grouped_poll("sweep-test-a", Duration::ZERO, fetch("a"))
+            .await
+            .unwrap();
+        let _ = grouped_poll("sweep-test-b", Duration::from_secs(60), fetch("b"))
+            .await
+            .unwrap();
+        let slots = poll_slots().lock().unwrap();
+        let slot_a = slots.get("sweep-test-a").expect("slot a exists").clone();
+        let cached_a = slot_a.try_lock().expect("slot a uncontended");
+        assert!(
+            cached_a.is_none(),
+            "expired slot for sweep-test-a still pins its payload after another server polled"
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_claims_stable_message_id_once_across_observers() {
         // Two observers (processes) dispatching the same intent:
         // the stable messageId receipt admits one notice; the

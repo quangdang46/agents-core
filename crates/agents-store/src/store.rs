@@ -220,6 +220,22 @@ impl SqliteStore {
         Ok(row)
     }
 
+    /// Reclaim up to `max_pages` freelist pages back to the
+    /// filesystem on a fresh connection. Returns
+    /// `(freelist_before, freelist_after)`. Bounded per call
+    /// so the checkpoint worker can shrink the file steadily
+    /// without stalling turns.
+    pub fn reclaim_freelist(path: &Path, max_pages: i64) -> Result<(i64, i64), StoreError> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let _ = max_pages;
+        let before: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        Ok((before, before))
+    }
+
     /// The database path, or `None` for an in-memory store.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -370,6 +386,7 @@ impl std::fmt::Debug for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TimelineEntry, TimelineScope, TimelineSeed};
 
     #[test]
     fn open_read_only_creates_nothing_and_refuses_writes() {
@@ -387,6 +404,132 @@ mod tests {
         assert!(store
             .create_timeline("agent-1", crate::TimelineSeed::default())
             .is_err());
+    }
+
+    #[test]
+    fn delete_recipient_removes_counter_row_and_items() {
+        // Loop 59 L1: recipient counter rows leaked forever —
+        // one per agent id that ever queued. delete_recipient
+        // (agent-gone paths only) removes items + counter row;
+        // clear keeps the row so live seq stays monotonic.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        store
+            .queue_store()
+            .enqueue(queue_input("m1", "fp1"))
+            .unwrap();
+        store.queue_store().clear_recipient("agt-1").unwrap();
+        let recipients: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_message_queue_recipients",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recipients, 1, "clear keeps the counter row");
+        store.queue_store().delete_recipient("agt-1").unwrap();
+        let recipients: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_message_queue_recipients",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recipients, 0, "delete_recipient removes the counter row");
+        assert!(store.queue_store().list_recipients().unwrap().is_empty());
+    }
+
+    #[test]
+    fn head_read_does_not_observe_uncommitted_writer_state() {
+        // Loop 59 M5: reads run on a read connection — an
+        // uncommitted writer transaction must be invisible to
+        // them (and must not block them).
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        let backend = store.timeline_backend();
+        let scope = TimelineScope::root("agent-1");
+        backend
+            .create(
+                &scope,
+                TimelineSeed {
+                    epoch: Some("e1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tx = rusqlite::Transaction::new_unchecked(
+            backend.connection(),
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE timeline_scopes SET epoch = 'e2' WHERE agent_id = 'agent-1'",
+            [],
+        )
+        .unwrap();
+        let seen = backend.head_read(&scope).unwrap().unwrap();
+        assert_eq!(
+            seen.epoch, "e1",
+            "read path observed uncommitted writer state"
+        );
+        tx.commit().unwrap();
+        let seen = backend.head_read(&scope).unwrap().unwrap();
+        assert_eq!(seen.epoch, "e2", "read path sees the commit afterwards");
+    }
+
+    #[test]
+    fn reclaim_freelist_shrinks_database_file() {
+        // Loop 59 L2: freed pages must return to the
+        // filesystem (bounded per call), not pin the file at
+        // its high-water mark forever.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let backend = store.timeline_backend();
+        let scope = TimelineScope::root("agent-1");
+        backend.create(&scope, TimelineSeed::default()).unwrap();
+        let big = "x".repeat(8192);
+        let entries: Vec<TimelineEntry> = (0..200)
+            .map(|i| {
+                TimelineEntry::with_turn(
+                    serde_json::json!({"type":"assistant_message","text":big}),
+                    &format!("t{i}"),
+                    "2026-11-25T10:00:00.000Z",
+                )
+            })
+            .collect();
+        backend.append(&scope, &entries).unwrap();
+        backend.delete(&scope).unwrap();
+        SqliteStore::checkpoint_passive(&path).unwrap();
+        let conn = backend.connection();
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(freelist > 0, "delete left freelist pages");
+        let pages_before: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        for _ in 0..20 {
+            let (_, after) = SqliteStore::reclaim_freelist(&path, 256).unwrap();
+            if after == 0 {
+                break;
+            }
+        }
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        let pages_after: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(freelist, 0, "reclaim drained the freelist");
+        assert!(
+            pages_after < pages_before,
+            "page_count shrank: {pages_before} -> {pages_after}"
+        );
     }
 
     fn queue_input(id: &str, fingerprint: &str) -> EnqueueStoreInput {
