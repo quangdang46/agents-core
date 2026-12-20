@@ -159,6 +159,13 @@ pub enum AgentsError {
     #[error("message queue byte limit reached (max {max_bytes} serialized bytes)")]
     QueueBytesExceeded { max_bytes: usize },
 
+    /// An admission cap refused a creation (agent count,
+    /// per-parent children, spawn depth, schedule count).
+    /// The message names the limit and the remedy. Wire code
+    /// `resource_limit`, like [`AgentsError::QueueBytesExceeded`].
+    #[error("{0}")]
+    ResourceLimit(String),
+
     /// No queued message with this id for the agent (already
     /// dispatched, withdrawn, or never admitted). Wire code
     /// `queue_message_not_found`.
@@ -326,6 +333,7 @@ impl AgentsError {
             AgentsError::QueueFull { .. } => "queue_full",
             AgentsError::DuplicateMessage(_) => "duplicate_message",
             AgentsError::QueueBytesExceeded { .. } => "resource_limit",
+            AgentsError::ResourceLimit(_) => "resource_limit",
             AgentsError::QueuedMessageNotFound { .. } => "queue_message_not_found",
             AgentsError::QueuedMessageDispatching { .. } => "queue_message_dispatching",
             AgentsError::MessageIdConflict { .. } => "message_id_conflict",
@@ -410,6 +418,7 @@ impl AgentsError {
             | AgentsError::QueueFull { .. }
             | AgentsError::DuplicateMessage(_)
             | AgentsError::QueueBytesExceeded { .. }
+            | AgentsError::ResourceLimit(_)
             | AgentsError::QueuedMessageDispatching { .. }
             | AgentsError::MessageIdConflict { .. }
             | AgentsError::RequestOutcomeUnknown { .. }
@@ -538,6 +547,7 @@ mod wire_code_tests {
             },
             E::DuplicateMessage("m".into()),
             E::QueueBytesExceeded { max_bytes: 1 },
+            E::ResourceLimit("agent limit (1) reached".into()),
             E::QueuedMessageNotFound {
                 agent_id: "a".into(),
                 message_id: "m".into(),

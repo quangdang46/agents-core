@@ -95,7 +95,8 @@ pub use orchestrator::{
     AgentsHandle, MessageAdmission, ProviderCatalogEntry, ProviderDiagnostic, ProviderMetadata,
     ProviderRegistry, ProviderSwitchReceipt, QueuePromoteReceipt, QueueSnapshot,
     QueueSnapshotDescriptor, SendMessageReceipt, SendMessageStatus, StartMode, TimelineHeadInfo,
-    FORK_JOURNAL_NAMESPACE, PROMPT_RECEIPT_NAMESPACE,
+    FORK_JOURNAL_NAMESPACE, MAX_AGENTS, MAX_AGENT_SPAWN_DEPTH, MAX_CHILDREN_PER_PARENT,
+    MAX_SCHEDULES, MAX_SCHEDULE_AGENTS_KEPT, PROMPT_RECEIPT_NAMESPACE,
 };
 pub use plugins::{
     PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,

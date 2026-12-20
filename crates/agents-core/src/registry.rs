@@ -23,6 +23,29 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+/// Admission caps enforced when a new agent record is
+/// inserted (production values live in the orchestrator;
+/// tests inject small ones). The caps gate creation only:
+/// loading or merging records already on disk never refuses,
+/// so a home that grew past a cap still starts and serves
+/// its agents — creation resumes once deletes bring the
+/// count back under the cap.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentAdmissionLimits {
+    /// Max agent records in the registry, archived and
+    /// background included: every record occupies a file
+    /// plus an in-memory shard, and load/list/cascade costs
+    /// scale with records ever created, so archiving does
+    /// not free capacity — deleting does.
+    pub max_agents: usize,
+    /// Max non-archived children of one parent agent.
+    pub max_children_per_parent: usize,
+    /// Max parent-chain length of a new agent: a root agent
+    /// is depth 0, its child depth 1, and a create whose
+    /// depth would exceed this refuses.
+    pub max_spawn_depth: usize,
+}
+
 /// JSON agent store rooted at `$HOME/agents`.
 pub struct AgentRegistry {
     root: PathBuf,

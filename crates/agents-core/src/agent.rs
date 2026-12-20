@@ -283,6 +283,13 @@ impl AgentRecord {
         self.parent_agent_id().is_some()
     }
 
+    /// Schedule that created this agent (a `new-agent`
+    /// schedule run), from the `agents.schedule-id` label,
+    /// JS-trimmed; a blank label reads as absent.
+    pub fn schedule_id(&self) -> Option<&str> {
+        agents_tools::agent_labels::get_schedule_id_from_label_map(&self.labels)
+    }
+
     pub fn touch(&mut self) {
         self.updated_at = Utc::now();
     }
