@@ -42,7 +42,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
@@ -2683,6 +2683,11 @@ struct Inner {
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
+    /// Global retained-bytes budget across all mirrors
+    /// ([`crate::timeline::MAX_TOTAL_MIRROR_BYTES`] in
+    /// production). Atomic so tests can inject a small
+    /// budget without allocating the production one.
+    mirror_budget_bytes: AtomicUsize,
     /// Test-only count of mirror rows deep-cloned by
     /// `timeline_snapshot`, so settle-path tests can pin
     /// "count, don't clone" without timing assertions.
@@ -3203,6 +3208,47 @@ where
     })
 }
 
+/// Enforce the global mirror budget: while the retained
+/// total across agents exceeds `budget`, evict oldest rows
+/// from the mirror retaining the most bytes (ties: the
+/// smallest agent id, so eviction is deterministic),
+/// trimming it by the current excess. Each mirror keeps
+/// at least its newest row, so a budget below the sum of
+/// one row per agent settles at that floor instead of
+/// emptying mirrors. Eviction is memory-only: durable
+/// rows stay, fetch/re-projection still serve them, and a
+/// run result's `timelineCount` (mirror length at settle)
+/// may shrink for an evicted agent — the intended effect
+/// of the bound. Runs under the `projections` lock after
+/// any append/fold that grows a mirror; the total is
+/// tracked across rounds so each round costs one scan.
+fn enforce_global_mirror_budget(
+    projections: &mut HashMap<String, TimelineProjection>,
+    budget: usize,
+) {
+    let mut total: usize = projections.values().map(|p| p.retained_bytes()).sum();
+    while total > budget {
+        let excess = total - budget;
+        let Some((agent_id, retained)) = projections
+            .iter()
+            .filter(|(_, projection)| projection.can_evict_for_budget())
+            .map(|(agent_id, projection)| (agent_id.clone(), projection.retained_bytes()))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        else {
+            break;
+        };
+        let target = retained.saturating_sub(excess);
+        let freed = projections
+            .get_mut(&agent_id)
+            .map(|projection| projection.trim_to_bytes(target))
+            .unwrap_or(0);
+        if freed == 0 {
+            break;
+        }
+        total = total.saturating_sub(freed);
+    }
+}
+
 /// Headless agent orchestration core.
 ///
 /// Clones share one core. Prefer [`AgentsCore::stop`] for
@@ -3230,6 +3276,7 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
+                mirror_budget_bytes: AtomicUsize::new(crate::timeline::MAX_TOTAL_MIRROR_BYTES),
                 #[cfg(test)]
                 snapshot_cloned_rows: std::sync::atomic::AtomicUsize::new(0),
                 timeline_locks: Mutex::new(WeakEntryMap::new()),
@@ -9263,6 +9310,12 @@ impl AgentsCore {
         });
     }
 
+    /// The global retained-bytes budget for all mirrors
+    /// combined (production: [`crate::timeline::MAX_TOTAL_MIRROR_BYTES`]).
+    fn mirror_budget_bytes(&self) -> usize {
+        self.inner.mirror_budget_bytes.load(Ordering::SeqCst)
+    }
+
     /// Mirror row count without cloning the rows: the
     /// settle path reports this as the run result's
     /// `timeline_count`.
@@ -9575,6 +9628,7 @@ impl AgentsCore {
                 return match result {
                     Ok(stored_seq) => {
                         projection.append_stored(item, stored_seq);
+                        enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
                         Ok(())
                     }
                     // A failed commit must not advance the mirror
@@ -9636,11 +9690,9 @@ impl AgentsCore {
                 .await
                 .expect("jsonl append task panicked")
                 .map_err(AgentsError::from)?;
-            self.inner
-                .projections
-                .lock()
-                .await
-                .insert(agent_id.to_string(), projection);
+            let mut projections = self.inner.projections.lock().await;
+            projections.insert(agent_id.to_string(), projection);
+            enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
             Ok(())
         }
     }
@@ -9711,6 +9763,7 @@ impl AgentsCore {
                 for (item, seq) in items.into_iter().zip(seqs) {
                     projection.append_stored(item, seq);
                 }
+                enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
                 return Ok(());
             }
             // No SQLite handle for this process: JSONL
@@ -9760,11 +9813,9 @@ impl AgentsCore {
                 .expect("jsonl append task panicked");
         match written {
             Ok(()) => {
-                self.inner
-                    .projections
-                    .lock()
-                    .await
-                    .insert(agent_id.to_string(), projection);
+                let mut projections = self.inner.projections.lock().await;
+                projections.insert(agent_id.to_string(), projection);
+                enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
                 Ok(())
             }
             Err(e) => {
@@ -9776,11 +9827,9 @@ impl AgentsCore {
                 // the single-append path leaves it.
                 if was_existing {
                     projection.rollback(checkpoint);
-                    self.inner
-                        .projections
-                        .lock()
-                        .await
-                        .insert(agent_id.to_string(), projection);
+                    let mut projections = self.inner.projections.lock().await;
+                    projections.insert(agent_id.to_string(), projection);
+                    enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
                 }
                 Err(AgentsError::from(e))
             }
@@ -13837,6 +13886,7 @@ impl AgentsCore {
                     id.to_string(),
                     TimelineProjection::from_stored_rows_with_floor(remaining, floor),
                 );
+                enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
                 return Ok(u64::try_from(head.seq).ok());
             }
         }
@@ -13868,6 +13918,7 @@ impl AgentsCore {
             id.to_string(),
             TimelineProjection::from_stored_rows_with_floor(tail, floor),
         );
+        enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
         Ok(None)
     }
 
@@ -31633,6 +31684,259 @@ mod stream_output_batch_tests {
                 "timeline:second message".to_string(),
                 "failed".to_string(),
             ]
+        );
+        core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mirror_global_budget_tests {
+    use super::*;
+
+    /// One appended row: 1000 text bytes + 256 overhead in
+    /// the mirror's approximate accounting.
+    const ROW_BYTES: usize = 1256;
+
+    async fn started_core_with_budget(budget: usize) -> (AgentsCore, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.inner
+            .mirror_budget_bytes
+            .store(budget, Ordering::SeqCst);
+        core.start().await.unwrap();
+        (core, home)
+    }
+
+    fn row_text(agent: &str, index: usize) -> String {
+        let mut text = format!("{agent}-{index}");
+        text.push_str(&"x".repeat(1000 - text.len()));
+        text
+    }
+
+    async fn append_rows(core: &AgentsCore, agent: &str, count: usize) {
+        for i in 0..count {
+            core.append_timeline_item(
+                agent,
+                TimelineItem::new(
+                    Some("t1".into()),
+                    TimelineKind::AssistantMessage {
+                        message_id: format!("{agent}-m{i}"),
+                        text: row_text(agent, i),
+                    },
+                ),
+            )
+            .await;
+        }
+    }
+
+    async fn total_retained(core: &AgentsCore) -> usize {
+        core.inner
+            .projections
+            .lock()
+            .await
+            .values()
+            .map(|p| p.retained_bytes())
+            .sum()
+    }
+
+    async fn kept_indices(core: &AgentsCore, agent: &str) -> Vec<usize> {
+        core.timeline_snapshot(agent)
+            .await
+            .iter()
+            .map(|item| match &item.kind {
+                TimelineKind::AssistantMessage { text, .. } => text
+                    .trim_end_matches('x')
+                    .rsplit('-')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+                other => panic!("unexpected row kind {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Per-agent caps alone let N agents retain N × 32 MiB.
+    /// With a 6000-byte global budget, three agents appending
+    /// four 1256-byte rows each (15072 bytes total) must
+    /// settle at or under the budget, evicting oldest rows
+    /// from the largest mirror first (ties: smallest agent
+    /// id) and always keeping each agent's newest rows.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn global_budget_bounds_total_retained_mirror_bytes() {
+        let (core, _home) = started_core_with_budget(6000).await;
+        append_rows(&core, "agent-a", 4).await;
+        append_rows(&core, "agent-b", 4).await;
+        append_rows(&core, "agent-c", 4).await;
+        let total = total_retained(&core).await;
+        assert!(
+            total <= 6000,
+            "retained mirror bytes {total} exceed the 6000-byte global budget"
+        );
+        assert_eq!(total, 4 * ROW_BYTES, "four rows survive the budget");
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![3]);
+        assert_eq!(kept_indices(&core, "agent-b").await, vec![3]);
+        assert_eq!(kept_indices(&core, "agent-c").await, vec![2, 3]);
+        core.stop().await.unwrap();
+    }
+
+    fn stored_projection(agent: &str, rows: usize) -> TimelineProjection {
+        let items: Vec<TimelineItem> = (0..rows)
+            .map(|i| {
+                let mut item = TimelineItem::new(
+                    Some("t1".into()),
+                    TimelineKind::AssistantMessage {
+                        message_id: format!("{agent}-m{i}"),
+                        text: row_text(agent, i),
+                    },
+                );
+                item.seq = (i + 1) as u64;
+                item
+            })
+            .collect();
+        TimelineProjection::from_stored_rows(items)
+    }
+
+    fn kept_seqs(projection: &TimelineProjection) -> Vec<u64> {
+        projection.rows().iter().map(|r| r.seq).collect()
+    }
+
+    /// Eviction order is deterministic: the largest mirror
+    /// loses rows first, and equal mirrors lose rows in
+    /// smallest-agent-id order.
+    #[test]
+    fn global_budget_evicts_largest_first_then_smallest_id() {
+        // Largest first, even with the largest id.
+        let mut projections: HashMap<String, TimelineProjection> = HashMap::new();
+        projections.insert("agent-a".into(), stored_projection("agent-a", 2));
+        projections.insert("agent-z".into(), stored_projection("agent-z", 6));
+        enforce_global_mirror_budget(&mut projections, 9000);
+        assert_eq!(kept_seqs(&projections["agent-a"]), vec![1, 2]);
+        assert_eq!(kept_seqs(&projections["agent-z"]), vec![2, 3, 4, 5, 6]);
+        // Tie at 4 rows each: agent-a (smallest id) trims.
+        let mut projections: HashMap<String, TimelineProjection> = HashMap::new();
+        projections.insert("agent-b".into(), stored_projection("agent-b", 4));
+        projections.insert("agent-a".into(), stored_projection("agent-a", 4));
+        projections.insert("agent-c".into(), stored_projection("agent-c", 2));
+        enforce_global_mirror_budget(&mut projections, 10000);
+        assert_eq!(kept_seqs(&projections["agent-a"]), vec![4]);
+        assert_eq!(kept_seqs(&projections["agent-b"]), vec![1, 2, 3, 4]);
+        assert_eq!(kept_seqs(&projections["agent-c"]), vec![1, 2]);
+    }
+
+    /// A budget below one row per agent settles at the
+    /// floor: every agent keeps its newest row, and the
+    /// total stays over budget rather than emptying a
+    /// mirror.
+    #[test]
+    fn global_budget_respects_one_row_floor() {
+        let mut projections: HashMap<String, TimelineProjection> = HashMap::new();
+        for agent in ["agent-a", "agent-b", "agent-c"] {
+            projections.insert(agent.into(), stored_projection(agent, 3));
+        }
+        enforce_global_mirror_budget(&mut projections, 100);
+        for agent in ["agent-a", "agent-b", "agent-c"] {
+            assert_eq!(kept_seqs(&projections[agent]), vec![3], "{agent}");
+        }
+        let total: usize = projections.values().map(|p| p.retained_bytes()).sum();
+        assert_eq!(total, 3 * ROW_BYTES);
+    }
+
+    /// Eviction is memory-only: the durable timeline still
+    /// serves every row for a trimmed agent, the durable
+    /// count is unchanged, and appends after the trim keep
+    /// landing in both mirror and store.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn evicted_agent_still_reads_durable_timeline_and_appends() {
+        let (core, _home) = started_core_with_budget(6000).await;
+        append_rows(&core, "agent-a", 4).await;
+        append_rows(&core, "agent-b", 4).await;
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![2, 3]);
+        let fetched = core.fetch_timeline("agent-a", 0, 100).await;
+        assert_eq!(fetched.len(), 4, "durable rows survive mirror eviction");
+        assert_eq!(core.timeline_count("agent-a").await, 4);
+        core.append_timeline_item(
+            "agent-a",
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: "agent-a-m4".into(),
+                    text: row_text("agent-a", 4),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![3, 4]);
+        assert_eq!(core.fetch_timeline("agent-a", 0, 100).await.len(), 5);
+        assert_eq!(core.timeline_count("agent-a").await, 5);
+        core.stop().await.unwrap();
+    }
+
+    /// A fold that grows an existing row (assistant
+    /// continuation) is an append for budget purposes:
+    /// enforcement runs after it and evicts elsewhere,
+    /// while the folded row itself stays whole.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn fold_growth_triggers_global_eviction() {
+        let (core, _home) = started_core_with_budget(3000).await;
+        append_rows(&core, "agent-a", 2).await;
+        core.append_timeline_item(
+            "agent-b",
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: "agent-b-m0".into(),
+                    text: "y".repeat(100),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(total_retained(&core).await, 2 * ROW_BYTES + 356);
+        core.append_timeline_item(
+            "agent-b",
+            TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: "agent-b-m0".into(),
+                    text: "y".repeat(2000),
+                },
+            ),
+        )
+        .await;
+        // agent-a lost its oldest row; both agents sit at
+        // the one-row floor with the total over budget.
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![1]);
+        let b_rows = core.timeline_snapshot("agent-b").await;
+        assert_eq!(b_rows.len(), 1);
+        match &b_rows[0].kind {
+            TimelineKind::AssistantMessage { text, .. } => assert_eq!(text.len(), 2100),
+            other => panic!("unexpected row kind {other:?}"),
+        }
+        assert_eq!(total_retained(&core).await, ROW_BYTES + 2356);
+        core.stop().await.unwrap();
+    }
+
+    /// The JSONL fallback installs mirrors through its own
+    /// insert sites; the same budget holds there, and the
+    /// merged disk+mirror fetch still serves evicted rows
+    /// from disk.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn global_budget_holds_on_jsonl_fallback() {
+        let (core, _home) = started_core_with_budget(6000).await;
+        *core.inner.sqlite_timeline.lock().await = None;
+        append_rows(&core, "agent-a", 4).await;
+        append_rows(&core, "agent-b", 4).await;
+        assert_eq!(total_retained(&core).await, 4 * ROW_BYTES);
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![2, 3]);
+        let fetched = core.fetch_timeline("agent-a", 0, 100).await;
+        assert_eq!(
+            fetched.len(),
+            4,
+            "merged fetch serves evicted rows from disk"
         );
         core.stop().await.unwrap();
     }
