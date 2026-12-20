@@ -38,6 +38,16 @@ pub const MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT: usize = 256 * 1024 * 1024;
 /// unaffected; only the dead rows' payload storage goes.
 pub const RETIRED_PAYLOAD_RETENTION: usize = 8;
 
+/// Safety ceiling on one `wholeTurns` fetch page's
+/// durable payload bytes (loop 59 M3, owner-approved
+/// 64MiB/page): whole-turn expansion stops at the last
+/// whole-turn boundary that fits, shedding whole turns
+/// from the page's older end. A page still contains only
+/// whole turns, and a single turn larger than the ceiling
+/// is returned alone rather than splitting it or
+/// returning an empty page.
+pub const MAX_WHOLE_TURN_PAGE_BYTES: usize = 64 * 1024 * 1024;
+
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS timeline_scopes (
   id INTEGER PRIMARY KEY,
@@ -325,6 +335,10 @@ pub struct SqliteTimelineBackend {
     /// Retirements whose payloads are retained (see
     /// [`RETIRED_PAYLOAD_RETENTION`]). Injectable for tests.
     retired_payload_retention: usize,
+    /// `wholeTurns` page safety ceiling (see
+    /// [`MAX_WHOLE_TURN_PAGE_BYTES`]). Injectable so tests
+    /// can exercise page shedding at small sizes.
+    whole_turn_page_ceiling_bytes: usize,
 }
 
 /// Register the commit counter on a fresh connection.
@@ -349,6 +363,7 @@ impl SqliteTimelineBackend {
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
+            whole_turn_page_ceiling_bytes: MAX_WHOLE_TURN_PAGE_BYTES,
         })
     }
 
@@ -362,6 +377,7 @@ impl SqliteTimelineBackend {
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
+            whole_turn_page_ceiling_bytes: MAX_WHOLE_TURN_PAGE_BYTES,
         })
     }
 
@@ -396,6 +412,7 @@ impl SqliteTimelineBackend {
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
+            whole_turn_page_ceiling_bytes: MAX_WHOLE_TURN_PAGE_BYTES,
         })
     }
 
@@ -411,6 +428,7 @@ impl SqliteTimelineBackend {
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
+            whole_turn_page_ceiling_bytes: MAX_WHOLE_TURN_PAGE_BYTES,
         }
     }
 
@@ -996,6 +1014,7 @@ impl SqliteTimelineBackend {
             let selection = StoredPageSelection {
                 sql: &self.conn,
                 record: &record,
+                whole_turn_ceiling_bytes: self.whole_turn_page_ceiling_bytes,
             };
             selection.select(&page_options)?
         };
@@ -2832,6 +2851,9 @@ fn last_assistant_message_from_rows(rows: &[Value]) -> Option<String> {
 struct StoredPageSelection<'a> {
     sql: &'a Connection,
     record: &'a ScopeRecord,
+    /// `wholeTurns` page safety ceiling in durable payload
+    /// bytes (see [`MAX_WHOLE_TURN_PAGE_BYTES`]).
+    whole_turn_ceiling_bytes: usize,
 }
 
 fn page_json(
@@ -2978,6 +3000,121 @@ impl StoredPageSelection<'_> {
         }
     }
 
+    /// Advance a wholeTurns window start past whole turns
+    /// until the window's durable payload fits the page
+    /// ceiling (loop 59 M3). `start` is a turn boundary
+    /// and `end` the window's last seq; the returned start
+    /// is a later turn boundary, or `start` itself when
+    /// the window fits or holds a single turn.
+    ///
+    /// Shedding drops whole turns from the window's older
+    /// end, so the page keeps its newest anchor (the tail
+    /// head, or the `before` cursor's turn) and backward
+    /// continuation from the returned start covers exactly
+    /// the shed turns. The window's last turn is never
+    /// shed: a lone oversized turn forms its own page
+    /// rather than splitting or emptying it, mirroring
+    /// the H3 in-flight-segment rule. Bytes use the H3
+    /// durable accounting (stored row JSON plus text
+    /// chunk bytes), measured in SQL so an over-ceiling
+    /// window is never materialized to be measured.
+    fn cap_whole_turn_start(&self, start: i64, end: i64) -> Result<i64> {
+        let ceiling = i64::try_from(self.whole_turn_ceiling_bytes).unwrap_or(i64::MAX);
+        let total = self.window_durable_bytes(start, end)?;
+        if total <= ceiling {
+            return Ok(start);
+        }
+        let mut text_bytes: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        {
+            let mut stmt = self.sql.prepare_cached(
+                "SELECT seq_start, SUM(LENGTH(CAST(text_json AS BLOB))) FROM timeline_text \
+                 WHERE scope_id = ?1 AND seq_start >= ?2 AND seq_start <= ?3 GROUP BY seq_start",
+            )?;
+            let chunks = stmt.query_map(params![self.record.id, start, end], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for chunk in chunks {
+                let (seq_start, bytes) = chunk?;
+                text_bytes.insert(seq_start, bytes);
+            }
+        }
+        // (segment start seq, segment durable bytes); the
+        // window start is a turn boundary, so the first
+        // row opens the first segment.
+        let mut segments: Vec<(i64, i64)> = Vec::new();
+        {
+            let mut stmt = self.sql.prepare_cached(
+                "SELECT seq_start, turn_id, turn_trigger, LENGTH(CAST(row AS BLOB)) \
+                 FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL \
+                 AND seq_start >= ?2 AND seq_start <= ?3 ORDER BY seq_start",
+            )?;
+            let rows = stmt.query_map(params![self.record.id, start, end], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut previous_turn: Option<Option<String>> = None;
+            for row in rows {
+                let (seq_start, turn_id, turn_trigger, row_bytes) = row?;
+                let bytes =
+                    row_bytes.saturating_add(text_bytes.get(&seq_start).copied().unwrap_or(0));
+                let continues = match &previous_turn {
+                    None => false,
+                    Some(previous) => agents_timeline::timeline_turn::continues_timeline_turn(
+                        previous.as_deref(),
+                        turn_id.as_deref(),
+                        turn_trigger == 1,
+                    ),
+                };
+                if continues {
+                    let segment = segments.last_mut().expect("continues implies a segment");
+                    segment.1 = segment.1.saturating_add(bytes);
+                } else {
+                    segments.push((seq_start, bytes));
+                }
+                previous_turn = Some(turn_id);
+            }
+        }
+        let mut remaining = total;
+        let mut first_kept = 0;
+        while remaining > ceiling && segments.len() - first_kept > 1 {
+            remaining -= segments[first_kept].1;
+            first_kept += 1;
+        }
+        Ok(segments
+            .get(first_kept)
+            .map(|segment| segment.0)
+            .unwrap_or(start))
+    }
+
+    /// Durable payload bytes of active rows with
+    /// `seq_start` in `[start, end]`: stored row JSON plus
+    /// streamed text chunk bytes (the H3 accounting,
+    /// windowed).
+    fn window_durable_bytes(&self, start: i64, end: i64) -> Result<i64> {
+        let rows: i64 = query_row_cached(
+            self.sql,
+            "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start <= ?3",
+            params![self.record.id, start, end],
+            |row| row.get(0),
+        )?;
+        let text: i64 = query_row_cached(
+            self.sql,
+            "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
+             FROM timeline_text t JOIN timeline_rows r \
+               ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start \
+             WHERE t.scope_id = ?1 AND r.retired_by IS NULL \
+               AND t.seq_start >= ?2 AND t.seq_start <= ?3",
+            params![self.record.id, start, end],
+            |row| row.get(0),
+        )?;
+        Ok(rows.saturating_add(text))
+    }
+
     fn retirements_in_span(&self, start_seq: i64, end_seq: i64) -> Result<Vec<Value>> {
         let mut stmt = self.sql.prepare_cached(
             "SELECT seq, retire_from_seq FROM timeline_retirements WHERE scope_id = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq",
@@ -3054,7 +3191,8 @@ impl StoredPageSelection<'_> {
         };
         let covered = self.span_start_at_or_before(requested)?;
         let start = if Self::is_whole_turns(input) {
-            self.whole_turn_window_start(covered)?
+            let expanded = self.whole_turn_window_start(covered)?;
+            self.cap_whole_turn_start(expanded, max_seq)?
         } else {
             covered
         };
@@ -3253,6 +3391,11 @@ impl StoredPageSelection<'_> {
                 .unwrap_or(max_seq)
         } else {
             end_seq
+        };
+        let start = if whole_turns {
+            self.cap_whole_turn_start(start, selected_end)?
+        } else {
+            start
         };
         Ok(page_json(
             read_active_rows(
@@ -4532,5 +4675,277 @@ mod budget_tests {
         );
         assert_eq!(page["rows"][1]["item"]["status"], "completed");
         assert_eq!(page["endSeq"], 6);
+    }
+}
+
+#[cfg(test)]
+mod whole_turn_ceiling_tests {
+    use super::*;
+
+    fn entry(item: Value, turn: &str) -> TimelineEntry {
+        TimelineEntry::with_turn(item, turn, "2026-11-25T10:00:00.000Z")
+    }
+
+    fn user(text: &str, id: &str, turn: &str) -> TimelineEntry {
+        entry(
+            json!({"type":"user_message","text":text,"messageId":id,"clientMessageId":id}),
+            turn,
+        )
+    }
+
+    fn assistant(text: &str, turn: &str) -> TimelineEntry {
+        entry(json!({"type":"assistant_message","text":text}), turn)
+    }
+
+    fn backend_with(agent: &str) -> (SqliteTimelineBackend, TimelineScope) {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root(agent);
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("e".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (b, scope)
+    }
+
+    fn seq_starts(rows: &[Value]) -> Vec<i64> {
+        rows.iter()
+            .map(|row| row["seqStart"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn scope_id(b: &SqliteTimelineBackend, agent: &str) -> i64 {
+        b.conn
+            .query_row(
+                "SELECT id FROM timeline_scopes WHERE agent_id = ?1 AND subagent_id IS NULL",
+                params![agent],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Durable payload bytes (stored row JSON plus text
+    /// chunks) of the given active rows — the same
+    /// accounting the page ceiling enforces.
+    fn page_bytes(b: &SqliteTimelineBackend, agent: &str, seqs: &[i64]) -> i64 {
+        let id = scope_id(b, agent);
+        let mut total = 0i64;
+        for seq in seqs {
+            let row_bytes: i64 = b
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+                     WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start = ?2",
+                    params![id, seq],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let text_bytes: i64 = b
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(text_json AS BLOB))),0) FROM timeline_text \
+                     WHERE scope_id = ?1 AND seq_start = ?2",
+                    params![id, seq],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            total += row_bytes + text_bytes;
+        }
+        total
+    }
+
+    /// Four equal-sized turns (seqs 1-2, 3-4, 5-6, 7-8).
+    /// Returns the durable bytes of exactly two turns.
+    fn four_turns(b: &SqliteTimelineBackend, scope: &TimelineScope) -> i64 {
+        let mut two_turns = 0;
+        for n in 1..=4 {
+            b.append(
+                scope,
+                &[
+                    user(&format!("q{n}"), &format!("m{n}"), &format!("t{n}")),
+                    assistant(&"x".repeat(800), &format!("t{n}")),
+                ],
+            )
+            .unwrap();
+            if n == 2 {
+                two_turns = page_bytes(b, "agent", &[1, 2, 3, 4]);
+            }
+        }
+        two_turns
+    }
+
+    #[test]
+    fn whole_turn_tail_page_sheds_turns_past_ceiling() {
+        let (mut b, scope) = backend_with("agent");
+        let two_turns = four_turns(&b, &scope);
+        b.whole_turn_page_ceiling_bytes = two_turns as usize;
+
+        // The 4-turn window is twice the ceiling: the page
+        // sheds the two oldest turns and starts at turn 3.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":100,"wholeTurns":true}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![5, 6, 7, 8]);
+        assert_eq!(page["startSeq"], 5);
+        assert_eq!(page["endSeq"], 8);
+        assert_eq!(page["hasOlder"], true);
+        assert_eq!(page["hasNewer"], false);
+        assert!(
+            page_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
+            "page bytes {} over ceiling {two_turns}",
+            page_bytes(&b, "agent", &seq_starts(rows))
+        );
+
+        // Backward continuation from the shed page's start
+        // covers exactly the shed turns: no loss, no dup.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":100,"wholeTurns":true,"cursor":{"epoch":"e","seq":5,"retirementCount":0}}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![1, 2, 3, 4]);
+        assert_eq!(page["startSeq"], 1);
+        assert_eq!(page["endSeq"], 4);
+        assert_eq!(page["hasOlder"], false);
+        assert_eq!(page["hasNewer"], true);
+    }
+
+    #[test]
+    fn whole_turn_before_page_sheds_turns_past_ceiling() {
+        let (mut b, scope) = backend_with("agent");
+        let two_turns = four_turns(&b, &scope);
+        b.whole_turn_page_ceiling_bytes = two_turns as usize;
+
+        // Before the head with a wide limit: same shedding,
+        // anchored at the newest end.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":100,"wholeTurns":true,"cursor":{"epoch":"e","seq":9,"retirementCount":0}}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![5, 6, 7, 8]);
+        assert_eq!(page["startSeq"], 5);
+        assert_eq!(page["endSeq"], 8);
+        assert_eq!(page["hasOlder"], true);
+        assert!(
+            page_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
+            "page bytes {} over ceiling {two_turns}",
+            page_bytes(&b, "agent", &seq_starts(rows))
+        );
+
+        // A mid-history before page whose expansion fits
+        // the ceiling keeps today's whole-turn window.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":1,"wholeTurns":true,"cursor":{"epoch":"e","seq":7,"retirementCount":0}}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![5, 6]);
+        assert_eq!(page["startSeq"], 5);
+        assert_eq!(page["endSeq"], 6);
+        assert_eq!(page["hasOlder"], true);
+        assert_eq!(page["hasNewer"], true);
+    }
+
+    #[test]
+    fn single_oversized_turn_returns_alone() {
+        let (mut b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[user("q1", "m1", "t1"), assistant(&"x".repeat(800), "t1")],
+        )
+        .unwrap(); // 1,2
+        b.append(
+            &scope,
+            &[user("q2", "m2", "t2"), assistant(&"y".repeat(4000), "t2")],
+        )
+        .unwrap(); // 3,4
+                   // Ceiling far below either turn: the page is the
+                   // newest turn alone, never empty, never split.
+        b.whole_turn_page_ceiling_bytes = 64;
+
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":100,"wholeTurns":true}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![3, 4]);
+        assert_eq!(page["startSeq"], 3);
+        assert_eq!(page["hasOlder"], true);
+
+        // A history that is one oversized turn returns it.
+        let (mut b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[user("q1", "m1", "t1"), assistant(&"x".repeat(4000), "t1")],
+        )
+        .unwrap(); // 1,2
+        b.whole_turn_page_ceiling_bytes = 64;
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":1,"wholeTurns":true}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![1, 2]);
+        assert_eq!(page["hasOlder"], false);
+    }
+
+    #[test]
+    fn under_ceiling_whole_turns_expand_as_before() {
+        let (b, scope) = backend_with("agent");
+        four_turns(&b, &scope);
+
+        // Tail limit 1 expands back to the last turn's
+        // trigger row.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":1,"wholeTurns":true}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![7, 8]);
+        assert_eq!(page["startSeq"], 7);
+        assert_eq!(page["hasOlder"], true);
+
+        // Before limit 1 at a turn's trigger expands
+        // forward to the turn's end.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":1,"wholeTurns":true,"cursor":{"epoch":"e","seq":8,"retirementCount":0}}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![7, 8]);
+        assert_eq!(page["endSeq"], 8);
+        assert_eq!(page["hasNewer"], false);
+
+        // Plain (non-wholeTurns) paging is unchanged: the
+        // ceiling never applies.
+        let page = b
+            .fetch(&scope, json!({"direction":"tail","limit":100}))
+            .unwrap();
+        assert_eq!(
+            seq_starts(page["rows"].as_array().unwrap()),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 }
