@@ -1153,6 +1153,91 @@ mod tests {
         assert_eq!(controller.selection().unwrap(), SkillSelection::All);
     }
 
+    /// `status()` is a pure read: it must not queue behind
+    /// the `skills.lock` flock (60s) or an in-process
+    /// mutation. Under contention it serves the last
+    /// committed snapshot; once the holder releases, the
+    /// queued mutation commits and status reflects it
+    /// immediately (read-your-writes).
+    #[cfg(unix)]
+    #[test]
+    fn status_serves_last_committed_snapshot_under_flock_contention() {
+        use std::sync::mpsc;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let (home, _u, _s, controller) = fixture();
+        let controller = Arc::new(controller);
+        controller
+            .save_selection(SkillSelection::All, false)
+            .unwrap();
+        let committed = controller.status().unwrap();
+        assert_eq!(committed.installed, vec!["alpha", "beta"]);
+
+        // External holder: another process mid-convergence.
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &home.path().join("skills.lock"),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        // Queue a mutation behind the flock: it holds the
+        // in-process lock while waiting.
+        let mutation_controller = controller.clone();
+        let mutation = std::thread::spawn(move || {
+            mutation_controller.save_selection(
+                SkillSelection::Custom {
+                    skills: vec!["alpha".into()],
+                },
+                true,
+            )
+        });
+        for _ in 0..400 {
+            if controller.lock.try_lock().is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            controller.lock.try_lock().is_err(),
+            "mutation never queued on skills.lock"
+        );
+
+        // Status must answer bounded with the pre-mutation
+        // committed state, not queue behind the flock.
+        let (tx, rx) = mpsc::channel();
+        let status_controller = controller.clone();
+        let status_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let snap = status_controller.status();
+            let _ = tx.send((started.elapsed(), snap));
+        });
+        let (elapsed, snap) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("status() queued behind the skills flock");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "status() took {elapsed:?} under flock contention"
+        );
+        let snap = snap.unwrap();
+        assert_eq!(snap.installed, vec!["alpha", "beta"], "pre-mutation state");
+        assert_eq!(snap.selection, SkillSelection::All);
+        status_thread.join().unwrap();
+
+        // Release: the queued mutation commits, and status
+        // reflects it immediately.
+        drop(external);
+        let done = mutation.join().unwrap().unwrap();
+        assert_eq!(done.installed, vec!["alpha"]);
+        let after = controller.status().unwrap();
+        assert_eq!(after.installed, vec!["alpha"], "read-your-writes");
+        assert_eq!(
+            after.selection,
+            SkillSelection::Custom {
+                skills: vec!["alpha".into()]
+            }
+        );
+    }
+
     #[test]
     fn legacy_selection_import() {
         let (home, _u, _s, controller) = fixture();

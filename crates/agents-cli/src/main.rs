@@ -1719,6 +1719,17 @@ async fn local_daemon_config_update_payload(
     }))
 }
 
+/// `skills import-legacy` payload: import a legacy
+/// top-level `skills.selection` into
+/// `agents.skills.selection`, answering whether anything
+/// was imported.
+async fn skills_import_legacy_payload(
+    controller: std::sync::Arc<agents_core::SkillsController>,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    let imported = controller.import_legacy_selection()?;
+    Ok(serde_json::json!({ "imported": imported }))
+}
+
 /// One agent-setting operation (mode/model/metadata/detach/
 /// attention) in the daemon RPC shape: routed through the
 /// daemon when it holds the home (the live session/publish
@@ -7707,7 +7718,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             let user_home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.clone());
-            let controller = agents_core::SkillsController::new(home.clone(), &user_home, &source);
+            let controller = std::sync::Arc::new(agents_core::SkillsController::new(
+                home.clone(),
+                &user_home,
+                &source,
+            ));
             let print_snapshot = |snap: &agents_core::SkillsSnapshot| {
                 if json_mode {
                     print_json(true, snap);
@@ -7776,9 +7791,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     Ok(())
                 }
                 SkillsCommands::ImportLegacy => {
-                    let imported = controller.import_legacy_selection()?;
+                    let payload = skills_import_legacy_payload(controller.clone()).await?;
+                    let imported = payload["imported"].as_bool().unwrap_or(false);
                     if json_mode {
-                        print_json(true, &serde_json::json!({ "imported": imported }));
+                        print_json(true, &payload);
                     } else {
                         outln!(
                             "{}",
@@ -8639,6 +8655,84 @@ mod cli_taxonomy_tests {
                 .unwrap();
         assert_eq!(stored["daemon"]["appendSystemPrompt"], "queued");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn skills_test_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("agents-cli-skills-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let user = root.join("user");
+        let source = root.join("source");
+        for dir in [&home, &user, &source] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"skills":{"selection":{"mode":"custom","skills":["beta"]}}}"#,
+        )
+        .unwrap();
+        (home, user, source)
+    }
+
+    /// The `skills import-legacy` path waits on the
+    /// `skills.lock` flock (up to 60s) plus config IO. That
+    /// wait must happen on the blocking pool: on a
+    /// current-thread runtime a sibling timer can only fire
+    /// while the import is queued if the worker thread is
+    /// free. The queued import still applies after the
+    /// external holder releases — serialization is
+    /// unchanged, only the waiting thread moves.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn skills_import_waits_on_flock_without_pinning_worker() {
+        use std::time::{Duration, Instant};
+        let (home, user, source) = skills_test_dirs("flock");
+        let controller = std::sync::Arc::new(agents_core::SkillsController::new(
+            home.clone(),
+            &user,
+            &source,
+        ));
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &home.join("skills.lock"),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        // Release the external flock from another thread after
+        // a delay the sibling timer must beat.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            drop(held);
+        });
+        let import = {
+            let controller = controller.clone();
+            tokio::spawn(async move { skills_import_legacy_payload(controller).await })
+        };
+        let sibling_started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await
+        .expect("sibling timer must progress while the import waits on the flock");
+        let sibling_elapsed = sibling_started.elapsed();
+        assert!(
+            sibling_elapsed < Duration::from_millis(400),
+            "sibling timer took {sibling_elapsed:?}: the import pinned the worker"
+        );
+        assert!(!import.is_finished(), "import must still wait on the flock");
+        let payload = import.await.unwrap().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(payload["imported"], true);
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            stored["agents"]["skills"]["selection"],
+            serde_json::json!({"mode": "custom", "skills": ["beta"]})
+        );
+        assert!(stored.get("skills").is_none(), "legacy section dropped");
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
     /// Local config get/update round-trip: the update payload
