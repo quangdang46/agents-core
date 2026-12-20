@@ -31157,6 +31157,217 @@ mod queue_track_tests {
         f.core.stop().await.unwrap();
     }
 
+    /// Loop 59 unit 6 (canonicalSubmittedPrompts): a steered
+    /// prompt records a canonical `user_message` row under its
+    /// client message id, on both steer paths (admission steer
+    /// and queued promote). A cannot-steer attempt records
+    /// nothing.
+    #[tokio::test]
+    async fn steered_prompt_records_canonical_user_row() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+
+        // Admission steer: accepted into the running turn.
+        let admission = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "steer one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Steer),
+                Some("m1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Dispatched);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, text }
+                    if message_id == "m1" && text == "steer one"
+            )),
+            "steered prompt m1 has no canonical user row: {rows:?}"
+        );
+
+        // Promote steer: queued row promoted into the turn.
+        admit_queued(&f, "m2", "steer two").await;
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "m2", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, SendMessageStatus::Dispatched);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, text }
+                    if message_id == "m2" && text == "steer two"
+            )),
+            "promoted steer m2 has no canonical user row: {rows:?}"
+        );
+
+        // Cannot-steer: the row stays queued and no canonical
+        // row appears for it.
+        f.steer_ok.store(false, Ordering::SeqCst);
+        admit_queued(&f, "m3", "steer three").await;
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "m3", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert!(receipt.queued);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            !rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, .. } if message_id == "m3"
+            )),
+            "cannot-steer prompt m3 must not record a canonical row"
+        );
+
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 6: a batch-joined dispatch records one
+    /// canonical `user_message` per client prompt (own id, own
+    /// text) while the provider still receives the joined
+    /// prompt as one turn.
+    #[tokio::test]
+    async fn batch_joined_dispatch_records_each_client_row() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "batch one").await;
+        admit_queued(&f, "q2", "batch two").await;
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+
+        // The drain dispatches q1+q2 as one joined turn.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if f.runs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch never dispatched: {:?}",
+                f.runs.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            f.runs.lock().unwrap().clone(),
+            vec!["first".to_string(), "batch one\nbatch two".to_string()],
+            "provider must still receive the joined batch prompt"
+        );
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        for (message_id, text) in [("q1", "batch one"), ("q2", "batch two")] {
+            assert!(
+                rows.iter().any(|row| matches!(
+                    &row.kind,
+                    TimelineKind::UserMessage { message_id: m, text: t }
+                        if m == message_id && t == text
+                )),
+                "batch member {message_id} has no canonical user row: {rows:?}"
+            );
+        }
+        assert!(
+            !rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { text, .. } if text == "batch one\nbatch two"
+            )),
+            "joined batch must not record one generated-id row"
+        );
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 6: rewind ordinals count a joined batch as
+    /// the one provider user message it was, so a later turn's
+    /// ordinal still matches the provider-side ordinal (Pi /
+    /// Codex fork resolution). The batch head resolves with
+    /// the joined provider text; a non-head member keeps its
+    /// own text (providers refuse it: they cannot fork inside
+    /// a joined message).
+    #[tokio::test]
+    async fn rewind_ordinal_counts_joined_batch_once() {
+        let f = rewind_fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "batch one").await;
+        admit_queued(&f, "q2", "batch two").await;
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if f.runs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch never dispatched"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A later lone turn with a client id.
+        f.core
+            .admit_message(
+                &f.agent_id,
+                "third",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("m3"),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+
+        // Provider-side user messages: "first", joined batch,
+        // "third" — m3's ordinal is 2, not 3.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "m3", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.target.ordinal,
+            Some(2),
+            "batch rows skewed the rewind ordinal"
+        );
+        // Batch head: ordinal 1 with the joined provider text.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "q1", false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.target.ordinal, Some(1));
+        assert_eq!(resolved.target.text, "batch one\nbatch two");
+        // Non-head member: same group ordinal, own text.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "q2", false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.target.ordinal, Some(1));
+        assert_eq!(resolved.target.text, "batch two");
+        f.core.stop().await.unwrap();
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn steer_admission_fails_closed_when_receipt_transition_refused() {
