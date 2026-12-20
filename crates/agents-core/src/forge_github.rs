@@ -349,6 +349,9 @@ pub struct GitHubClient {
     /// runners only get a pre-invocation check
     /// (`forge::cancellable_runner`).
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 impl Default for GitHubClient {
@@ -369,6 +372,7 @@ impl GitHubClient {
             strip_cwd_runner: Some(crate::forge::default_cli_cwd_runner("gh", &[])),
             pinned_host: None,
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -393,6 +397,7 @@ impl GitHubClient {
             strip_cwd_runner: self.strip_cwd_runner.map(|r| pin_cwd(r, host.to_string())),
             pinned_host: Some(pinned_host),
             default_runners: self.default_runners,
+            parse_budget: self.parse_budget,
         }
     }
 
@@ -459,6 +464,7 @@ impl GitHubClient {
             strip_cwd_runner: None,
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -482,10 +488,10 @@ impl GitHubClient {
         }
     }
 
-    fn run_json(&self, args: &[&str]) -> crate::Result<Value> {
+    fn run_json(&self, args: &[&str]) -> crate::Result<(Value, crate::parse_budget::ParseGuard)> {
         let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let stdout = (self.active_runner())(&owned)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     /// True when `gh` is already authenticated to exactly this host.
@@ -503,7 +509,7 @@ impl GitHubClient {
     }
 
     pub fn repository(&self, repo: &str) -> crate::Result<GitHubRepository> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "repo",
             "view",
             repo,
@@ -514,7 +520,7 @@ impl GitHubClient {
     }
 
     pub fn pull_request(&self, repo: &str, number: u64) -> crate::Result<GitHubPullRequest> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "view",
             &number.to_string(),
@@ -541,7 +547,7 @@ impl GitHubClient {
                 "invalid pull request state (open|closed|merged|all)".to_string(),
             ));
         }
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "list",
             "--repo",
@@ -557,7 +563,7 @@ impl GitHubClient {
     }
 
     pub fn issue(&self, repo: &str, number: u64) -> crate::Result<GitHubIssue> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue",
             "view",
             &number.to_string(),
@@ -582,7 +588,7 @@ impl GitHubClient {
                 "invalid issue state (open|closed|all)".to_string(),
             ));
         }
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue",
             "list",
             "--repo",
@@ -598,7 +604,7 @@ impl GitHubClient {
     }
 
     pub fn pull_request_checks(&self, repo: &str, number: u64) -> crate::Result<Vec<GitHubCheck>> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "checks",
             &number.to_string(),
@@ -712,7 +718,7 @@ impl GitHubClient {
             format!("query={query}"),
         ];
         let stdout = (self.active_runner())(&args)?;
-        let payload: Value = serde_json::from_str(&stdout).map_err(crate::AgentsError::from)?;
+        let (payload, _parse_guard) = crate::forge::parse_forge_json(&self.parse_budget, &stdout)?;
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let rate = data.get("rateLimit").cloned().unwrap_or(Value::Null);
         budget.record(
@@ -935,6 +941,28 @@ impl GitHubClient {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn run_json_refuses_parse_expansion_past_shared_budget() {
+        // Loop 59 M4: forge subprocess JSON parses charge
+        // the shared parse budget. A number-dense body
+        // whose estimated tree alone passes the whole
+        // budget is refused as resource_limit before
+        // parsing, not parsed into a ~500MiB tree.
+        let mut dense = String::with_capacity(18_000_000);
+        dense.push('[');
+        for _ in 0..8_500_000 {
+            dense.push_str("0,");
+        }
+        dense.push_str("0]");
+        let runner: GhRunner = Arc::new(move |_args: &[String]| Ok(dense.clone()));
+        let client = GitHubClient::with_runner(runner);
+        let err = client.repository("o/r").unwrap_err();
+        assert!(
+            matches!(err, crate::AgentsError::ResourceLimit(_)),
+            "dense forge body refused by parse budget: {err}"
+        );
+    }
 
     fn mock_client() -> (GitHubClient, Arc<Mutex<Vec<Vec<String>>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1331,6 +1359,7 @@ mod tests {
                 strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
                 pinned_host: None,
                 default_runners: false,
+                parse_budget: crate::parse_budget::shared_parse_budget(),
             }
         };
 
@@ -1397,6 +1426,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         };
         // Probe: github.com preserves, self-hosted/GHES strips.
         assert!(client.probe_host("github.com"));
@@ -1409,6 +1439,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
         .pinned("ghe.corp.example");
         ghe.repository("me/fork").unwrap();
@@ -1419,6 +1450,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
         .pinned("github.com");
         cloud.repository("me/fork").unwrap();

@@ -29,7 +29,8 @@
 //! by the daemon inbound path, host-link readers, plugin
 //! stdout readers, provider stdio readers (JSON-RPC, Pi,
 //! Claude interactive, and one-shot CLIs), OpenCode serve
-//! HTTP/SSE payloads, and the MCP stdio server, so expansion
+//! HTTP/SSE payloads, the MCP stdio server, and forge CLI
+//! subprocess output, so expansion
 //! is bounded in total
 //! rather than per surface. Try-acquire only: past the cap the
 //! caller refuses (daemon close 1013 / `resource_limit`, host
@@ -209,6 +210,32 @@ impl Drop for ParseGuard {
                 Some(used.saturating_sub(self.bytes))
             });
     }
+}
+
+/// Why a budgeted parse did not produce a value.
+#[derive(Debug)]
+pub enum BudgetedParseError {
+    /// The estimated expansion did not fit the budget;
+    /// nothing was parsed.
+    Refused,
+    /// The bytes are not valid JSON.
+    Invalid(serde_json::Error),
+}
+
+/// Parse `raw` under `budget`: charge the estimated
+/// expansion first and refuse before parsing when it does
+/// not fit. The returned guard travels with the tree:
+/// hold it while the tree (or clones of it) is retained,
+/// e.g. across the caller's typed conversion.
+pub fn parse_json_budgeted(
+    budget: &Arc<ParseBudget>,
+    raw: &str,
+) -> Result<(serde_json::Value, ParseGuard), BudgetedParseError> {
+    let guard = budget
+        .try_acquire_json(raw.as_bytes())
+        .ok_or(BudgetedParseError::Refused)?;
+    let value = serde_json::from_str(raw).map_err(BudgetedParseError::Invalid)?;
+    Ok((value, guard))
 }
 
 /// The one process-wide parse account shared by the daemon

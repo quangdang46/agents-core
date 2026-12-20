@@ -76,6 +76,9 @@ pub struct GitLabClient {
     cwd_runner: GlabCwdRunner,
     /// See `GitHubClient::default_runners`.
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 impl Default for GitLabClient {
@@ -90,6 +93,7 @@ impl GitLabClient {
             runner: crate::forge::default_cli_runner("glab", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("glab", &[]),
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -118,12 +122,13 @@ impl GitLabClient {
             runner,
             cwd_runner,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
-    fn run_json(&self, args: &[String]) -> crate::Result<Value> {
+    fn run_json(&self, args: &[String]) -> crate::Result<(Value, crate::parse_budget::ParseGuard)> {
         let stdout = (self.runner)(args)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
@@ -158,7 +163,7 @@ impl GitLabClient {
                 _ => format!("%{b:02X}"),
             })
             .collect();
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "api".into(),
             "--hostname".into(),
             host.into(),
@@ -178,7 +183,7 @@ impl GitLabClient {
     }
 
     pub fn merge_request(&self, repo: &str, iid: u64) -> crate::Result<GitLabMergeRequest> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "mr".into(),
             "view".into(),
             iid.to_string(),
@@ -259,12 +264,12 @@ impl GitLabClient {
                 ))
             }
         }
-        let value = self.run_json(&args)?;
+        let (value, _parse_guard) = self.run_json(&args)?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
 
     pub fn issue(&self, repo: &str, iid: u64) -> crate::Result<GitLabIssue> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue".into(),
             "view".into(),
             iid.to_string(),

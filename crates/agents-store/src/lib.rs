@@ -64,6 +64,12 @@ pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Res
         .unwrap_or(None);
     let file_backed = file.as_deref().is_some_and(|f| !f.is_empty());
     if file_backed {
+        // Loop 59 L2: set auto_vacuum before journal_mode —
+        // the WAL switch writes the database header, after
+        // which the auto_vacuum setting no longer takes
+        // effect on a fresh file. On legacy files this stays
+        // inert until the reclaim worker's one-time VACUUM.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         // Journal-mode changes do not invoke the busy handler:
         // a peer connection mid-setup (concurrent first open of
         // the same file) makes this return SQLITE_BUSY
@@ -106,6 +112,21 @@ pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Res
     conn.pragma_update(None, "wal_autocheckpoint", "0")?;
     conn.pragma_update(None, "journal_size_limit", "67108864")?;
     Ok(())
+}
+
+/// Open a read-only connection to an existing database
+/// (loop 59 M5): WAL readers observe committed snapshots
+/// without taking any writer lock.
+pub(crate) fn open_read_connection(
+    path: &std::path::Path,
+) -> Result<rusqlite::Connection, rusqlite::Error> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
 }
 
 /// The daemon database file name inside a core home.
@@ -309,6 +330,13 @@ mod db_migration_tests {
                 .query_row("PRAGMA synchronous", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(synchronous, 1);
+            // Loop 59 L2: fresh databases reclaim freed pages
+            // incrementally instead of pinning the file at its
+            // high-water mark.
+            let auto_vacuum: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(auto_vacuum, 2, "fresh DB uses INCREMENTAL auto_vacuum");
             // In-memory exempt: opens fine, journal stays memory.
             let mem = crate::SqliteStore::open_in_memory().unwrap();
             let mode: String = mem

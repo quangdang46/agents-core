@@ -128,7 +128,11 @@ pub struct ReceiptTransition {
 
 /// The receipt journal over one SQLite connection to `paseo.db`.
 pub struct ReceiptStore {
-    conn: Connection,
+    /// Writer connection (loop 59 M5); reads use
+    /// `read_conn` when present so WAL readers never queue
+    /// behind a writer.
+    conn: std::sync::Mutex<Connection>,
+    read_conn: Option<std::sync::Mutex<Connection>>,
 }
 
 impl ReceiptStore {
@@ -138,14 +142,21 @@ impl ReceiptStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        let read_conn = crate::open_read_connection(path).map_err(StoreError::from)?;
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+        })
     }
 
     /// In-memory store for tests (same schema setup).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: None,
+        })
     }
 
     /// Open an existing database read-only (see
@@ -171,11 +182,26 @@ impl ReceiptStore {
                 min_reader.unwrap()
             )));
         }
-        Ok(Self { conn })
+        let read_conn = crate::open_read_connection(path).map_err(StoreError::from)?;
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+        })
     }
 
-    pub fn connection(&self) -> &Connection {
-        &self.conn
+    pub fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer()
+    }
+
+    fn writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("store writer lock poisoned")
+    }
+
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(read) => read.lock().expect("store read lock poisoned"),
+            None => self.writer(),
+        }
     }
 
     fn setup(conn: &Connection) -> Result<(), StoreError> {
@@ -268,7 +294,7 @@ impl ReceiptStore {
         state: ReceiptState,
     ) -> Result<ReceiptClaim, StoreError> {
         claim_on(
-            &self.conn,
+            &self.writer(),
             namespace,
             scope_id,
             key,
@@ -286,7 +312,8 @@ impl ReceiptStore {
         scope_id: &str,
         key: &str,
     ) -> Result<Option<ReceiptRecord>, StoreError> {
-        get_on(&self.conn, namespace, scope_id, key)
+        let conn = self.reader();
+        get_on(&conn, namespace, scope_id, key)
     }
 
     /// Batch-read receipt states for `(scope_id, key)` pairs in
@@ -305,6 +332,7 @@ impl ReceiptStore {
         namespace: &str,
         keys: &[(String, String)],
     ) -> Result<Vec<Option<ReceiptState>>, StoreError> {
+        let conn = self.reader();
         const CHUNK_PAIRS: usize = 256;
         let mut found: std::collections::HashMap<(String, String), ReceiptState> =
             std::collections::HashMap::with_capacity(keys.len());
@@ -327,7 +355,7 @@ impl ReceiptStore {
                 values.push(scope_id);
                 values.push(key);
             }
-            let mut stmt = self.conn.prepare(&sql)?;
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(values.as_slice(), |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -359,7 +387,7 @@ impl ReceiptStore {
         now: &str,
     ) -> Result<bool, StoreError> {
         transition_on(
-            &self.conn,
+            &self.writer(),
             namespace,
             scope_id,
             key,
@@ -387,7 +415,8 @@ impl ReceiptStore {
         if transitions.is_empty() {
             return Ok(true);
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         for item in transitions {
             let moved = transition_on(
                 &tx,
@@ -417,7 +446,7 @@ impl ReceiptStore {
         scope_id: &str,
         key: &str,
     ) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
+        let changed = self.writer().execute(
             "DELETE FROM agent_request_receipts \
              WHERE namespace = ?1 AND scope_id = ?2 AND key = ?3 AND state = 'admitted'",
             params![namespace, scope_id, key],
@@ -432,7 +461,8 @@ impl ReceiptStore {
     /// per in-flight operation, never one per request, so the
     /// full listing stays small.
     pub fn list_namespace(&self, namespace: &str) -> Result<Vec<ReceiptRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
             "SELECT namespace, scope_id, key, request_hash, state, created_at, updated_at, result_json \
              FROM agent_request_receipts \
              WHERE namespace = ?1 \
@@ -485,7 +515,7 @@ impl ReceiptStore {
     /// receipts is [`Self::sweep_completed_batch`]'s job; this
     /// only runs for a scope the caller owns.
     pub fn delete_scope(&self, namespace: &str, scope_id: &str) -> Result<usize, StoreError> {
-        let changed = self.conn.execute(
+        let changed = self.writer().execute(
             "DELETE FROM agent_request_receipts \
              WHERE namespace = ?1 AND scope_id = ?2",
             params![namespace, scope_id],
@@ -533,7 +563,7 @@ impl ReceiptStore {
         for namespace in namespaces {
             values.push(namespace);
         }
-        let changed = self.conn.execute(&sql, values.as_slice())?;
+        let changed = self.writer().execute(&sql, values.as_slice())?;
         Ok(changed)
     }
 }

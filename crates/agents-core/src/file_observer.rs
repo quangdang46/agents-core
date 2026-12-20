@@ -947,6 +947,13 @@ mod linux {
                 if let Some(count) = self.tombstones.get_mut(&wd) {
                     if *count > 0 {
                         *count -= 1;
+                        if *count == 0 {
+                            // Last queued IN_IGNORED consumed:
+                            // drop the entry instead of pinning
+                            // a zero-count tombstone per wd ever
+                            // removed (loop 59 L3).
+                            self.tombstones.remove(&wd);
+                        }
                         return Action::None;
                     }
                 }
@@ -1361,6 +1368,39 @@ mod linux {
                 Action::None
             );
             assert!(!watcher.dirs.contains_key(&sub_wd));
+            unsafe { libc::close(watcher.fd) };
+        }
+
+        #[test]
+        fn tombstone_entry_removed_when_count_reaches_zero() {
+            // Loop 59 L3: tombstone entries must not linger at
+            // count 0 forever — each watch/unwatch cycle would
+            // otherwise pin one map entry for the watcher's life.
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("sub/nested")).unwrap();
+            let mut watcher = watcher(dir.path(), MAX_WATCHES);
+            let top = watcher.add_tree(dir.path(), None).unwrap();
+            watcher.top_wds.insert(top);
+            let sub = dir.path().join("sub");
+            let nested = sub.join("nested");
+            let sub_wd = wd_of(&watcher, &sub);
+            let nested_wd = wd_of(&watcher, &nested);
+            watcher.remove_subtree(&sub);
+            assert_eq!(watcher.tombstones.len(), 2);
+            // The kernel's queued IN_IGNORED for each removed
+            // watch consumes its tombstone; at zero the entry
+            // itself goes away.
+            for wd in [sub_wd, nested_wd] {
+                assert_eq!(
+                    watcher.handle_event(libc::IN_IGNORED, wd, OsStr::new("")),
+                    Action::None
+                );
+            }
+            assert!(
+                watcher.tombstones.is_empty(),
+                "tombstones at count 0 retained: {:?}",
+                watcher.tombstones
+            );
             unsafe { libc::close(watcher.fd) };
         }
 

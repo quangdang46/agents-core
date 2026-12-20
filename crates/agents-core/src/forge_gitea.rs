@@ -58,6 +58,9 @@ pub struct GiteaClient {
     cwd_runner: TeaCwdRunner,
     /// See `GitHubClient::default_runners`.
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 /// Path-injection guard: repo is embedded in API paths, so it
@@ -155,6 +158,7 @@ impl GiteaClient {
             runner: crate::forge::default_cli_runner("tea", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("tea", &[]),
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -183,12 +187,13 @@ impl GiteaClient {
             runner,
             cwd_runner,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
-    fn run_json(&self, args: &[String]) -> crate::Result<Value> {
+    fn run_json(&self, args: &[String]) -> crate::Result<(Value, crate::parse_budget::ParseGuard)> {
         let stdout = (self.runner)(args)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
@@ -231,7 +236,7 @@ impl GiteaClient {
         let login = self.login_for_host(host).ok_or_else(|| {
             crate::AgentsError::Other(format!("no tea login is configured for '{host}'"))
         })?;
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "api".into(),
             "--login".into(),
             login,
@@ -249,7 +254,7 @@ impl GiteaClient {
     }
 
     pub fn pull_request(&self, repo: &str, index: u64) -> crate::Result<GiteaPullRequest> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr".into(),
             index.to_string(),
             "--repo".into(),
@@ -304,12 +309,32 @@ impl GiteaClient {
                     "gitea commit statuses exceed 10 pages".to_string(),
                 ));
             }
-            let value = self.run_json(&[
+            let (value, _parse_guard) = self.run_json(&[
                 "api".into(),
                 format!("/repos/{repo}/commits/{sha}/status?limit=50&page={page}"),
             ])?;
             let combined: Combined =
                 serde_json::from_value(value).map_err(crate::AgentsError::from)?;
+            // Loop 59 L6: never trust the server's page
+            // size — a page larger than the requested
+            // limit=50 is refused instead of feeding an
+            // unbounded checks vector.
+            if combined.statuses.len() > 50 {
+                return Err(crate::AgentsError::Other(format!(
+                    "gitea commit statuses page exceeds requested page size 50 (got {})",
+                    combined.statuses.len()
+                )));
+            }
+            // The retained total is capped too: a
+            // total_count past the 10-page × 50 bound is
+            // refused on the first page instead of after
+            // ten requests.
+            if combined.total_count > 500 {
+                return Err(crate::AgentsError::Other(format!(
+                    "gitea commit statuses total {} exceeds the 500-status bound",
+                    combined.total_count
+                )));
+            }
             let got = combined.statuses.len() as u64;
             for st in combined.statuses {
                 // Kernel contract: warning -> failure (unlike
@@ -328,7 +353,14 @@ impl GiteaClient {
                     link: st.target_url,
                 });
             }
-            if got == 0 || checks.len() as u64 >= combined.total_count {
+            // Termination must not trust a missing
+            // total_count (serde default 0): a short page
+            // ends the walk, a full page with no total
+            // keeps paging (still page-capped above).
+            let done = got == 0
+                || (combined.total_count > 0 && checks.len() as u64 >= combined.total_count)
+                || (combined.total_count == 0 && got < 50);
+            if done {
                 break;
             }
             page += 1;
@@ -351,7 +383,7 @@ impl GiteaClient {
                 "invalid repo/sha for gitea actions read: {repo}@{sha}"
             )));
         }
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "api".into(),
             format!("/repos/{repo}/actions/runs?head_sha={sha}&limit=50&page=1"),
         ])?;
@@ -360,6 +392,14 @@ impl GiteaClient {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        // Loop 59 L6: same page-size distrust as the
+        // statuses walk.
+        if runs.len() > 50 {
+            return Err(crate::AgentsError::Other(format!(
+                "gitea actions runs page exceeds requested page size 50 (got {})",
+                runs.len()
+            )));
+        }
         Ok(runs
             .into_iter()
             .filter(|run| run.get("head_sha").and_then(|v| v.as_str()) == Some(sha))
@@ -427,7 +467,7 @@ impl GiteaClient {
     }
 
     pub fn issue(&self, repo: &str, index: u64) -> crate::Result<GiteaIssue> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue".into(),
             index.to_string(),
             "--repo".into(),
@@ -729,5 +769,66 @@ mod tests {
         assert!(client
             .commit_status_checks("o/r", "abc12344/statuses")
             .is_err());
+    }
+
+    #[test]
+    fn commit_status_checks_walks_past_missing_total_count() {
+        // A full first page with no total_count field
+        // must not silently truncate at 50.
+        let page1: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"context":"c{i}","status":"success"}}"#))
+            .collect();
+        let body1 = format!(r#"{{"statuses":[{}]}}"#, page1.join(","));
+        let runner: TeaRunner = Arc::new(move |args: &[String]| {
+            let joined = args.join(" ");
+            if joined.contains("page=1") {
+                Ok(body1.clone())
+            } else {
+                Ok(r#"{"statuses":[{"context":"last","status":"success"}]}"#.to_string())
+            }
+        });
+        let client = GiteaClient::with_runner(runner);
+        let checks = client.commit_status_checks("o/r", "abc12344").unwrap();
+        assert_eq!(checks.len(), 51);
+        assert_eq!(checks[50].name, "last");
+    }
+
+    #[test]
+    fn commit_status_checks_refuses_total_past_bound_on_first_page() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let runner: TeaRunner = Arc::new(move |_args: &[String]| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(
+                r#"{"total_count":501,"statuses":[{"context":"a","status":"success"}]}"#
+                    .to_string(),
+            )
+        });
+        let client = GiteaClient::with_runner(runner);
+        let err = client.commit_status_checks("o/r", "abc12344").unwrap_err();
+        assert!(err.to_string().contains("500-status bound"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn commit_status_checks_rejects_oversized_page() {
+        // Loop 59 L6: the server must not return more
+        // statuses than the requested page size (limit=50);
+        // an oversized page is refused instead of being
+        // trusted into an unbounded checks vector.
+        let statuses: Vec<String> = (0..51)
+            .map(|i| format!(r#"{{"context":"c{i}","status":"success"}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"total_count":51,"statuses":[{}]}}"#,
+            statuses.join(",")
+        );
+        let runner: TeaRunner = Arc::new(move |_args: &[String]| Ok(body.clone()));
+        let client = GiteaClient::with_runner(runner);
+        let err = client.commit_status_checks("o/r", "abc12344").unwrap_err();
+        assert!(
+            err.to_string().contains("page size"),
+            "oversized page refused: {err}"
+        );
     }
 }

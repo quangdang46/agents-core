@@ -220,6 +220,57 @@ impl SqliteStore {
         Ok(row)
     }
 
+    /// Reclaim up to `max_pages` freelist pages back to the
+    /// filesystem on a fresh connection. Returns
+    /// `(freelist_before, freelist_after)`. Bounded per call
+    /// so the checkpoint worker can shrink the file steadily
+    /// without stalling turns.
+    pub fn reclaim_freelist(path: &Path, max_pages: i64) -> Result<(i64, i64), StoreError> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let before: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        if before == 0 {
+            return Ok((0, 0));
+        }
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum == 2 {
+            // One incremental_vacuum call truncates as little
+            // as a single tail page in WAL mode; loop until
+            // the call's page budget is spent or the freelist
+            // stops shrinking.
+            let mut remaining = max_pages;
+            let mut current = before;
+            while remaining > 0 {
+                conn.execute_batch(&format!("PRAGMA incremental_vacuum({remaining})"))?;
+                let now: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                if now >= current {
+                    break;
+                }
+                remaining -= current - now;
+                current = now;
+            }
+        } else {
+            // Legacy database (auto_vacuum=NONE): the pragma
+            // alone is inert until a VACUUM rebuilds the file.
+            // Convert once, here in the worker (never on the
+            // startup path), and only when the freelist is
+            // large enough to justify blocking writers for the
+            // rebuild: >32MiB and >25% of the file.
+            let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+            let freelist_bytes = before.saturating_mul(page_size);
+            if freelist_bytes > 32 * 1024 * 1024 && before * 4 > page_count {
+                conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                conn.execute_batch("VACUUM")?;
+            }
+        }
+        let after: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        Ok((before, after))
+    }
+
     /// The database path, or `None` for an in-memory store.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -282,7 +333,7 @@ impl SqliteStore {
         }
         let conn = self.queue.connection();
         let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
         let claim = crate::receipts::claim_on(
             &tx,
@@ -315,7 +366,8 @@ impl SqliteStore {
     /// ("agent_request_receipts", 2, 1), ("timeline", 2, 2)]` (see
     /// [`crate::schema::SCHEMA_VERSIONS`]).
     pub fn schema_versions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
-        let mut stmt = self.timeline.connection().prepare(
+        let conn = self.timeline.read_connection();
+        let mut stmt = conn.prepare(
             "SELECT module, version, min_reader_version FROM schema_versions ORDER BY module",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -370,6 +422,7 @@ impl std::fmt::Debug for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{TimelineEntry, TimelineScope, TimelineSeed};
 
     #[test]
     fn open_read_only_creates_nothing_and_refuses_writes() {
@@ -387,6 +440,256 @@ mod tests {
         assert!(store
             .create_timeline("agent-1", crate::TimelineSeed::default())
             .is_err());
+    }
+
+    #[test]
+    fn delete_recipient_removes_counter_row_and_items() {
+        // Loop 59 L1: recipient counter rows leaked forever —
+        // one per agent id that ever queued. delete_recipient
+        // (agent-gone paths only) removes items + counter row;
+        // clear keeps the row so live seq stays monotonic.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        store
+            .queue_store()
+            .enqueue(queue_input("m1", "fp1"))
+            .unwrap();
+        store.queue_store().clear_recipient("agt-1").unwrap();
+        let recipients: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_message_queue_recipients",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recipients, 1, "clear keeps the counter row");
+        store.queue_store().delete_recipient("agt-1").unwrap();
+        let recipients: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_message_queue_recipients",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recipients, 0, "delete_recipient removes the counter row");
+        assert!(store.queue_store().list_recipients().unwrap().is_empty());
+    }
+
+    #[test]
+    fn head_read_does_not_observe_uncommitted_writer_state() {
+        // Loop 59 M5: reads run on a read connection — an
+        // uncommitted writer transaction must be invisible to
+        // them (and must not block them).
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("agents-core.db")).unwrap();
+        let backend = store.timeline_backend();
+        let scope = TimelineScope::root("agent-1");
+        backend
+            .create(
+                &scope,
+                TimelineSeed {
+                    epoch: Some("e1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let writer = backend.connection();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&writer, rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+        tx.execute(
+            "UPDATE timeline_scopes SET epoch = 'e2' WHERE agent_id = 'agent-1'",
+            [],
+        )
+        .unwrap();
+        let seen = backend.head_read(&scope).unwrap().unwrap();
+        assert_eq!(
+            seen.epoch, "e1",
+            "read path observed uncommitted writer state"
+        );
+        tx.commit().unwrap();
+        let seen = backend.head_read(&scope).unwrap().unwrap();
+        assert_eq!(seen.epoch, "e2", "read path sees the commit afterwards");
+    }
+
+    #[test]
+    fn reclaim_freelist_shrinks_database_file() {
+        // Loop 59 L2: freed pages must return to the
+        // filesystem (bounded per call), not pin the file at
+        // its high-water mark forever.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let backend = store.timeline_backend();
+        let scope = TimelineScope::root("agent-1");
+        backend.create(&scope, TimelineSeed::default()).unwrap();
+        let big = "x".repeat(8192);
+        let entries: Vec<TimelineEntry> = (0..200)
+            .map(|i| {
+                TimelineEntry::with_turn(
+                    serde_json::json!({"type":"assistant_message","text":big}),
+                    &format!("t{i}"),
+                    "2026-11-25T10:00:00.000Z",
+                )
+            })
+            .collect();
+        backend.append(&scope, &entries).unwrap();
+        backend.delete(&scope).unwrap();
+        SqliteStore::checkpoint_passive(&path).unwrap();
+        let conn = backend.connection();
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert!(freelist > 0, "delete left freelist pages");
+        let pages_before: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        for _ in 0..20 {
+            let (_, after) = SqliteStore::reclaim_freelist(&path, 256).unwrap();
+            if after == 0 {
+                break;
+            }
+        }
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        let pages_after: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(freelist, 0, "reclaim drained the freelist");
+        assert!(
+            pages_after < pages_before,
+            "page_count shrank: {pages_before} -> {pages_after}"
+        );
+    }
+
+    #[test]
+    fn reclaim_converts_legacy_database_past_threshold() {
+        // Loop 59 L2 legacy path: a database created with
+        // auto_vacuum=NONE converts to INCREMENTAL via one
+        // VACUUM in the reclaim worker once its freelist is
+        // large (>32MiB and >25% of pages); data survives.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scratch (payload BLOB);
+                 WITH RECURSIVE gen(n) AS (
+                   SELECT 1 UNION ALL SELECT n + 1 FROM gen WHERE n < 5000
+                 )
+                 INSERT INTO scratch SELECT zeroblob(8192) FROM gen;
+                 DELETE FROM scratch;",
+            )
+            .unwrap();
+            let mode: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, 0, "legacy fixture starts at NONE");
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let (before, after) = SqliteStore::reclaim_freelist(&path, 256).unwrap();
+        assert!(before > 0);
+        assert_eq!(after, 0, "conversion drained the freelist");
+        // Read the mode on a fresh connection: the store's
+        // long-lived connections cache the pre-conversion
+        // header value.
+        let fresh = rusqlite::Connection::open(&path).unwrap();
+        let mode: i64 = fresh
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "converted to INCREMENTAL");
+        assert_eq!(store.schema_versions().unwrap().len(), 3, "data survived");
+    }
+
+    #[test]
+    fn backends_do_not_convoy_behind_one_writer() {
+        // Loop 59 M5: with the timeline writer connection
+        // parked inside an open IMMEDIATE transaction, a
+        // queue write and a timeline read on other threads
+        // still complete (per-backend locks + WAL read
+        // connection; previously one core-wide mutex
+        // serialized all three).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).unwrap());
+        let scope = TimelineScope::root("agent-1");
+        store
+            .timeline_backend()
+            .create(
+                &scope,
+                TimelineSeed {
+                    epoch: Some("e1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = writer_store.timeline_backend().connection();
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE timeline_scopes SET epoch = 'e2' WHERE agent_id = 'agent-1'",
+                [],
+            )
+            .unwrap();
+            parked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            tx.commit().unwrap();
+        });
+        parked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+        let queue_store = store.clone();
+        let queue_done = done_tx.clone();
+        std::thread::spawn(move || {
+            queue_store
+                .queue_store()
+                .enqueue(queue_input("m1", "fp1"))
+                .unwrap();
+            queue_done.send("queue").unwrap();
+        });
+        let read_store = store.clone();
+        std::thread::spawn(move || {
+            let head = read_store
+                .timeline_backend()
+                .head_read(&TimelineScope::root("agent-1"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.epoch, "e1", "read sees committed state only");
+            done_tx.send("read").unwrap();
+        });
+        // The read completes behind the parked writer. The
+        // queue write still serializes at SQLite's
+        // single-writer lock (inherent), but it no longer
+        // waits on a Rust-level convoy: it lands as soon as
+        // the parked transaction commits, inside its busy
+        // timeout.
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("timeline read completes behind parked writer"),
+            "read"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("queue write lands after writer commits"),
+            "queue"
+        );
+        writer.join().unwrap();
     }
 
     fn queue_input(id: &str, fingerprint: &str) -> EnqueueStoreInput {

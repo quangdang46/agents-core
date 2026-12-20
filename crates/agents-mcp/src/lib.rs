@@ -255,7 +255,41 @@ struct LiveConfigReload {
     /// identity is fixed at injection; what reloads is the
     /// config entry it resolves against.
     provider_id: Option<String>,
-    state: tokio::sync::Mutex<LiveConfigState>,
+    state: tokio::sync::RwLock<LiveConfigState>,
+    /// Serializes registry applies (session closes) so
+    /// two refreshes of one fingerprint apply once; the
+    /// fast path never takes it (loop 59 M8).
+    apply_lock: tokio::sync::Mutex<()>,
+    /// Test gate parked in the apply path after the new
+    /// fingerprint is published, before the registry
+    /// replace (loop 59 M8).
+    #[cfg(test)]
+    apply_gate: Option<std::sync::Arc<RefreshApplyGate>>,
+}
+
+/// Parks one refresh in its apply tail until released.
+#[cfg(test)]
+struct RefreshApplyGate {
+    entered: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl RefreshApplyGate {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(RefreshApplyGate {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    async fn wait(&self) {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }
 
 struct LiveConfigState {
@@ -264,6 +298,10 @@ struct LiveConfigState {
     /// reload on the next call: initial state, and after a
     /// transient read failure that must be retried.
     fingerprint: Option<u64>,
+    /// Fingerprint whose provider registry has been
+    /// applied to the core. Lags `fingerprint` while an
+    /// apply tail runs off-lock.
+    registry_fingerprint: Option<u64>,
     /// Policy resolved from the applied config. Disabled
     /// while `error` is set, so a stale allow never survives
     /// a config that no longer parses.
@@ -281,14 +319,18 @@ impl LiveConfigReload {
     fn new(provider_id: Option<String>) -> Self {
         LiveConfigReload {
             provider_id,
-            state: tokio::sync::Mutex::new(LiveConfigState {
+            state: tokio::sync::RwLock::new(LiveConfigState {
                 fingerprint: None,
+                registry_fingerprint: None,
                 policy: agents_core::tools::ToolPolicy {
                     enabled: false,
                     ..Default::default()
                 },
                 error: None,
             }),
+            apply_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            apply_gate: None,
         }
     }
 
@@ -302,7 +344,13 @@ impl LiveConfigReload {
         &self,
         core: &AgentsCore,
     ) -> Result<agents_core::tools::ToolPolicy, ToolCallError> {
-        let mut state = self.state.lock().await;
+        // Loop 59 M8: fingerprint + load run off-lock; the
+        // state lock is taken only to check/publish, and
+        // the registry apply tail (session closes) runs
+        // under a separate apply lock. A call whose
+        // fingerprint matches the published one returns
+        // immediately even while another refresh's apply
+        // tail is still closing sessions.
         // A config rewritten mid-load must not be marked
         // applied under the pre-load fingerprint: re-check
         // after loading and loop until the fingerprint is
@@ -313,17 +361,21 @@ impl LiveConfigReload {
             let fingerprint = match config_fingerprint(core.home().clone()).await {
                 Ok(fingerprint) => fingerprint,
                 Err(error) => {
+                    let mut state = self.state.write().await;
                     state.fingerprint = None;
                     state.policy.enabled = false;
                     state.error = Some(error.0.clone());
                     return Err(error);
                 }
             };
-            if state.fingerprint == Some(fingerprint) {
-                return match &state.error {
-                    Some(error) => Err(ToolCallError(error.clone())),
-                    None => Ok(state.policy.clone()),
-                };
+            {
+                let state = self.state.read().await;
+                if state.fingerprint == Some(fingerprint) {
+                    return match &state.error {
+                        Some(error) => Err(ToolCallError(error.clone())),
+                        None => Ok(state.policy.clone()),
+                    };
+                }
             }
             let config = match core.load_daemon_config_async().await {
                 Ok(config) => config,
@@ -344,6 +396,7 @@ impl LiveConfigReload {
                     let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
                         format!("config load failed, refusing to serve tools: {e}"),
                     ));
+                    let mut state = self.state.write().await;
                     state.fingerprint = deterministic.then_some(fingerprint);
                     state.policy.enabled = false;
                     state.error = Some(error.0.clone());
@@ -377,33 +430,70 @@ impl LiveConfigReload {
                     .and_then(|id| config.agents.providers.get(id))
                     .and_then(|p| p.agents_tools.as_ref()),
             );
+            // Publish under the write lock, double-checked:
+            // a concurrent refresh may have published this
+            // fingerprint while we loaded.
+            let published = {
+                let mut state = self.state.write().await;
+                if state.fingerprint == Some(fingerprint) {
+                    match &state.error {
+                        Some(error) => return Err(ToolCallError(error.clone())),
+                        None => return Ok(state.policy.clone()),
+                    }
+                }
+                state.fingerprint = Some(fingerprint);
+                if let Some(provider) = unknown_provider {
+                    let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
+                        format!(
+                            "unknown --provider {provider:?} (not a registered provider or agents.providers config key); refusing to serve with the global tool policy"
+                        ),
+                    ));
+                    state.policy = agents_core::tools::ToolPolicy {
+                        enabled: false,
+                        ..Default::default()
+                    };
+                    state.error = Some(error.0.clone());
+                    eprintln!("agents-mcp: {}", error.0);
+                    Err(error)
+                } else {
+                    state.policy = policy.clone();
+                    state.error = None;
+                    Ok(policy)
+                }
+            };
             // The valid config's providers apply even when
-            // tool serving is refused below: a removed/
+            // tool serving is refused above: a removed/
             // disabled provider's idle sessions are evicted
-            // instead of lingering behind the refusal.
-            core.replace_provider_registry(registry).await;
-            state.fingerprint = Some(fingerprint);
-            if let Some(provider) = unknown_provider {
-                let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
-                    format!(
-                        "unknown --provider {provider:?} (not a registered provider or agents.providers config key); refusing to serve with the global tool policy"
-                    ),
-                ));
-                state.policy = agents_core::tools::ToolPolicy {
-                    enabled: false,
-                    ..Default::default()
+            // instead of lingering behind the refusal. The
+            // apply runs off the state lock, serialized on
+            // the apply lock and skipped when a concurrent
+            // refresh already applied this fingerprint or a
+            // newer publish superseded it.
+            {
+                let _apply = self.apply_lock.lock().await;
+                let needs_apply = {
+                    let state = self.state.read().await;
+                    state.fingerprint == Some(fingerprint)
+                        && state.registry_fingerprint != Some(fingerprint)
                 };
-                state.error = Some(error.0.clone());
-                eprintln!("agents-mcp: {}", error.0);
-                return Err(error);
+                if needs_apply {
+                    #[cfg(test)]
+                    if let Some(gate) = &self.apply_gate {
+                        gate.wait().await;
+                    }
+                    core.replace_provider_registry(registry).await;
+                    let mut state = self.state.write().await;
+                    if state.fingerprint == Some(fingerprint) {
+                        state.registry_fingerprint = Some(fingerprint);
+                    }
+                }
             }
-            state.policy = policy.clone();
-            state.error = None;
-            return Ok(policy);
+            return published;
         }
         let error = ToolCallError::from(agents_core::AgentsError::InvalidConfig(
             "config changed repeatedly while reloading, refusing to serve tools".to_string(),
         ));
+        let mut state = self.state.write().await;
         state.fingerprint = None;
         state.policy.enabled = false;
         state.error = Some(error.0.clone());
@@ -6784,6 +6874,70 @@ mod tests {
             }),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn live_config_refresh_fast_path_skips_apply_tail() {
+        // Loop 59 M8: once a refresh has published the new
+        // fingerprint, a concurrent refresh with the same
+        // fingerprint returns the published policy without
+        // queueing behind the first refresh's registry
+        // apply tail (session closes).
+        let home = tempfile::tempdir().unwrap();
+        let write_config = |text: &str| {
+            std::fs::write(home.path().join("config.json"), text).unwrap();
+        };
+        write_config(r#"{"version":1}"#);
+        let gate = RefreshApplyGate::new();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let config = core.load_daemon_config().unwrap();
+        core.register_provider_registry(agents_providers::registry_with_overrides(
+            &config.agents.providers,
+        ))
+        .await;
+        core.start_with_mode(agents_core::StartMode::Secondary)
+            .await
+            .unwrap();
+        let mut executor =
+            CoreToolExecutor::new(core).with_live_config_reload(Some("mock".to_string()));
+        executor.live_config.as_mut().unwrap().apply_gate = Some(gate.clone());
+        let executor = Arc::new(executor);
+        // Prime the applied fingerprint (gate open), then
+        // arm the gate for the applying refresh.
+        gate.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        executor.refresh_live_config().await.unwrap();
+        gate.entered
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gate.released
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        write_config(r#"{"version":1,"daemon":{"tools":{"groups":{"schedules":false}}}}"#);
+        let applying = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.refresh_live_config().await })
+        };
+        // Wait until the applying refresh parks in its tail.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.entered.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "applying refresh never reached the gate"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let fast = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            executor.refresh_live_config(),
+        )
+        .await
+        .expect("unchanged-fingerprint refresh queued behind the apply tail");
+        fast.unwrap();
+        gate.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        applying.await.unwrap().unwrap();
+        // The published policy is live: schedules disabled.
+        let err = executor.call("schedule_list", json!({})).await.unwrap_err();
+        assert_eq!(err.0, "unknown tool 'schedule_list'");
     }
 
     #[tokio::test]
