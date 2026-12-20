@@ -37,7 +37,9 @@ use crate::tasks::{
     ProviderSwitchSettings, QueuedMessage,
 };
 use crate::timeline::{TimelineItem, TimelineKind, TimelineProjection, TimelineStore};
-use crate::workspace::{Project, Workspace, WorkspaceKind, WorkspaceLabel, WorkspaceRegistry};
+use crate::workspace::{
+    Project, Workspace, WorkspaceKind, WorkspaceLabel, WorkspaceRegistry, WorkspaceSnapshot,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -2657,6 +2659,15 @@ impl<T> WeakEntryMap<T> {
     }
 }
 
+/// Published workspace read state: the snapshot pure reads
+/// serve from, plus a publish counter. Publishing swaps the
+/// whole `Arc` under the slot lock, so a reader always sees
+/// one complete committed state.
+struct WorkspaceSnapshotSlot {
+    snapshot: Arc<WorkspaceSnapshot>,
+    generation: u64,
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -2894,6 +2905,14 @@ struct Inner {
     /// registry itself move to a blocking thread by `Arc`
     /// clone instead of being taken out of the core.
     workspaces: Mutex<Arc<std::sync::Mutex<WorkspaceRegistry>>>,
+    /// Last published workspace read snapshot (see
+    /// [`WorkspaceSnapshot`]): every blocking registry
+    /// operation republishes it before completing, and pure
+    /// reads serve from it without taking either workspace
+    /// lock, so a read never queues behind a writer's flock
+    /// wait. The generation counts publishes, letting a
+    /// reader tell one committed state from the next.
+    workspace_snapshot: Arc<std::sync::RwLock<WorkspaceSnapshotSlot>>,
     /// Coalesces `refresh_external_state` and remembers the
     /// last disk fingerprint it merged, so repeated
     /// agent/workspace list reads stat the registry files
@@ -3310,6 +3329,10 @@ impl AgentsCore {
                 workspaces: Mutex::new(Arc::new(std::sync::Mutex::new(WorkspaceRegistry::new(
                     home.clone(),
                 )))),
+                workspace_snapshot: Arc::new(std::sync::RwLock::new(WorkspaceSnapshotSlot {
+                    snapshot: Arc::new(WorkspaceSnapshot::default()),
+                    generation: 0,
+                })),
                 external_refresh: Mutex::new(None),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
@@ -3347,8 +3370,12 @@ impl AgentsCore {
     /// runs to completion (`spawn_blocking` cannot be
     /// cancelled), so the caller loses the result but the
     /// mutation may still land. The inner std mutex then
-    /// serializes every later registry operation behind the
+    /// serializes every later registry mutation behind the
     /// dropped one, so data and apply order are preserved.
+    /// Pure reads do not queue behind it: they serve the
+    /// last published snapshot (see [`Self::workspace_read`]),
+    /// which the dropped operation republishes when it
+    /// completes on the blocking pool.
     async fn workspace_blocking<T, F>(&self, op: F) -> T
     where
         F: FnOnce(&mut WorkspaceRegistry) -> T + Send + 'static,
@@ -3376,9 +3403,22 @@ impl AgentsCore {
     {
         let guard = self.inner.workspaces.lock().await;
         let registry = guard.clone();
+        let snapshot_slot = self.inner.workspace_snapshot.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut registry = registry.lock().expect("workspace registry lock poisoned");
-            op(&mut registry, commit_guard.as_ref())
+            let result = op(&mut registry, commit_guard.as_ref());
+            // Publish before completing, inside the closure:
+            // the snapshot mirrors the registry state this
+            // operation left behind (committed mutation, load,
+            // refresh merge, or a rolled-back failure), and a
+            // dropped future cannot skip the publish.
+            let snapshot = Arc::new(registry.snapshot());
+            let mut slot = snapshot_slot
+                .write()
+                .expect("workspace snapshot lock poisoned");
+            slot.snapshot = snapshot;
+            slot.generation += 1;
+            result
         })
         .await
         .expect("workspace blocking task panicked");
@@ -3386,35 +3426,28 @@ impl AgentsCore {
         result
     }
 
-    /// In-memory workspace-registry read: the std lock is
-    /// taken briefly under the tokio guard, inline on the
-    /// async worker. Contention on the std lock is only
-    /// possible after a dropped `workspace_blocking` future
-    /// (see its caveat); that case waits on the blocking
-    /// pool instead of pinning the worker behind the
-    /// orphaned operation's flock wait.
+    /// Pure workspace read from the last published snapshot:
+    /// no workspace lock is taken, so a read never queues
+    /// behind a mutation's flock wait or fsync. The snapshot
+    /// is one complete committed state (published after each
+    /// blocking registry operation), so a read racing a
+    /// commit returns the fully-old or fully-new state,
+    /// never a mix. Read-your-writes holds for awaited
+    /// mutations: publishing happens inside the blocking
+    /// closure, before the mutation's future resolves.
     async fn workspace_read<T, F>(&self, op: F) -> T
     where
-        F: FnOnce(&WorkspaceRegistry) -> T + Send + 'static,
+        F: FnOnce(&WorkspaceSnapshot) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let guard = self.inner.workspaces.lock().await;
-        let registry = guard.clone();
-        match registry.try_lock() {
-            Ok(registry) => return op(&registry),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                panic!("workspace registry lock poisoned")
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        let result = tokio::task::spawn_blocking(move || {
-            let registry = registry.lock().expect("workspace registry lock poisoned");
-            op(&registry)
-        })
-        .await
-        .expect("workspace read task panicked");
-        drop(guard);
-        result
+        let snapshot = self
+            .inner
+            .workspace_snapshot
+            .read()
+            .expect("workspace snapshot lock poisoned")
+            .snapshot
+            .clone();
+        op(&snapshot)
     }
 
     /// Run one synchronous agent-registry operation on the
@@ -31132,15 +31165,88 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
+    /// Publishing swaps the whole snapshot: a reader holding
+    /// the pre-commit snapshot keeps the fully-old state
+    /// after the writer commits, the generation advances
+    /// only once the commit lands, and a fresh read sees the
+    /// fully-new state — never a mix of the two.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_snapshot_publishes_atomically_after_mutation_commits() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        core.set_workspace_title(&workspace.workspace_id, Some("Seed"))
+            .await
+            .unwrap();
+
+        let (held_snapshot, held_generation) = {
+            let slot = core.inner.workspace_snapshot.read().unwrap();
+            (slot.snapshot.clone(), slot.generation)
+        };
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &home.path().join("projects").join("registry.lock"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let mutation = {
+            let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+            tokio::spawn(async move { core.set_workspace_title(&wid, Some("New")).await })
+        };
+        let mut queued = false;
+        for _ in 0..400 {
+            if core.inner.workspaces.try_lock().is_err() && !mutation.is_finished() {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(queued, "mutation never queued on the workspace flock");
+        // While the writer waits, the published state is
+        // still the pre-commit one, generation included.
+        {
+            let slot = core.inner.workspace_snapshot.read().unwrap();
+            assert_eq!(slot.generation, held_generation);
+            assert_eq!(slot.snapshot.workspaces[0].title.as_deref(), Some("Seed"));
+        }
+        drop(external);
+        mutation.await.unwrap().unwrap();
+        {
+            let slot = core.inner.workspace_snapshot.read().unwrap();
+            assert!(
+                slot.generation > held_generation,
+                "publish generation did not advance after the commit"
+            );
+            assert_eq!(slot.snapshot.workspaces[0].title.as_deref(), Some("New"));
+        }
+        // The snapshot held across the commit is untouched:
+        // fully-old, never mixed with the new title.
+        assert_eq!(held_snapshot.workspaces[0].title.as_deref(), Some("Seed"));
+        assert_eq!(
+            core.list_workspaces(true).await[0].title.as_deref(),
+            Some("New")
+        );
+        core.stop().await.unwrap();
+    }
+
     /// Registry mutators run their flock wait + file IO on
     /// the blocking pool: on a current-thread runtime an
     /// unrelated timer still ticks while an external holder
     /// wedges `projects/registry.lock`. Dropping the first
     /// mutator's future releases the tokio guard while its
     /// blocking operation runs on; the inner std mutex must
-    /// still serialize the next mutator (and a read) behind
-    /// it, so the labels land in spawn order, not
-    /// interleaved or reordered.
+    /// still serialize the next mutator behind it, so the
+    /// labels land in spawn order, not interleaved or
+    /// reordered. A pure read does not queue behind either
+    /// mutator: it serves the last published snapshot (here
+    /// the pre-commit empty catalog) and a fresh read after
+    /// the commits sees both labels.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn workspace_label_create_waits_on_flock_without_blocking_worker_or_reordering() {
@@ -31207,7 +31313,17 @@ mod queue_track_tests {
             !second.is_finished(),
             "second create must queue behind the dropped first"
         );
-        assert!(!read.is_finished(), "read must queue behind both mutators");
+        // The read serves the last published snapshot instead
+        // of queueing: neither mutator has committed, so the
+        // catalog it sees is still empty.
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .expect("read queued behind the flock-waiting mutators")
+            .unwrap();
+        assert!(
+            listed.is_empty(),
+            "read during the flock hold must serve the pre-commit snapshot, got {listed:?}"
+        );
         drop(external);
         let second_label = tokio::time::timeout(std::time::Duration::from_secs(5), second)
             .await
@@ -31215,10 +31331,7 @@ mod queue_track_tests {
             .unwrap()
             .unwrap();
         assert_eq!(second_label.name, "second");
-        let listed = tokio::time::timeout(std::time::Duration::from_secs(5), read)
-            .await
-            .expect("read did not finish after flock release")
-            .unwrap();
+        let listed = core.list_workspace_labels().await;
         let names: Vec<&str> = listed.iter().map(|label| label.name.as_str()).collect();
         assert_eq!(names, ["first", "second"]);
         // Persisted in the same order the mutators applied.
