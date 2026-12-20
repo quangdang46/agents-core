@@ -8819,7 +8819,11 @@ impl AgentsCore {
         }
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
-        let timeline = self.timeline_snapshot(id).await;
+        // Count, don't clone: the run result carries the
+        // mirror length, and its only production reader
+        // reports that length. Deep-cloning the mirror
+        // here cost up to 4096 rows per turn for a number.
+        let timeline_count = self.timeline_mirror_len(id).await;
         self.notify_parent_finished(id, success, generation);
         turn_guard.disarm();
 
@@ -8827,7 +8831,7 @@ impl AgentsCore {
             session_id: session.id().unwrap_or_default(),
             final_text,
             usage,
-            timeline,
+            timeline_count,
             canceled,
             code: if failed.is_some() {
                 Some(failed_code.unwrap_or_else(|| "turn_failed".into()))
@@ -9182,6 +9186,17 @@ impl AgentsCore {
                     .await;
             }
         });
+    }
+
+    /// Mirror row count without cloning the rows: the
+    /// settle path reports this as the run result's
+    /// `timeline_count`.
+    async fn timeline_mirror_len(&self, agent_id: &str) -> usize {
+        let projections = self.inner.projections.lock().await;
+        projections
+            .get(agent_id)
+            .map(|p| p.rows().len())
+            .unwrap_or(0)
     }
 
     async fn timeline_snapshot(&self, agent_id: &str) -> Vec<TimelineItem> {
@@ -17347,7 +17362,7 @@ mod idle_collection_tests {
                 session_id: "fake".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -19290,7 +19305,7 @@ mod idle_collection_tests {
         // timeline reads its length.
         let (result, cloned) = run_turn_after_seeding_rows(3).await;
         assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
-        assert_eq!(result.timeline.len(), 4);
+        assert_eq!(result.timeline_count, 4);
     }
 
     #[tokio::test]
@@ -19298,7 +19313,7 @@ mod idle_collection_tests {
         // 299 seeded rows + the turn's user-message row = 300.
         let (result, cloned) = run_turn_after_seeding_rows(299).await;
         assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
-        assert_eq!(result.timeline.len(), 300);
+        assert_eq!(result.timeline_count, 300);
     }
 
     #[tokio::test]
@@ -21617,7 +21632,7 @@ mod start_mode_tests {
                 session_id: "counting".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -24818,7 +24833,7 @@ mod start_mode_tests {
                 session_id: "gated".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -25721,7 +25736,7 @@ mod provider_options_tests {
                 session_id: "strict-session".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -27152,7 +27167,7 @@ mod turn_event_budget_tests {
                 session_id: format!("flood-{}", self.index),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -27404,7 +27419,7 @@ mod pending_permission_settle_tests {
                 session_id: "unanswered".into(),
                 final_text: String::new(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled,
                 error,
                 code: None,
@@ -28016,7 +28031,7 @@ mod queue_track_tests {
                 session_id: "queue-fake".into(),
                 final_text: format!("done: {prompt}"),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
