@@ -51,6 +51,13 @@ CREATE TABLE IF NOT EXISTS agent_request_receipts (
 );
 ";
 
+/// Receipt journal schema v2: index for the completed-receipt
+/// retention sweep (`state = 'completed' AND updated_at < ?`).
+pub const RECEIPTS_SCHEMA_V2: &str = "
+CREATE INDEX IF NOT EXISTS agent_request_receipts_state_updated
+  ON agent_request_receipts (state, updated_at);
+";
+
 /// Lifecycle state of one receipt row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptState {
@@ -198,6 +205,17 @@ impl ReceiptStore {
             tx.execute_batch(RECEIPTS_SCHEMA_V1)?;
             tx.execute(
                 "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 1, 1) \
+                 ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
+                 min_reader_version = excluded.min_reader_version",
+                params![RECEIPTS_MODULE],
+            )?;
+        }
+        if version < 2 {
+            // v2 only adds the sweep index; a v1 reader can
+            // still read every row, so min_reader stays 1.
+            tx.execute_batch(RECEIPTS_SCHEMA_V2)?;
+            tx.execute(
+                "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 2, 1) \
                  ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
                  min_reader_version = excluded.min_reader_version",
                 params![RECEIPTS_MODULE],
@@ -463,8 +481,9 @@ impl ReceiptStore {
     /// For agent deletion: prompt receipts are scoped to the
     /// agent id, and the id is never reused, so its rows are
     /// residue once the agent is gone. Other scopes (daemon-wide
-    /// creation keys) are untouched. No retention policy lives
-    /// here: this only runs for a scope the caller owns.
+    /// creation keys) are untouched. Retention of completed
+    /// receipts is [`Self::sweep_completed_batch`]'s job; this
+    /// only runs for a scope the caller owns.
     pub fn delete_scope(&self, namespace: &str, scope_id: &str) -> Result<usize, StoreError> {
         let changed = self.conn.execute(
             "DELETE FROM agent_request_receipts \
@@ -489,8 +508,33 @@ impl ReceiptStore {
         cutoff: &str,
         batch: usize,
     ) -> Result<usize, StoreError> {
-        let _ = (namespaces, cutoff, batch);
-        Ok(0)
+        if namespaces.is_empty() || batch == 0 {
+            return Ok(0);
+        }
+        let placeholders = (0..namespaces.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Delete by rowid through an oldest-first subquery so
+        // the batch bound holds however many rows are eligible;
+        // the (state, updated_at) index serves the scan.
+        let sql = format!(
+            "DELETE FROM agent_request_receipts \
+             WHERE rowid IN ( \
+               SELECT rowid FROM agent_request_receipts \
+               WHERE state = 'completed' AND updated_at < ?1 \
+                 AND namespace IN ({placeholders}) \
+               ORDER BY updated_at, namespace, scope_id, key \
+               LIMIT ?2 \
+             )"
+        );
+        let batch_i64 = i64::try_from(batch).unwrap_or(i64::MAX);
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&cutoff, &batch_i64];
+        for namespace in namespaces {
+            values.push(namespace);
+        }
+        let changed = self.conn.execute(&sql, values.as_slice())?;
+        Ok(changed)
     }
 }
 

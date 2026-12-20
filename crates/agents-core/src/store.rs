@@ -1276,6 +1276,22 @@ impl SqliteTimeline {
             .delete_admitted(namespace, scope_id, key)
             .map_err(store_error)
     }
+
+    /// One batch of the completed-receipt retention sweep
+    /// (see `ReceiptStore::sweep_completed_batch`): deletes
+    /// up to `batch` completed receipts in `namespaces` older
+    /// than `cutoff`.
+    pub fn sweep_completed_receipts(
+        &self,
+        namespaces: &[&str],
+        cutoff: &str,
+        batch: usize,
+    ) -> Result<usize> {
+        self.store
+            .receipts()
+            .sweep_completed_batch(namespaces, cutoff, batch)
+            .map_err(store_error)
+    }
 }
 
 #[cfg(test)]
