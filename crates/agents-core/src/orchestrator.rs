@@ -23085,6 +23085,50 @@ mod schedule_safety_tests {
         }
     }
 
+    #[tokio::test]
+    async fn load_schedules_keeps_below_floor_legacy_schedule_and_fires_it() {
+        let home = tempfile::tempdir().unwrap();
+        let writer = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let created = writer
+            .create_schedule(
+                "legacy below floor".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let mut legacy = created.clone();
+        legacy.cadence = ScheduleCadence::Every { every_ms: 500 };
+        legacy.created_at = Utc::now() - chrono::Duration::seconds(2);
+        legacy.updated_at = legacy.created_at;
+        legacy.next_run_at = Some(legacy.created_at + chrono::Duration::milliseconds(500));
+        legacy.max_runs = Some(1);
+        writer.persist_schedule(&legacy).unwrap();
+
+        // A fresh core exercises the daemon's real schedule load
+        // path, including its invalid-file skip decision.
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.load_schedules().await.unwrap();
+        let loaded = core
+            .get_schedule(&legacy.id)
+            .await
+            .expect("below-floor legacy schedule was skipped on load");
+        assert_eq!(loaded.cadence, ScheduleCadence::Every { every_ms: 500 });
+        assert_eq!(loaded.status, ScheduleStatus::Active);
+        assert!(loaded.next_run_at.is_some());
+
+        core.tick_schedules(Utc::now()).await;
+        for _ in 0..100 {
+            if core.inner.schedule_running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let fired = core.get_schedule(&legacy.id).await.unwrap();
+        assert_eq!(fired.total_runs, 1, "legacy schedule was not claimed");
+        assert_eq!(fired.runs.len(), 1, "legacy schedule did not fire");
+    }
+
     #[test]
     fn schedules_disk_fingerprint_tracks_json_stat_only() {
         let home = tempfile::tempdir().unwrap();
