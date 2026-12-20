@@ -790,6 +790,197 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_line_after_staging_batch_flush_leaves_scope_untouched() {
+        // 9000 valid rows cross the 8192-row staging batch
+        // bound, so at least one staging batch has committed
+        // to the TEMP table before the corrupt final line is
+        // read. The committed batches must not leak: the
+        // pre-existing scope stays byte-identical, staging is
+        // dropped, and the retry with the line fixed imports
+        // the whole file.
+        use std::io::Write as _;
+        const ROWS: i64 = 9_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v1"}"#,
+                r#"{"seq":2,"timestamp":"2026-12-11T10:00:01.000Z","type":"system","text":"v1b"}"#,
+            ],
+        );
+        migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        let head_before = store.head("agent-1").unwrap().unwrap();
+        let rows_before = store.read_rows("agent-1").unwrap();
+
+        let write_rows = |path: &Path, tail: &str| {
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+            for seq in 1..=ROWS {
+                writeln!(
+                    writer,
+                    r#"{{"seq":{seq},"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"row {seq}"}}"#
+                )
+                .unwrap();
+            }
+            writeln!(writer, "{tail}").unwrap();
+            writer.flush().unwrap();
+        };
+        write_rows(&path, "not json");
+        let err = migrate_jsonl_file(&path, &store, "agent-1").unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("line {}", ROWS + 1)),
+            "{err}"
+        );
+        assert_eq!(store.head("agent-1").unwrap().unwrap(), head_before);
+        assert_eq!(store.read_rows("agent-1").unwrap(), rows_before);
+        assert_eq!(staging_table_count(&store), 0);
+
+        write_rows(
+            &path,
+            &format!(
+                r#"{{"seq":{},"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"last"}}"#,
+                ROWS + 1
+            ),
+        );
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, (ROWS + 1) as usize);
+        assert_eq!(report.rows_imported, (ROWS + 1) as usize);
+        assert_eq!((report.max_seq, report.next_seq), (ROWS + 1, ROWS + 2));
+        assert_eq!(staging_table_count(&store), 0);
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!((head.seq, head.size), (ROWS + 1, ROWS + 1));
+        let page = store
+            .fetch(
+                "agent-1",
+                serde_json::json!({"direction": "tail", "limit": 1}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["seqStart"], ROWS + 1);
+        assert_eq!(rows[0]["item"]["text"], "last");
+    }
+
+    #[test]
+    fn migration_duplicate_heavy_collapses_to_unique_seqs() {
+        // 200k lines over 10 unique seqs (~150 bytes per line,
+        // so the 16MiB staging byte bound also flushes
+        // mid-stream): staging collapses duplicates by seq,
+        // the later line wins, and only the 10 unique rows
+        // import.
+        use std::io::Write as _;
+        const LINES: i64 = 200_000;
+        const UNIQUE: i64 = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-1.jsonl");
+        {
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            let pad = "x".repeat(64);
+            for i in 0..LINES {
+                let seq = i % UNIQUE + 1;
+                writeln!(
+                    writer,
+                    r#"{{"seq":{seq},"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"v{i}-{pad}"}}"#
+                )
+                .unwrap();
+            }
+            writer.flush().unwrap();
+        }
+        let store = SqliteStore::open_in_memory().unwrap();
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.lines_read, LINES as usize);
+        assert_eq!(report.rows_imported, UNIQUE as usize);
+        assert_eq!((report.max_seq, report.next_seq), (UNIQUE, UNIQUE + 1));
+        assert_eq!(staging_table_count(&store), 0);
+        let head = store.head("agent-1").unwrap().unwrap();
+        assert_eq!((head.seq, head.size), (UNIQUE, UNIQUE));
+        let rows = store.read_rows("agent-1").unwrap();
+        assert_eq!(rows.len(), UNIQUE as usize);
+        // Later duplicate wins: seq s was last written by
+        // line index 199990 + (s - 1).
+        for (index, row) in rows.iter().enumerate() {
+            let seq = index as i64 + 1;
+            assert_eq!(row["seqStart"], seq);
+            let text = row["item"]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("v{}-", 199_990 + seq - 1)),
+                "seq {seq} text {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_line_cap_boundary() {
+        // The cap counts raw line bytes as read, terminator
+        // included: a line of exactly MAX_JSONL_LINE_BYTES
+        // imports; one byte more fails cleanly with the
+        // pre-existing scope untouched and staging dropped.
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let path = write_jsonl(
+            dir.path(),
+            "agent-1",
+            &[
+                r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"system","text":"before"}"#,
+            ],
+        );
+        migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+
+        let prefix = r#"{"seq":1,"timestamp":"2026-12-11T10:00:00.000Z","type":"assistant_message","message_id":"a1","text":""#;
+        let suffix = "\"}";
+        let write_capped = |path: &Path, total_line_bytes: usize| -> usize {
+            // total includes the trailing newline.
+            let pad_len = total_line_bytes - 1 - prefix.len() - suffix.len();
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+            writer.write_all(prefix.as_bytes()).unwrap();
+            let chunk = [b'a'; 1024 * 1024];
+            let mut remaining = pad_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                writer.write_all(&chunk[..n]).unwrap();
+                remaining -= n;
+            }
+            writer.write_all(suffix.as_bytes()).unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+            pad_len
+        };
+
+        let pad_len = write_capped(&path, MAX_JSONL_LINE_BYTES);
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.rows_imported, 1);
+        let head_at_cap = store.head("agent-1").unwrap().unwrap();
+        assert_eq!((head_at_cap.seq, head_at_cap.size), (1, 1));
+        // The full text landed (stored as a JSON string, so
+        // its length is the pad plus the two quotes).
+        let text_len: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row("SELECT LENGTH(text_json) FROM timeline_text", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(text_len, (pad_len + 2) as i64);
+        assert_eq!(staging_table_count(&store), 0);
+
+        write_capped(&path, MAX_JSONL_LINE_BYTES + 1);
+        let err = migrate_jsonl_file(&path, &store, "agent-1").unwrap_err();
+        assert!(err.to_string().contains("line cap"), "{err}");
+        assert_eq!(store.head("agent-1").unwrap().unwrap(), head_at_cap);
+        assert_eq!(staging_table_count(&store), 0);
+        let text_len_after: i64 = store
+            .timeline_backend()
+            .connection()
+            .query_row("SELECT LENGTH(text_json) FROM timeline_text", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(text_len_after, text_len);
+    }
+
+    #[test]
     fn migration_empty_file_replaces_scope_with_empty() {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open_in_memory().unwrap();
