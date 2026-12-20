@@ -42,7 +42,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
@@ -2683,6 +2683,11 @@ struct Inner {
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
+    /// Global retained-bytes budget across all mirrors
+    /// ([`crate::timeline::MAX_TOTAL_MIRROR_BYTES`] in
+    /// production). Atomic so tests can inject a small
+    /// budget without allocating the production one.
+    mirror_budget_bytes: AtomicUsize,
     /// Test-only count of mirror rows deep-cloned by
     /// `timeline_snapshot`, so settle-path tests can pin
     /// "count, don't clone" without timing assertions.
@@ -3230,6 +3235,7 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
+                mirror_budget_bytes: AtomicUsize::new(crate::timeline::MAX_TOTAL_MIRROR_BYTES),
                 #[cfg(test)]
                 snapshot_cloned_rows: std::sync::atomic::AtomicUsize::new(0),
                 timeline_locks: Mutex::new(WeakEntryMap::new()),
@@ -31634,6 +31640,99 @@ mod stream_output_batch_tests {
                 "failed".to_string(),
             ]
         );
+        core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mirror_global_budget_tests {
+    use super::*;
+
+    /// One appended row: 1000 text bytes + 256 overhead in
+    /// the mirror's approximate accounting.
+    const ROW_BYTES: usize = 1256;
+
+    async fn started_core_with_budget(budget: usize) -> (AgentsCore, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.inner
+            .mirror_budget_bytes
+            .store(budget, Ordering::SeqCst);
+        core.start().await.unwrap();
+        (core, home)
+    }
+
+    fn row_text(agent: &str, index: usize) -> String {
+        let mut text = format!("{agent}-{index}");
+        text.push_str(&"x".repeat(1000 - text.len()));
+        text
+    }
+
+    async fn append_rows(core: &AgentsCore, agent: &str, count: usize) {
+        for i in 0..count {
+            core.append_timeline_item(
+                agent,
+                TimelineItem::new(
+                    Some("t1".into()),
+                    TimelineKind::AssistantMessage {
+                        message_id: format!("{agent}-m{i}"),
+                        text: row_text(agent, i),
+                    },
+                ),
+            )
+            .await;
+        }
+    }
+
+    async fn total_retained(core: &AgentsCore) -> usize {
+        core.inner
+            .projections
+            .lock()
+            .await
+            .values()
+            .map(|p| p.retained_bytes())
+            .sum()
+    }
+
+    async fn kept_indices(core: &AgentsCore, agent: &str) -> Vec<usize> {
+        core.timeline_snapshot(agent)
+            .await
+            .iter()
+            .map(|item| match &item.kind {
+                TimelineKind::AssistantMessage { text, .. } => text
+                    .trim_end_matches('x')
+                    .rsplit('-')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+                other => panic!("unexpected row kind {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Per-agent caps alone let N agents retain N × 32 MiB.
+    /// With a 6000-byte global budget, three agents appending
+    /// four 1256-byte rows each (15072 bytes total) must
+    /// settle at or under the budget, evicting oldest rows
+    /// from the largest mirror first (ties: smallest agent
+    /// id) and always keeping each agent's newest rows.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn global_budget_bounds_total_retained_mirror_bytes() {
+        let (core, _home) = started_core_with_budget(6000).await;
+        append_rows(&core, "agent-a", 4).await;
+        append_rows(&core, "agent-b", 4).await;
+        append_rows(&core, "agent-c", 4).await;
+        let total = total_retained(&core).await;
+        assert!(
+            total <= 6000,
+            "retained mirror bytes {total} exceed the 6000-byte global budget"
+        );
+        assert_eq!(total, 4 * ROW_BYTES, "four rows survive the budget");
+        assert_eq!(kept_indices(&core, "agent-a").await, vec![3]);
+        assert_eq!(kept_indices(&core, "agent-b").await, vec![3]);
+        assert_eq!(kept_indices(&core, "agent-c").await, vec![2, 3]);
         core.stop().await.unwrap();
     }
 }
