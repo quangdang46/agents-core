@@ -275,6 +275,16 @@ struct OutBudget {
     dead: AtomicBool,
 }
 
+impl Drop for OutBudget {
+    fn drop(&mut self) {
+        // The physical socket is gone: its floor reserve lifts
+        // for the remaining borrowers.
+        if let Some(global) = &self.global {
+            global.physicals.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl OutBudget {
     fn release(&self, bytes: usize) {
         let _guard = self.lock.lock().unwrap();
@@ -290,13 +300,34 @@ impl OutBudget {
         }
     }
 
-    /// Whether `len` more bytes fit the global account on top
-    /// of `global_base` (current global queued minus any
-    /// reservation being replaced). Caller holds both locks.
-    fn global_fits(&self, global_base: usize, len: usize) -> bool {
+    /// Whether `len` more bytes may be admitted on top of
+    /// `global_base` (current global queued minus any
+    /// reservation being replaced), landing this socket at
+    /// `new_socket_queued`. Caller holds both locks.
+    ///
+    /// Fairness: a frame landing within this socket's
+    /// guaranteed floor needs only the hard daemon-wide cap.
+    /// A borrowing frame (landing past the floor) must also
+    /// leave one floor reserved for every other registered
+    /// physical socket, so slow consumers borrowing the
+    /// global budget cannot starve a quiet socket below its
+    /// floor. With one socket registered the reserve is
+    /// zero and borrowing reaches the full global budget.
+    fn global_fits(&self, global_base: usize, len: usize, new_socket_queued: usize) -> bool {
         match &self.global {
             None => true,
-            Some(global) => global_base.saturating_add(len) <= global.budget,
+            Some(global) => {
+                let landed = global_base.saturating_add(len);
+                if landed > global.budget {
+                    return false;
+                }
+                if new_socket_queued <= global.floor {
+                    return true;
+                }
+                let others = global.physicals.load(Ordering::SeqCst).saturating_sub(1);
+                let reserve = global.floor.saturating_mul(others).min(global.budget);
+                landed <= global.budget - reserve
+            }
         }
     }
 
@@ -423,6 +454,9 @@ impl Out {
     /// A physical socket's outbound queue, also reserving
     /// against the daemon-wide account.
     pub fn channel_with_global(budget: usize, global: Option<Arc<GlobalOutbound>>) -> OutChannel {
+        if let Some(global) = &global {
+            global.physicals.fetch_add(1, Ordering::SeqCst);
+        }
         Self::channel_with_budget(Arc::new(OutBudget {
             queued: Arc::new(AtomicUsize::new(0)),
             budget,
@@ -477,7 +511,11 @@ impl Out {
         let global_queued = self.state.budget_state.global_queued();
         if !is_close
             && (queued.saturating_add(len) > self.state.budget_state.budget
-                || !self.state.budget_state.global_fits(global_queued, len))
+                || !self.state.budget_state.global_fits(
+                    global_queued,
+                    len,
+                    queued.saturating_add(len),
+                ))
         {
             self.state.overflowed.store(true, Ordering::SeqCst);
             let _ = self.state.overflow_tx.send(true);
@@ -517,7 +555,10 @@ impl Out {
         let queued = self.state.budget_state.queued.load(Ordering::SeqCst);
         let global_queued = self.state.budget_state.global_queued();
         if queued.saturating_add(len) > self.state.budget_state.budget
-            || !self.state.budget_state.global_fits(global_queued, len)
+            || !self
+                .state
+                .budget_state
+                .global_fits(global_queued, len, queued.saturating_add(len))
         {
             return false;
         }
@@ -569,7 +610,10 @@ impl Out {
             return Err(());
         }
         if base.saturating_add(len) > self.state.budget_state.budget
-            || !self.state.budget_state.global_fits(global_base, len)
+            || !self
+                .state
+                .budget_state
+                .global_fits(global_base, len, base.saturating_add(len))
         {
             // The channel frame's reservation is released with
             // the refusal; its forwarder drains the rest.
@@ -863,7 +907,17 @@ impl SessionState {
     /// physical session's accounts instead of multiplying
     /// them. Called by channel admission before the channel
     /// session is published.
-    pub fn inherit_physical_budgets(&mut self, _physical: &mut SessionState) {}
+    pub fn inherit_physical_budgets(&mut self, physical: &mut SessionState) {
+        self.long_rpc_slots = Some(
+            physical
+                .long_rpc_slots
+                .get_or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(MAX_LONG_RPCS_PER_SESSION))
+                })
+                .clone(),
+        );
+        self.physical_inbound = Some(physical.physical_inbound_budget());
+    }
 
     pub fn is_subscribed(&self, agent_id: &str) -> bool {
         self.subscriptions.contains(&None)
@@ -1091,7 +1145,12 @@ impl PreAuthLimiter {
     /// already holds `cap` slots. Dropping the guard (on
     /// authentication or connection end) frees the slot.
     pub fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<PreAuthGuard> {
-        let _ = ip;
+        let mut counts = self.counts.lock().unwrap();
+        let held = counts.entry(ip).or_insert(0);
+        if *held >= self.cap {
+            return None;
+        }
+        *held += 1;
         Some(PreAuthGuard {
             limiter: self.clone(),
             ip,
@@ -1108,8 +1167,13 @@ pub struct PreAuthGuard {
 
 impl Drop for PreAuthGuard {
     fn drop(&mut self) {
-        let _ = &self.limiter;
-        let _ = self.ip;
+        let mut counts = self.limiter.counts.lock().unwrap();
+        if let Some(held) = counts.get_mut(&self.ip) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                counts.remove(&self.ip);
+            }
+        }
     }
 }
 /// Concurrent forge CLI operations per session / daemon-wide.
@@ -2767,6 +2831,30 @@ pub async fn handle_inbound(
                     out,
                     close_code::THROTTLED,
                     "daemon inbound budget exceeded; retry",
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // Per-physical-connection parse cap, charged alongside
+    // the daemon-wide account: one socket (with all its
+    // virtual channels' retained clones) cannot hold more
+    // than its physical share of parse memory. Same refusal
+    // shape as the global budget.
+    let _physical_inbound_guard = if authenticated {
+        let physical = session.lock().await.physical_inbound_budget();
+        match physical.try_acquire_json(raw.as_bytes()) {
+            Some(guard) => Some(guard),
+            None => {
+                close_session(
+                    &ctx.registry,
+                    session,
+                    out,
+                    close_code::THROTTLED,
+                    "connection inbound budget exceeded; retry",
                 )
                 .await;
                 return;
@@ -5988,6 +6076,20 @@ async fn dispatch_admitted(
             );
             return;
         };
+        // The retained clone also charges this physical
+        // connection's parse account (shared with its virtual
+        // channels), so channel churn cannot multiply the
+        // retained-parse share of one socket.
+        let physical_inbound = session.lock().await.physical_inbound_budget();
+        let Some(physical_inbound_guard) = physical_inbound.try_acquire(body_bytes.max(1)) else {
+            err(
+                out,
+                request_id,
+                "resource_limit",
+                "connection inbound budget exceeded; retry",
+            );
+            return;
+        };
         let (ctx, session, out, msg_type, request_id, body) = (
             ctx.clone(),
             session.clone(),
@@ -6001,6 +6103,7 @@ async fn dispatch_admitted(
             // daemon-wide); dropped on finish or abort.
             let _permits = permits;
             let _inbound_guard = inbound_guard;
+            let _physical_inbound_guard = physical_inbound_guard;
             dispatch_admitted_inner(
                 &ctx,
                 &session,
@@ -6616,7 +6719,19 @@ async fn dispatch_admitted_inner(
                         );
                         return;
                     };
-                    Some((permits, inbound_guard))
+                    let physical_inbound = session.lock().await.physical_inbound_budget();
+                    let Some(physical_inbound_guard) =
+                        physical_inbound.try_acquire(prompt.len().saturating_add(64))
+                    else {
+                        err(
+                            out,
+                            request_id,
+                            "resource_limit",
+                            "connection inbound budget exceeded; retry",
+                        );
+                        return;
+                    };
+                    Some((permits, inbound_guard, physical_inbound_guard))
                 }
             };
             // Create + initial-turn registration as one
@@ -6652,7 +6767,8 @@ async fn dispatch_admitted_inner(
                     }
                 };
                 let agent_id = record.id.clone();
-                if let (Some(prompt), Some((permits, inbound_guard))) = (prompt, detached_admission)
+                if let (Some(prompt), Some((permits, inbound_guard, physical_inbound_guard))) =
+                    (prompt, detached_admission)
                 {
                     let core = detached_ctx.core.clone();
                     let run_id = agent_id.clone();
@@ -6665,6 +6781,7 @@ async fn dispatch_admitted_inner(
                     spawn_long_rpc(&detached_session, async move {
                         let _permits = permits;
                         let _inbound_guard = inbound_guard;
+                        let _physical_inbound_guard = physical_inbound_guard;
                         let _ = core.run_agent(&run_id, &prompt).await;
                     })
                     .await;
@@ -15543,11 +15660,11 @@ mod hostlink_daemon_tests {
     #[test]
     fn physical_parse_budget_aggregates_across_channels() {
         // The physical session and its channel charge one
-        // 300-byte account: together they cannot pass it,
+        // 700-byte account: together they cannot pass it,
         // even though each charge alone fits.
         let mut physical = SessionState {
             authenticated: true,
-            physical_inbound: Some(GlobalInbound::new(300)),
+            physical_inbound: Some(GlobalInbound::new(700)),
             ..Default::default()
         };
         let mut channel = SessionState {
@@ -15556,7 +15673,7 @@ mod hostlink_daemon_tests {
             ..Default::default()
         };
         channel.inherit_physical_budgets(&mut physical);
-        let frame = format!("{{\"k\":\"{}\"}}", "x".repeat(150));
+        let frame = format!("{{\"k\":\"{}\"}}", "x".repeat(200));
         let _g1 = physical
             .physical_inbound_budget()
             .try_acquire_json(frame.as_bytes())
@@ -15571,7 +15688,7 @@ mod hostlink_daemon_tests {
         // A different physical connection has its own account.
         let mut other = SessionState {
             authenticated: true,
-            physical_inbound: Some(GlobalInbound::new(300)),
+            physical_inbound: Some(GlobalInbound::new(700)),
             ..Default::default()
         };
         assert!(other

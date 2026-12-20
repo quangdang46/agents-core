@@ -1162,6 +1162,10 @@ impl Daemon {
 
         let handshake = Arc::new(self.handshake_policy().await);
         let connection_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        // Per-IP pre-auth cap: one source may hold at most
+        // MAX_PREAUTH_PER_IP unauthenticated sockets; the slot
+        // releases when the session authenticates.
+        let pre_auth = crate::rpc::PreAuthLimiter::new(crate::rpc::MAX_PREAUTH_PER_IP);
         // Cap refusals are unauthenticated-peer-driven; log
         // them coalesced, not one line per refused connect.
         let mut cap_log = CoalescedLog::new(Duration::from_secs(60));
@@ -1198,6 +1202,21 @@ impl Daemon {
                             continue;
                         }
                     };
+                    let pre_auth_guard = match pre_auth.try_acquire(addr.ip()) {
+                        Some(guard) => guard,
+                        None => {
+                            if let Some(suppressed) =
+                                cap_log.check(std::time::Instant::now())
+                            {
+                                eprintln!(
+                                    "daemon: pre-auth cap {} per IP reached; refusing {addr} ({suppressed} similar refusals suppressed)",
+                                    crate::rpc::MAX_PREAUTH_PER_IP
+                                );
+                            }
+                            drop(stream);
+                            continue;
+                        }
+                    };
                     let permit = match connection_slots.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -1224,8 +1243,16 @@ impl Daemon {
                     let gate = gate_rx.clone();
                     conns.spawn(async move {
                         let _permit = permit;
-                        if let Err(e) =
-                            serve_connection(stream, addr, ctx, registry, handshake, gate).await
+                        if let Err(e) = serve_connection(
+                            stream,
+                            addr,
+                            ctx,
+                            registry,
+                            handshake,
+                            gate,
+                            pre_auth_guard,
+                        )
+                        .await
                         {
                             eprintln!("daemon: connection {addr} ended with error: {e}");
                         }
@@ -1988,6 +2015,7 @@ async fn serve_connection(
     registry: SessionRegistry,
     handshake: Arc<HandshakePolicy>,
     mut gate: watch::Receiver<StartupGate>,
+    pre_auth_guard: crate::rpc::PreAuthGuard,
 ) -> std::io::Result<()> {
     if !ctx.auth_required {
         // Defense in depth for the unsafe no-auth mode: owner
@@ -2110,12 +2138,17 @@ async fn serve_connection(
         conn_id: Some(conn_id),
         peer_ip: Some(addr.ip()),
         pending_bearer: bearer,
+        // Held until hello admission releases it (see
+        // `SessionState::admit`); the no-auth path below
+        // starts authenticated and drops it instead.
+        pre_auth_guard: Some(pre_auth_guard),
         ..Default::default()
     };
     if !ctx.auth_required {
         // Unsafe opt-in (loopback-only, enforced at bind): the session
         // starts admitted as owner, matching the legacy no-auth daemon.
         initial.authenticated = true;
+        initial.pre_auth_guard = None;
         initial.permissions = owner_permissions().into_iter().collect();
     }
     let session = Arc::new(Mutex::new(initial));
