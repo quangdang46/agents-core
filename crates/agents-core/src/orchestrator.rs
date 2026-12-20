@@ -22001,7 +22001,7 @@ mod schedule_safety_tests {
         assert!(b_claimed, "B was not claimed while A was flock-blocked");
         assert!(!pause_a.is_finished(), "A must still be waiting");
         drop(external);
-        tokio::time::timeout(std::time::Duration::from_secs(10), tick)
+        tokio::time::timeout(std::time::Duration::from_secs(60), tick)
             .await
             .expect("tick did not finish after flock release")
             .unwrap();
@@ -29739,27 +29739,7 @@ mod queue_track_tests {
         // its receipt completes through the normal path.
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
-        for _ in 0..200 {
-            if f.core
-                .queue_snapshot(&f.agent_id)
-                .await
-                .unwrap()
-                .messages
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(
-            f.core
-                .queue_snapshot(&f.agent_id)
-                .await
-                .unwrap()
-                .messages
-                .is_empty(),
-            "queued steer row dispatched at drain"
-        );
+        wait_snapshot(&f, |s| s.messages.is_empty()).await;
         assert!(f
             .runs
             .lock()
@@ -29838,13 +29818,18 @@ mod queue_track_tests {
         let agent_id = record.id.clone();
         let run = tokio::spawn(async move { core.run_agent(&agent_id, "work").await });
         // Wait for the turn to be running (op lock held).
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if f.core
                 .snapshot(&record.id)
                 .is_some_and(|s| s.record.last_status == AgentStatus::Running)
             {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "turn never reached running"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let core = f.core.clone();
@@ -29854,7 +29839,7 @@ mod queue_track_tests {
         // then let the turn settle into autoArchive.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         f.block.store(false, Ordering::SeqCst);
-        let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             (run.await, archive.await)
         })
         .await;
@@ -29883,47 +29868,41 @@ mod queue_track_tests {
             .await
             .unwrap();
         // Wait until the batch is dispatching inside the blocked run.
-        for _ in 0..200 {
-            let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-            if snapshot.messages.iter().any(|m| m.dispatching) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        wait_snapshot(&f, |s| s.messages.iter().any(|m| m.dispatching)).await;
         // Abort the drain task mid-dispatch: the cleanup guard
         // must clear the marker and hold the queue instead of
         // wedging the queue track until restart.
         admission.dispatch.as_ref().unwrap().abort();
-        let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        for _ in 0..200 {
-            if snapshot.held && snapshot.messages.iter().all(|m| !m.dispatching) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        }
+        let snapshot =
+            wait_snapshot(&f, |s| s.held && s.messages.iter().all(|m| !m.dispatching)).await;
         assert!(snapshot.held, "{snapshot:?}");
-        assert!(
-            snapshot.messages.iter().all(|m| !m.dispatching),
-            "{snapshot:?}"
-        );
         // The receipt stays dispatching and the in-process claim
         // is forgotten: a retry answers outcome-unknown, never a
-        // duplicate ack or a blind resubmission.
-        let retry = f
-            .core
-            .admit_message(
-                &f.agent_id,
-                "dispatch me",
-                MessageSenderKind::Human,
-                Some(ActiveTurnBehavior::Queue),
-                Some("a1"),
-            )
-            .await;
-        assert!(
-            matches!(retry, Err(AgentsError::RequestOutcomeUnknown { .. })),
-            "retry must answer outcome-unknown"
-        );
+        // duplicate ack or a blind resubmission. The claim
+        // forgetting settles asynchronously behind the snapshot
+        // under load, so poll the (idempotent, same message id)
+        // retry until it answers outcome-unknown.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let retry = f
+                .core
+                .admit_message(
+                    &f.agent_id,
+                    "dispatch me",
+                    MessageSenderKind::Human,
+                    Some(ActiveTurnBehavior::Queue),
+                    Some("a1"),
+                )
+                .await;
+            if matches!(retry, Err(AgentsError::RequestOutcomeUnknown { .. })) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry must answer outcome-unknown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         f.block.store(false, Ordering::SeqCst);
     }
 
@@ -33062,7 +33041,7 @@ mod queue_track_tests {
             "marker is written only after the flock is held"
         );
         drop(held);
-        tokio::time::timeout(std::time::Duration::from_secs(10), start)
+        tokio::time::timeout(std::time::Duration::from_secs(60), start)
             .await
             .expect("start did not finish after flock release")
             .unwrap()

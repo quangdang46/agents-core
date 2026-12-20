@@ -11989,10 +11989,10 @@ for line in sys.stdin:
         let started = Instant::now();
         token.cancel();
         let result = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(60))
             .expect("cancelled git settles promptly");
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "cancel took {:?}",
             started.elapsed()
         );

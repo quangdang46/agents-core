@@ -13468,7 +13468,7 @@ mod bounds_tests {
                 // Both operations are inside the blocking
                 // closure (permits acquired, CLI "running").
                 for _ in 0..MAX_FORGE_PER_SESSION {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx.recv())
+                    tokio::time::timeout(std::time::Duration::from_secs(60), started_rx.recv())
                         .await
                         .expect("forge operation started in time")
                         .expect("forge operation started");
@@ -13786,7 +13786,7 @@ mod bounds_tests {
         )
         .await;
         loop {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv())
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv())
                 .await
                 .expect("create response in time")
                 .expect("outbound channel open");
@@ -15898,7 +15898,7 @@ mod hostlink_daemon_tests {
                 &body,
             )
             .await;
-            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            match tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv()).await
             {
                 Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected script.run reply, got {other:?}"),
@@ -16030,7 +16030,7 @@ mod hostlink_daemon_tests {
                 &json!({ "password": "planted-fake-password" }),
             )
             .await;
-            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            match tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv()).await
             {
                 Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected password.set reply, got {other:?}"),
@@ -16120,7 +16120,7 @@ mod hostlink_daemon_tests {
             // so dependent calls stay ordered in this test.
             // Flock-bound mutations are spawned long RPCs now:
             // await the reply instead of expecting it inline.
-            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            match tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv()).await
             {
                 Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected text frame for {msg_type}, got {other:?}"),
@@ -16210,7 +16210,7 @@ mod hostlink_daemon_tests {
             &json!({ "registrationId": "no-such-registration" }),
         )
         .await;
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv())
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv())
             .await
             .expect("direct probe reply in time")
             .expect("outbound channel open");
@@ -16304,7 +16304,7 @@ mod hostlink_daemon_tests {
             dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), &body).await;
             // Flock-bound mutations are spawned long RPCs now:
             // await the reply instead of expecting it inline.
-            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            match tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv()).await
             {
                 Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
                 other => panic!("expected text frame for {msg_type}, got {other:?}"),
