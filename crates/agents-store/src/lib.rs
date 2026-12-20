@@ -64,6 +64,12 @@ pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Res
         .unwrap_or(None);
     let file_backed = file.as_deref().is_some_and(|f| !f.is_empty());
     if file_backed {
+        // Loop 59 L2: set auto_vacuum before journal_mode —
+        // the WAL switch writes the database header, after
+        // which the auto_vacuum setting no longer takes
+        // effect on a fresh file. On legacy files this stays
+        // inert until the reclaim worker's one-time VACUUM.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         // Journal-mode changes do not invoke the busy handler:
         // a peer connection mid-setup (concurrent first open of
         // the same file) makes this return SQLITE_BUSY

@@ -1285,7 +1285,18 @@ impl SqliteAgentMessageQueueStore {
     /// monotonic across clear/withdraw.
     pub fn delete_recipient(&self, recipient_id: &str) -> Result<(), QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let _ = recipient_id;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Items first (explicit, FK-off safe), then the
+        // counter row; the FK cascade would do the same.
+        tx.execute(
+            "DELETE FROM agent_message_queue_items WHERE recipient_id = ?1",
+            params![recipient_id],
+        )?;
+        tx.execute(
+            "DELETE FROM agent_message_queue_recipients WHERE recipient_id = ?1",
+            params![recipient_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }

@@ -231,9 +231,44 @@ impl SqliteStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        let _ = max_pages;
         let before: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-        Ok((before, before))
+        if before == 0 {
+            return Ok((0, 0));
+        }
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum == 2 {
+            // One incremental_vacuum call truncates as little
+            // as a single tail page in WAL mode; loop until
+            // the call's page budget is spent or the freelist
+            // stops shrinking.
+            let mut remaining = max_pages;
+            let mut current = before;
+            while remaining > 0 {
+                conn.execute_batch(&format!("PRAGMA incremental_vacuum({remaining})"))?;
+                let now: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+                if now >= current {
+                    break;
+                }
+                remaining -= current - now;
+                current = now;
+            }
+        } else {
+            // Legacy database (auto_vacuum=NONE): the pragma
+            // alone is inert until a VACUUM rebuilds the file.
+            // Convert once, here in the worker (never on the
+            // startup path), and only when the freelist is
+            // large enough to justify blocking writers for the
+            // rebuild: >32MiB and >25% of the file.
+            let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+            let freelist_bytes = before.saturating_mul(page_size);
+            if freelist_bytes > 32 * 1024 * 1024 && before * 4 > page_count {
+                conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                conn.execute_batch("VACUUM")?;
+            }
+        }
+        let after: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        Ok((before, after))
     }
 
     /// The database path, or `None` for an in-memory store.
@@ -530,6 +565,45 @@ mod tests {
             pages_after < pages_before,
             "page_count shrank: {pages_before} -> {pages_after}"
         );
+    }
+
+    #[test]
+    fn reclaim_converts_legacy_database_past_threshold() {
+        // Loop 59 L2 legacy path: a database created with
+        // auto_vacuum=NONE converts to INCREMENTAL via one
+        // VACUUM in the reclaim worker once its freelist is
+        // large (>32MiB and >25% of pages); data survives.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scratch (payload BLOB);
+                 WITH RECURSIVE gen(n) AS (
+                   SELECT 1 UNION ALL SELECT n + 1 FROM gen WHERE n < 5000
+                 )
+                 INSERT INTO scratch SELECT zeroblob(8192) FROM gen;
+                 DELETE FROM scratch;",
+            )
+            .unwrap();
+            let mode: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, 0, "legacy fixture starts at NONE");
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let (before, after) = SqliteStore::reclaim_freelist(&path, 256).unwrap();
+        assert!(before > 0);
+        assert_eq!(after, 0, "conversion drained the freelist");
+        // Read the mode on a fresh connection: the store's
+        // long-lived connections cache the pre-conversion
+        // header value.
+        let fresh = rusqlite::Connection::open(&path).unwrap();
+        let mode: i64 = fresh
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "converted to INCREMENTAL");
+        assert_eq!(store.schema_versions().unwrap().len(), 3, "data survived");
     }
 
     fn queue_input(id: &str, fingerprint: &str) -> EnqueueStoreInput {

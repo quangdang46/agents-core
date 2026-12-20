@@ -4829,7 +4829,19 @@ impl AgentsCore {
                             drop(core);
                             let path = path.clone();
                             match tokio::task::spawn_blocking(move || {
-                                agents_store::SqliteStore::checkpoint_passive(&path)
+                                let checkpoint =
+                                    agents_store::SqliteStore::checkpoint_passive(&path);
+                                // Loop 59 L2: fold, then return
+                                // freed pages to the filesystem
+                                // (bounded per tick; legacy DBs
+                                // convert once past the size
+                                // threshold inside reclaim).
+                                if let Err(e) =
+                                    agents_store::SqliteStore::reclaim_freelist(&path, 256)
+                                {
+                                    eprintln!("agents-core: freelist reclaim failed: {e}");
+                                }
+                                checkpoint
                             })
                             .await
                             {
@@ -7212,7 +7224,10 @@ impl AgentsCore {
                     // previous epoch of this core first, or the
                     // clear below would re-sync it back.
                     self.inner.queues.lock().await.remove(&agent_id);
-                    self.persist_queue_logged(&agent_id).await;
+                    // Unknown/archived recipient: its agent is
+                    // gone, so the counter row goes too (loop
+                    // 59 L1) instead of leaking per churned id.
+                    self.delete_queue_recipient_logged(&agent_id).await;
                     continue;
                 }
                 let loaded = {
@@ -7592,6 +7607,32 @@ impl AgentsCore {
     async fn persist_queue_logged(&self, id: &str) {
         if let Err(e) = self.persist_queue(id).await {
             eprintln!("warning: queue persist for agent {id} failed: {e}");
+        }
+    }
+
+    /// Delete a gone agent's durable queue recipient (items +
+    /// counter row), under the same persist lock and guards
+    /// as [`Self::persist_queue`]: secondary/read-only cores
+    /// never touch the primary's rows, and a frozen agent's
+    /// rows stay preserved for the next restore to clear.
+    async fn delete_queue_recipient_logged(&self, id: &str) {
+        if matches!(
+            self.start_mode(),
+            Some(StartMode::Secondary) | Some(StartMode::ReadOnly)
+        ) {
+            return;
+        }
+        if self.queue_freeze_error(id).await.is_some() {
+            return;
+        }
+        let persist_lock = self.queue_persist_lock(id).await;
+        let _persist_guard = persist_lock.lock().await;
+        let id_owned = id.to_string();
+        if let Some(Err(e)) = self
+            .sqlite_blocking(move |sqlite| sqlite.delete_queue_recipient(&id_owned))
+            .await
+        {
+            eprintln!("warning: queue recipient delete for agent {id} failed: {e}");
         }
     }
 
@@ -12690,6 +12731,12 @@ impl AgentsCore {
             self.inner.idle_collect_not_before.lock().await.remove(&id);
             collected.push(id);
         }
+        if !collected.is_empty() {
+            // Loop 59 M11: closing the last session backed by
+            // a retired client must prune it here, not leave
+            // its provider child running until core stop.
+            self.prune_retired_clients().await;
+        }
         collected
     }
 
@@ -12912,6 +12959,10 @@ impl AgentsCore {
         if let Some(session) = self.inner.sessions.lock().await.remove(id) {
             let _ = session.close().await;
         }
+        // Loop 59 M11: archive closes the session like
+        // close_agent does — prune retired clients it was
+        // the last backer of.
+        self.prune_retired_clients().await;
         self.clear_pending_permissions(id, None, "agent archived")
             .await;
         {
@@ -13103,7 +13154,11 @@ impl AgentsCore {
             .await;
         self.inner.machines.lock().await.remove(id);
         self.inner.queues.lock().await.remove(id);
-        self.persist_queue_logged(id).await;
+        // The id is never reused, so the recipient counter
+        // row has no future: delete it with the items (loop
+        // 59 L1). Frozen agents skip inside the helper and
+        // the next restore clears them as unknown recipients.
+        self.delete_queue_recipient_logged(id).await;
         self.inner
             .queue_persisted_fingerprints
             .lock()

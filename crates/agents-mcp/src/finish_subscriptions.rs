@@ -537,11 +537,30 @@ type PollPayload = (
     Arc<Value>,
     Option<Arc<agents_host_link::RetainedReplyGuard>>,
 );
-type PollSlot = Arc<tokio::sync::Mutex<Option<(Instant, Result<PollPayload, String>)>>>;
+type PollSlot = Arc<tokio::sync::Mutex<Option<(Instant, Duration, Result<PollPayload, String>)>>>;
 
 fn poll_slots() -> &'static Mutex<HashMap<String, PollSlot>> {
     static SLOTS: OnceLock<Mutex<HashMap<String, PollSlot>>> = OnceLock::new();
     SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Release every expired cached payload (and its
+/// retained-reply charge) across all slots. A slot whose
+/// fetch is in flight is skipped (`try_lock`): its owner
+/// replaces the entry when the fetch lands. Without this
+/// sweep an expired entry pinned its tree + charge until
+/// its own server happened to poll again — with few hosts
+/// that could be process lifetime (loop 59 M10).
+fn sweep_expired_poll_slots(slots: &HashMap<String, PollSlot>) {
+    for slot in slots.values() {
+        if let Ok(mut guard) = slot.try_lock() {
+            if let Some((at, ttl, _)) = guard.as_ref() {
+                if at.elapsed() >= *ttl {
+                    *guard = None;
+                }
+            }
+        }
+    }
 }
 
 async fn grouped_poll<F, Fut>(
@@ -555,6 +574,7 @@ where
 {
     let slot = {
         let mut slots = poll_slots().lock().unwrap();
+        sweep_expired_poll_slots(&slots);
         // Bound the slot map: dead servers' slots are dropped
         // once the map grows past a generous host count.
         if slots.len() > 256 {
@@ -566,7 +586,7 @@ where
             .clone()
     };
     let mut guard = slot.lock().await;
-    if let Some((at, result)) = guard.as_ref() {
+    if let Some((at, _, result)) = guard.as_ref() {
         if at.elapsed() < ttl {
             return result.clone();
         }
@@ -578,7 +598,7 @@ where
     // predecessor's pin).
     *guard = None;
     let result = fetch().await;
-    *guard = Some((Instant::now(), result.clone()));
+    *guard = Some((Instant::now(), ttl, result.clone()));
     result
 }
 

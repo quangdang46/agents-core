@@ -947,6 +947,13 @@ mod linux {
                 if let Some(count) = self.tombstones.get_mut(&wd) {
                     if *count > 0 {
                         *count -= 1;
+                        if *count == 0 {
+                            // Last queued IN_IGNORED consumed:
+                            // drop the entry instead of pinning
+                            // a zero-count tombstone per wd ever
+                            // removed (loop 59 L3).
+                            self.tombstones.remove(&wd);
+                        }
                         return Action::None;
                     }
                 }
