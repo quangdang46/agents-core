@@ -916,6 +916,32 @@ impl HostRegistry {
         expected_target: Option<&HostTarget>,
     ) -> crate::Result<HostView> {
         check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
+        // Connect re-pins the identity it just verified on
+        // every link establishment. When the pin already
+        // matches, the write is a no-op: serve it from the
+        // lock-free fast path instead of taking the
+        // cross-process flock, so a contended registry cannot
+        // fail an otherwise-healthy connect. A registration
+        // retargeted after this snapshot is still caught by
+        // the link layer's publish-time revalidation; any
+        // state that needs a write (or an error) falls
+        // through to the flock path below, which rechecks
+        // everything under the lock.
+        if let Some(Ok(fast)) = self.load_fast_path() {
+            if let Some(existing) = fast
+                .file
+                .registrations
+                .iter()
+                .find(|r| r.registration_id == registration_id)
+            {
+                let target_ok = expected_target.is_none_or(|expected| {
+                    existing.enabled && existing.target.same_modeled(expected)
+                });
+                if target_ok && existing.server_id.as_deref() == Some(server_id) {
+                    return Ok(HostView::from(existing));
+                }
+            }
+        }
         // Identity pinning is link-layer work with no issuing
         // session, so it stays on the unguarded path.
         self.update_file(None, |file| {
@@ -939,6 +965,10 @@ impl HostRegistry {
                     return Err(crate::AgentsError::Other(format!(
                         "host identity changed: pinned '{pinned}', destination reports '{server_id}'; explicit replacement required"
                     )));
+                }
+                Some(pinned) if pinned == server_id => {
+                    // Already pinned: no write, no generation bump.
+                    return Ok((HostView::from(&*existing), false));
                 }
                 _ => existing.server_id = Some(server_id.to_string()),
             }
