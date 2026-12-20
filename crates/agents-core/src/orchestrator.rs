@@ -413,6 +413,44 @@ pub const MAX_AGENT_SPAWN_DEPTH: usize = 16;
 /// for owner review.
 pub const MAX_CHILDREN_PER_PARENT: usize = 128;
 
+/// Max provider turns running concurrently across all
+/// agents of one core (loop 59 M1). Every turn holds a
+/// provider process/connection plus its event channel;
+/// turns past the cap queue for a permit instead of
+/// failing, and a queued turn aborted before admission
+/// never starts. A turn whose provider synchronously
+/// waits on a descendant turn holds its permit while
+/// waiting, so a full gate of such parents could starve
+/// descendants until the idle deadline aborts the
+/// parents — the cap (64) sits well above the spawn
+/// depth (16) to keep that theoretical. Chosen default
+/// (no Paseo/docs anchor found); flagged for owner
+/// review.
+pub const MAX_CONCURRENT_TURNS: usize = 64;
+
+/// Max timeline events one turn may append in total
+/// (loop 59 M2). The turn-event channel already bounds
+/// *queued* events (4096 / 64MiB); this is the cumulative
+/// bound across the whole turn, so a provider pacing
+/// events just under the channel bound cannot append
+/// without limit. 16× the channel capacity. Chosen
+/// default; flagged for owner review.
+pub const MAX_TURN_EVENTS: usize = 65_536;
+
+/// Max serialized event bytes one turn may append in
+/// total (loop 59 M2): 4× the queued-byte budget, same
+/// cumulative accounting as [`MAX_TURN_EVENTS`]. Chosen
+/// default; flagged for owner review.
+pub const MAX_TURN_BYTES: usize = 256 * 1024 * 1024;
+
+/// How long a running turn may produce no provider
+/// output before the core aborts it as stalled (loop 59
+/// M2). A wedged provider otherwise pins the agent in
+/// `running` forever. Time spent waiting for a client
+/// permission/question answer is exempt. Chosen
+/// default; flagged for owner review.
+pub const TURN_IDLE_DEADLINE_MS: u64 = 600_000;
+
 /// One provider's catalog listing inputs, snapshotted from
 /// the registry before probing (the registry lock is never
 /// held across a probe).
@@ -2151,6 +2189,49 @@ struct TurnOutcome {
     code: Option<String>,
 }
 
+/// Turn bounds currently in force (loop 59 M1+M2).
+struct TurnLimits {
+    max_concurrent_turns: usize,
+    max_turn_events: usize,
+    max_turn_bytes: usize,
+    idle_deadline_ms: u64,
+}
+
+/// Admission gate bounding concurrent provider turns
+/// across all agents (loop 59 M1). Permits are counted
+/// under a short mutex; waiters park on `notify` and
+/// re-check, so a permit release admits the next queued
+/// turn without a thundering herd on the state lock.
+struct TurnGate {
+    in_flight: std::sync::Mutex<usize>,
+    notify: tokio::sync::Notify,
+}
+
+impl TurnGate {
+    fn new() -> Self {
+        TurnGate {
+            in_flight: std::sync::Mutex::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// One admitted turn's gate permit; dropping it frees
+/// the slot and wakes queued turns.
+struct TurnPermit {
+    gate: Arc<TurnGate>,
+}
+
+impl Drop for TurnPermit {
+    fn drop(&mut self) {
+        {
+            let mut in_flight = self.gate.in_flight.lock().unwrap();
+            *in_flight = in_flight.saturating_sub(1);
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
 struct TurnAbortGuard {
     core: AgentsCore,
     agent_id: String,
@@ -3097,6 +3178,18 @@ struct Inner {
     max_spawn_depth: AtomicUsize,
     schedule_agent_retention: AtomicUsize,
     max_schedules: AtomicUsize,
+    /// Turn bounds (loop 59 M1+M2, production:
+    /// [`MAX_CONCURRENT_TURNS`] / [`MAX_TURN_EVENTS`] /
+    /// [`MAX_TURN_BYTES`] / [`TURN_IDLE_DEADLINE_MS`]).
+    /// Atomic so tests inject small bounds, like the
+    /// admission caps above.
+    max_concurrent_turns: AtomicUsize,
+    max_turn_events: AtomicUsize,
+    max_turn_bytes: AtomicUsize,
+    turn_idle_deadline_ms: std::sync::atomic::AtomicU64,
+    /// Admission gate for concurrent provider turns
+    /// (loop 59 M1).
+    turn_gate: Arc<TurnGate>,
     providers: RwLock<ProviderRegistry>,
     /// Clients retired by a registry replace (provider
     /// removed/disabled, or same id rebuilt from new config)
@@ -3520,6 +3613,11 @@ impl AgentsCore {
                 max_spawn_depth: AtomicUsize::new(MAX_AGENT_SPAWN_DEPTH),
                 schedule_agent_retention: AtomicUsize::new(MAX_SCHEDULE_AGENTS_KEPT),
                 max_schedules: AtomicUsize::new(MAX_SCHEDULES),
+                max_concurrent_turns: AtomicUsize::new(MAX_CONCURRENT_TURNS),
+                max_turn_events: AtomicUsize::new(MAX_TURN_EVENTS),
+                max_turn_bytes: AtomicUsize::new(MAX_TURN_BYTES),
+                turn_idle_deadline_ms: std::sync::atomic::AtomicU64::new(TURN_IDLE_DEADLINE_MS),
+                turn_gate: Arc::new(TurnGate::new()),
                 providers: RwLock::new(ProviderRegistry::new()),
                 retired_clients: Mutex::new(Vec::new()),
                 bus: EventBus::new(),
@@ -9035,6 +9133,13 @@ impl AgentsCore {
         self.record_user_message(id, record_text, user_message_id)
             .await;
 
+        // Turn gate (loop 59 M1): bound concurrent
+        // provider turns across all agents. The permit
+        // covers the provider run; a turn interrupted
+        // while queued never starts its provider.
+        let turn_limits = self.turn_limits();
+        let turn_permit = self.acquire_turn_permit(id, turn_generation).await;
+
         // Bounded turn-event sink: a provider producing events
         // faster than the core records them (or single huge
         // events) hits the capacity/byte budget, the sink refuses
@@ -9045,7 +9150,25 @@ impl AgentsCore {
         let sink = tx.clone();
         let run_session = session.clone();
         let prompt_owned = prompt.to_string();
-        let mut run_handle = tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await });
+        let mut run_handle = if turn_permit.is_some() {
+            tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await })
+        } else {
+            // Interrupted while queued at the turn gate:
+            // settle as canceled without starting the
+            // provider (the event loop below collects this
+            // outcome immediately).
+            tokio::spawn(async move {
+                Ok(AgentRunResult {
+                    session_id: String::new(),
+                    final_text: String::new(),
+                    usage: None,
+                    timeline_count: 0,
+                    canceled: true,
+                    error: None,
+                    code: None,
+                })
+            })
+        };
         turn_guard.set_provider_abort(run_handle.abort_handle());
 
         let mut final_text = String::new();
@@ -9064,10 +9187,30 @@ impl AgentsCore {
         // separately from the channel close: breaking on channel close
         // alone would discard the run's final text.
         let mut run_outcome: Option<Result<AgentRunResult>> = None;
-        let mut budget_aborted = false;
+        // Core-initiated turn abort (queued-event budget,
+        // cumulative total budget, or idle deadline):
+        // (wire code, message). All three stop the
+        // provider task, evict its session, and fail the
+        // turn with the same shape.
+        let mut turn_abort: Option<(&'static str, String)> = None;
+        // Cumulative per-turn accounting (loop 59 M2):
+        // every received event counts toward the turn's
+        // total budget, and each one is provider
+        // activity for the idle deadline.
+        let mut turn_events: usize = 0;
+        let mut turn_bytes: usize = 0;
+        let mut last_activity = tokio::time::Instant::now();
+        let idle_deadline = std::time::Duration::from_millis(turn_limits.idle_deadline_ms);
         loop {
             if sink.overflowed() {
-                budget_aborted = true;
+                turn_abort = Some((
+                    "turn_event_budget_exceeded",
+                    format!(
+                        "turn event budget exceeded ({} queued events / {} queued bytes); provider turn aborted",
+                        crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
+                        crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
+                    ),
+                ));
                 break;
             }
             // Timer host for the coalescer trailing window: sleep until
@@ -9077,9 +9220,30 @@ impl AgentsCore {
             let deadline = coalescer.next_deadline_ms();
             let now_ms = coalescer.now_ms();
             tokio::select! {
-                ev = rx.recv() => {
+                ev = rx.recv_counted() => {
                     match ev {
-                        Some(event) => {
+                        Some((event, event_bytes)) => {
+                            turn_events = turn_events.saturating_add(1);
+                            turn_bytes = turn_bytes.saturating_add(event_bytes);
+                            last_activity = tokio::time::Instant::now();
+                            // Cumulative total budget (loop
+                            // 59 M2): the crossing event is
+                            // not recorded; the queued
+                            // remainder is discarded with
+                            // the abort below.
+                            if turn_events > turn_limits.max_turn_events
+                                || turn_bytes > turn_limits.max_turn_bytes
+                            {
+                                turn_abort = Some((
+                                    "turn_total_budget_exceeded",
+                                    format!(
+                                        "turn total budget exceeded ({} events / {} bytes appended); provider turn aborted",
+                                        turn_limits.max_turn_events,
+                                        turn_limits.max_turn_bytes,
+                                    ),
+                                ));
+                                break;
+                            }
                             let outputs = coalescer.handle(id, event);
                             self.process_stream_outputs(
                                 id,
@@ -9120,6 +9284,28 @@ impl AgentsCore {
                     )
                     .await;
                 }
+                // Idle deadline (loop 59 M2): no provider
+                // output for the whole window aborts the
+                // turn as stalled — unless the turn is
+                // parked on a client permission/question
+                // answer, which re-arms the window.
+                _ = tokio::time::sleep_until(last_activity + idle_deadline), if turn_limits.idle_deadline_ms > 0 => {
+                    if self
+                        .turn_waits_on_permission(id, turn_generation, &session)
+                        .await
+                    {
+                        last_activity = tokio::time::Instant::now();
+                    } else {
+                        turn_abort = Some((
+                            "turn_idle_deadline_exceeded",
+                            format!(
+                                "turn idle deadline exceeded (no provider output for {}s); provider turn aborted",
+                                idle_deadline.as_secs(),
+                            ),
+                        ));
+                        break;
+                    }
+                }
                 done = &mut run_handle => {
                     run_outcome = Some(match done {
                         Ok(r) => r,
@@ -9131,22 +9317,21 @@ impl AgentsCore {
                 }
             }
         }
-        if budget_aborted {
-            // Stop the provider task: its event stream is already
-            // truncated by the sink, so letting it run to a
-            // "successful" completion would settle the turn on
-            // partial data. The session is evicted and closed
-            // below — aborting the run future drops whatever
-            // transport receiver it held, so the session cannot
-            // be reused; the next turn resumes/creates fresh.
+        if let Some((_, abort_message)) = &turn_abort {
+            // Stop the provider task: on a budget abort
+            // its event stream is already truncated, and
+            // on an idle abort it is wedged — letting it
+            // run to a "successful" completion would
+            // settle the turn on partial data. The
+            // session is evicted and closed below —
+            // aborting the run future drops whatever
+            // transport receiver it held, so the session
+            // cannot be reused; the next turn
+            // resumes/creates fresh.
             turn_guard.mark_session_unusable();
             run_handle.abort();
             let _ = (&mut run_handle).await;
-            run_outcome = Some(Err(AgentsError::Other(format!(
-                "turn event budget exceeded ({} queued events / {} queued bytes); provider turn aborted",
-                crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
-                crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
-            ))));
+            run_outcome = Some(Err(AgentsError::Other(abort_message.clone())));
         }
         // Drain events the provider emitted just before returning, then
         // flush the coalescer: no buffered chunk outlives the turn, and
@@ -9154,7 +9339,7 @@ impl AgentsCore {
         // On a budget abort the queued remainder is discarded
         // instead of recorded: it is exactly the flood the budget
         // refused to keep buffering.
-        if !budget_aborted {
+        if turn_abort.is_none() {
             while let Ok(event) = rx.try_recv() {
                 let outputs = coalescer.handle(id, event);
                 self.process_stream_outputs(
@@ -9193,7 +9378,11 @@ impl AgentsCore {
             });
         }
         turn_guard.mark_provider_finished();
-        if !budget_aborted && sink.overflowed() {
+        // The provider run is over: free the gate slot
+        // before the settle writes so a queued turn can
+        // start while this one persists its outcome.
+        drop(turn_permit);
+        if turn_abort.is_none() && sink.overflowed() {
             // The provider finished, but the sink refused events
             // on the way: the recorded stream is truncated, so
             // the turn fails with the budget error rather than
@@ -9222,6 +9411,9 @@ impl AgentsCore {
             }
             Some(Err(e)) if failed.is_none() => {
                 failed = Some(e.to_string());
+                if let Some((code, _)) = &turn_abort {
+                    failed_code = Some((*code).into());
+                }
             }
             Some(Err(_)) => {}
             None => {}
@@ -9235,22 +9427,20 @@ impl AgentsCore {
             failed.clone(),
             failed_code.clone(),
         );
-        if budget_aborted {
+        if let Some((abort_code, abort_message)) = &turn_abort {
             // Surface the failure on the bus (the provider's own
             // terminal event may be among the refused events),
             // then evict + close the session so the next turn
             // starts from a fresh/resumed session. The core and
             // daemon stay up; only this turn fails.
-            let error = failed
-                .clone()
-                .unwrap_or_else(|| "turn event budget exceeded".into());
+            let error = failed.clone().unwrap_or_else(|| abort_message.clone());
             self.process_stream_outputs(
                 id,
                 turn_generation,
                 vec![AgentStreamEvent::TurnFailed {
                     provider: session.provider().to_string(),
                     error,
-                    code: Some("turn_event_budget_exceeded".into()),
+                    code: Some((*abort_code).into()),
                     turn_id: None,
                 }],
                 &mut final_text,
@@ -9781,6 +9971,110 @@ impl AgentsCore {
             max_children_per_parent: self.inner.max_children_per_parent.load(Ordering::SeqCst),
             max_spawn_depth: self.inner.max_spawn_depth.load(Ordering::SeqCst),
         }
+    }
+
+    /// Turn bounds currently in force (production:
+    /// [`MAX_CONCURRENT_TURNS`] / [`MAX_TURN_EVENTS`] /
+    /// [`MAX_TURN_BYTES`] / [`TURN_IDLE_DEADLINE_MS`]).
+    fn turn_limits(&self) -> TurnLimits {
+        TurnLimits {
+            max_concurrent_turns: self.inner.max_concurrent_turns.load(Ordering::SeqCst),
+            max_turn_events: self.inner.max_turn_events.load(Ordering::SeqCst),
+            max_turn_bytes: self.inner.max_turn_bytes.load(Ordering::SeqCst),
+            idle_deadline_ms: self.inner.turn_idle_deadline_ms.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Test hook: inject small turn bounds.
+    #[cfg(test)]
+    fn set_turn_limits(
+        &self,
+        max_concurrent_turns: usize,
+        max_turn_events: usize,
+        max_turn_bytes: usize,
+        idle_deadline_ms: u64,
+    ) {
+        self.inner
+            .max_concurrent_turns
+            .store(max_concurrent_turns, Ordering::SeqCst);
+        self.inner
+            .max_turn_events
+            .store(max_turn_events, Ordering::SeqCst);
+        self.inner
+            .max_turn_bytes
+            .store(max_turn_bytes, Ordering::SeqCst);
+        self.inner
+            .turn_idle_deadline_ms
+            .store(idle_deadline_ms, Ordering::SeqCst);
+    }
+
+    /// Admit one provider turn through the turn gate
+    /// (loop 59 M1): at most `max_concurrent_turns`
+    /// provider runs at once across all agents; turns
+    /// past the cap queue here instead of failing.
+    /// `None` means the turn was interrupted (or its
+    /// agent left `running`) while queued and must not
+    /// start its provider. The interrupt check polls
+    /// the state machine on a short cadence because
+    /// `interrupt_agent` signals through the machine +
+    /// session, neither of which wakes gate waiters.
+    async fn acquire_turn_permit(&self, id: &str, turn_generation: u64) -> Option<TurnPermit> {
+        let gate = self.inner.turn_gate.clone();
+        loop {
+            let cap = self.turn_limits().max_concurrent_turns.max(1);
+            let admitted = {
+                let mut in_flight = gate.in_flight.lock().unwrap();
+                if *in_flight < cap {
+                    *in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if admitted {
+                return Some(TurnPermit { gate });
+            }
+            {
+                let machines = self.inner.machines.lock().await;
+                let still_running = machines
+                    .get(id)
+                    .map(|m| {
+                        m.run_generation == turn_generation && m.status == AgentStatus::Running
+                    })
+                    .unwrap_or(false);
+                if !still_running {
+                    return None;
+                }
+            }
+            tokio::select! {
+                _ = gate.notify.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+        }
+    }
+
+    /// True while this turn has an unanswered
+    /// permission/question request (loop 59 M2 idle
+    /// exemption): the core's pending map is the
+    /// record, the session's own list covers a request
+    /// the provider raised before its event landed.
+    async fn turn_waits_on_permission(
+        &self,
+        id: &str,
+        turn_generation: u64,
+        session: &Arc<dyn AgentSession>,
+    ) -> bool {
+        {
+            let pending = self.inner.pending_permissions.lock().await;
+            if pending
+                .get(id)
+                .map(|list| list.iter().any(|p| p.turn_generation == turn_generation))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        !session.get_pending_permissions().is_empty()
     }
 
     /// Mirror row count without cloning the rows: the
@@ -28782,6 +29076,839 @@ mod turn_event_budget_tests {
         assert_eq!(sessions.load(Ordering::SeqCst), 2);
         let snapshot = core.snapshot(&record.id).unwrap();
         assert_eq!(snapshot.record.last_status, AgentStatus::Idle);
+        core.stop().await.unwrap();
+    }
+
+    /// Blocking mock for the turn-gate tests (loop 59
+    /// M1): each run registers as started, then waits
+    /// until the test releases its start-order slot.
+    #[derive(Default)]
+    struct BlockingState {
+        started: AtomicUsize,
+        current: AtomicUsize,
+        max_concurrent: AtomicUsize,
+        released: AtomicUsize,
+        notify: tokio::sync::Notify,
+    }
+
+    struct BlockingSession {
+        state: Arc<BlockingState>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for BlockingSession {
+        fn id(&self) -> Option<String> {
+            Some("blocking".into())
+        }
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _prompt: &str,
+            _events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            let slot = self.state.started.fetch_add(1, Ordering::SeqCst) + 1;
+            let current = self.state.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.state
+                .max_concurrent
+                .fetch_max(current, Ordering::SeqCst);
+            loop {
+                if self.state.released.load(Ordering::SeqCst) >= slot {
+                    break;
+                }
+                tokio::select! {
+                    _ = self.state.notify.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                }
+            }
+            self.state.current.fetch_sub(1, Ordering::SeqCst);
+            Ok(AgentRunResult {
+                session_id: "blocking".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline_count: 0,
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct BlockingClient {
+        state: Arc<BlockingState>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for BlockingClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(BlockingSession {
+                state: self.state.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    async fn wait_until<F: Fn() -> bool>(what: &str, cond: F) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_gate_caps_concurrent_provider_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(2, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let mut handles = Vec::new();
+        for id in &ids {
+            let core = core.clone();
+            let id = id.clone();
+            handles.push(tokio::spawn(async move { core.run_agent(&id, "go").await }));
+        }
+        // Two turns start; the third queues at the gate.
+        wait_until("two turns started", || {
+            state.started.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            state.started.load(Ordering::SeqCst),
+            2,
+            "third turn must queue behind the gate cap"
+        );
+        assert_eq!(state.max_concurrent.load(Ordering::SeqCst), 2);
+        // Releasing one admits the queued turn.
+        state.released.store(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        wait_until("third turn admitted", || {
+            state.started.load(Ordering::SeqCst) == 3
+        })
+        .await;
+        state.released.store(3, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        for handle in handles {
+            let result = handle.await.unwrap().unwrap();
+            assert_eq!(result.final_text, "ok");
+        }
+        assert_eq!(state.max_concurrent.load(Ordering::SeqCst), 2);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_gate_queued_turn_abort_releases_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(1, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let core_a = core.clone();
+        let a2 = a.clone();
+        let handle_a = tokio::spawn(async move { core_a.run_agent(&a2, "go").await });
+        wait_until("first turn started", || {
+            state.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let core_b = core.clone();
+        let b2 = b.clone();
+        let handle_b = tokio::spawn(async move { core_b.run_agent(&b2, "go").await });
+        // B's turn opens (Running) but queues at the gate.
+        wait_until("queued turn running", || {
+            core.snapshot(&b)
+                .map(|s| s.record.last_status == AgentStatus::Running)
+                .unwrap_or(false)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(state.started.load(Ordering::SeqCst), 1);
+        // Aborting the queued turn: it settles canceled
+        // and its provider run never starts.
+        core.interrupt_agent(&b).await.unwrap();
+        let result_b = tokio::time::timeout(std::time::Duration::from_secs(10), handle_b)
+            .await
+            .expect("queued turn must settle after abort")
+            .unwrap()
+            .unwrap();
+        assert!(
+            result_b.canceled,
+            "queued abort settles canceled: {result_b:?}"
+        );
+        assert_eq!(
+            state.started.load(Ordering::SeqCst),
+            1,
+            "aborted queued turn must never start its provider"
+        );
+        // The gate stays consistent: A finishes, then B's
+        // next turn admits and runs.
+        state.released.store(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        let result_a = handle_a.await.unwrap().unwrap();
+        assert_eq!(result_a.final_text, "ok");
+        state.released.store(2, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        let result_b2 = core.run_agent(&b, "again").await.unwrap();
+        assert_eq!(result_b2.final_text, "ok");
+        assert_eq!(state.started.load(Ordering::SeqCst), 2);
+        core.stop().await.unwrap();
+    }
+
+    /// Paced mock for the per-turn total budget (loop 59
+    /// M2): session 1 emits many tiny events with a yield
+    /// between sends (never filling the queued channel),
+    /// later sessions reply normally.
+    struct PacedSession {
+        index: usize,
+        events: usize,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for PacedSession {
+        fn id(&self) -> Option<String> {
+            Some(format!("paced-{}", self.index))
+        }
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _prompt: &str,
+            events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            if self.index == 1 {
+                for i in 0..self.events {
+                    let _ = events.send(AgentStreamEvent::Timeline {
+                        item: TimelineItem::new(
+                            Some("t".into()),
+                            TimelineKind::AssistantMessage {
+                                message_id: format!("m{i}"),
+                                text: "x".into(),
+                            },
+                        ),
+                        provider: "mock".into(),
+                        turn_id: Some("t".into()),
+                        timestamp: None,
+                        turn_metrics: None,
+                    });
+                    tokio::task::yield_now().await;
+                }
+            }
+            Ok(AgentRunResult {
+                session_id: format!("paced-{}", self.index),
+                final_text: "ok".into(),
+                usage: None,
+                timeline_count: 0,
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct PacedClient {
+        sessions: Arc<AtomicUsize>,
+        events: usize,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for PacedClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            let index = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Arc::new(PacedSession {
+                index,
+                events: self.events,
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_total_budget_aborts_paced_flood() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(PacedClient {
+            sessions: sessions.clone(),
+            events: 200,
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(
+            MAX_CONCURRENT_TURNS,
+            50,
+            MAX_TURN_BYTES,
+            TURN_IDLE_DEADLINE_MS,
+        );
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            core.run_agent(&record.id, "pace"),
+        )
+        .await
+        .expect("total-budget abort must end the turn")
+        .unwrap();
+        assert_ne!(result.final_text, "ok");
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Error);
+        let last_error = snapshot.record.last_error.clone().unwrap_or_default();
+        assert!(
+            last_error.contains("turn total budget exceeded"),
+            "{last_error}"
+        );
+        // Core stays alive: the next turn completes.
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        core.stop().await.unwrap();
+    }
+
+    /// Silent mock for the idle deadline (loop 59 M2):
+    /// session 1 never emits and never returns on its
+    /// own; later sessions reply normally.
+    struct SilentSession {
+        index: usize,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for SilentSession {
+        fn id(&self) -> Option<String> {
+            Some(format!("silent-{}", self.index))
+        }
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _prompt: &str,
+            _events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            if self.index == 1 {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+            Ok(AgentRunResult {
+                session_id: format!("silent-{}", self.index),
+                final_text: "ok".into(),
+                usage: None,
+                timeline_count: 0,
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct SilentClient {
+        sessions: Arc<AtomicUsize>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for SilentClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            let index = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Arc::new(SilentSession {
+                index,
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_idle_deadline_aborts_silent_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(SilentClient {
+            sessions: sessions.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(MAX_CONCURRENT_TURNS, MAX_TURN_EVENTS, MAX_TURN_BYTES, 300);
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            core.run_agent(&record.id, "silent"),
+        )
+        .await
+        .expect("idle deadline must end the silent turn")
+        .unwrap();
+        assert_ne!(result.final_text, "ok");
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Error);
+        let last_error = snapshot.record.last_error.clone().unwrap_or_default();
+        assert!(last_error.contains("turn idle deadline"), "{last_error}");
+        // Core stays alive: the next turn completes.
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        core.stop().await.unwrap();
+    }
+
+    /// Permission mock for the idle-deadline exemption
+    /// (loop 59 M2): raises one permission request, then
+    /// waits until the client answers it.
+    struct PermissionSession {
+        answered: Arc<tokio::sync::Notify>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for PermissionSession {
+        fn id(&self) -> Option<String> {
+            Some("permission".into())
+        }
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _prompt: &str,
+            events: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            let _ = events.send(AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: crate::provider::AgentPermissionRequest {
+                    id: "perm-1".into(),
+                    provider: "mock".into(),
+                    name: "tool".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+                turn_id: Some("t".into()),
+            });
+            self.answered.notified().await;
+            Ok(AgentRunResult {
+                session_id: "permission".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline_count: 0,
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn start_turn(&self, _p: &str) -> Result<String> {
+            Ok("t".into())
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<AgentMode>> {
+            Ok(vec![])
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            vec![crate::provider::AgentPermissionRequest {
+                id: "perm-1".into(),
+                provider: "mock".into(),
+                name: "tool".into(),
+                kind: "tool".into(),
+                title: None,
+                description: None,
+                input: None,
+                detail: None,
+            }]
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            self.answered.notify_waiters();
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+    }
+
+    struct PermissionClient {
+        answered: Arc<tokio::sync::Notify>,
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for PermissionClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(PermissionSession {
+                answered: self.answered.clone(),
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            self.create_session(c).await
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(Default::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_idle_deadline_exempts_permission_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(PermissionClient {
+            answered: answered.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(MAX_CONCURRENT_TURNS, MAX_TURN_EVENTS, MAX_TURN_BYTES, 300);
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let core_run = core.clone();
+        let id = record.id.clone();
+        let handle = tokio::spawn(async move { core_run.run_agent(&id, "ask").await });
+        // Wait for the permission to register, then sit
+        // well past the idle deadline: the turn must
+        // still be running, parked on the answer.
+        wait_until("permission pending", || {
+            core.snapshot(&record.id)
+                .map(|s| s.pending_permissions > 0)
+                .unwrap_or(false)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert!(
+            !handle.is_finished(),
+            "permission wait must not trip the idle deadline"
+        );
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Running);
+        // Answer: the turn completes normally.
+        core.respond_to_permission(
+            &record.id,
+            "perm-1",
+            AgentPermissionResponse::Allow {
+                selected_action_id: None,
+                updated_input: None,
+            },
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("answered turn must complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.final_text, "ok");
         core.stop().await.unwrap();
     }
 
