@@ -1897,7 +1897,7 @@ fn retimed_cadence(
                 timezone: Some(timezone.to_string()),
             };
             retimed
-                .validate()
+                .validate_admission()
                 .map_err(|e| ToolCallError(e.to_string()))?;
             Ok(serde_json::to_value(&retimed).unwrap_or(Value::Null))
         }
@@ -3073,7 +3073,7 @@ fn schedule_cadence_arg(args: &Value) -> Result<Option<ScheduleCadence>, ToolCal
     // here (local and routed alike), matching core admission.
     if let Some(cadence) = &cadence {
         cadence
-            .validate()
+            .validate_admission()
             .map_err(|e| ToolCallError(e.to_string()))?;
     }
     Ok(cadence)

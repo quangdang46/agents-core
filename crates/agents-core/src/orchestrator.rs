@@ -17273,7 +17273,10 @@ impl AgentsCore {
                         // an invalid cron must quarantine (warn +
                         // skip, file left in place), never fire at
                         // the wrong time, spin due-immediately, or
-                        // silently never fire.
+                        // silently never fire. Cadence validation
+                        // here is structural only: the MIN_EVERY_MS
+                        // floor is admission-only, so a legacy
+                        // below-floor interval still loads.
                         // A non-UTF-8 stem previously read as ""
                         // and matched an empty-id record, loading
                         // a schedule under the empty id. Neither
@@ -17765,7 +17768,7 @@ impl AgentsCore {
             validate_schedule_name(name.as_deref())?;
         }
         if let Some(cadence) = &update.cadence {
-            cadence.validate()?;
+            cadence.validate_admission()?;
         }
         if let Some(prompt) = update.prompt.as_deref() {
             validate_schedule_prompt(prompt)?;
@@ -23127,6 +23130,40 @@ mod schedule_safety_tests {
         let fired = core.get_schedule(&legacy.id).await.unwrap();
         assert_eq!(fired.total_runs, 1, "legacy schedule was not claimed");
         assert_eq!(fired.runs.len(), 1, "legacy schedule did not fire");
+
+        // Admission still applies to writes: a non-cadence
+        // update can maintain the legacy record, but replacing
+        // its cadence with another below-floor value is refused.
+        let renamed = core
+            .update_schedule(
+                &legacy.id,
+                ScheduleUpdate {
+                    name: Some(Some("legacy renamed".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.cadence, ScheduleCadence::Every { every_ms: 500 });
+        let err = core
+            .update_schedule(
+                &legacy.id,
+                ScheduleUpdate {
+                    cadence: Some(ScheduleCadence::Every { every_ms: 500 }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("everyMs must be between 1000"),
+            "{err:?}"
+        );
+        assert_eq!(
+            core.get_schedule(&legacy.id).await.unwrap().cadence,
+            ScheduleCadence::Every { every_ms: 500 }
+        );
     }
 
     #[test]
