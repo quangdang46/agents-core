@@ -21,6 +21,23 @@ use agents_timeline::timeline_projection::{
 
 pub const DEFAULT_TIMELINE_FETCH_LIMIT: i64 = 200;
 
+/// Per-agent durable active-history budget (loop 59 H3,
+/// owner-approved 256MiB/agent): when an agent's active
+/// (non-retired) durable payload — stored row JSON plus
+/// streamed text chunks — exceeds this, the oldest whole
+/// turns are dropped and `min_seq` advances. The newest
+/// turn is never dropped, so a single turn may exceed the
+/// budget on its own (per-turn bounds are a separate unit).
+pub const MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT: usize = 256 * 1024 * 1024;
+
+/// How many retirements' payloads stay recoverable per
+/// agent (loop 59 H3): payloads retired by older
+/// retirements are purged in `finalize_retire`. Retirement
+/// records, retired keys, and source ranges are kept, so
+/// stale-cursor reset and late-arrival dedupe are
+/// unaffected; only the dead rows' payload storage goes.
+pub const RETIRED_PAYLOAD_RETENTION: usize = 8;
+
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS timeline_scopes (
   id INTEGER PRIMARY KEY,
@@ -300,6 +317,14 @@ pub struct SqliteTimelineBackend {
     /// and this counter is how tests prove it on the real
     /// connection instead of counting calls.
     commits: Arc<AtomicUsize>,
+    /// Durable active-history budget enforced on append
+    /// (see [`MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT`]).
+    /// Injectable so tests can exercise truncation at
+    /// small sizes.
+    active_history_budget_bytes: usize,
+    /// Retirements whose payloads are retained (see
+    /// [`RETIRED_PAYLOAD_RETENTION`]). Injectable for tests.
+    retired_payload_retention: usize,
 }
 
 /// Register the commit counter on a fresh connection.
@@ -322,6 +347,8 @@ impl SqliteTimelineBackend {
             conn,
             staging_active: std::cell::Cell::new(false),
             commits,
+            active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
+            retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
         })
     }
 
@@ -333,6 +360,8 @@ impl SqliteTimelineBackend {
             conn,
             staging_active: std::cell::Cell::new(false),
             commits,
+            active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
+            retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
         })
     }
 
@@ -365,6 +394,8 @@ impl SqliteTimelineBackend {
             conn,
             staging_active: std::cell::Cell::new(false),
             commits,
+            active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
+            retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
         })
     }
 
@@ -378,6 +409,8 @@ impl SqliteTimelineBackend {
             conn,
             staging_active: std::cell::Cell::new(false),
             commits,
+            active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
+            retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
         }
     }
 
@@ -597,6 +630,7 @@ impl SqliteTimelineBackend {
             }
             rows.push(row);
         }
+        enforce_active_history_budget(&tx, &mut record, self.active_history_budget_bytes)?;
         save_scope_counters(&tx, &record)?;
         let head = describe(&record)?;
         tx.commit()?;
@@ -679,6 +713,7 @@ impl SqliteTimelineBackend {
             }
             json_string(&intent)
         });
+        enforce_active_history_budget(&tx, &mut record, self.active_history_budget_bytes)?;
         save_scope_counters(&tx, &record)?;
         tx.execute(
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
@@ -732,6 +767,7 @@ impl SqliteTimelineBackend {
             retire_from_seq,
             retired_child_ids,
             retired_count,
+            self.retired_payload_retention,
         )?;
         tx.commit()?;
         Ok(RetireResult {
@@ -811,6 +847,7 @@ impl SqliteTimelineBackend {
             retire_from_seq,
             retired_child_ids,
             retired_count,
+            self.retired_payload_retention,
         )?;
         tx.commit()?;
         Ok(RetireLightResult {
@@ -2093,6 +2130,220 @@ fn add_retired_key(sql: &Connection, scope_id: i64, kind: &str, key: &str) -> Re
     Ok(())
 }
 
+/// Delete retired rows' payload storage (rows + text
+/// chunks) for every retirement older than the newest
+/// `retention` retirements of this scope (loop 59 H3a).
+/// Retirement records, retired keys, and source ranges
+/// stay: stale-cursor clients still reset on the
+/// retirement-count mismatch, late arrivals still dedupe
+/// on the keys, and `select_after` coverage is unchanged
+/// (retired ranges were already nulled at retire time).
+/// Only the dead payloads — unrecoverable by design past
+/// the retention window — go.
+fn purge_retired_payloads(tx: &Transaction<'_>, scope_id: i64, retention: usize) -> Result<()> {
+    let retention = i64::try_from(retention).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM timeline_text WHERE scope_id = ?1 AND seq_start IN ( \
+           SELECT seq_start FROM timeline_rows \
+           WHERE scope_id = ?1 AND retired_by IS NOT NULL AND retired_by NOT IN ( \
+             SELECT seq FROM timeline_retirements WHERE scope_id = ?1 ORDER BY seq DESC LIMIT ?2 \
+           ) \
+         )",
+        params![scope_id, retention],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_rows \
+         WHERE scope_id = ?1 AND retired_by IS NOT NULL AND retired_by NOT IN ( \
+           SELECT seq FROM timeline_retirements WHERE scope_id = ?1 ORDER BY seq DESC LIMIT ?2 \
+         )",
+        params![scope_id, retention],
+    )?;
+    Ok(())
+}
+
+/// Durable active payload bytes for one scope: stored row
+/// JSON bytes plus streamed text chunk bytes of active
+/// rows. `CAST(... AS BLOB)` makes `LENGTH` count bytes,
+/// not characters.
+fn active_durable_bytes(sql: &Connection, scope_id: i64) -> Result<i64> {
+    let rows: i64 = sql.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+         WHERE scope_id = ?1 AND retired_by IS NULL",
+        params![scope_id],
+        |row| row.get(0),
+    )?;
+    let text: i64 = sql.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
+         FROM timeline_text t JOIN timeline_rows r \
+           ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start \
+         WHERE t.scope_id = ?1 AND r.retired_by IS NULL",
+        params![scope_id],
+        |row| row.get(0),
+    )?;
+    Ok(rows.saturating_add(text))
+}
+
+/// One turn segment of active history: consecutive rows
+/// linked by `continues_timeline_turn` (the same grouping
+/// `whole_turn_window_start` walks), with the segment's
+/// durable bytes and its furthest folded `seq_end`.
+struct TurnSegment {
+    start_seq: i64,
+    max_seq_end: i64,
+    bytes: i64,
+    rows: i64,
+}
+
+/// Enforce the per-agent active-history budget (loop 59
+/// H3b) inside the caller's append transaction: while
+/// active durable bytes exceed `budget_bytes`, drop the
+/// oldest whole turn segments and advance `min_seq` to
+/// the first kept row. Rules that keep reads coherent:
+///
+/// - The newest segment is never dropped, so the
+///   in-flight turn (always the newest segment) survives
+///   whole; a single turn may exceed the budget alone.
+/// - A segment is droppable only when every row's folded
+///   `seq_end` ends before the next segment starts. An
+///   identity-folded row (tool completion landing in a
+///   later turn) reaches across the boundary; dropping
+///   its segment would orphan the later turn's source
+///   coverage, so dropping stops there and the history
+///   stays over budget rather than incoherent.
+/// - Dropping deletes the rows, their text chunks, and
+///   source ranges that end before the cut or anchor a
+///   dropped row; the first kept row becomes a span
+///   start so span walks (`span_start_at_or_before`)
+///   still land. `next_seq`, retirement records, and
+///   retired keys are untouched, and clients holding a
+///   pre-truncation cursor hit the existing gap/reset
+///   path (`cursor_seq < min_seq - 1`).
+/// - Kept history always starts at a turn boundary (a
+///   trigger row or a turn-id change), so provider
+///   history rebuilt from the truncated timeline still
+///   opens with a user turn, never mid-turn. A later
+///   identity fold for a dropped row simply anchors a
+///   fresh row at its own seq, as a post-retire fold does.
+///
+/// Counters on `record` are updated in place; the caller
+/// persists them with `save_scope_counters` as usual.
+fn enforce_active_history_budget(
+    tx: &Transaction<'_>,
+    record: &mut ScopeRecord,
+    budget_bytes: usize,
+) -> Result<()> {
+    let budget = i64::try_from(budget_bytes).unwrap_or(i64::MAX);
+    let mut total = active_durable_bytes(tx, record.id)?;
+    if total <= budget {
+        return Ok(());
+    }
+    let mut text_bytes: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq_start, SUM(LENGTH(CAST(text_json AS BLOB))) FROM timeline_text \
+             WHERE scope_id = ?1 GROUP BY seq_start",
+        )?;
+        let chunks = stmt.query_map(params![record.id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for chunk in chunks {
+            let (seq_start, bytes) = chunk?;
+            text_bytes.insert(seq_start, bytes);
+        }
+    }
+    let mut segments: Vec<TurnSegment> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq_start, seq_end, turn_id, turn_trigger, LENGTH(CAST(row AS BLOB)) \
+             FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL ORDER BY seq_start",
+        )?;
+        let rows = stmt.query_map(params![record.id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut previous_turn: Option<Option<String>> = None;
+        for row in rows {
+            let (seq_start, seq_end, turn_id, turn_trigger, row_bytes) = row?;
+            let bytes = row_bytes.saturating_add(text_bytes.get(&seq_start).copied().unwrap_or(0));
+            let continues = match &previous_turn {
+                None => false,
+                Some(previous) => agents_timeline::timeline_turn::continues_timeline_turn(
+                    previous.as_deref(),
+                    turn_id.as_deref(),
+                    turn_trigger == 1,
+                ),
+            };
+            if continues {
+                let segment = segments.last_mut().expect("continues implies a segment");
+                segment.max_seq_end = segment.max_seq_end.max(seq_end);
+                segment.bytes = segment.bytes.saturating_add(bytes);
+                segment.rows += 1;
+            } else {
+                segments.push(TurnSegment {
+                    start_seq: seq_start,
+                    max_seq_end: seq_end,
+                    bytes,
+                    rows: 1,
+                });
+            }
+            previous_turn = Some(turn_id);
+        }
+    }
+    let mut cut: Option<i64> = None;
+    let mut dropped_rows: i64 = 0;
+    let mut remaining = segments.len();
+    for segment in &segments {
+        if total <= budget || remaining <= 1 {
+            break;
+        }
+        let next_start = segments[segments.len() - remaining + 1].start_seq;
+        if segment.max_seq_end >= next_start {
+            break;
+        }
+        total -= segment.bytes;
+        dropped_rows += segment.rows;
+        cut = Some(next_start);
+        remaining -= 1;
+    }
+    let Some(cut) = cut else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM timeline_text WHERE scope_id = ?1 AND seq_start IN ( \
+           SELECT seq_start FROM timeline_rows \
+           WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start < ?2 \
+         )",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start < ?2",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_source_ranges WHERE scope_id = ?1 \
+         AND (end_seq < ?2 OR (row_seq_start IS NOT NULL AND row_seq_start < ?2))",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "UPDATE timeline_rows SET span_start = 1 WHERE scope_id = ?1 AND seq_start = ?2",
+        params![record.id, cut],
+    )?;
+    record.min_seq = cut;
+    record.active_count = record
+        .active_count
+        .checked_sub(dropped_rows)
+        .ok_or_else(|| {
+            TimelineError::Message("timeline active_count underflow; refusing to wrap".to_string())
+        })?;
+    record.active_max_seq_end = active_max_seq_end(tx, record.id)?;
+    Ok(())
+}
+
 /// Shared retire tail for `retire` / `retire_light`, run
 /// inside the caller's transaction after the suffix rows are
 /// marked retired and their retired keys recorded: null the
@@ -2108,6 +2359,7 @@ fn finalize_retire(
     retire_from_seq: i64,
     retired_child_ids: &[String],
     retired_count: i64,
+    retired_payload_retention: usize,
 ) -> Result<TimelineHead> {
     tx.execute(
         "UPDATE timeline_source_ranges SET row_seq_start = NULL WHERE scope_id = ?1 AND start_seq >= ?2 AND row_seq_start >= ?3",
@@ -2121,6 +2373,7 @@ fn finalize_retire(
         "INSERT INTO timeline_retirements (scope_id, seq, retire_from_seq) VALUES (?1, ?2, ?3)",
         params![record.id, record.next_seq, retire_from_seq],
     )?;
+    purge_retired_payloads(tx, record.id, retired_payload_retention)?;
     for subagent_id in retired_child_ids {
         tx.execute(
             "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ?1 AND subagent_id = ?2",
@@ -3913,5 +4166,371 @@ mod seed_create_tests {
             )
             .unwrap();
         assert_eq!(staged_tables, 0);
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn entry(item: Value, turn: &str) -> TimelineEntry {
+        TimelineEntry::with_turn(item, turn, "2026-11-25T10:00:00.000Z")
+    }
+
+    fn user(text: &str, id: &str, turn: &str) -> TimelineEntry {
+        entry(
+            json!({"type":"user_message","text":text,"messageId":id,"clientMessageId":id}),
+            turn,
+        )
+    }
+
+    fn assistant(text: &str, turn: &str) -> TimelineEntry {
+        entry(json!({"type":"assistant_message","text":text}), turn)
+    }
+
+    fn tool(call_id: &str, status: &str, turn: &str) -> TimelineEntry {
+        entry(
+            json!({"type":"tool_call","callId":call_id,"name":"shell","status":status,"error":null,"detail":{"type":"plain_text","label":call_id}}),
+            turn,
+        )
+    }
+
+    fn backend_with(agent: &str) -> (SqliteTimelineBackend, TimelineScope) {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root(agent);
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("e".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (b, scope)
+    }
+
+    fn texts(rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .map(|row| row["item"]["text"].as_str().unwrap_or("<none>").to_string())
+            .collect()
+    }
+
+    fn seq_starts(rows: &[Value]) -> Vec<i64> {
+        rows.iter()
+            .map(|row| row["seqStart"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn scope_id(b: &SqliteTimelineBackend, agent: &str) -> i64 {
+        b.conn
+            .query_row(
+                "SELECT id FROM timeline_scopes WHERE agent_id = ?1 AND subagent_id IS NULL",
+                params![agent],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Durable active payload bytes under the H3 definition:
+    /// stored row JSON bytes plus streamed text chunk bytes
+    /// of active rows.
+    fn active_bytes(b: &SqliteTimelineBackend, agent: &str) -> i64 {
+        let id = scope_id(b, agent);
+        let rows: i64 = b
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+                 WHERE scope_id = ?1 AND retired_by IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let text: i64 = b
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
+                 FROM timeline_text t JOIN timeline_rows r \
+                   ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start \
+                 WHERE t.scope_id = ?1 AND r.retired_by IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        rows + text
+    }
+
+    fn text_chunks_at(b: &SqliteTimelineBackend, agent: &str, seq_start: i64) -> i64 {
+        b.conn
+            .query_row(
+                "SELECT COUNT(*) FROM timeline_text WHERE scope_id = ?1 AND seq_start = ?2",
+                params![scope_id(b, agent), seq_start],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn retired_payloads_purged_beyond_newest_k_retirements() {
+        let (mut b, scope) = backend_with("agent");
+        b.retired_payload_retention = 2;
+
+        b.append(&scope, &[user("q1", "m1", "t1"), assistant("a1", "t1")])
+            .unwrap(); // 1,2
+        b.retire(&scope, 2, &[]).unwrap(); // retirement 3 retires a1
+        b.append(&scope, &[assistant("a2", "t1")]).unwrap(); // 4
+        b.retire(&scope, 4, &[]).unwrap(); // retirement 5 retires a2
+        b.append(&scope, &[assistant("a3", "t1")]).unwrap(); // 6
+        b.retire(&scope, 6, &[]).unwrap(); // retirement 7 retires a3
+        b.append(&scope, &[assistant("a4", "t1")]).unwrap(); // 8
+        let head = b.retire(&scope, 8, &[]).unwrap().head; // retirement 9 retires a4
+
+        // Only the newest 2 retirements' payloads survive.
+        assert_eq!(texts(&b.retired_rows(&scope).unwrap()), vec!["a3", "a4"]);
+        assert_eq!(text_chunks_at(&b, "agent", 2), 0, "purged text must go");
+        assert_eq!(text_chunks_at(&b, "agent", 4), 0, "purged text must go");
+        assert!(text_chunks_at(&b, "agent", 6) > 0);
+        assert!(text_chunks_at(&b, "agent", 8) > 0);
+
+        // Seq accounting and live rows are untouched by the
+        // purge: next_seq advanced only by the retirements,
+        // the live user row remains, retirement records stay.
+        assert_eq!(head.next_seq, 10);
+        assert_eq!(head.retirement_count, 4);
+        assert_eq!(head.size, 1);
+        assert_eq!(head.min_seq, 1);
+        assert_eq!(texts(&b.read_rows(&scope).unwrap()), vec!["q1"]);
+        let retirements: i64 = b
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM timeline_retirements WHERE scope_id = ?1",
+                params![scope_id(&b, "agent")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retirements, 4, "retirement records are kept");
+
+        // A cursor from before the purges still resets via
+        // the retirement-count mismatch, exactly as before.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":2,"retirementCount":1}}),
+            )
+            .unwrap();
+        assert_eq!(page["reset"], true);
+        assert_eq!(page["staleCursor"], true);
+    }
+
+    #[test]
+    fn append_past_budget_drops_oldest_turns_at_boundary() {
+        let (mut b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[user("q1", "m1", "t1"), assistant(&"x".repeat(800), "t1")],
+        )
+        .unwrap(); // 1,2
+        let one_turn = active_bytes(&b, "agent");
+        // One turn fits; two do not.
+        b.active_history_budget_bytes = (one_turn + 100) as usize;
+
+        let head = b
+            .append(
+                &scope,
+                &[user("q2", "m2", "t2"), assistant(&"y".repeat(800), "t2")],
+            )
+            .unwrap()
+            .head; // 3,4
+        assert_eq!(head.min_seq, 3, "min_seq advances to the kept turn");
+        assert_eq!(head.size, 2);
+        assert_eq!(head.next_seq, 5);
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(seq_starts(&rows), vec![3, 4]);
+        assert_eq!(rows[0]["item"]["type"], "user_message");
+        assert_eq!(texts(&rows), vec!["q2", &"y".repeat(800)]);
+        assert!(
+            active_bytes(&b, "agent") <= b.active_history_budget_bytes as i64,
+            "active bytes {} over budget {}",
+            active_bytes(&b, "agent"),
+            b.active_history_budget_bytes
+        );
+        // Dropped rows' text chunks are gone with them.
+        assert_eq!(text_chunks_at(&b, "agent", 2), 0);
+
+        // The next turn pushes turn 2 out the same way, and
+        // seqs keep advancing monotonically.
+        let head = b
+            .append(
+                &scope,
+                &[user("q3", "m3", "t3"), assistant(&"z".repeat(800), "t3")],
+            )
+            .unwrap()
+            .head; // 5,6
+        assert_eq!(head.min_seq, 5);
+        assert_eq!(head.next_seq, 7);
+        assert_eq!(
+            texts(&b.read_rows(&scope).unwrap()),
+            vec!["q3", &"z".repeat(800)]
+        );
+    }
+
+    #[test]
+    fn in_flight_turn_rows_are_never_dropped() {
+        let (mut b, scope) = backend_with("agent");
+        b.append(&scope, &[user("q1", "m1", "t1")]).unwrap(); // 1
+        b.active_history_budget_bytes = active_bytes(&b, "agent") as usize;
+
+        // Same-turn growth past the budget: the only turn is
+        // the in-flight one, so nothing may drop.
+        b.append(&scope, &[assistant(&"x".repeat(500), "t1")])
+            .unwrap(); // 2
+        let head = b
+            .append(&scope, &[assistant(&"y".repeat(500), "t1")])
+            .unwrap()
+            .head; // 3, folds into 2
+        assert_eq!(head.min_seq, 1);
+        assert_eq!(head.size, 2);
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(seq_starts(&rows), vec![1, 2]);
+        assert_eq!(
+            texts(&rows),
+            vec!["q1", &format!("{}{}", "x".repeat(500), "y".repeat(500))]
+        );
+        assert!(active_bytes(&b, "agent") > b.active_history_budget_bytes as i64);
+
+        // Once a newer turn exists, the old turn becomes
+        // droppable and the newest turn stays whole.
+        let head = b
+            .append(
+                &scope,
+                &[user("q2", "m2", "t2"), assistant(&"z".repeat(500), "t2")],
+            )
+            .unwrap()
+            .head; // 4,5
+        assert_eq!(head.min_seq, 4);
+        assert_eq!(
+            texts(&b.read_rows(&scope).unwrap()),
+            vec!["q2", &"z".repeat(500)]
+        );
+    }
+
+    #[test]
+    fn reads_over_truncated_head_stay_coherent() {
+        let (mut b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[user("q1", "m1", "t1"), assistant(&"x".repeat(800), "t1")],
+        )
+        .unwrap(); // 1,2
+        b.active_history_budget_bytes = (active_bytes(&b, "agent") + 100) as usize;
+        b.append(
+            &scope,
+            &[user("q2", "m2", "t2"), assistant(&"y".repeat(800), "t2")],
+        )
+        .unwrap(); // 3,4 -> turn 1 dropped
+        b.append(
+            &scope,
+            &[user("q3", "m3", "t3"), assistant(&"z".repeat(800), "t3")],
+        )
+        .unwrap(); // 5,6 -> turn 2 dropped
+        let head = b.head(&scope).unwrap().unwrap();
+        assert_eq!(head.min_seq, 5);
+
+        // A pre-truncation cursor gaps and resets to the tail.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":2,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert_eq!(page["gap"], true);
+        assert_eq!(page["reset"], true);
+        assert_eq!(seq_starts(page["rows"].as_array().unwrap()), vec![5, 6]);
+        assert_eq!(page["window"]["minSeq"], 5);
+
+        // A cursor at the truncation boundary pages forward
+        // without a gap.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":4,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert_eq!(page["gap"], false);
+        assert_eq!(page["reset"], false);
+        assert_eq!(seq_starts(page["rows"].as_array().unwrap()), vec![5, 6]);
+        assert_eq!(page["endSeq"], 6);
+
+        // Whole-turn tail starts at the kept turn's trigger.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":1,"wholeTurns":true}),
+            )
+            .unwrap();
+        assert_eq!(seq_starts(page["rows"].as_array().unwrap()), vec![5, 6]);
+        assert_eq!(page["hasOlder"], false);
+
+        // Before the head there is nothing older.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"before","limit":10,"cursor":{"epoch":"e","seq":5,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert!(page["rows"].as_array().unwrap().is_empty());
+        assert_eq!(page["hasNewer"], true);
+
+        // Forward paging from scratch starts at min_seq.
+        let page = b.read_rows_page_after(&scope, None, 10).unwrap();
+        assert_eq!(seq_starts(&page), vec![5, 6]);
+
+        // Rewind cuts: dropped messages are gone, kept ones
+        // resolve with ordinals counted over surviving rows.
+        let known = ["user_message", "assistant_message"];
+        assert!(b.rewind_cut(&scope, "m1", &known).unwrap().is_none());
+        let cut = b.rewind_cut(&scope, "m3", &known).unwrap().unwrap();
+        assert_eq!(cut.ordinal, 0);
+        assert_eq!(cut.removed, 2);
+    }
+
+    #[test]
+    fn cross_turn_identity_fold_blocks_dropping_its_segment() {
+        // A tool row anchored in turn 1 folds its completion
+        // during turn 2 (seq_end reaches into turn 2).
+        // Dropping turn 1 would orphan turn 2's coverage of
+        // that source seq, so the segment must be kept even
+        // over budget — coherence beats the bound here.
+        let (mut b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[
+                user("q1", "m1", "t1"),            // 1
+                tool("c1", "running", "t1"),       // 2
+                user("q2", "m2", "t2"),            // 3
+                tool("c1", "completed", "t1"),     // 4, folds into 2
+                assistant(&"z".repeat(800), "t2"), // 5
+            ],
+        )
+        .unwrap();
+        b.active_history_budget_bytes = 1;
+
+        // Any append triggers enforcement; nothing may drop.
+        let head = b.append(&scope, &[assistant("tail", "t2")]).unwrap().head; // 6, folds into 5
+        assert_eq!(head.min_seq, 1);
+        assert_eq!(seq_starts(&b.read_rows(&scope).unwrap()), vec![1, 2, 3, 5]);
+
+        // Reads across the folded anchor stay coherent.
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"after","limit":10,"cursor":{"epoch":"e","seq":0,"retirementCount":0}}),
+            )
+            .unwrap();
+        assert_eq!(
+            seq_starts(page["rows"].as_array().unwrap()),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(page["rows"][1]["item"]["status"], "completed");
+        assert_eq!(page["endSeq"], 6);
     }
 }
