@@ -2020,8 +2020,13 @@ mod tests {
         // Open the gate: the ladder retry (100ms base) must
         // install the native watcher, and an accepted
         // subscription resets the streak (no second timeout).
+        // The wait is a hang-guard, not a latency assertion:
+        // the retry rides the 5s polling cadence plus git
+        // subprocess refreshes, which stretch under parallel
+        // test load; ladder timing itself is pinned by
+        // `timeout_ladder_doubles_to_one_hour_cap`.
         gate.open.store(true, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let health = observation.health();
                 if health.native_active {
