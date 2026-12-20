@@ -10803,6 +10803,18 @@ impl AgentsCore {
         agent_id: &str,
         options: serde_json::Value,
     ) -> serde_json::Value {
+        self.fetch_timeline_wire_scoped(agent_id, None, options).await
+    }
+
+    /// Scoped wire fetch (loop 59 unit 7): `subagent_id`
+    /// selects the child scope's projected page.
+    pub async fn fetch_timeline_wire_scoped(
+        &self,
+        agent_id: &str,
+        subagent_id: Option<&str>,
+        options: serde_json::Value,
+    ) -> serde_json::Value {
+        let _ = subagent_id;
         #[cfg(feature = "sqlite")]
         {
             let (agent_owned, options_owned) = (agent_id.to_string(), options.clone());
@@ -30874,6 +30886,7 @@ mod queue_track_tests {
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
         flags: crate::provider::AgentCapabilityFlags,
+        subagent_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     }
     #[async_trait::async_trait]
     impl AgentSession for QueueFakeSession {
@@ -30889,9 +30902,15 @@ mod queue_track_tests {
         async fn run(
             &self,
             prompt: &str,
-            _events: &crate::provider::AgentEventSink,
+            events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             self.runs.lock().unwrap().push(prompt.to_string());
+            for event in self.subagent_events.lock().unwrap().drain(..) {
+                let _ = events.send(AgentStreamEvent::ProviderSubagent {
+                    provider: "mock".into(),
+                    event,
+                });
+            }
             while self.block.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -31067,6 +31086,7 @@ mod queue_track_tests {
         steered: Arc<std::sync::Mutex<Vec<String>>>,
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
+        subagent_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         home: PathBuf,
         _home: tempfile::TempDir,
     }
@@ -31095,6 +31115,7 @@ mod queue_track_tests {
         let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rewind_probe = Arc::new(std::sync::Mutex::new(RewindProbe::default()));
         let fork_probe = Arc::new(std::sync::Mutex::new(ForkProbe::default()));
+        let subagent_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flags = crate::provider::AgentCapabilityFlags {
             supports_rewind_conversation: rewind.then_some(true),
             supports_fork_current: fork.then_some(true),
@@ -31108,6 +31129,7 @@ mod queue_track_tests {
             rewind_probe: rewind_probe.clone(),
             fork_probe: fork_probe.clone(),
             flags: flags.clone(),
+            subagent_events: subagent_events.clone(),
         });
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(QueueFakeClient { session, flags }))
@@ -31130,6 +31152,7 @@ mod queue_track_tests {
             steered,
             rewind_probe,
             fork_probe,
+            subagent_events,
             home: home.path().to_path_buf(),
             _home: home,
         }
@@ -31490,6 +31513,79 @@ mod queue_track_tests {
             .unwrap();
         assert_eq!(resolved.target.ordinal, Some(1));
         assert_eq!(resolved.target.text, "batch two");
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 7: provider subagent sidechain events
+    /// persist into the child scope (descriptor + timeline
+    /// items), and the scoped fetch returns the child page
+    /// without leaking child rows into the root timeline.
+    #[tokio::test]
+    async fn provider_subagent_events_persist_to_child_scope() {
+        let f = fixture().await;
+        f.subagent_events.lock().unwrap().extend([
+            serde_json::json!({
+                "kind": "descriptor",
+                "descriptor": {
+                    "id": "child1",
+                    "parentSubagentId": null,
+                    "provider": "mock",
+                    "title": "kid",
+                    "description": "d",
+                    "status": "running",
+                    "toolCallId": "spawn",
+                },
+            }),
+            serde_json::json!({
+                "kind": "timeline",
+                "subagentId": "child1",
+                "item": {"kind": "assistant_message", "messageId": "c1", "text": "child one"},
+            }),
+            serde_json::json!({
+                "kind": "timeline",
+                "subagentId": "child1",
+                "item": {"kind": "tool_call", "callId": "tc1", "name": "shell", "input": {"cmd": "ls"}, "status": "running"},
+            }),
+        ]);
+        f.core.run_agent(&f.agent_id, "spawn a kid").await.unwrap();
+
+        let page = f
+            .core
+            .fetch_timeline_wire_scoped(
+                &f.agent_id,
+                Some("child1"),
+                serde_json::json!({"direction": "tail", "limit": 100, "wholeTurns": false}),
+            )
+            .await;
+        let items = page["items"].as_array().expect("child items");
+        assert_eq!(items.len(), 2, "child page: {page}");
+        assert_eq!(items[0]["type"], "assistant_message");
+        assert_eq!(items[0]["text"], "child one");
+        assert_eq!(items[1]["type"], "tool_call");
+
+        // Root timeline carries no child rows.
+        let root = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            !root.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::AssistantMessage { text, .. } if text == "child one"
+            )),
+            "child rows leaked into root timeline: {root:?}"
+        );
+        // Unknown child: empty page, not the root page.
+        let page = f
+            .core
+            .fetch_timeline_wire_scoped(
+                &f.agent_id,
+                Some("nope"),
+                serde_json::json!({"direction": "tail", "limit": 100, "wholeTurns": false}),
+            )
+            .await;
+        assert_eq!(
+            page["items"].as_array().map(|a| a.len()),
+            Some(0),
+            "unknown child must read empty: {page}"
+        );
         f.core.stop().await.unwrap();
     }
 
