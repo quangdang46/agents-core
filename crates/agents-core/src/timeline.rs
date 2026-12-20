@@ -63,6 +63,13 @@ pub enum TimelineKind {
     UserMessage {
         message_id: String,
         text: String,
+        /// Joined-batch group (loop 59 unit 6): prompts a queue
+        /// drain dispatched as one joined provider turn share a
+        /// batch id, so rewind ordinals count the batch as the
+        /// one provider user message it was. Absent on lone and
+        /// steered rows and on rows written before the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<String>,
     },
     AssistantMessage {
         message_id: String,
@@ -857,6 +864,9 @@ pub(crate) struct RewindScan {
     pub removed: usize,
     pub max_seq: Option<u64>,
     pub disk_rows: Vec<TimelineItem>,
+    /// Joined provider text when the cut heads a joined
+    /// batch (loop 59 unit 6); see `RewindCut::text`.
+    pub joined_text: Option<String>,
 }
 
 impl TimelineStore {
@@ -1169,8 +1179,11 @@ impl TimelineStore {
             item_type: String,
             #[serde(default)]
             message_id: Option<String>,
+            #[serde(default)]
+            batch_id: Option<String>,
         }
-        let mut flags: std::collections::HashMap<u64, RowFlag> = std::collections::HashMap::new();
+        let mut flags: std::collections::HashMap<u64, (RowFlag, Option<String>)> =
+            std::collections::HashMap::new();
         self.scan_lines(agent_id, |line, torn_tail| {
             let head = match serde_json::from_str::<RowHead>(line) {
                 Ok(head) => head,
@@ -1198,31 +1211,54 @@ impl TimelineStore {
             } else {
                 RowFlag::User
             };
-            flags.insert(head.seq, flag);
+            let batch_id = (flag != RowFlag::Other).then_some(head.batch_id).flatten();
+            flags.insert(head.seq, (flag, batch_id));
             Ok(())
         })?;
         for item in mirror {
-            let flag = match &item.kind {
-                TimelineKind::UserMessage { message_id: m, .. } if m == message_id => {
-                    RowFlag::Target
-                }
-                TimelineKind::UserMessage { .. } => RowFlag::User,
-                _ => RowFlag::Other,
+            let (flag, batch_id) = match &item.kind {
+                TimelineKind::UserMessage {
+                    message_id: m,
+                    batch_id,
+                    ..
+                } if m == message_id => (RowFlag::Target, batch_id.clone()),
+                TimelineKind::UserMessage { batch_id, .. } => (RowFlag::User, batch_id.clone()),
+                _ => (RowFlag::Other, None),
             };
-            flags.insert(item.seq, flag);
+            flags.insert(item.seq, (flag, batch_id));
         }
         let Some(cut_seq) = flags
             .iter()
-            .filter(|(_, flag)| **flag == RowFlag::Target)
+            .filter(|(_, (flag, _))| *flag == RowFlag::Target)
             .map(|(seq, _)| *seq)
             .min()
         else {
             return Ok(None);
         };
-        let ordinal = flags
+        // Grouped ordinal (loop 59 unit 6): consecutive user
+        // rows sharing a batch id count once.
+        let mut user_seqs: Vec<u64> = flags
             .iter()
-            .filter(|(seq, flag)| **seq < cut_seq && **flag != RowFlag::Other)
-            .count();
+            .filter(|(seq, (flag, _))| **seq < cut_seq && *flag != RowFlag::Other)
+            .map(|(seq, _)| *seq)
+            .collect();
+        user_seqs.sort_unstable();
+        let mut ordinal = 0usize;
+        let mut prev_batch: Option<&str> = None;
+        for seq in &user_seqs {
+            let batch = flags[seq].1.as_deref();
+            if batch.is_none() || batch != prev_batch {
+                ordinal += 1;
+            }
+            prev_batch = batch;
+        }
+        // Non-head batch member: its ordinal is the group's
+        // index (the head already counted above).
+        if let Some(target_batch) = flags.get(&cut_seq).and_then(|(_, b)| b.as_deref()) {
+            if prev_batch == Some(target_batch) {
+                ordinal -= 1;
+            }
+        }
         let removed = flags.keys().filter(|seq| **seq >= cut_seq).count();
         let max_seq = flags.keys().max().copied();
         // One bounded window pass for the target row + tail:
@@ -1238,12 +1274,57 @@ impl TimelineStore {
                 },
             )?
             .rows;
+        // Batch head: joined provider text from the group
+        // members at/after the cut (disk window merged with
+        // the mirror, mirror wins a shared seq).
+        let joined_text = flags
+            .get(&cut_seq)
+            .and_then(|(_, batch)| batch.clone())
+            .and_then(|batch_id| {
+                let is_head = user_seqs
+                    .last()
+                    .is_none_or(|seq| flags[seq].1.as_deref() != Some(batch_id.as_str()));
+                if !is_head {
+                    return None;
+                }
+                let after = self
+                    .load_window(
+                        agent_id,
+                        TimelineWindow::AtOrAfter {
+                            seq: cut_seq,
+                            limit: 128,
+                        },
+                    )
+                    .ok()?
+                    .rows;
+                let mut by_seq: std::collections::BTreeMap<u64, TimelineItem> =
+                    std::collections::BTreeMap::new();
+                for row in after {
+                    by_seq.insert(row.seq, row);
+                }
+                for item in mirror {
+                    if item.seq >= cut_seq {
+                        by_seq.insert(item.seq, item.clone());
+                    }
+                }
+                let texts: Vec<String> = by_seq
+                    .values()
+                    .filter_map(|row| match &row.kind {
+                        TimelineKind::UserMessage {
+                            text, batch_id: b, ..
+                        } if b.as_deref() == Some(batch_id.as_str()) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (texts.len() > 1).then(|| texts.join("\n"))
+            });
         Ok(Some(RewindScan {
             cut_seq,
             ordinal,
             removed,
             max_seq,
             disk_rows,
+            joined_text,
         }))
     }
 
@@ -1529,6 +1610,7 @@ mod tests {
                 TimelineKind::UserMessage {
                     message_id: id.into(),
                     text: text.into(),
+                    batch_id: None,
                 },
             );
             item.seq = seq;
@@ -1645,6 +1727,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "u1".into(),
                 text: "hi".into(),
+                batch_id: None,
             },
         );
         p.append_stored(user, 1);
@@ -1667,6 +1750,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "u1".into(),
                 text: "hi".into(),
+                batch_id: None,
             },
         );
         user.seq = 1;

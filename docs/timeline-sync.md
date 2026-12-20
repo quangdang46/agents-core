@@ -494,12 +494,13 @@ Timeline render batching does not delay lifecycle application. Directory status 
 submission. Overlapping sends settle independently rather than collapsing to one newest pending
 message.
 
-> **Target contract — not advertised.** This daemon does not set
-> `features.canonicalSubmittedPrompts`: a steered prompt records no
-> canonical row, and a batch-joined dispatch records one row under a
-> generated id rather than each client message id, so the guarantee
-> below does not hold yet. A lone dispatched prompt carrying a client
-> `messageId` does record its row under that id.
+> **Advertised.** This daemon sets
+> `features.canonicalSubmittedPrompts`: lone, steered, and
+> batch-joined prompts each record a canonical row under their
+> client message id. Batch members share a `batch_id` on their
+> rows; rewind ordinals count a batch as the one provider user
+> message it was dispatched as, and a batch head's fork target
+> text is the joined provider text.
 
 Daemons advertising `server_info.features.canonicalSubmittedPrompts` guarantee that every accepted
 human prompt carrying a client message id is recorded and streamed as a canonical `user_message` with that

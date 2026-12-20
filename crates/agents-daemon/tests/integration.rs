@@ -3913,7 +3913,7 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     let mut old = Client::connect(&url).await;
     let info = hello_local(&mut old, &home).await;
     assert_eq!(info["features"]["projectedSubagentTimeline"], false);
-    assert_eq!(info["features"]["canonicalSubmittedPrompts"], false);
+    assert_eq!(info["features"]["canonicalSubmittedPrompts"], true);
     let agent_id = create_mock_agent(&mut old, &home).await;
     old.send(json!({
         "type": "agent.create.request",

@@ -6804,8 +6804,13 @@ impl AgentsCore {
         // Stop while queued on the op lock: no turn, no new
         // provider session after stop returns.
         self.require_generation(generation)?;
+        let user_rows = vec![(
+            prompt.to_string(),
+            user_message_id.map(str::to_string),
+            None,
+        )];
         let mut result = self
-            .run_turn_recorded(id, prompt, prompt, user_message_id, generation)
+            .run_turn_recorded(id, prompt, &user_rows, generation)
             .await?;
         // autoArchive: archive after the first terminal turn event
         // (completed/failed/canceled all settle through run_turn),
@@ -7013,16 +7018,25 @@ impl AgentsCore {
             }
             Err(e) => return Err(DispatchFailure::return_batch(e)),
         }
-        // A lone receipted message owns the canonical user row id;
-        // a joined batch keeps the generated row id (one row, many
-        // message ids — no single owner).
-        let user_message_id = if batch.len() == 1 && batch[0].has_receipt {
-            Some(batch[0].message_id.as_str())
-        } else {
-            None
-        };
+        // Canonical rows (canonicalSubmittedPrompts): every
+        // member records its own row under its client message
+        // id; a joined batch shares one batch id so rewind
+        // ordinals count it as the one provider user message
+        // it was.
+        let batch_id =
+            (batch.len() > 1).then(|| format!("batch-{}", uuid::Uuid::new_v4().simple()));
+        let user_rows: Vec<(String, Option<String>, Option<String>)> = batch
+            .iter()
+            .map(|m| {
+                (
+                    m.text.to_string(),
+                    m.has_receipt.then(|| m.message_id.clone()),
+                    batch_id.clone(),
+                )
+            })
+            .collect();
         let result = self
-            .run_turn_recorded(id, &joined, &joined, user_message_id, generation)
+            .run_turn_recorded(id, &joined, &user_rows, generation)
             .await;
         match &result {
             Ok(_) => {
@@ -8125,6 +8139,18 @@ impl AgentsCore {
         }
         match steered {
             Ok(true) => {
+                // Canonical user row under the client message
+                // id (canonicalSubmittedPrompts), recorded
+                // before the receipt completes.
+                self.record_user_rows(
+                    id,
+                    &[(
+                        row.text.to_string(),
+                        row.has_receipt.then(|| message_id.to_string()),
+                        None,
+                    )],
+                )
+                .await;
                 if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                     q.withdraw(message_id);
                 }
@@ -8965,9 +8991,14 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
-        self.run_turn_recorded(id, &provider_prompt, &message.text, None, generation)
-            .await
-            .map_err(DispatchFailure::consumed)
+        self.run_turn_recorded(
+            id,
+            &provider_prompt,
+            &[(message.text.to_string(), None, None)],
+            generation,
+        )
+        .await
+        .map_err(DispatchFailure::consumed)
     }
 
     /// Build the handoff prompt for a cross-provider switch: the
@@ -9058,7 +9089,7 @@ impl AgentsCore {
 
     /// Execute a single turn (no queue draining).
     async fn run_turn(&self, id: &str, prompt: &str, generation: u64) -> Result<AgentRunResult> {
-        self.run_turn_recorded(id, prompt, prompt, None, generation)
+        self.run_turn_recorded(id, prompt, &[(prompt.to_string(), None, None)], generation)
             .await
     }
 
@@ -9123,8 +9154,7 @@ impl AgentsCore {
         &self,
         id: &str,
         prompt: &str,
-        record_text: &str,
-        user_message_id: Option<&str>,
+        user_rows: &[(String, Option<String>, Option<String>)],
         generation: u64,
     ) -> Result<AgentRunResult> {
         self.require_generation(generation)?;
@@ -9171,8 +9201,7 @@ impl AgentsCore {
         let mut turn_guard =
             TurnAbortGuard::new(self, id, turn_generation, generation, session.clone());
         self.set_status(id, AgentStatus::Running, None).await?;
-        self.record_user_message(id, record_text, user_message_id)
-            .await;
+        self.record_user_rows(id, user_rows).await;
 
         // Turn gate (loop 59 M1): bound concurrent
         // provider turns across all agents. The permit
@@ -10918,22 +10947,41 @@ impl AgentsCore {
         })
     }
 
-    async fn record_user_message(&self, agent_id: &str, text: &str, message_id: Option<&str>) {
-        let item = TimelineItem::new(
-            None,
-            TimelineKind::UserMessage {
-                // The client `messageId` when this prompt carried
-                // one (the receipt key doubles as the canonical
-                // row id); otherwise unique per row — the id is
-                // the rewind address, so a millisecond timestamp
-                // (colliding on fast successive turns) is not enough.
-                message_id: message_id
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("user-{}", uuid::Uuid::new_v4().simple())),
-                text: text.to_string(),
-            },
-        );
-        self.append_timeline_item(agent_id, item).await;
+    /// Record the canonical `user_message` row(s) for an
+    /// accepted prompt (docs/timeline-sync.md,
+    /// `canonicalSubmittedPrompts`): every prompt carrying a
+    /// client message id records its row under that id — lone
+    /// dispatches, each member of a joined batch, and steered
+    /// prompts alike. Rows land as one batch append so a
+    /// joined batch's rows are consecutive. `batch_id` groups
+    /// the rows one joined provider turn dispatched.
+    async fn record_user_rows(
+        &self,
+        agent_id: &str,
+        rows: &[(String, Option<String>, Option<String>)],
+    ) {
+        let items: Vec<TimelineItem> = rows
+            .iter()
+            .map(|(text, message_id, batch_id)| {
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        // The client `messageId` when this prompt
+                        // carried one (the receipt key doubles as
+                        // the canonical row id); otherwise unique
+                        // per row — the id is the rewind address,
+                        // so a millisecond timestamp (colliding on
+                        // fast successive turns) is not enough.
+                        message_id: message_id
+                            .clone()
+                            .unwrap_or_else(|| format!("user-{}", uuid::Uuid::new_v4().simple())),
+                        text: text.clone(),
+                        batch_id: batch_id.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.append_timeline_items(agent_id, items).await;
     }
 
     async fn set_status(
@@ -12104,11 +12152,20 @@ impl AgentsCore {
                 }
                 match steered {
                     Ok(true) => {
-                        // Delivered into the running turn: withdraw
-                        // from the queue and complete the receipt.
-                        // No canonical user row is recorded for a
-                        // steered prompt (it joins the running
-                        // turn), so the row-id rule does not apply.
+                        // Delivered into the running turn: record
+                        // the canonical user row under the client
+                        // message id (canonicalSubmittedPrompts),
+                        // withdraw from the queue, and complete
+                        // the receipt.
+                        self.record_user_rows(
+                            id,
+                            &[(
+                                text.to_string(),
+                                message_id.as_ref().map(|_| effective_id.clone()),
+                                None,
+                            )],
+                        )
+                        .await;
                         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                             q.withdraw(&message.message_id);
                         }
@@ -13946,23 +14003,58 @@ impl AgentsCore {
     #[cfg(test)]
     fn rewind_cut(rows: &[TimelineItem], message_id: &str) -> Result<(usize, RewindTarget)> {
         let mut ordinal = 0usize;
+        let mut prev_batch: Option<&str> = None;
         for (pos, row) in rows.iter().enumerate() {
             if let TimelineKind::UserMessage {
                 message_id: m,
                 text,
+                batch_id,
             } = &row.kind
             {
                 if m == message_id {
+                    // Non-head batch member: the ordinal is its
+                    // group's index, not the group count before
+                    // it (its head already counted).
+                    let ordinal = if batch_id.is_some() && prev_batch == batch_id.as_deref() {
+                        ordinal - 1
+                    } else {
+                        ordinal
+                    };
+                    // Batch head: the joined provider text.
+                    let text = match batch_id {
+                        Some(batch) if prev_batch != Some(batch.as_str()) => {
+                            let texts: Vec<&str> = rows[pos..]
+                                .iter()
+                                .filter_map(|r| match &r.kind {
+                                    TimelineKind::UserMessage {
+                                        text, batch_id: b, ..
+                                    } if b.as_deref() == Some(batch.as_str()) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if texts.len() > 1 {
+                                texts.join("\n")
+                            } else {
+                                text.clone()
+                            }
+                        }
+                        _ => text.clone(),
+                    };
                     return Ok((
                         pos,
                         RewindTarget {
                             message_id: message_id.to_string(),
-                            text: text.clone(),
+                            text,
                             ordinal: Some(ordinal),
                         },
                     ));
                 }
-                ordinal += 1;
+                if batch_id.is_none() || batch_id.as_deref() != prev_batch {
+                    ordinal += 1;
+                }
+                prev_batch = batch_id.as_deref();
             }
         }
         Err(AgentsError::RewindMessageNotFound {
@@ -14087,7 +14179,7 @@ impl AgentsCore {
             cut_at: target_row.timestamp,
             target: RewindTarget {
                 message_id: message_id.to_string(),
-                text: text.clone(),
+                text: scan.joined_text.clone().unwrap_or_else(|| text.clone()),
                 ordinal: Some(scan.ordinal),
             },
             removed: scan.removed,
@@ -14110,21 +14202,50 @@ impl AgentsCore {
         let mut sorted: Vec<TimelineItem> = rows.to_vec();
         sorted.sort_by_key(|row| row.seq);
         let mut ordinal = 0usize;
+        let mut prev_batch: Option<&str> = None;
         for (pos, row) in sorted.iter().enumerate() {
             if let TimelineKind::UserMessage {
                 message_id: m,
                 text,
+                batch_id,
             } = &row.kind
             {
                 if m == message_id {
+                    let ordinal = if batch_id.is_some() && prev_batch == batch_id.as_deref() {
+                        ordinal - 1
+                    } else {
+                        ordinal
+                    };
                     let kept = &sorted[..pos];
                     let skip = kept.len().saturating_sub(tail_cap);
+                    // Batch head: the joined provider text.
+                    let text = match batch_id {
+                        Some(batch) if prev_batch != Some(batch.as_str()) => {
+                            let texts: Vec<&str> = sorted[pos..]
+                                .iter()
+                                .filter_map(|r| match &r.kind {
+                                    TimelineKind::UserMessage {
+                                        text, batch_id: b, ..
+                                    } if b.as_deref() == Some(batch.as_str()) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if texts.len() > 1 {
+                                texts.join("\n")
+                            } else {
+                                text.clone()
+                            }
+                        }
+                        _ => text.clone(),
+                    };
                     return Ok(ResolvedRewindCut {
                         cut_seq: row.seq,
                         cut_at: row.timestamp,
                         target: RewindTarget {
                             message_id: message_id.to_string(),
-                            text: text.clone(),
+                            text,
                             ordinal: Some(ordinal),
                         },
                         removed: sorted.len() - pos,
@@ -14134,7 +14255,10 @@ impl AgentsCore {
                         }),
                     });
                 }
-                ordinal += 1;
+                if batch_id.is_none() || batch_id.as_deref() != prev_batch {
+                    ordinal += 1;
+                }
+                prev_batch = batch_id.as_deref();
             }
         }
         Err(AgentsError::RewindMessageNotFound {
@@ -25931,6 +26055,7 @@ mod start_mode_tests {
                     TimelineKind::UserMessage {
                         message_id: format!("m{i}"),
                         text: format!("row {i}"),
+                        batch_id: None,
                     },
                 )
             })
@@ -31188,7 +31313,7 @@ mod queue_track_tests {
         assert!(
             rows.iter().any(|row| matches!(
                 &row.kind,
-                TimelineKind::UserMessage { message_id, text }
+                TimelineKind::UserMessage { message_id, text, .. }
                     if message_id == "m1" && text == "steer one"
             )),
             "steered prompt m1 has no canonical user row: {rows:?}"
@@ -31206,7 +31331,7 @@ mod queue_track_tests {
         assert!(
             rows.iter().any(|row| matches!(
                 &row.kind,
-                TimelineKind::UserMessage { message_id, text }
+                TimelineKind::UserMessage { message_id, text, .. }
                     if message_id == "m2" && text == "steer two"
             )),
             "promoted steer m2 has no canonical user row: {rows:?}"
@@ -31276,7 +31401,7 @@ mod queue_track_tests {
             assert!(
                 rows.iter().any(|row| matches!(
                     &row.kind,
-                    TimelineKind::UserMessage { message_id: m, text: t }
+                    TimelineKind::UserMessage { message_id: m, text: t, .. }
                         if m == message_id && t == text
                 )),
                 "batch member {message_id} has no canonical user row: {rows:?}"
@@ -32096,6 +32221,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: message_id.into(),
                             text: text.into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -32162,6 +32288,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: message_id.into(),
                             text: text.into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -32220,6 +32347,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: message_id.into(),
                     text: text.into(),
+                    batch_id: None,
                 }
             } else {
                 TimelineKind::AssistantMessage {
@@ -32293,6 +32421,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "first".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32307,6 +32436,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m2".into(),
                     text: "second".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32314,6 +32444,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "duplicate".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32321,6 +32452,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m3".into(),
                     text: "last".into(),
+                    batch_id: None,
                 },
             ),
         ] {
@@ -32357,6 +32489,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "after".into(),
                         text: "after".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32379,6 +32512,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: id.into(),
                     text: text.into(),
+                    batch_id: None,
                 },
             );
             item.seq = seq;
@@ -32479,6 +32613,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "after".into(),
                         text: "after".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32515,6 +32650,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "copied".into(),
                     text: "copied row".into(),
+                    batch_id: None,
                 },
             ),
         )
@@ -32557,6 +32693,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "m1".into(),
                         text: "remember alpha".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32876,6 +33013,7 @@ mod queue_track_tests {
                     _ => TimelineKind::UserMessage {
                         message_id: format!("u{pos}"),
                         text: format!("row {pos}"),
+                        batch_id: None,
                     },
                 };
                 let mut item = TimelineItem::new(None, kind);
@@ -32921,6 +33059,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: (*message_id).into(),
                             text: (*text).into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -34699,6 +34838,7 @@ mod queue_track_tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;

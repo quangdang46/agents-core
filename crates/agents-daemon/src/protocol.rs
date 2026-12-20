@@ -343,10 +343,10 @@ pub struct ServerFeatures {
     /// this stays `false` until that guarantee holds.
     #[serde(default)]
     pub projected_subagent_timeline: bool,
-    /// Target contract only (docs/timeline-sync.md): a steered or
-    /// batch-joined prompt records no canonical `user_message`
-    /// row under the client message id, so the guarantee does not
-    /// hold and this stays `false`.
+    /// Every accepted prompt carrying a client message id
+    /// records a canonical `user_message` row under that id —
+    /// lone, steered, and batch-joined prompts alike
+    /// (docs/timeline-sync.md, loop 59 unit 6).
     #[serde(default)]
     pub canonical_submitted_prompts: bool,
     /// CLI live-agent mutations route through this daemon when
@@ -407,7 +407,7 @@ impl Default for ServerFeatures {
             provider_catalog: true,
             whole_turn_timeline: true,
             projected_subagent_timeline: false,
-            canonical_submitted_prompts: false,
+            canonical_submitted_prompts: true,
             cli_agent_routing: true,
         }
     }
@@ -698,7 +698,7 @@ mod tests {
         // Target-contract flags are not advertised: their
         // guarantees do not hold yet (docs/timeline-sync.md).
         assert_eq!(payload["features"]["projectedSubagentTimeline"], false);
-        assert_eq!(payload["features"]["canonicalSubmittedPrompts"], false);
+        assert_eq!(payload["features"]["canonicalSubmittedPrompts"], true);
         // Direct sessions omit sourceId (routed-only field).
         assert!(payload.get("sourceId").is_none());
         assert_eq!(payload["features"]["timelineFreshnessCheck"], true);

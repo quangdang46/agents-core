@@ -704,6 +704,7 @@ impl SqliteTimeline {
         let TimelineKind::UserMessage {
             message_id: found,
             text,
+            ..
         } = item.kind
         else {
             return Err(AgentsError::storage("rewind cut row is not a user message"));
@@ -716,7 +717,9 @@ impl SqliteTimeline {
         Ok(Some(RewindCutInfo {
             cut_seq: item.seq,
             cut_at: item.timestamp,
-            text,
+            // Batch head: fork resolution matches the joined
+            // provider text (see `RewindCut::text`).
+            text: cut.text.unwrap_or(text),
             ordinal: usize::try_from(cut.ordinal).unwrap_or(usize::MAX),
             removed: usize::try_from(cut.removed).unwrap_or(usize::MAX),
         }))
@@ -1521,6 +1524,7 @@ mod tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "do it".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -1581,6 +1585,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;
@@ -1623,6 +1628,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;
@@ -1974,6 +1980,7 @@ mod tests {
                 TimelineKind::UserMessage {
                     message_id: id.into(),
                     text: text.into(),
+                    batch_id: None,
                 },
             )
         };
