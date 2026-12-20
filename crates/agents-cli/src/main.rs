@@ -1722,11 +1722,16 @@ async fn local_daemon_config_update_payload(
 /// `skills import-legacy` payload: import a legacy
 /// top-level `skills.selection` into
 /// `agents.skills.selection`, answering whether anything
-/// was imported.
+/// was imported. The import runs on the blocking pool
+/// (`import_legacy_selection_async`): its `skills.lock`
+/// flock wait (up to 60s) plus config IO must not pin an
+/// async worker. Serialization is unchanged — the flock
+/// still orders cross-process writers; only the waiting
+/// thread moves.
 async fn skills_import_legacy_payload(
     controller: std::sync::Arc<agents_core::SkillsController>,
 ) -> Result<serde_json::Value, agents_core::AgentsError> {
-    let imported = controller.import_legacy_selection()?;
+    let imported = controller.import_legacy_selection_async().await?;
     Ok(serde_json::json!({ "imported": imported }))
 }
 

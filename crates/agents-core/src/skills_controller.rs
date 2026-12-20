@@ -26,7 +26,7 @@ use crate::skills::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 const TRANSACTION_DIR: &str = "skills-transaction";
 const TRANSACTION_OWNER: &str = "paseo-skills-transaction";
@@ -400,13 +400,17 @@ impl Transaction {
     }
 }
 
-/// Single-writer skills owner. All methods serialize on one
+/// Single-writer skills owner. Mutations serialize on one
 /// in-process lock plus a cross-process flock on
 /// `$HOME/skills.lock` (daemon and CLI each construct their own
 /// controller; without the flock their transactions share one
 /// `skills-transaction/` dir and can roll back each other's
 /// convergence) and recover interrupted transactions before
-/// operating.
+/// operating. `status()` is the exception: it takes the
+/// locks only when they are free (recovering then, as
+/// before) and otherwise serves the last committed snapshot
+/// published by the latest completed operation, so a pure
+/// read never queues behind a convergence.
 pub struct SkillsController {
     home: PathBuf,
     targets: SkillTargets,
@@ -416,6 +420,11 @@ pub struct SkillsController {
     /// save that materializes defaults into `config.json`.
     config_store: DaemonConfigStore,
     lock: Mutex<()>,
+    /// Last committed snapshot, published under `lock` after
+    /// every completed operation (status full path and each
+    /// successful mutation). Read lock-free by `status()`
+    /// under contention.
+    published: RwLock<Option<Arc<SkillsSnapshot>>>,
 }
 
 impl SkillsController {
@@ -428,6 +437,7 @@ impl SkillsController {
             config_store: DaemonConfigStore::new(&home),
             home,
             lock: Mutex::new(()),
+            published: RwLock::new(None),
         }
     }
 
@@ -440,6 +450,16 @@ impl SkillsController {
         Ok(agents_fs::file_lock::FileLock::acquire(
             &self.home.join("skills.lock"),
             std::time::Duration::from_secs(60),
+        )?)
+    }
+
+    /// Non-blocking [`Self::file_lock`]: `Ok(None)` when
+    /// another holder (in this or another process) owns the
+    /// flock.
+    fn try_file_lock(&self) -> crate::Result<Option<agents_fs::file_lock::FileLock>> {
+        crate::config::ensure_core_home(&self.home).map_err(|e| io("create core home", e))?;
+        Ok(agents_fs::file_lock::FileLock::try_acquire(
+            &self.home.join("skills.lock"),
         )?)
     }
 
@@ -480,10 +500,46 @@ impl SkillsController {
         }))
     }
 
+    /// Publish `snap` as the last committed snapshot and
+    /// return it. Callers hold `lock` (and the flock), so
+    /// publication order matches commit order.
+    fn publish(&self, snap: SkillsSnapshot) -> SkillsSnapshot {
+        *self.published.write().unwrap() = Some(Arc::new(snap.clone()));
+        snap
+    }
+
+    /// Compute the snapshot for the current on-disk state
+    /// and publish it. Caller holds `lock` + flock and has
+    /// already run recovery.
+    fn publish_current_locked(&self) -> crate::Result<SkillsSnapshot> {
+        let selection = self.selection()?;
+        let status = get_skills_status(&self.targets, &selection)?;
+        Ok(self.publish(snapshot(&status, &selection, false)))
+    }
+
+    /// Current skills status. When no operation is in
+    /// flight this recovers any interrupted transaction and
+    /// reads fresh state, exactly as before. Under
+    /// contention — an in-process mutation holding `lock`,
+    /// or another process holding `skills.lock` — it serves
+    /// the last committed snapshot instead of queueing
+    /// behind the flock: recovery belongs to the lock
+    /// holder and to the next mutation, and the published
+    /// snapshot is by construction the state the last
+    /// completed operation committed (read-your-writes: a
+    /// mutation publishes before it returns). A cold
+    /// process with nothing published yet computes a
+    /// bounded read-only status without recovery.
     pub fn status(&self) -> crate::Result<SkillsSnapshot> {
-        let _guard = self.lock.lock().unwrap();
-        let _file_lock = self.file_lock()?;
-        self.recover_txn()?;
+        if let Ok(_guard) = self.lock.try_lock() {
+            if let Some(_file_lock) = self.try_file_lock()? {
+                self.recover_txn()?;
+                return self.publish_current_locked();
+            }
+        }
+        if let Some(snap) = self.published.read().unwrap().clone() {
+            return Ok((*snap).clone());
+        }
         let selection = self.selection()?;
         let status = get_skills_status(&self.targets, &selection)?;
         Ok(snapshot(&status, &selection, false))
@@ -557,7 +613,7 @@ impl SkillsController {
                     // redoes the store from storing-selection.
                     self.store_selection(&selection)?;
                     txn.commit()?;
-                    return Ok(snapshot(&status, &selection, false));
+                    return Ok(self.publish(snapshot(&status, &selection, false)));
                 }
                 Ok(status) => {
                     // Another writer intervened; roll back and retry
@@ -618,7 +674,7 @@ impl SkillsController {
         match auto_update_installed_skills(&self.targets, &selection) {
             Ok(status) => {
                 txn.commit()?;
-                Ok(snapshot(&status, &selection, false))
+                Ok(self.publish(snapshot(&status, &selection, false)))
             }
             Err(e) => {
                 txn.rollback()?;
@@ -648,7 +704,7 @@ impl SkillsController {
         match uninstall_skills(&self.targets, &selection) {
             Ok(status) => {
                 txn.commit()?;
-                Ok(snapshot(&status, &selection, false))
+                Ok(self.publish(snapshot(&status, &selection, false)))
             }
             Err(e) => {
                 txn.rollback()?;
@@ -680,6 +736,10 @@ impl SkillsController {
             .and_then(|legacy| legacy.get("selection"))
             .cloned()
         else {
+            // Nothing imported; the state verified under the
+            // locks is still the committed one — publish it
+            // so a later contended status() has a baseline.
+            self.publish_current_locked()?;
             return Ok(false);
         };
         let selection = coerce_skill_selection(&selection_value);
@@ -701,7 +761,24 @@ impl SkillsController {
         // after recovery, before the config patch lands.
         claim_guard(guard.as_ref())?;
         self.patch_config(patch)?;
+        // The selection changed: publish the new committed
+        // snapshot before returning (read-your-writes for a
+        // contended status()).
+        self.publish_current_locked()?;
         Ok(true)
+    }
+
+    /// [`Self::import_legacy_selection`] on the blocking
+    /// pool: the `skills.lock` flock wait (up to 60s),
+    /// transaction recovery, and the config patch must not
+    /// pin an async worker. Serialization, output, and
+    /// error strings are unchanged — only the waiting
+    /// thread moves.
+    pub async fn import_legacy_selection_async(self: &Arc<Self>) -> crate::Result<bool> {
+        let controller = Arc::clone(self);
+        tokio::task::spawn_blocking(move || controller.import_legacy_selection())
+            .await
+            .map_err(|e| crate::AgentsError::Other(format!("skills blocking task: {e}")))?
     }
 }
 
