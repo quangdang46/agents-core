@@ -323,6 +323,76 @@ enum LabelFault {
     RollbackWorkspaces,
 }
 
+/// Owned read model of the registry's committed in-memory
+/// state: the three collections plus the write-freeze flags,
+/// cloned under the registry lock after a load, refresh, or
+/// mutation completes. Pure reads serve from the last
+/// published snapshot, so a read never queues behind a
+/// writer's flock wait; the snapshot a reader holds is one
+/// complete committed state, never a mix of two.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSnapshot {
+    pub projects: Vec<Project>,
+    pub workspaces: Vec<Workspace>,
+    pub labels: Vec<WorkspaceLabel>,
+    frozen: bool,
+    frozen_external: bool,
+}
+
+impl WorkspaceSnapshot {
+    pub fn is_frozen(&self) -> bool {
+        self.frozen || self.frozen_external
+    }
+
+    /// Same refusal the registry's write gate returns, so a
+    /// read-side preflight observes the freeze the next
+    /// mutation would hit.
+    pub fn ensure_not_frozen(&self) -> Result<()> {
+        if self.is_frozen() {
+            return Err(AgentsError::WorkspaceLabelStorageUncertain);
+        }
+        Ok(())
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.project_id == project_id)
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> Option<&Workspace> {
+        self.workspaces
+            .iter()
+            .find(|w| w.workspace_id == workspace_id)
+    }
+
+    pub fn list_workspaces(&self, include_archived: bool) -> Vec<&Workspace> {
+        self.list_workspaces_filtered(include_archived, true)
+    }
+
+    pub fn list_workspaces_filtered(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> Vec<&Workspace> {
+        filter_workspaces(&self.workspaces, include_archived, include_background)
+    }
+
+    pub fn list_labels(&self) -> Vec<WorkspaceLabel> {
+        self.labels.clone()
+    }
+}
+
+fn filter_workspaces(
+    workspaces: &[Workspace],
+    include_archived: bool,
+    include_background: bool,
+) -> Vec<&Workspace> {
+    workspaces
+        .iter()
+        .filter(|w| include_archived || !w.is_archived())
+        .filter(|w| include_background || w.background != Some(true))
+        .collect()
+}
+
 /// JSON registries for projects and workspaces, plus the shared
 /// workspace label catalog.
 #[derive(Debug)]
@@ -404,6 +474,21 @@ impl WorkspaceRegistry {
 
     pub fn is_frozen(&self) -> bool {
         self.frozen || self.frozen_external
+    }
+
+    /// Clone the committed in-memory state for lock-free
+    /// reads (see [`WorkspaceSnapshot`]). Callers publish the
+    /// result after a load, refresh, or mutation completes;
+    /// the clone cost is the writer's, like the baseline
+    /// clones loads and saves already pay.
+    pub fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            projects: self.projects.clone(),
+            workspaces: self.workspaces.clone(),
+            labels: self.labels.clone(),
+            frozen: self.frozen,
+            frozen_external: self.frozen_external,
+        }
     }
 
     /// Gate every registry write on the freeze, checked before any
@@ -1540,11 +1625,7 @@ impl WorkspaceRegistry {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<&Workspace> {
-        self.workspaces
-            .iter()
-            .filter(|w| include_archived || !w.is_archived())
-            .filter(|w| include_background || w.background != Some(true))
-            .collect()
+        filter_workspaces(&self.workspaces, include_archived, include_background)
     }
 
     pub fn set_workspace_background(
