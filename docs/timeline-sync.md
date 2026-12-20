@@ -371,12 +371,18 @@ Child transcripts use the same projected-page reconciliation as the main convers
 retains rendered items and sequence cursors, never a second cache of source events. Pagination
 uses the projected display anchor; live updates advance the source cursor without moving tools.
 
-> **Target contract — not advertised.** This daemon does not set
-> `features.projectedSubagentTimeline`: child history uses the same
-> `agent.logs` fetch and stream as any agent, with no
-> `projected_subagent_timeline` hello-capability gate and no distinct
-> projected child fetch. The paragraph below is the contract a daemon
-> must meet before advertising the flag.
+> **Advertised.** This daemon sets
+> `features.projectedSubagentTimeline`: sidechain timeline items
+> and child descriptors persist into child scopes, and
+> `agent.logs` accepts `subagentId` to serve the projected child
+> page. The gate below holds: a session without the
+> `projected_subagent_timeline` hello capability receives a
+> `capability_required` refusal for child fetches and no
+> sidechain timeline stream events, while descriptors (child
+> names/status) still stream. Root fetches are unchanged; a
+> child scope that does not exist reads as an empty page, and
+> the JSONL degraded fallback (which has no child scopes)
+> answers child fetches with empty pages too.
 >
 > Clients advertising `projected_subagent_timeline` receive child streams and projected fetches.
 > Updated clients require `features.projectedSubagentTimeline` for child history; older hosts show
@@ -494,12 +500,13 @@ Timeline render batching does not delay lifecycle application. Directory status 
 submission. Overlapping sends settle independently rather than collapsing to one newest pending
 message.
 
-> **Target contract — not advertised.** This daemon does not set
-> `features.canonicalSubmittedPrompts`: a steered prompt records no
-> canonical row, and a batch-joined dispatch records one row under a
-> generated id rather than each client message id, so the guarantee
-> below does not hold yet. A lone dispatched prompt carrying a client
-> `messageId` does record its row under that id.
+> **Advertised.** This daemon sets
+> `features.canonicalSubmittedPrompts`: lone, steered, and
+> batch-joined prompts each record a canonical row under their
+> client message id. Batch members share a `batch_id` on their
+> rows; rewind ordinals count a batch as the one provider user
+> message it was dispatched as, and a batch head's fork target
+> text is the joined provider text.
 
 Daemons advertising `server_info.features.canonicalSubmittedPrompts` guarantee that every accepted
 human prompt carrying a client message id is recorded and streamed as a canonical `user_message` with that

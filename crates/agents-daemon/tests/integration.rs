@@ -3912,8 +3912,8 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
         start_daemon_in_home_mock(&home, MockClient::new().with_run_gate(gate.clone())).await;
     let mut old = Client::connect(&url).await;
     let info = hello_local(&mut old, &home).await;
-    assert_eq!(info["features"]["projectedSubagentTimeline"], false);
-    assert_eq!(info["features"]["canonicalSubmittedPrompts"], false);
+    assert_eq!(info["features"]["projectedSubagentTimeline"], true);
+    assert_eq!(info["features"]["canonicalSubmittedPrompts"], true);
     let agent_id = create_mock_agent(&mut old, &home).await;
     old.send(json!({
         "type": "agent.create.request",
@@ -4032,6 +4032,165 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     capable.close().await;
     let _ = shutdown.send(());
     serve.await.expect("serve task");
+}
+
+/// Loop 59 unit 7 (projectedSubagentTimeline): `agent.logs`
+/// with `subagentId` returns the child scope's projected page
+/// to sessions advertising the capability, refuses sessions
+/// without it, and leaves root fetches unchanged.
+#[tokio::test]
+async fn agent_logs_subagent_id_capability_gated_child_page() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (url, shutdown, serve, core) = start_daemon_in_home_mock(&home, MockClient::new()).await;
+    let mut capable = Client::connect(&url).await;
+    capable
+        .send(json!({
+            "type": "hello",
+            "clientId": "child-capable",
+            "capabilities": ["projected_subagent_timeline"],
+            "auth": { "kind": "localCredential", "token": local_credential(&home) },
+        }))
+        .await;
+    let greeted = capable.next().await;
+    assert_eq!(greeted["message"]["payload"]["status"], "server_info");
+    assert_eq!(
+        greeted["message"]["payload"]["features"]["projectedSubagentTimeline"], true,
+        "feature must advertise once the contract holds: {greeted}"
+    );
+    let agent_id = create_mock_agent(&mut capable, &home).await;
+
+    // One root turn so the root scope exists.
+    let ran = prompt_frame(
+        &mut capable,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "child-root-run",
+            "agentId": agent_id,
+            "prompt": "root prompt",
+        }),
+    )
+    .await;
+    assert_eq!(ran["payload"]["status"], "dispatched", "{ran}");
+
+    // Seed the child scope directly in the store (the
+    // provider sidechain write path is covered core-side).
+    {
+        use agents_store::{SqliteStore, TimelineEntry, TimelineScope};
+        let store = SqliteStore::open(&home.path().join("agents-core.db")).unwrap();
+        let backend = store.timeline_backend();
+        let child = TimelineScope::child(&agent_id, "child1");
+        backend
+            .set_child(
+                &child,
+                json!({"id":"child1","parentSubagentId":null,"provider":"claude","title":"kid","description":"d","status":"running","toolCallId":"spawn"}),
+            )
+            .unwrap();
+        let entry = |item: Value| TimelineEntry {
+            item,
+            provider: None,
+            timestamp: None,
+            turn_id: Some("t-child".to_string()),
+            provider_message_id: None,
+            provider_prompt_text: None,
+            rejected: false,
+            turn_metrics: None,
+        };
+        backend
+            .append(
+                &child,
+                &[
+                    entry(json!({"type":"assistant_message","messageId":"c1","text":"child one"})),
+                    entry(json!({"type":"assistant_message","messageId":"c2","text":"child two"})),
+                ],
+            )
+            .unwrap();
+    }
+
+    // Capable session: child page only.
+    capable
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "child-logs",
+            "agentId": agent_id,
+            "subagentId": "child1",
+            "direction": "tail",
+            "limit": 100,
+        }))
+        .await;
+    let page = capable.next_of_type("agent.logs.response").await;
+    assert_eq!(page["payload"]["subagentId"], "child1", "{page}");
+    let texts: Vec<&str> = page["payload"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["text"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["child one", "child two"], "{page}");
+
+    // Backward paging stays inside the child scope.
+    capable
+        .send(json!({
+            "type": "agent.logs.request",
+            "requestId": "child-logs-before",
+            "agentId": agent_id,
+            "subagentId": "child1",
+            "direction": "before",
+            "cursor": { "seq": page["payload"]["startSeq"] },
+            "limit": 100,
+        }))
+        .await;
+    let before = capable.next_of_type("agent.logs.response").await;
+    assert_eq!(
+        before["payload"]["items"].as_array().unwrap().len(),
+        0,
+        "{before}"
+    );
+
+    // Session without the capability: refusal, no child rows.
+    let mut old = Client::connect(&url).await;
+    hello_local(&mut old, &home).await;
+    old.send(json!({
+        "type": "agent.logs.request",
+        "requestId": "child-logs-old",
+        "agentId": agent_id,
+        "subagentId": "child1",
+    }))
+    .await;
+    let refused = loop {
+        let frame = old.next().await;
+        if frame["type"] == "rpc_error" || frame["type"] == "agent.logs.response" {
+            break frame;
+        }
+    };
+    assert_eq!(refused["type"], "rpc_error", "{refused}");
+    assert_eq!(refused["error"]["code"], "capability_required", "{refused}");
+
+    // Root fetch unchanged for both sessions.
+    old.send(json!({
+        "type": "agent.logs.request",
+        "requestId": "root-logs",
+        "agentId": agent_id,
+    }))
+    .await;
+    let root = old.next_of_type("agent.logs.response").await;
+    assert!(
+        root["payload"].get("subagentId").is_none(),
+        "root page must not claim a subagent: {root}"
+    );
+    let root_texts: Vec<&str> = root["payload"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["text"].as_str())
+        .collect();
+    assert!(
+        root_texts.contains(&"root prompt") && !root_texts.contains(&"child one"),
+        "{root}"
+    );
+
+    let _ = shutdown.send(());
+    let _ = serve.await;
+    core.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -5057,9 +5216,9 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
         .await
         .iter()
         .filter_map(|row| match &row.kind {
-            agents_core::TimelineKind::UserMessage { message_id, text } => {
-                Some((message_id.clone(), text.clone()))
-            }
+            agents_core::TimelineKind::UserMessage {
+                message_id, text, ..
+            } => Some((message_id.clone(), text.clone())),
             _ => None,
         })
         .collect()
@@ -5544,12 +5703,17 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     // settle (canceled by the interrupt) and the queue drain.
     gate.release();
 
-    // Each dispatched/queued prompt lands exactly once under its
-    // messageId; the steered prompt records no user row.
-    let rows = wait_user_rows(&core, &agent_id, 3).await;
+    // Each admitted prompt lands exactly once under its
+    // messageId, the steered one included
+    // (canonicalSubmittedPrompts, loop 59 unit 6).
+    let rows = wait_user_rows(&core, &agent_id, 4).await;
     let mut ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
     ids.sort_unstable();
-    assert_eq!(ids, vec!["interrupt-1", "queue-1", "slow-1"], "{rows:?}");
+    assert_eq!(
+        ids,
+        vec!["interrupt-1", "queue-1", "slow-1", "steer-1"],
+        "{rows:?}"
+    );
 
     client.close().await;
     let _ = shutdown.send(());

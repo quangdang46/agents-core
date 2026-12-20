@@ -1868,10 +1868,25 @@ async fn fanout_loop(
                 // holds, exactly as when check and send shared
                 // one lock acquisition.
                 let session = handle.session.lock().await;
-                let allowed = match &agent_id {
+                let mut allowed = match &agent_id {
                     Some(agent_id) => session.may_receive_events(agent_id, agent_background),
                     None => session.may_receive_workspace_events(),
                 };
+                // Child transcript gate (docs/timeline-sync.md,
+                // loop 59 unit 7): sidechain timeline events go
+                // only to sessions advertising
+                // `projected_subagent_timeline`; descriptors
+                // (child names/status) stay ungated.
+                if allowed
+                    && matches!(
+                        &event,
+                        CoreEvent::ProviderSubagent { event, .. }
+                            if event.get("kind").and_then(Value::as_str) == Some("timeline")
+                    )
+                    && !session.has_capability("projected_subagent_timeline")
+                {
+                    allowed = false;
+                }
                 if allowed {
                     for text in &texts {
                         let text = match &queue_fallback {

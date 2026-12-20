@@ -1627,7 +1627,7 @@ impl HostLinkManager {
             // The link forwards explicit behaviors and inclusive
             // lists as sent; it is not an older client whose
             // agent-sender steer means queue.
-            "capabilities": ["agent_active_turn_behaviors", "background_agents", "evolvable_hello_rejection"],
+            "capabilities": ["agent_active_turn_behaviors", "background_agents", "evolvable_hello_rejection", "projected_subagent_timeline"],
             "auth": auth,
         });
         send_hello(&mut write, hello.to_string(), CONNECT_TIMEOUT).await?;

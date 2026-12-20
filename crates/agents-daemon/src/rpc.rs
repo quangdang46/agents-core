@@ -7850,6 +7850,39 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
+            // Projected child fetch (docs/timeline-sync.md,
+            // loop 59 unit 7): `subagentId` selects the child
+            // scope's page and requires the
+            // `projected_subagent_timeline` hello capability;
+            // sessions without it get the upgrade refusal and
+            // no child rows. Absent = root fetch, unchanged.
+            let subagent_id = match body.get("subagentId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) if !id.is_empty() && id.len() <= 256 => Some(id.clone()),
+                _ => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "agent.logs 'subagentId' must be a non-empty string of at most 256 bytes",
+                    );
+                    return;
+                }
+            };
+            if subagent_id.is_some()
+                && !session
+                    .lock()
+                    .await
+                    .has_capability("projected_subagent_timeline")
+            {
+                err(
+                    out,
+                    request_id,
+                    "capability_required",
+                    "agent.logs 'subagentId' requires the projected_subagent_timeline capability; update the client to view subagent history",
+                );
+                return;
+            }
             let Some(limit) =
                 opt_u64_or_err(body, "limit", DEFAULT_FETCH_PAGE as u64, out, request_id)
             else {
@@ -7897,12 +7930,18 @@ async fn dispatch_admitted_inner(
             if let Some(cursor) = cursor {
                 options["cursor"] = cursor;
             }
-            let page = ctx.core.fetch_timeline_wire(&agent_id, options).await;
+            let page = ctx
+                .core
+                .fetch_timeline_wire_scoped(&agent_id, subagent_id.as_deref(), options)
+                .await;
             // Additive payload: legacy `items`/`retirements` stay;
             // the fetch-page fields ride alongside when the store
             // produced them (epoch/retirementCount absent on the
             // JSONL fallback).
             let mut payload = json!({ "agentId": agent_id });
+            if let Some(subagent_id) = &subagent_id {
+                payload["subagentId"] = json!(subagent_id);
+            }
             let obj = payload.as_object_mut().expect("payload object");
             for key in [
                 "items",

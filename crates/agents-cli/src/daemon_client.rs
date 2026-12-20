@@ -212,7 +212,7 @@ pub async fn call_daemon_gated_with_updates(
             "clientId": "agents-cli",
             "clientType": "cli",
             "protocolVersion": 1,
-            "capabilities": ["evolvable_hello_rejection", "agent_active_turn_behaviors", "background_agents"],
+            "capabilities": ["evolvable_hello_rejection", "agent_active_turn_behaviors", "background_agents", "projected_subagent_timeline"],
             "auth": { "kind": "localCredential", "token": token },
         })
         .to_string()

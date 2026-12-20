@@ -57,12 +57,24 @@
 > yet (no parent watch, so a late recreate recovers on poll
 > cadence, not immediately).
 >
-> Health: each observation exposes aggregate `ObservationHealth`
-> counters (`native_active`/`polling`, signals, refreshes,
-> publishes, restarts, refresh failures; no path lists) via
+> Setup carries a 30-second deadline: an attempt that has not
+> installed its watcher by then is aborted (generation bump,
+> stop flag, installed handle joined) and the subscription
+> degrades to polling on the recovery ladder — 30 seconds
+> doubling per consecutive timeout, capped at one hour; an
+> accepted subscription resets the streak, and degraded
+> polling keeps its own cadence throughout. Before a watcher
+> is trusted, a one-shot canary file inside each git
+> directory must round-trip through the subscription's event
+> path within two seconds; a canary that does not come back
+> treats the watcher as unavailable and degrades to polling
+> (the canary file is removed on every path and never
+> publishes). Health: each observation exposes aggregate
+> `ObservationHealth` counters (`native_active`/`polling`,
+> signals, refreshes, publishes, restarts, refresh failures,
+> setup timeouts, canary failures; no path lists) via
 > `WorkspaceObservation::health()`. Still deferred from this
-> contract: macOS/Windows native inventory, the git-directory
-> canary, the setup-timeout recovery ladder, and the 250k-entry
+> contract: macOS/Windows native inventory and the 250k-entry
 > inventory cap (the Linux slice caps watches instead). Do not
 > claim the full contract ported until those land.
 

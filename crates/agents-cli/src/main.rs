@@ -265,6 +265,11 @@ enum Commands {
         /// splits a turn; may return more than `--limit` rows.
         #[arg(long)]
         whole_turns: bool,
+        /// Read the projected timeline of this provider
+        /// subagent instead of the root timeline (daemon
+        /// `agent.logs` `subagentId` parity). 1..=256 bytes.
+        #[arg(long)]
+        subagent_id: Option<String>,
     },
     /// Stop an agent's running turn: routed to the daemon first
     /// when it holds the home, otherwise the detached worker's
@@ -3085,6 +3090,7 @@ struct LogsFetch<'a> {
     epoch: Option<&'a str>,
     retirement_count: Option<u64>,
     whole_turns: bool,
+    subagent_id: Option<&'a str>,
 }
 
 fn logs_usage(message: impl Into<String>) -> agents_core::AgentsError {
@@ -3256,12 +3262,20 @@ fn logs_fetch_params(fetch: &LogsFetch<'_>) -> Result<serde_json::Value, agents_
             cursor
         })
     });
+    if let Some(subagent_id) = fetch.subagent_id {
+        if subagent_id.is_empty() || subagent_id.len() > 256 {
+            return Err(logs_usage("--subagent-id must be 1..=256 bytes"));
+        }
+    }
     let mut params = serde_json::json!({
         "agentId": fetch.agent_id,
         "direction": direction,
         "limit": fetch.limit,
         "wholeTurns": fetch.whole_turns,
     });
+    if let Some(subagent_id) = fetch.subagent_id {
+        params["subagentId"] = serde_json::json!(subagent_id);
+    }
     if let Some(cursor) = cursor {
         params["cursor"] = cursor;
     }
@@ -3313,6 +3327,7 @@ fn logs_page_payload(
     let value_or_null = |key: &str| page.get(key).cloned().unwrap_or(serde_json::Value::Null);
     Ok(serde_json::json!({
         "agentId": page["agentId"].as_str().filter(|id| !id.is_empty()).unwrap_or(agent_id),
+        "subagentId": value_or_null("subagentId"),
         "items": array_or_empty("items"),
         "rows": array_or_empty("rows"),
         "retirements": array_or_empty("retirements"),
@@ -4184,6 +4199,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
             epoch,
             retirement_count,
             whole_turns,
+            subagent_id,
         } => {
             // Validate + normalize before routing: a malformed
             // cursor/direction is the same usage error (exit 2)
@@ -4199,6 +4215,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 epoch: epoch.as_deref(),
                 retirement_count,
                 whole_turns,
+                subagent_id: subagent_id.as_deref(),
             })?;
             // Routed when the daemon holds the home (its page
             // is authoritative for the live timeline and an
@@ -4212,10 +4229,21 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         return Err(agents_core::AgentsError::AgentNotFound(agent_id));
                     }
                     let mut options = params;
+                    let subagent_id = options
+                        .get("subagentId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
                     if let Some(object) = options.as_object_mut() {
                         object.remove("agentId");
+                        object.remove("subagentId");
                     }
-                    core.fetch_timeline_wire(&agent_id, options).await
+                    let mut page = core
+                        .fetch_timeline_wire_scoped(&agent_id, subagent_id.as_deref(), options)
+                        .await;
+                    if let Some(subagent_id) = &subagent_id {
+                        page["subagentId"] = serde_json::json!(subagent_id);
+                    }
+                    page
                 }
             };
             let payload = logs_page_payload(&agent_id, &page)?;
@@ -9396,10 +9424,18 @@ mod cli_taxonomy_tests {
                 epoch: None,
                 retirement_count: None,
                 whole_turns: false,
+                subagent_id: None,
             };
             overrides(&mut fetch);
             logs_fetch_params(&fetch)
         };
+        // Subagent projection rides only when set (RPC shape);
+        // an empty id is a usage error before routing.
+        assert_eq!(
+            fetch(&|f| f.subagent_id = Some("child1")).unwrap()["subagentId"],
+            "child1"
+        );
+        assert!(fetch(&|f| f.subagent_id = Some("")).is_err());
         // Tail default; wholeTurns always rides (RPC shape).
         assert_eq!(
             fetch(&|_| {}).unwrap(),
@@ -9568,6 +9604,9 @@ mod cli_taxonomy_tests {
                 "rows",
                 "staleCursor",
                 "startSeq",
+                // Additive with the projected child fetch
+                // (loop 59 unit 7); null on root pages.
+                "subagentId",
                 "window",
             ]
         );

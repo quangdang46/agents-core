@@ -840,6 +840,40 @@ pub struct SendMessageReceipt {
 /// true; held/duplicate/fallback outcomes override the text
 /// at their return sites instead of describing a dispatch
 /// that did not happen.
+/// Convert one provider sidechain item (the `kind`-tagged
+/// shape providers emit on `ProviderSubagent` timeline
+/// events) into a core timeline item for the child scope.
+/// Unknown kinds and malformed items return `None` (the
+/// event stays live-only).
+fn sidechain_item_to_timeline(item: &serde_json::Value) -> Option<TimelineItem> {
+    let kind = item.get("kind").and_then(serde_json::Value::as_str)?;
+    let str_field = |name: &str| {
+        item.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let timeline_kind = match kind {
+        "assistant_message" => TimelineKind::AssistantMessage {
+            message_id: str_field("messageId")?,
+            text: str_field("text")?,
+        },
+        "tool_call" => TimelineKind::ToolCall {
+            call_id: str_field("callId")?,
+            name: str_field("name")?,
+            input: item.get("input").cloned(),
+            status: str_field("status"),
+            error: str_field("error"),
+        },
+        "tool_result" => TimelineKind::ToolResult {
+            call_id: str_field("callId")?,
+            output: item.get("output").cloned(),
+            status: str_field("status"),
+        },
+        _ => return None,
+    };
+    Some(TimelineItem::new(None, timeline_kind))
+}
+
 fn admission_guidance(behavior: ActiveTurnBehavior, running: bool, can_steer: bool) -> String {
     agents_agent_model::agent_message_guidance::describe_agent_message(&serde_json::json!({
         "activeTurnBehavior": behavior.as_str(),
@@ -6804,8 +6838,13 @@ impl AgentsCore {
         // Stop while queued on the op lock: no turn, no new
         // provider session after stop returns.
         self.require_generation(generation)?;
+        let user_rows = vec![(
+            prompt.to_string(),
+            user_message_id.map(str::to_string),
+            None,
+        )];
         let mut result = self
-            .run_turn_recorded(id, prompt, prompt, user_message_id, generation)
+            .run_turn_recorded(id, prompt, &user_rows, generation)
             .await?;
         // autoArchive: archive after the first terminal turn event
         // (completed/failed/canceled all settle through run_turn),
@@ -7013,16 +7052,25 @@ impl AgentsCore {
             }
             Err(e) => return Err(DispatchFailure::return_batch(e)),
         }
-        // A lone receipted message owns the canonical user row id;
-        // a joined batch keeps the generated row id (one row, many
-        // message ids — no single owner).
-        let user_message_id = if batch.len() == 1 && batch[0].has_receipt {
-            Some(batch[0].message_id.as_str())
-        } else {
-            None
-        };
+        // Canonical rows (canonicalSubmittedPrompts): every
+        // member records its own row under its client message
+        // id; a joined batch shares one batch id so rewind
+        // ordinals count it as the one provider user message
+        // it was.
+        let batch_id =
+            (batch.len() > 1).then(|| format!("batch-{}", uuid::Uuid::new_v4().simple()));
+        let user_rows: Vec<(String, Option<String>, Option<String>)> = batch
+            .iter()
+            .map(|m| {
+                (
+                    m.text.to_string(),
+                    m.has_receipt.then(|| m.message_id.clone()),
+                    batch_id.clone(),
+                )
+            })
+            .collect();
         let result = self
-            .run_turn_recorded(id, &joined, &joined, user_message_id, generation)
+            .run_turn_recorded(id, &joined, &user_rows, generation)
             .await;
         match &result {
             Ok(_) => {
@@ -8125,6 +8173,18 @@ impl AgentsCore {
         }
         match steered {
             Ok(true) => {
+                // Canonical user row under the client message
+                // id (canonicalSubmittedPrompts), recorded
+                // before the receipt completes.
+                self.record_user_rows(
+                    id,
+                    &[(
+                        row.text.to_string(),
+                        row.has_receipt.then(|| message_id.to_string()),
+                        None,
+                    )],
+                )
+                .await;
                 if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                     q.withdraw(message_id);
                 }
@@ -8965,9 +9025,14 @@ impl AgentsCore {
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
-        self.run_turn_recorded(id, &provider_prompt, &message.text, None, generation)
-            .await
-            .map_err(DispatchFailure::consumed)
+        self.run_turn_recorded(
+            id,
+            &provider_prompt,
+            &[(message.text.to_string(), None, None)],
+            generation,
+        )
+        .await
+        .map_err(DispatchFailure::consumed)
     }
 
     /// Build the handoff prompt for a cross-provider switch: the
@@ -9058,7 +9123,7 @@ impl AgentsCore {
 
     /// Execute a single turn (no queue draining).
     async fn run_turn(&self, id: &str, prompt: &str, generation: u64) -> Result<AgentRunResult> {
-        self.run_turn_recorded(id, prompt, prompt, None, generation)
+        self.run_turn_recorded(id, prompt, &[(prompt.to_string(), None, None)], generation)
             .await
     }
 
@@ -9123,8 +9188,7 @@ impl AgentsCore {
         &self,
         id: &str,
         prompt: &str,
-        record_text: &str,
-        user_message_id: Option<&str>,
+        user_rows: &[(String, Option<String>, Option<String>)],
         generation: u64,
     ) -> Result<AgentRunResult> {
         self.require_generation(generation)?;
@@ -9171,8 +9235,7 @@ impl AgentsCore {
         let mut turn_guard =
             TurnAbortGuard::new(self, id, turn_generation, generation, session.clone());
         self.set_status(id, AgentStatus::Running, None).await?;
-        self.record_user_message(id, record_text, user_message_id)
-            .await;
+        self.record_user_rows(id, user_rows).await;
 
         // Turn gate (loop 59 M1): bound concurrent
         // provider turns across all agents. The permit
@@ -9772,6 +9835,74 @@ impl AgentsCore {
         }
     }
 
+    /// Persist one provider subagent event into its child
+    /// scope (loop 59 unit 7): `descriptor` events store the
+    /// child descriptor; `timeline` events append the
+    /// sidechain item. Unknown kinds and unconvertible items
+    /// stay live-only. Persistence is best-effort like root
+    /// appends: a failed child write logs and never fails
+    /// the turn.
+    async fn persist_provider_subagent_event(&self, agent_id: &str, event: &serde_json::Value) {
+        #[cfg(feature = "sqlite")]
+        {
+            let kind = event.get("kind").and_then(serde_json::Value::as_str);
+            match kind {
+                Some("descriptor") => {
+                    let Some(descriptor) = event.get("descriptor").cloned() else {
+                        return;
+                    };
+                    let Some(subagent_id) = descriptor
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                        .map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let agent_owned = agent_id.to_string();
+                    let result = self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.set_child_descriptor(&agent_owned, &subagent_id, descriptor)
+                        })
+                        .await;
+                    if let Some(Err(e)) = result {
+                        eprintln!(
+                            "warning: subagent descriptor persist for agent {agent_id} failed: {e}"
+                        );
+                    }
+                }
+                Some("timeline") => {
+                    let Some(subagent_id) = event
+                        .get("subagentId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                        .map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let Some(item) = event.get("item").and_then(sidechain_item_to_timeline) else {
+                        return;
+                    };
+                    let item = crate::timeline::limit_timeline_item(item);
+                    let agent_owned = agent_id.to_string();
+                    let result = self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.append_child_item(&agent_owned, &subagent_id, &item)
+                        })
+                        .await;
+                    if let Some(Err(e)) = result {
+                        eprintln!(
+                            "warning: subagent timeline append for agent {agent_id} failed: {e}"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = (agent_id, event);
+    }
+
     async fn handle_stream_event(
         &self,
         agent_id: &str,
@@ -9859,6 +9990,11 @@ impl AgentsCore {
                 let _ = self.set_attention(agent_id, attention).await;
             }
             AgentStreamEvent::ProviderSubagent { event, .. } => {
+                // Persist before publishing (loop 59 unit 7):
+                // descriptors and sidechain timeline items land
+                // in the child scope so projected fetches can
+                // serve them after the live stream is gone.
+                self.persist_provider_subagent_event(agent_id, event).await;
                 self.inner.bus.publish(CoreEvent::ProviderSubagent {
                     agent_id: agent_id.to_string(),
                     event: event.clone(),
@@ -10774,6 +10910,58 @@ impl AgentsCore {
         agent_id: &str,
         options: serde_json::Value,
     ) -> serde_json::Value {
+        self.fetch_timeline_wire_scoped(agent_id, None, options)
+            .await
+    }
+
+    /// Scoped wire fetch (loop 59 unit 7): `subagent_id`
+    /// selects the child scope's projected page. A missing
+    /// child scope (or the JSONL fallback, which has no
+    /// child scopes) reads as an empty page in the same
+    /// shape, never the root page.
+    pub async fn fetch_timeline_wire_scoped(
+        &self,
+        agent_id: &str,
+        subagent_id: Option<&str>,
+        options: serde_json::Value,
+    ) -> serde_json::Value {
+        if let Some(subagent_id) = subagent_id {
+            #[cfg(feature = "sqlite")]
+            {
+                let (agent_owned, subagent_owned, options_owned) = (
+                    agent_id.to_string(),
+                    subagent_id.to_string(),
+                    options.clone(),
+                );
+                if let Some(Ok(Some(page))) = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.fetch_wire_scoped(&agent_owned, Some(&subagent_owned), options_owned)
+                    })
+                    .await
+                {
+                    return page;
+                }
+            }
+            let direction = options
+                .get("direction")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("tail")
+                .to_string();
+            return serde_json::json!({
+                "direction": direction,
+                "reset": false,
+                "staleCursor": false,
+                "gap": false,
+                "window": { "minSeq": null, "maxSeq": null, "nextSeq": 1 },
+                "hasOlder": false,
+                "hasNewer": false,
+                "startSeq": null,
+                "endSeq": null,
+                "rows": [],
+                "items": [],
+                "retirements": [],
+            });
+        }
         #[cfg(feature = "sqlite")]
         {
             let (agent_owned, options_owned) = (agent_id.to_string(), options.clone());
@@ -10918,22 +11106,41 @@ impl AgentsCore {
         })
     }
 
-    async fn record_user_message(&self, agent_id: &str, text: &str, message_id: Option<&str>) {
-        let item = TimelineItem::new(
-            None,
-            TimelineKind::UserMessage {
-                // The client `messageId` when this prompt carried
-                // one (the receipt key doubles as the canonical
-                // row id); otherwise unique per row — the id is
-                // the rewind address, so a millisecond timestamp
-                // (colliding on fast successive turns) is not enough.
-                message_id: message_id
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("user-{}", uuid::Uuid::new_v4().simple())),
-                text: text.to_string(),
-            },
-        );
-        self.append_timeline_item(agent_id, item).await;
+    /// Record the canonical `user_message` row(s) for an
+    /// accepted prompt (docs/timeline-sync.md,
+    /// `canonicalSubmittedPrompts`): every prompt carrying a
+    /// client message id records its row under that id — lone
+    /// dispatches, each member of a joined batch, and steered
+    /// prompts alike. Rows land as one batch append so a
+    /// joined batch's rows are consecutive. `batch_id` groups
+    /// the rows one joined provider turn dispatched.
+    async fn record_user_rows(
+        &self,
+        agent_id: &str,
+        rows: &[(String, Option<String>, Option<String>)],
+    ) {
+        let items: Vec<TimelineItem> = rows
+            .iter()
+            .map(|(text, message_id, batch_id)| {
+                TimelineItem::new(
+                    None,
+                    TimelineKind::UserMessage {
+                        // The client `messageId` when this prompt
+                        // carried one (the receipt key doubles as
+                        // the canonical row id); otherwise unique
+                        // per row — the id is the rewind address,
+                        // so a millisecond timestamp (colliding on
+                        // fast successive turns) is not enough.
+                        message_id: message_id
+                            .clone()
+                            .unwrap_or_else(|| format!("user-{}", uuid::Uuid::new_v4().simple())),
+                        text: text.clone(),
+                        batch_id: batch_id.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.append_timeline_items(agent_id, items).await;
     }
 
     async fn set_status(
@@ -12104,11 +12311,20 @@ impl AgentsCore {
                 }
                 match steered {
                     Ok(true) => {
-                        // Delivered into the running turn: withdraw
-                        // from the queue and complete the receipt.
-                        // No canonical user row is recorded for a
-                        // steered prompt (it joins the running
-                        // turn), so the row-id rule does not apply.
+                        // Delivered into the running turn: record
+                        // the canonical user row under the client
+                        // message id (canonicalSubmittedPrompts),
+                        // withdraw from the queue, and complete
+                        // the receipt.
+                        self.record_user_rows(
+                            id,
+                            &[(
+                                text.to_string(),
+                                message_id.as_ref().map(|_| effective_id.clone()),
+                                None,
+                            )],
+                        )
+                        .await;
                         if let Some(q) = self.inner.queues.lock().await.get_mut(id) {
                             q.withdraw(&message.message_id);
                         }
@@ -13946,23 +14162,58 @@ impl AgentsCore {
     #[cfg(test)]
     fn rewind_cut(rows: &[TimelineItem], message_id: &str) -> Result<(usize, RewindTarget)> {
         let mut ordinal = 0usize;
+        let mut prev_batch: Option<&str> = None;
         for (pos, row) in rows.iter().enumerate() {
             if let TimelineKind::UserMessage {
                 message_id: m,
                 text,
+                batch_id,
             } = &row.kind
             {
                 if m == message_id {
+                    // Non-head batch member: the ordinal is its
+                    // group's index, not the group count before
+                    // it (its head already counted).
+                    let ordinal = if batch_id.is_some() && prev_batch == batch_id.as_deref() {
+                        ordinal - 1
+                    } else {
+                        ordinal
+                    };
+                    // Batch head: the joined provider text.
+                    let text = match batch_id {
+                        Some(batch) if prev_batch != Some(batch.as_str()) => {
+                            let texts: Vec<&str> = rows[pos..]
+                                .iter()
+                                .filter_map(|r| match &r.kind {
+                                    TimelineKind::UserMessage {
+                                        text, batch_id: b, ..
+                                    } if b.as_deref() == Some(batch.as_str()) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if texts.len() > 1 {
+                                texts.join("\n")
+                            } else {
+                                text.clone()
+                            }
+                        }
+                        _ => text.clone(),
+                    };
                     return Ok((
                         pos,
                         RewindTarget {
                             message_id: message_id.to_string(),
-                            text: text.clone(),
+                            text,
                             ordinal: Some(ordinal),
                         },
                     ));
                 }
-                ordinal += 1;
+                if batch_id.is_none() || batch_id.as_deref() != prev_batch {
+                    ordinal += 1;
+                }
+                prev_batch = batch_id.as_deref();
             }
         }
         Err(AgentsError::RewindMessageNotFound {
@@ -14087,7 +14338,7 @@ impl AgentsCore {
             cut_at: target_row.timestamp,
             target: RewindTarget {
                 message_id: message_id.to_string(),
-                text: text.clone(),
+                text: scan.joined_text.clone().unwrap_or_else(|| text.clone()),
                 ordinal: Some(scan.ordinal),
             },
             removed: scan.removed,
@@ -14110,21 +14361,50 @@ impl AgentsCore {
         let mut sorted: Vec<TimelineItem> = rows.to_vec();
         sorted.sort_by_key(|row| row.seq);
         let mut ordinal = 0usize;
+        let mut prev_batch: Option<&str> = None;
         for (pos, row) in sorted.iter().enumerate() {
             if let TimelineKind::UserMessage {
                 message_id: m,
                 text,
+                batch_id,
             } = &row.kind
             {
                 if m == message_id {
+                    let ordinal = if batch_id.is_some() && prev_batch == batch_id.as_deref() {
+                        ordinal - 1
+                    } else {
+                        ordinal
+                    };
                     let kept = &sorted[..pos];
                     let skip = kept.len().saturating_sub(tail_cap);
+                    // Batch head: the joined provider text.
+                    let text = match batch_id {
+                        Some(batch) if prev_batch != Some(batch.as_str()) => {
+                            let texts: Vec<&str> = sorted[pos..]
+                                .iter()
+                                .filter_map(|r| match &r.kind {
+                                    TimelineKind::UserMessage {
+                                        text, batch_id: b, ..
+                                    } if b.as_deref() == Some(batch.as_str()) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if texts.len() > 1 {
+                                texts.join("\n")
+                            } else {
+                                text.clone()
+                            }
+                        }
+                        _ => text.clone(),
+                    };
                     return Ok(ResolvedRewindCut {
                         cut_seq: row.seq,
                         cut_at: row.timestamp,
                         target: RewindTarget {
                             message_id: message_id.to_string(),
-                            text: text.clone(),
+                            text,
                             ordinal: Some(ordinal),
                         },
                         removed: sorted.len() - pos,
@@ -14134,7 +14414,10 @@ impl AgentsCore {
                         }),
                     });
                 }
-                ordinal += 1;
+                if batch_id.is_none() || batch_id.as_deref() != prev_batch {
+                    ordinal += 1;
+                }
+                prev_batch = batch_id.as_deref();
             }
         }
         Err(AgentsError::RewindMessageNotFound {
@@ -25931,6 +26214,7 @@ mod start_mode_tests {
                     TimelineKind::UserMessage {
                         message_id: format!("m{i}"),
                         text: format!("row {i}"),
+                        batch_id: None,
                     },
                 )
             })
@@ -30749,6 +31033,7 @@ mod queue_track_tests {
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
         flags: crate::provider::AgentCapabilityFlags,
+        subagent_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     }
     #[async_trait::async_trait]
     impl AgentSession for QueueFakeSession {
@@ -30764,9 +31049,15 @@ mod queue_track_tests {
         async fn run(
             &self,
             prompt: &str,
-            _events: &crate::provider::AgentEventSink,
+            events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             self.runs.lock().unwrap().push(prompt.to_string());
+            for event in self.subagent_events.lock().unwrap().drain(..) {
+                let _ = events.send(AgentStreamEvent::ProviderSubagent {
+                    provider: "mock".into(),
+                    event,
+                });
+            }
             while self.block.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -30942,6 +31233,7 @@ mod queue_track_tests {
         steered: Arc<std::sync::Mutex<Vec<String>>>,
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
+        subagent_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         home: PathBuf,
         _home: tempfile::TempDir,
     }
@@ -30970,6 +31262,7 @@ mod queue_track_tests {
         let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rewind_probe = Arc::new(std::sync::Mutex::new(RewindProbe::default()));
         let fork_probe = Arc::new(std::sync::Mutex::new(ForkProbe::default()));
+        let subagent_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flags = crate::provider::AgentCapabilityFlags {
             supports_rewind_conversation: rewind.then_some(true),
             supports_fork_current: fork.then_some(true),
@@ -30983,6 +31276,7 @@ mod queue_track_tests {
             rewind_probe: rewind_probe.clone(),
             fork_probe: fork_probe.clone(),
             flags: flags.clone(),
+            subagent_events: subagent_events.clone(),
         });
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
         core.register_provider(Arc::new(QueueFakeClient { session, flags }))
@@ -31005,6 +31299,7 @@ mod queue_track_tests {
             steered,
             rewind_probe,
             fork_probe,
+            subagent_events,
             home: home.path().to_path_buf(),
             _home: home,
         }
@@ -31154,6 +31449,290 @@ mod queue_track_tests {
 
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 6 (canonicalSubmittedPrompts): a steered
+    /// prompt records a canonical `user_message` row under its
+    /// client message id, on both steer paths (admission steer
+    /// and queued promote). A cannot-steer attempt records
+    /// nothing.
+    #[tokio::test]
+    async fn steered_prompt_records_canonical_user_row() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+
+        // Admission steer: accepted into the running turn.
+        let admission = f
+            .core
+            .admit_message(
+                &f.agent_id,
+                "steer one",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Steer),
+                Some("m1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Dispatched);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, text, .. }
+                    if message_id == "m1" && text == "steer one"
+            )),
+            "steered prompt m1 has no canonical user row: {rows:?}"
+        );
+
+        // Promote steer: queued row promoted into the turn.
+        admit_queued(&f, "m2", "steer two").await;
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "m2", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, SendMessageStatus::Dispatched);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, text, .. }
+                    if message_id == "m2" && text == "steer two"
+            )),
+            "promoted steer m2 has no canonical user row: {rows:?}"
+        );
+
+        // Cannot-steer: the row stays queued and no canonical
+        // row appears for it.
+        f.steer_ok.store(false, Ordering::SeqCst);
+        admit_queued(&f, "m3", "steer three").await;
+        let receipt = f
+            .core
+            .promote_queued(&f.agent_id, "m3", ActiveTurnBehavior::Steer)
+            .await
+            .unwrap();
+        assert!(receipt.queued);
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            !rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { message_id, .. } if message_id == "m3"
+            )),
+            "cannot-steer prompt m3 must not record a canonical row"
+        );
+
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 6: a batch-joined dispatch records one
+    /// canonical `user_message` per client prompt (own id, own
+    /// text) while the provider still receives the joined
+    /// prompt as one turn.
+    #[tokio::test]
+    async fn batch_joined_dispatch_records_each_client_row() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "batch one").await;
+        admit_queued(&f, "q2", "batch two").await;
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+
+        // The drain dispatches q1+q2 as one joined turn.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if f.runs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch never dispatched: {:?}",
+                f.runs.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            f.runs.lock().unwrap().clone(),
+            vec!["first".to_string(), "batch one\nbatch two".to_string()],
+            "provider must still receive the joined batch prompt"
+        );
+        let rows = f.core.timeline_snapshot(&f.agent_id).await;
+        for (message_id, text) in [("q1", "batch one"), ("q2", "batch two")] {
+            assert!(
+                rows.iter().any(|row| matches!(
+                    &row.kind,
+                    TimelineKind::UserMessage { message_id: m, text: t, .. }
+                        if m == message_id && t == text
+                )),
+                "batch member {message_id} has no canonical user row: {rows:?}"
+            );
+        }
+        assert!(
+            !rows.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::UserMessage { text, .. } if text == "batch one\nbatch two"
+            )),
+            "joined batch must not record one generated-id row"
+        );
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 6: rewind ordinals count a joined batch as
+    /// the one provider user message it was, so a later turn's
+    /// ordinal still matches the provider-side ordinal (Pi /
+    /// Codex fork resolution). The batch head resolves with
+    /// the joined provider text; a non-head member keeps its
+    /// own text (providers refuse it: they cannot fork inside
+    /// a joined message).
+    #[tokio::test]
+    async fn rewind_ordinal_counts_joined_batch_once() {
+        let f = rewind_fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "batch one").await;
+        admit_queued(&f, "q2", "batch two").await;
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if f.runs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "batch never dispatched"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A later lone turn with a client id.
+        f.core
+            .admit_message(
+                &f.agent_id,
+                "third",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Queue),
+                Some("m3"),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+
+        // Provider-side user messages: "first", joined batch,
+        // "third" — m3's ordinal is 2, not 3.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "m3", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.target.ordinal,
+            Some(2),
+            "batch rows skewed the rewind ordinal"
+        );
+        // Batch head: ordinal 1 with the joined provider text.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "q1", false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.target.ordinal, Some(1));
+        assert_eq!(resolved.target.text, "batch one\nbatch two");
+        // Non-head member: same group ordinal, own text.
+        let resolved = f
+            .core
+            .resolve_rewind_cut(&f.agent_id, "q2", false)
+            .await
+            .unwrap();
+        assert_eq!(resolved.target.ordinal, Some(1));
+        assert_eq!(resolved.target.text, "batch two");
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 59 unit 7: provider subagent sidechain events
+    /// persist into the child scope (descriptor + timeline
+    /// items), and the scoped fetch returns the child page
+    /// without leaking child rows into the root timeline.
+    #[tokio::test]
+    async fn provider_subagent_events_persist_to_child_scope() {
+        let f = fixture().await;
+        f.subagent_events.lock().unwrap().extend([
+            serde_json::json!({
+                "kind": "descriptor",
+                "descriptor": {
+                    "id": "child1",
+                    "parentSubagentId": null,
+                    "provider": "mock",
+                    "title": "kid",
+                    "description": "d",
+                    "status": "running",
+                    "toolCallId": "spawn",
+                },
+            }),
+            serde_json::json!({
+                "kind": "timeline",
+                "subagentId": "child1",
+                "item": {"kind": "assistant_message", "messageId": "c1", "text": "child one"},
+            }),
+            serde_json::json!({
+                "kind": "timeline",
+                "subagentId": "child1",
+                "item": {"kind": "tool_call", "callId": "tc1", "name": "shell", "input": {"cmd": "ls"}, "status": "running"},
+            }),
+        ]);
+        f.core.run_agent(&f.agent_id, "spawn a kid").await.unwrap();
+
+        let page = f
+            .core
+            .fetch_timeline_wire_scoped(
+                &f.agent_id,
+                Some("child1"),
+                serde_json::json!({"direction": "tail", "limit": 100, "wholeTurns": false}),
+            )
+            .await;
+        let items = page["items"].as_array().expect("child items");
+        assert_eq!(items.len(), 2, "child page: {page}");
+        assert_eq!(items[0]["type"], "assistant_message");
+        assert_eq!(items[0]["text"], "child one");
+        assert_eq!(items[1]["type"], "tool_call");
+
+        // Root timeline carries no child rows.
+        let root = f.core.timeline_snapshot(&f.agent_id).await;
+        assert!(
+            !root.iter().any(|row| matches!(
+                &row.kind,
+                TimelineKind::AssistantMessage { text, .. } if text == "child one"
+            )),
+            "child rows leaked into root timeline: {root:?}"
+        );
+        // Unknown child: empty page, not the root page.
+        let page = f
+            .core
+            .fetch_timeline_wire_scoped(
+                &f.agent_id,
+                Some("nope"),
+                serde_json::json!({"direction": "tail", "limit": 100, "wholeTurns": false}),
+            )
+            .await;
+        assert_eq!(
+            page["items"].as_array().map(|a| a.len()),
+            Some(0),
+            "unknown child must read empty: {page}"
+        );
         f.core.stop().await.unwrap();
     }
 
@@ -31885,6 +32464,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: message_id.into(),
                             text: text.into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -31951,6 +32531,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: message_id.into(),
                             text: text.into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -32009,6 +32590,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: message_id.into(),
                     text: text.into(),
+                    batch_id: None,
                 }
             } else {
                 TimelineKind::AssistantMessage {
@@ -32082,6 +32664,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "first".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32096,6 +32679,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m2".into(),
                     text: "second".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32103,6 +32687,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "duplicate".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -32110,6 +32695,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "m3".into(),
                     text: "last".into(),
+                    batch_id: None,
                 },
             ),
         ] {
@@ -32146,6 +32732,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "after".into(),
                         text: "after".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32168,6 +32755,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: id.into(),
                     text: text.into(),
+                    batch_id: None,
                 },
             );
             item.seq = seq;
@@ -32268,6 +32856,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "after".into(),
                         text: "after".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32304,6 +32893,7 @@ mod queue_track_tests {
                 TimelineKind::UserMessage {
                     message_id: "copied".into(),
                     text: "copied row".into(),
+                    batch_id: None,
                 },
             ),
         )
@@ -32346,6 +32936,7 @@ mod queue_track_tests {
                     TimelineKind::UserMessage {
                         message_id: "m1".into(),
                         text: "remember alpha".into(),
+                        batch_id: None,
                     },
                 ),
             )
@@ -32665,6 +33256,7 @@ mod queue_track_tests {
                     _ => TimelineKind::UserMessage {
                         message_id: format!("u{pos}"),
                         text: format!("row {pos}"),
+                        batch_id: None,
                     },
                 };
                 let mut item = TimelineItem::new(None, kind);
@@ -32710,6 +33302,7 @@ mod queue_track_tests {
                         TimelineKind::UserMessage {
                             message_id: (*message_id).into(),
                             text: (*text).into(),
+                            batch_id: None,
                         },
                     ),
                 )
@@ -34488,6 +35081,7 @@ mod queue_track_tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;

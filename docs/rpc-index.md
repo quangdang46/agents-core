@@ -357,7 +357,10 @@ offending message carried none. Codes a client should expect
 include `unknown_rpc` (unrecognized `type`), `invalid_json`,
 `invalid_request` (malformed parameters), `unauthorized`
 (message before hello), `permission_denied`,
-`attachments_unsupported`, `resource_limit` (concurrency/queue
+`attachments_unsupported`, `capability_required` (the request
+needs a hello capability the session did not advertise, e.g.
+`agent.logs` `subagentId` without
+`projected_subagent_timeline`), `resource_limit` (concurrency/queue
 caps, incl. forge and long-RPC slots), `channel_limit`
 (virtual channels per link), and `invalid_channel`. Admission
 and auth failures use `invalid_hello`, `invalid_credential`,

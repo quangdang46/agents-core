@@ -704,6 +704,7 @@ impl SqliteTimeline {
         let TimelineKind::UserMessage {
             message_id: found,
             text,
+            ..
         } = item.kind
         else {
             return Err(AgentsError::storage("rewind cut row is not a user message"));
@@ -716,7 +717,9 @@ impl SqliteTimeline {
         Ok(Some(RewindCutInfo {
             cut_seq: item.seq,
             cut_at: item.timestamp,
-            text,
+            // Batch head: fork resolution matches the joined
+            // provider text (see `RewindCut::text`).
+            text: cut.text.unwrap_or(text),
             ordinal: usize::try_from(cut.ordinal).unwrap_or(usize::MAX),
             removed: usize::try_from(cut.removed).unwrap_or(usize::MAX),
         }))
@@ -839,8 +842,29 @@ impl SqliteTimeline {
     /// callers) is completed from the current head, so only a
     /// cursor that actually names another epoch/retirement count
     /// reads as stale. `None` when the agent has no stored scope.
-    pub fn fetch_wire(&self, agent_id: &str, mut options: Value) -> Result<Option<Value>> {
-        let Some(head) = self.store.head(agent_id).map_err(store_error)? else {
+    pub fn fetch_wire(&self, agent_id: &str, options: Value) -> Result<Option<Value>> {
+        self.fetch_wire_scoped(agent_id, None, options)
+    }
+
+    /// [`SqliteTimeline::fetch_wire`] for a child scope
+    /// (loop 59 unit 7): `subagent_id` selects the provider
+    /// subagent's projected page. `None` when the scope does
+    /// not exist.
+    pub fn fetch_wire_scoped(
+        &self,
+        agent_id: &str,
+        subagent_id: Option<&str>,
+        mut options: Value,
+    ) -> Result<Option<Value>> {
+        let scope = match subagent_id {
+            Some(subagent_id) => agents_store::TimelineScope::child(agent_id, subagent_id),
+            None => agents_store::TimelineScope::root(agent_id),
+        };
+        let backend = self.store.timeline_backend();
+        let Some(head) = backend
+            .head(&scope)
+            .map_err(|e| AgentsError::storage(e.to_string()))?
+        else {
             return Ok(None);
         };
         if let Some(cursor) = options.get_mut("cursor").and_then(Value::as_object_mut) {
@@ -851,7 +875,9 @@ impl SqliteTimeline {
                 .entry("retirementCount".to_string())
                 .or_insert_with(|| json!(head.retirement_count));
         }
-        let mut page = self.store.fetch(agent_id, options).map_err(store_error)?;
+        let mut page = backend
+            .fetch(&scope, options)
+            .map_err(|e| AgentsError::storage(e.to_string()))?;
         let items: Vec<Value> = page
             .get("rows")
             .and_then(Value::as_array)
@@ -870,6 +896,55 @@ impl SqliteTimeline {
 
     pub fn head(&self, agent_id: &str) -> Result<Option<TimelineHead>> {
         self.store.head(agent_id).map_err(store_error)
+    }
+
+    /// Append one sidechain item to a child scope (loop 59
+    /// unit 7), creating the scope on first use. Returns the
+    /// assigned source sequence.
+    pub fn append_child_item(
+        &self,
+        agent_id: &str,
+        subagent_id: &str,
+        item: &TimelineItem,
+    ) -> Result<u64> {
+        let backend = self.store.timeline_backend();
+        let scope = agents_store::TimelineScope::child(agent_id, subagent_id);
+        if backend
+            .child(&scope)
+            .map_err(|e| AgentsError::storage(e.to_string()))?
+            .is_none()
+        {
+            backend
+                .set_child(&scope, json!({ "id": subagent_id }))
+                .map_err(|e| AgentsError::storage(e.to_string()))?;
+        }
+        let entry = timeline_item_to_entry(item)?;
+        let appended = backend
+            .append(&scope, std::slice::from_ref(&entry))
+            .map_err(|e| AgentsError::storage(e.to_string()))?;
+        let row = appended
+            .rows
+            .first()
+            .ok_or_else(|| AgentsError::storage("sqlite child append returned no row"))?;
+        appended_row_seq(row)
+    }
+
+    /// Persist a provider subagent descriptor on its child
+    /// scope (loop 59 unit 7), creating the scope on first
+    /// use.
+    pub fn set_child_descriptor(
+        &self,
+        agent_id: &str,
+        subagent_id: &str,
+        descriptor: Value,
+    ) -> Result<()> {
+        self.store
+            .timeline_backend()
+            .set_child(
+                &agents_store::TimelineScope::child(agent_id, subagent_id),
+                descriptor,
+            )
+            .map_err(|e| AgentsError::storage(e.to_string()))
     }
 
     /// Retire rows from `seq` on (rewind), flagging
@@ -1521,6 +1596,7 @@ mod tests {
                 TimelineKind::UserMessage {
                     message_id: "m1".into(),
                     text: "do it".into(),
+                    batch_id: None,
                 },
             ),
             (
@@ -1581,6 +1657,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;
@@ -1623,6 +1700,7 @@ mod tests {
             TimelineKind::UserMessage {
                 message_id: "m1".into(),
                 text: "do it".into(),
+                batch_id: None,
             },
         );
         item.seq = 1;
@@ -1974,6 +2052,7 @@ mod tests {
                 TimelineKind::UserMessage {
                     message_id: id.into(),
                     text: text.into(),
+                    batch_id: None,
                 },
             )
         };

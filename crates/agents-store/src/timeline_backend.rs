@@ -228,6 +228,11 @@ pub struct RewindCut {
     pub row: Value,
     pub ordinal: i64,
     pub removed: i64,
+    /// Joined provider text when the cut row heads a joined
+    /// batch (loop 59 unit 6): the provider received the
+    /// members as one user message, so fork resolution must
+    /// match the joined text, not the head member's own.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1244,18 +1249,95 @@ impl SqliteTimelineBackend {
         let Some((cut_seq, row)) = cut else {
             return Ok(None);
         };
-        let ordinal: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM timeline_rows \
-             WHERE scope_id = ?1 AND retired_by IS NULL \
-             AND item_type = 'user_message' AND seq_start < ?2",
+        // Grouped ordinal (loop 59 unit 6): consecutive user
+        // rows sharing a batch id count as the one provider
+        // user message the joined dispatch was, so the
+        // ordinal matches the provider-side user-message
+        // ordinal fork resolution counts. A non-head member's
+        // ordinal is its group's index (the head counted in
+        // the group starts before it).
+        let mut ordinal: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ( \
+               SELECT json_extract(row, '$.item.batch_id') AS batch_id, \
+                      LAG(json_extract(row, '$.item.batch_id')) OVER (ORDER BY seq_start) AS prev_batch \
+               FROM timeline_rows \
+               WHERE scope_id = ?1 AND retired_by IS NULL \
+               AND item_type = 'user_message' AND seq_start < ?2) \
+             WHERE batch_id IS NULL OR prev_batch IS NULL OR batch_id <> prev_batch",
             params![record.id, cut_seq],
             |row| row.get(0),
         )?;
+        {
+            let target_batch = row
+                .get("item")
+                .and_then(|item| item.get("batch_id"))
+                .and_then(Value::as_str);
+            if let Some(target_batch) = target_batch {
+                let prev_batch: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT json_extract(row, '$.item.batch_id') FROM timeline_rows \
+                         WHERE scope_id = ?1 AND retired_by IS NULL \
+                         AND item_type = 'user_message' AND seq_start < ?2 \
+                         ORDER BY seq_start DESC LIMIT 1",
+                        params![record.id, cut_seq],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if prev_batch.flatten().as_deref() == Some(target_batch) {
+                    ordinal -= 1;
+                }
+            }
+        }
+        // Batch head: the joined provider text (members in
+        // seq order). A non-head member keeps its own text —
+        // providers cannot fork inside a joined message and
+        // refuse it by text mismatch.
+        let text = {
+            let batch_id = row
+                .get("item")
+                .and_then(|item| item.get("batch_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match batch_id {
+                None => None,
+                Some(batch_id) => {
+                    let prev_batch: Option<Option<String>> = conn
+                        .query_row(
+                            "SELECT json_extract(row, '$.item.batch_id') FROM timeline_rows \
+                             WHERE scope_id = ?1 AND retired_by IS NULL \
+                             AND item_type = 'user_message' AND seq_start < ?2 \
+                             ORDER BY seq_start DESC LIMIT 1",
+                            params![record.id, cut_seq],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    if prev_batch.flatten().as_deref() == Some(batch_id.as_str()) {
+                        None
+                    } else {
+                        let mut stmt = conn.prepare(
+                            "SELECT json_extract(row, '$.item.text') FROM timeline_rows \
+                             WHERE scope_id = ?1 AND retired_by IS NULL \
+                             AND item_type = 'user_message' AND seq_start >= ?2 \
+                             AND json_extract(row, '$.item.batch_id') = ?3 \
+                             ORDER BY seq_start",
+                        )?;
+                        let texts = stmt
+                            .query_map(params![record.id, cut_seq, batch_id], |row| {
+                                row.get::<_, Option<String>>(0)
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        let texts: Vec<String> = texts.into_iter().flatten().collect();
+                        (texts.len() > 1).then(|| texts.join("\n"))
+                    }
+                }
+            }
+        };
         let removed = Self::count_active_known_from(&conn, record.id, cut_seq, known_item_types)?;
         Ok(Some(RewindCut {
             row,
             ordinal,
             removed,
+            text,
         }))
     }
 

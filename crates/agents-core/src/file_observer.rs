@@ -37,10 +37,21 @@
 //! cannot install a watcher after `unsubscribe`, and any handle
 //! installed in the race is joined before the barrier resolves.
 //!
+//! Setup carries a deadline (30s): an attempt that has not
+//! installed its watcher by then is aborted like an
+//! unsubscribe (generation bump, stop, join) and the
+//! subscription degrades to polling on the recovery ladder
+//! (30s doubling per consecutive timeout, capped at one
+//! hour; an accepted subscription resets the streak).
+//! Before a watcher is trusted, a one-shot canary file
+//! inside each git directory must round-trip through the
+//! subscription's event path; a canary that does not come
+//! back treats the watcher as unavailable and degrades to
+//! polling.
+//!
 //! Deferred from the full contract, documented in
-//! `docs/file-observation.md`: macOS/Windows native inventory, the
-//! git-directory canary and the setup-timeout
-//! recovery ladder. `unsubscribe` is an awaited barrier here: once
+//! `docs/file-observation.md`: macOS/Windows native inventory
+//! and the 250k-entry inventory cap. `unsubscribe` is an awaited barrier here: once
 //! it resolves the task has ended and no event can be published,
 //! including when the root was renamed or removed.
 
@@ -72,6 +83,114 @@ const NATIVE_RETRY_MAX: Duration = Duration::from_secs(60);
 fn next_native_backoff(current: Duration) -> Duration {
     (current * 2).min(NATIVE_RETRY_MAX)
 }
+
+/// Setup deadline (docs/file-observation.md): a native setup
+/// attempt that has not installed its watcher within this
+/// window is aborted — an abandoned scan otherwise keeps
+/// walking the tree — and the subscription degrades to
+/// polling on the recovery ladder. The contract fixes the
+/// ladder numbers but not the deadline; 30s matches the
+/// ladder's first rung and is generous for a cap-bounded
+/// walk.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Recovery-ladder first rung after a setup timeout
+/// (docs/file-observation.md: 30 seconds doubling, each
+/// consecutive timeout doubling again up to one hour).
+const TIMEOUT_LADDER_BASE: Duration = Duration::from_secs(30);
+const TIMEOUT_LADDER_MAX: Duration = Duration::from_secs(3600);
+
+/// Delay before the next native attempt after `streak`
+/// consecutive setup timeouts (streak 0 = first timeout):
+/// the base doubles per consecutive timeout, capped at one
+/// hour. Only an accepted subscription resets the streak.
+fn next_timeout_delay(streak: u32, base: Duration) -> Duration {
+    base.saturating_mul(1u32 << streak.min(16))
+        .min(TIMEOUT_LADDER_MAX)
+}
+
+/// Native retry scheduling for one subscription: setup
+/// failures back off 5s→60s, setup timeouts climb the
+/// recovery ladder; a retry is due only when both clocks
+/// have elapsed. An accepted subscription resets both.
+struct NativeRetryState {
+    backoff: Duration,
+    retry_at: Option<tokio::time::Instant>,
+    timeout_streak: u32,
+    timeout_retry_at: Option<tokio::time::Instant>,
+}
+
+impl NativeRetryState {
+    fn new() -> Self {
+        NativeRetryState {
+            backoff: NATIVE_RETRY_MIN,
+            retry_at: None,
+            timeout_streak: 0,
+            timeout_retry_at: None,
+        }
+    }
+
+    fn note_installed(&mut self) {
+        self.backoff = NATIVE_RETRY_MIN;
+        self.retry_at = None;
+        self.timeout_streak = 0;
+        self.timeout_retry_at = None;
+    }
+
+    fn note_failed(&mut self) {
+        self.retry_at = Some(tokio::time::Instant::now() + self.backoff);
+        self.backoff = next_native_backoff(self.backoff);
+    }
+
+    fn note_timed_out(&mut self, ladder_base: Duration) {
+        self.timeout_retry_at = Some(
+            tokio::time::Instant::now() + next_timeout_delay(self.timeout_streak, ladder_base),
+        );
+        self.timeout_streak += 1;
+    }
+
+    fn retry_due(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.retry_at.is_none_or(|at| now >= at) && self.timeout_retry_at.is_none_or(|at| now >= at)
+    }
+}
+
+/// Test/operator tuning for one subscription. Production
+/// uses the contract constants; tests inject short
+/// deadlines and a setup gate so timeout behavior is
+/// deterministic without real sleeps.
+#[derive(Clone)]
+struct ObserverTuning {
+    setup_timeout: Duration,
+    timeout_ladder_base: Duration,
+    setup_gate: Option<Arc<SetupGate>>,
+    suppress_canary: bool,
+}
+
+impl Default for ObserverTuning {
+    fn default() -> Self {
+        ObserverTuning {
+            setup_timeout: SETUP_TIMEOUT,
+            timeout_ladder_base: TIMEOUT_LADDER_BASE,
+            setup_gate: None,
+            suppress_canary: false,
+        }
+    }
+}
+
+/// A latch the blocking setup waits on before walking
+/// (tests only in practice): closed parks setup past its
+/// deadline; the wait still honors the attempt stop flag.
+struct SetupGate {
+    open: AtomicBool,
+}
+
+impl SetupGate {
+    fn wait(&self, stop: &AtomicBool) {
+        while !self.open.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
 #[cfg(target_os = "linux")]
 const MAX_WATCHES: usize = 8192;
 
@@ -99,6 +218,8 @@ pub struct ObservationHealth {
     pub publishes: u64,
     pub restarts: u64,
     pub refresh_failures: u64,
+    pub setup_timeouts: u64,
+    pub canary_failures: u64,
 }
 
 #[derive(Default)]
@@ -110,6 +231,8 @@ struct HealthInner {
     publishes: AtomicU64,
     restarts: AtomicU64,
     refresh_failures: AtomicU64,
+    setup_timeouts: AtomicU64,
+    canary_failures: AtomicU64,
 }
 
 impl HealthInner {
@@ -122,6 +245,8 @@ impl HealthInner {
             publishes: self.publishes.load(Ordering::SeqCst),
             restarts: self.restarts.load(Ordering::SeqCst),
             refresh_failures: self.refresh_failures.load(Ordering::SeqCst),
+            setup_timeouts: self.setup_timeouts.load(Ordering::SeqCst),
+            canary_failures: self.canary_failures.load(Ordering::SeqCst),
         }
     }
     fn set_mode(&self, polling: bool) {
@@ -198,6 +323,16 @@ pub(crate) fn observe_workspace_with_ready(
     bus: crate::events::EventBus,
     ready: Option<oneshot::Sender<()>>,
 ) -> WorkspaceObservation {
+    observe_workspace_tuned(workspace_id, cwd, bus, ready, ObserverTuning::default())
+}
+
+fn observe_workspace_tuned(
+    workspace_id: String,
+    cwd: String,
+    bus: crate::events::EventBus,
+    ready: Option<oneshot::Sender<()>>,
+    tuning: ObserverTuning,
+) -> WorkspaceObservation {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let health = Arc::new(HealthInner::default());
     let task = tokio::spawn(observe_loop(
@@ -207,6 +342,7 @@ pub(crate) fn observe_workspace_with_ready(
         shutdown_rx,
         ready,
         health.clone(),
+        tuning,
     ));
     WorkspaceObservation {
         workspace_id,
@@ -281,6 +417,7 @@ async fn observe_loop(
     mut shutdown: oneshot::Receiver<()>,
     ready: Option<oneshot::Sender<()>>,
     health: Arc<HealthInner>,
+    tuning: ObserverTuning,
 ) {
     let mut last = refresh(&workspace_id, &cwd, &bus).await;
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
@@ -299,6 +436,7 @@ async fn observe_loop(
     // or unsubscribed and can no longer install its reader.
     let generation = Arc::new(AtomicU64::new(0));
     let mut stop = Arc::new(AtomicBool::new(false));
+    let mut retry = NativeRetryState::new();
     let mut watcher = if is_git {
         let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
         match start_native_watcher(
@@ -309,10 +447,24 @@ async fn observe_loop(
             generation.clone(),
             expected,
             &mut shutdown,
+            &tuning,
+            &health,
         )
         .await
         {
-            NativeSetup::Watcher(watcher) => watcher,
+            NativeSetup::Watcher(watcher) => {
+                if watcher.is_some() {
+                    retry.note_installed();
+                } else {
+                    retry.note_failed();
+                }
+                watcher
+            }
+            NativeSetup::TimedOut => {
+                health.setup_timeouts.fetch_add(1, Ordering::SeqCst);
+                retry.note_timed_out(tuning.timeout_ladder_base);
+                None
+            }
             // Unsubscribed during setup: the stale attempt was
             // stopped and joined inside the helper; nothing was
             // installed and nothing may publish after this.
@@ -324,14 +476,6 @@ async fn observe_loop(
     let mut polling = watcher.is_none();
     health.set_mode(polling);
     let mut poll_gap = POLL_MIN;
-    let mut native_backoff = NATIVE_RETRY_MIN;
-    let mut native_retry_at: Option<tokio::time::Instant> = if polling && is_git {
-        let at = tokio::time::Instant::now() + native_backoff;
-        native_backoff = next_native_backoff(native_backoff);
-        Some(at)
-    } else {
-        None
-    };
 
     // Setup race: the baseline was read before the watcher existed,
     // so a change landing during watcher setup produced no event
@@ -402,25 +546,32 @@ async fn observe_loop(
                 generation.clone(),
                 expected,
                 &mut shutdown,
+                &tuning,
+                &health,
             )
             .await
             {
-                NativeSetup::Watcher(watcher) => watcher,
+                NativeSetup::Watcher(watcher) => {
+                    if watcher.is_some() {
+                        retry.note_installed();
+                    } else {
+                        retry.note_failed();
+                    }
+                    watcher
+                }
+                NativeSetup::TimedOut => {
+                    health.setup_timeouts.fetch_add(1, Ordering::SeqCst);
+                    retry.note_timed_out(tuning.timeout_ladder_base);
+                    None
+                }
                 NativeSetup::Shutdown => break,
             };
-            // Root not recreated yet (or cap/error): bounded polling
-            // retries native once a poll sees a git repository,
-            // after the setup-failure backoff.
+            // Root not recreated yet (or cap/error/timeout):
+            // bounded polling retries native once a poll sees a
+            // git repository and the retry clocks elapse.
             polling = watcher.is_none();
             health.set_mode(polling);
             poll_gap = POLL_MIN;
-            if polling {
-                native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
-                native_backoff = next_native_backoff(native_backoff);
-            } else {
-                native_backoff = NATIVE_RETRY_MIN;
-                native_retry_at = None;
-            }
         }
         // Refresh git-ignore exclusions on wakeup (ignore-file edits
         // and new directories both land here); a changed set restarts
@@ -450,26 +601,36 @@ async fn observe_loop(
                     generation.clone(),
                     expected,
                     &mut shutdown,
+                    &tuning,
+                    &health,
                 )
                 .await
                 {
-                    NativeSetup::Watcher(watcher) => watcher,
+                    NativeSetup::Watcher(watcher) => {
+                        if watcher.is_some() {
+                            retry.note_installed();
+                        } else {
+                            retry.note_failed();
+                        }
+                        watcher
+                    }
+                    NativeSetup::TimedOut => {
+                        health.setup_timeouts.fetch_add(1, Ordering::SeqCst);
+                        retry.note_timed_out(tuning.timeout_ladder_base);
+                        None
+                    }
                     NativeSetup::Shutdown => break,
                 };
                 if watcher.is_none() {
-                    // Restart failed (cap/error): degrade to bounded
-                    // polling rather than retaining a half-pruned
-                    // watcher; the polling path retries native once
-                    // a poll sees a git repository, after backoff.
+                    // Restart failed (cap/error/timeout): degrade
+                    // to bounded polling rather than retaining a
+                    // half-pruned watcher; the polling path
+                    // retries native once a poll sees a git
+                    // repository and the retry clocks elapse.
                     polling = true;
                     health.set_mode(polling);
                     poll_gap = POLL_MIN;
-                    native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
-                    native_backoff = next_native_backoff(native_backoff);
                     while notify_rx.try_recv().is_ok() {}
-                } else {
-                    native_backoff = NATIVE_RETRY_MIN;
-                    native_retry_at = None;
                 }
             }
         }
@@ -488,11 +649,7 @@ async fn observe_loop(
         // failed) gets a native watcher once a poll sees a git
         // repository, instead of polling for the whole
         // subscription. A failed retry stays on polling cadence.
-        if !restarted
-            && polling
-            && status.is_git_repository
-            && native_retry_at.is_none_or(|at| tokio::time::Instant::now() >= at)
-        {
+        if !restarted && polling && status.is_git_repository && retry.retry_due() {
             exclusions = ignored_roots(&cwd).await;
             stop = Arc::new(AtomicBool::new(false));
             let expected = generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -504,21 +661,28 @@ async fn observe_loop(
                 generation.clone(),
                 expected,
                 &mut shutdown,
+                &tuning,
+                &health,
             )
             .await
             {
-                NativeSetup::Watcher(watcher) => watcher,
+                NativeSetup::Watcher(watcher) => {
+                    if watcher.is_some() {
+                        retry.note_installed();
+                    } else {
+                        retry.note_failed();
+                    }
+                    watcher
+                }
+                NativeSetup::TimedOut => {
+                    health.setup_timeouts.fetch_add(1, Ordering::SeqCst);
+                    retry.note_timed_out(tuning.timeout_ladder_base);
+                    None
+                }
                 NativeSetup::Shutdown => break,
             };
             polling = watcher.is_none();
             health.set_mode(polling);
-            if polling {
-                native_retry_at = Some(tokio::time::Instant::now() + native_backoff);
-                native_backoff = next_native_backoff(native_backoff);
-            } else {
-                native_backoff = NATIVE_RETRY_MIN;
-                native_retry_at = None;
-            }
         }
         if !note_snapshot(&mut last, &status) {
             if polling {
@@ -553,6 +717,11 @@ async fn observe_loop(
 /// race and the caller must tear down instead of installing.
 enum NativeSetup {
     Watcher(Option<std::thread::JoinHandle<()>>),
+    /// The attempt missed its setup deadline and was aborted
+    /// (generation bumped, stop set, installed handle
+    /// joined); the subscription degrades to polling on the
+    /// recovery ladder.
+    TimedOut,
     Shutdown,
 }
 
@@ -574,9 +743,13 @@ async fn start_native_watcher(
     generation: Arc<AtomicU64>,
     expected: u64,
     shutdown: &mut oneshot::Receiver<()>,
+    tuning: &ObserverTuning,
+    health: &Arc<HealthInner>,
 ) -> NativeSetup {
     let setup_stop = stop.clone();
     let setup_generation = generation.clone();
+    let setup_tuning = tuning.clone();
+    let setup_health = health.clone();
     let task = tokio::task::spawn_blocking(move || {
         setup_native_watcher_blocking(
             &cwd,
@@ -585,9 +758,11 @@ async fn start_native_watcher(
             setup_stop,
             setup_generation,
             expected,
+            &setup_tuning,
+            &setup_health,
         )
     });
-    await_native_setup(task, &stop, &generation, shutdown).await
+    await_native_setup(task, &stop, &generation, shutdown, tuning.setup_timeout).await
 }
 
 /// Race a spawned setup task against shutdown. Split from
@@ -598,31 +773,49 @@ async fn await_native_setup(
     stop: &Arc<AtomicBool>,
     generation: &Arc<AtomicU64>,
     shutdown: &mut oneshot::Receiver<()>,
+    deadline: Duration,
 ) -> NativeSetup {
+    // Abort unwinding shared by shutdown and the setup
+    // deadline: make the attempt stale, then wait for its
+    // walk to notice. The walk checks stop/generation per
+    // entry and again before installing its reader, so this
+    // wait is the abort unwinding, not the rest of the tree.
+    // A handle installed before the bump is joined, never
+    // dropped detached.
+    async fn abort_setup(
+        task: tokio::task::JoinHandle<Option<std::thread::JoinHandle<()>>>,
+        stop: &Arc<AtomicBool>,
+        generation: &Arc<AtomicU64>,
+    ) {
+        generation.fetch_add(1, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        if let Ok(Some(installed)) = task.await {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = installed.join();
+            })
+            .await;
+        }
+    }
     tokio::select! {
         // Shutdown first: if both are ready, the subscription is
         // ending and the setup result must not be installed.
         biased;
         _ = shutdown => {
-            generation.fetch_add(1, Ordering::SeqCst);
-            stop.store(true, Ordering::SeqCst);
-            // The walk checks stop/generation per entry and again
-            // before installing its reader, so this wait is the
-            // abort unwinding, not the rest of the tree. A handle
-            // installed before the bump is joined, never dropped
-            // detached.
-            if let Ok(Some(installed)) = task.await {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = installed.join();
-                })
-                .await;
-            }
+            abort_setup(task, stop, generation).await;
             NativeSetup::Shutdown
         }
         result = &mut task => {
             // A panicked setup thread degrades to polling like
             // any other setup failure, never a dead loop.
             NativeSetup::Watcher(result.ok().flatten())
+        }
+        // Setup deadline (docs/file-observation.md): abort the
+        // attempt instead of letting an abandoned scan keep
+        // walking; the caller degrades to polling on the
+        // recovery ladder.
+        _ = tokio::time::sleep(deadline) => {
+            abort_setup(task, stop, generation).await;
+            NativeSetup::TimedOut
         }
     }
 }
@@ -631,6 +824,7 @@ async fn await_native_setup(
 /// tree, aborting as soon as the attempt goes stale. `None`
 /// degrades to bounded polling.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn setup_native_watcher_blocking(
     cwd: &str,
     exclusions: Vec<PathBuf>,
@@ -638,7 +832,12 @@ fn setup_native_watcher_blocking(
     stop: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     expected: u64,
+    tuning: &ObserverTuning,
+    health: &Arc<HealthInner>,
 ) -> Option<std::thread::JoinHandle<()>> {
+    if let Some(gate) = &tuning.setup_gate {
+        gate.wait(&stop);
+    }
     if stop.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != expected {
         return None;
     }
@@ -651,6 +850,8 @@ fn setup_native_watcher_blocking(
         stop,
         generation,
         expected,
+        tuning.suppress_canary,
+        health,
     )
 }
 
@@ -662,6 +863,8 @@ fn setup_native_watcher_blocking(
     _stop: Arc<AtomicBool>,
     _generation: Arc<AtomicU64>,
     _expected: u64,
+    _tuning: &ObserverTuning,
+    _health: &Arc<HealthInner>,
 ) -> Option<std::thread::JoinHandle<()>> {
     None
 }
@@ -1139,6 +1342,8 @@ mod linux {
         stop: Arc<AtomicBool>,
         generation: Arc<AtomicU64>,
         expected_generation: u64,
+        suppress_canary: bool,
+        health: &super::HealthInner,
     ) -> Option<std::thread::JoinHandle<()>> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -1198,6 +1403,21 @@ mod linux {
                 }
             }
         }
+        // Git-directory canary (docs/file-observation.md):
+        // verify each repository metadata root actually
+        // delivers events before trusting the watcher. A
+        // canary that does not round-trip means the watcher
+        // is unavailable: degrade to polling like any setup
+        // failure instead of silently missing git changes.
+        if ok && !watcher.stale() {
+            for (git_root, _scope) in watcher.git_roots.clone() {
+                if !verify_canary(&watcher, &git_root, suppress_canary) {
+                    health.canary_failures.fetch_add(1, Ordering::SeqCst);
+                    ok = false;
+                    break;
+                }
+            }
+        }
         // Install check: an attempt made stale during the walk
         // (unsubscribe or a newer generation) must not spawn its
         // reader after the barrier, even if the walk itself
@@ -1210,6 +1430,99 @@ mod linux {
         Some(std::thread::spawn(move || {
             run(watcher, notify, stop);
         }))
+    }
+
+    /// How long the canary event may take to round-trip
+    /// before the watcher counts as unavailable.
+    const CANARY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// One-shot canary: write a uniquely named file inside
+    /// the git directory and require its event back on the
+    /// git root's watch descriptor. The file is removed on
+    /// every path and queued canary events are drained, so
+    /// the canary itself never reaches the reader loop (and
+    /// snapshot-change-only publishing would silence it
+    /// anyway). `suppress` simulates a lost event for tests.
+    fn verify_canary(watcher: &Watcher, git_root: &Path, suppress: bool) -> bool {
+        use std::sync::atomic::AtomicU64 as Counter;
+        static CANARY_COUNTER: Counter = Counter::new(0);
+        let Some(&top_wd) = watcher.dir_index.get(git_root) else {
+            return false;
+        };
+        let name = format!(
+            ".agents-canary-{}-{}",
+            std::process::id(),
+            CANARY_COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let canary_path = git_root.join(&name);
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&canary_path);
+        if created.is_err() {
+            return false;
+        }
+        drop(created);
+        let mut round_tripped = false;
+        if !suppress {
+            let deadline = Instant::now() + CANARY_TIMEOUT;
+            let mut buf = vec![0u8; 64 * 1024];
+            while Instant::now() < deadline && !watcher.stale() {
+                let mut pfd = libc::pollfd {
+                    fd: watcher.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if ready <= 0 {
+                    continue;
+                }
+                let n = unsafe {
+                    libc::read(watcher.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n <= 0 {
+                    continue;
+                }
+                let mut offset = 0usize;
+                let total = n as usize;
+                while offset + 16 <= total {
+                    let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
+                    let name_len =
+                        u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap())
+                            as usize;
+                    if wd == top_wd && name_len > 0 {
+                        let raw = &buf[offset + 16..offset + 16 + name_len];
+                        let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+                        if &raw[..end] == name.as_bytes() {
+                            round_tripped = true;
+                        }
+                    }
+                    offset += 16 + name_len;
+                }
+                if round_tripped {
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&canary_path);
+        // Drain queued canary events (create/delete) so the
+        // reader loop never sees them: give the delete event
+        // a brief window to queue, then read to EAGAIN.
+        let mut pfd = libc::pollfd {
+            fd: watcher.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut pfd, 1, 20) };
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n =
+                unsafe { libc::read(watcher.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        round_tripped
     }
 
     fn mark_pending(pending: &mut Option<(Instant, Instant)>) {
@@ -1556,6 +1869,8 @@ mod linux {
                 Arc::new(AtomicBool::new(true)),
                 Arc::new(AtomicU64::new(1)),
                 1,
+                false,
+                &super::super::HealthInner::default(),
             );
             assert!(stopped.is_none(), "stopped attempt must not install");
             let superseded = start(
@@ -1566,6 +1881,8 @@ mod linux {
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicU64::new(2)),
                 1,
+                false,
+                &super::super::HealthInner::default(),
             );
             assert!(superseded.is_none(), "superseded attempt must not install");
         }
@@ -1576,6 +1893,255 @@ mod linux {
 mod tests {
     use super::*;
     use crate::events::EventBus;
+
+    #[test]
+    fn timeout_ladder_doubles_to_one_hour_cap() {
+        // docs/file-observation.md: a timed-out directory
+        // retries on the recovery ladder (30s doubling to
+        // five minutes), each consecutive timeout doubling
+        // again up to one hour.
+        let delays: Vec<Duration> = (0..9)
+            .map(|streak| next_timeout_delay(streak, TIMEOUT_LADDER_BASE))
+            .collect();
+        assert_eq!(
+            delays,
+            [
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(240),
+                Duration::from_secs(480),
+                Duration::from_secs(960),
+                Duration::from_secs(1920),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_timeout_aborts_attempt_and_reports_timed_out() {
+        // The blocking setup parks until its stop flag is set
+        // (only the deadline or shutdown can set it), then
+        // returns a reader handle as if it installed in the
+        // race. The deadline must abort the attempt exactly
+        // like shutdown — stop + generation bump + join — and
+        // report TimedOut, promptly at the deadline.
+        let stop = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (_shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let setup_stop = stop.clone();
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_flag = reader_finished.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            while !setup_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Some(std::thread::spawn(move || {
+                reader_flag.store(true, Ordering::SeqCst);
+            }))
+        });
+        let helper_stop = stop.clone();
+        let helper_generation = generation.clone();
+        let helper = tokio::spawn(async move {
+            await_native_setup(
+                task,
+                &helper_stop,
+                &helper_generation,
+                &mut shutdown_rx,
+                Duration::from_millis(50),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match started_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    Err(err) => panic!("setup never started: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("setup in flight");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), helper)
+            .await
+            .expect("setup deadline resolves the attempt")
+            .expect("helper task alive");
+        assert!(matches!(outcome, NativeSetup::TimedOut), "deadline outcome");
+        assert!(stop.load(Ordering::SeqCst), "attempt stopped at deadline");
+        assert_eq!(generation.load(Ordering::SeqCst), 2, "attempt stale");
+        assert!(
+            reader_finished.load(Ordering::SeqCst),
+            "handle installed in the race was joined before TimedOut"
+        );
+    }
+
+    #[tokio::test]
+    async fn observer_setup_timeout_degrades_then_recovers_on_ladder() {
+        // Real git repo, setup gated shut past a short
+        // injected deadline: subscribe resolves degraded
+        // (polling, one setup timeout), then the ladder retry
+        // installs the native watcher once the gate opens and
+        // the streak resets.
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+
+        let gate = Arc::new(SetupGate {
+            open: AtomicBool::new(false),
+        });
+        // The deadline is generous on purpose: the closed
+        // gate holds attempt 1 past any deadline
+        // deterministically, while attempt 2 runs real setup
+        // (git subprocess + walk + canary) whose wall time
+        // stretches under parallel test load and must not
+        // race a tight injected deadline.
+        let tuning = ObserverTuning {
+            setup_timeout: Duration::from_secs(5),
+            timeout_ladder_base: Duration::from_millis(100),
+            setup_gate: Some(gate.clone()),
+            suppress_canary: false,
+        };
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let observation =
+            observe_workspace_tuned("ws-timeout".into(), cwd, bus, Some(ready_tx), tuning);
+        tokio::time::timeout(Duration::from_secs(30), ready_rx)
+            .await
+            .expect("subscribe resolves degraded at the setup deadline")
+            .expect("observer task alive");
+        let health = observation.health();
+        assert!(health.polling, "timed-out setup degrades: {health:?}");
+        assert!(!health.native_active, "{health:?}");
+        assert_eq!(health.setup_timeouts, 1, "{health:?}");
+
+        // Open the gate: the ladder retry (100ms base) must
+        // install the native watcher, and an accepted
+        // subscription resets the streak (no second timeout).
+        // The wait is a hang-guard, not a latency assertion:
+        // the retry rides the 5s polling cadence plus git
+        // subprocess refreshes, which stretch under parallel
+        // test load; ladder timing itself is pinned by
+        // `timeout_ladder_doubles_to_one_hour_cap`.
+        gate.open.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let health = observation.health();
+                if health.native_active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ladder retry installs native watcher");
+        let health = observation.health();
+        assert!(
+            health.setup_timeouts >= 1,
+            "the gated attempt timed out: {health:?}"
+        );
+
+        // Native again: a change publishes on debounce time.
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1);
+        observation.unsubscribe().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn observer_canary_failure_degrades_to_polling() {
+        // docs/file-observation.md: the git-directory canary
+        // must round-trip through the subscription callback;
+        // when it does not, the watcher is unavailable and
+        // the subscription enters degraded polling. The
+        // canary file is cleaned up either way.
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+
+        let tuning = ObserverTuning {
+            suppress_canary: true,
+            ..ObserverTuning::default()
+        };
+        let bus = EventBus::new();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let observation =
+            observe_workspace_tuned("ws-canary".into(), cwd, bus, Some(ready_tx), tuning);
+        tokio::time::timeout(Duration::from_secs(10), ready_rx)
+            .await
+            .expect("observer ready within timeout")
+            .expect("observer task alive");
+        let health = observation.health();
+        assert!(health.polling, "broken canary degrades: {health:?}");
+        assert!(!health.native_active, "{health:?}");
+        assert!(health.canary_failures >= 1, "{health:?}");
+        assert!(
+            canary_files(dir.path()).is_empty(),
+            "canary cleaned up after failure: {:?}",
+            canary_files(dir.path())
+        );
+        observation.unsubscribe().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn observer_canary_success_keeps_native_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("tracked.txt"), "one\n").unwrap();
+        git(dir.path(), &["add", "tracked.txt"]);
+        git(dir.path(), &["commit", "-m", "init"]);
+
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let observation = subscribe_ready("ws-canary-ok", cwd, bus).await;
+        let health = observation.health();
+        assert!(health.native_active, "canary round-trips: {health:?}");
+        assert_eq!(health.canary_failures, 0, "{health:?}");
+        assert!(
+            canary_files(dir.path()).is_empty(),
+            "canary removed after success: {:?}",
+            canary_files(dir.path())
+        );
+        // The canary itself published nothing; a real change
+        // still publishes on debounce time.
+        assert!(rx.try_recv().is_err(), "canary must not publish");
+        std::fs::write(dir.path().join("tracked.txt"), "two\n").unwrap();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.modified_files, 1);
+        observation.unsubscribe().await;
+    }
+
+    fn canary_files(root: &Path) -> Vec<PathBuf> {
+        let git_dir = root.join(".git");
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&git_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".agents-canary-")
+                {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
 
     #[test]
     fn native_setup_backoff_doubles_to_cap() {
@@ -1626,7 +2192,14 @@ mod tests {
         let helper_stop = stop.clone();
         let helper_generation = generation.clone();
         let helper = tokio::spawn(async move {
-            await_native_setup(task, &helper_stop, &helper_generation, &mut shutdown_rx).await
+            await_native_setup(
+                task,
+                &helper_stop,
+                &helper_generation,
+                &mut shutdown_rx,
+                SETUP_TIMEOUT,
+            )
+            .await
         });
         // Wait until setup is actually in flight, then unsubscribe.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1661,7 +2234,8 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let (_shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::task::spawn_blocking(|| None);
-        let outcome = await_native_setup(task, &stop, &generation, &mut shutdown_rx).await;
+        let outcome =
+            await_native_setup(task, &stop, &generation, &mut shutdown_rx, SETUP_TIMEOUT).await;
         assert!(matches!(outcome, NativeSetup::Watcher(None)));
         assert!(!stop.load(Ordering::SeqCst));
         assert_eq!(generation.load(Ordering::SeqCst), 1);
