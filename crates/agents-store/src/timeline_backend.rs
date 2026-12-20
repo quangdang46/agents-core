@@ -3597,3 +3597,370 @@ mod fetch_retire_batch_tests {
         assert!(b.is_retired(&scope, &user("late", "mx", "t1")).unwrap());
     }
 }
+
+#[cfg(test)]
+mod seed_create_tests {
+    use super::*;
+
+    fn source_row(seq: i64, item: Value) -> Value {
+        json!({
+            "seq": seq,
+            "timestamp": "2026-11-25T10:00:00.000Z",
+            "turnId": "t1",
+            "item": item,
+        })
+    }
+
+    fn tool_row(seq: i64, status: &str, input: Option<Value>) -> Value {
+        let mut item = json!({
+            "type": "tool_call",
+            "callId": "c1",
+            "name": "shell",
+            "status": status,
+            "error": null,
+        });
+        if let Some(input) = input {
+            item["input"] = input;
+        }
+        source_row(seq, item)
+    }
+
+    /// A non-empty `rows` seed in ascending seq order lands
+    /// exactly as the folded history it describes: assistant
+    /// chunks continue, tool identity folds, a provider
+    /// switch resets the segment and re-anchors the same
+    /// callId, and the seed's epoch and `next_seq` floor
+    /// survive into the head.
+    #[test]
+    fn create_with_seed_rows_folds_and_honors_epoch_and_floor() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        let head = b
+            .create(
+                &scope,
+                TimelineSeed {
+                    rows: vec![
+                        source_row(
+                            1,
+                            json!({"type":"user_message","clientMessageId":"m1","messageId":"m1","text":"start"}),
+                        ),
+                        source_row(
+                            2,
+                            json!({"type":"assistant_message","messageId":"a1","text":"Hel"}),
+                        ),
+                        source_row(
+                            3,
+                            json!({"type":"assistant_message","messageId":"a1","text":"lo"}),
+                        ),
+                        tool_row(4, "running", Some(json!({"cmd":"ls"}))),
+                        tool_row(5, "completed", None),
+                        source_row(
+                            6,
+                            json!({"type":"provider_switch","fromProvider":"a","toProvider":"b"}),
+                        ),
+                        tool_row(7, "running", Some(json!({"cmd":"pwd"}))),
+                        tool_row(8, "completed", None),
+                    ],
+                    next_seq: Some(50),
+                    epoch: Some("seed-epoch".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(head.epoch, "seed-epoch");
+        assert_eq!(
+            (head.seq, head.min_seq, head.next_seq, head.size),
+            (49, 1, 50, 5)
+        );
+        assert_eq!(head.active_segment_start_seq, 6);
+
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[0]["seqStart"], 1);
+        assert_eq!(rows[0]["item"]["text"], "start");
+        assert_eq!(rows[1]["seqStart"], 2);
+        assert_eq!(rows[1]["seqEnd"], 3);
+        assert_eq!(rows[1]["item"]["text"], "Hello");
+        assert_eq!(rows[2]["seqStart"], 4);
+        assert_eq!(rows[2]["seqEnd"], 5);
+        assert_eq!(rows[2]["item"]["status"], "completed");
+        assert_eq!(rows[2]["item"]["input"]["cmd"], "ls");
+        assert_eq!(rows[3]["seqStart"], 6);
+        assert_eq!(rows[3]["item"]["type"], "provider_switch");
+        assert_eq!(rows[4]["seqStart"], 7);
+        assert_eq!(rows[4]["seqEnd"], 8);
+        assert_eq!(rows[4]["item"]["status"], "completed");
+        assert_eq!(rows[4]["item"]["input"]["cmd"], "pwd");
+
+        // The post-switch tool identity is live: an update
+        // folds into the seq-7 row instead of opening a new
+        // one. Appends continue at the floor afterwards.
+        let appended = b
+            .append(
+                &scope,
+                &[TimelineEntry::with_turn(
+                    json!({"type":"tool_call","callId":"c1","name":"shell","status":"completed","error":null}),
+                    "t1",
+                    "2026-11-25T10:01:00.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!((appended.head.seq, appended.head.size), (50, 5));
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows[4]["seqStart"], 7);
+        assert_eq!(rows[4]["seqEnd"], 50);
+        let appended = b
+            .append(
+                &scope,
+                &[TimelineEntry::with_turn(
+                    json!({"type":"user_message","text":"again","messageId":"m2","clientMessageId":"m2"}),
+                    "t2",
+                    "2026-11-25T10:01:01.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!((appended.head.seq, appended.head.size), (51, 6));
+    }
+
+    /// Seed rows are seq-keyed source rows, so `create`
+    /// canonicalizes them like migration does — ascending
+    /// seq order, a later duplicate seq wins — instead of
+    /// projecting them in caller order. The same history
+    /// shuffled with a duplicate lands identically to the
+    /// ascending seed above.
+    #[test]
+    fn create_with_out_of_order_duplicate_seed_rows_canonicalizes() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        let head = b
+            .create(
+                &scope,
+                TimelineSeed {
+                    rows: vec![
+                        source_row(
+                            3,
+                            json!({"type":"assistant_message","messageId":"a1","text":"lo"}),
+                        ),
+                        source_row(
+                            1,
+                            json!({"type":"user_message","clientMessageId":"m1","messageId":"m1","text":"start"}),
+                        ),
+                        source_row(
+                            2,
+                            json!({"type":"assistant_message","messageId":"a1","text":"Hel"}),
+                        ),
+                        tool_row(4, "running", None),
+                        tool_row(5, "completed", None),
+                        // Duplicate seq 4: the later row wins, so
+                        // its input survives the seq-5 fold.
+                        tool_row(4, "running", Some(json!({"cmd":"ls"}))),
+                        source_row(
+                            6,
+                            json!({"type":"provider_switch","fromProvider":"a","toProvider":"b"}),
+                        ),
+                        tool_row(7, "running", Some(json!({"cmd":"pwd"}))),
+                        tool_row(8, "completed", None),
+                    ],
+                    next_seq: Some(50),
+                    epoch: Some("seed-epoch".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(head.epoch, "seed-epoch");
+        assert_eq!(
+            (head.seq, head.min_seq, head.next_seq, head.size),
+            (49, 1, 50, 5)
+        );
+        assert_eq!(head.active_segment_start_seq, 6);
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[1]["seqStart"], 2);
+        assert_eq!(rows[1]["seqEnd"], 3);
+        assert_eq!(rows[1]["item"]["text"], "Hello");
+        assert_eq!(rows[2]["seqStart"], 4);
+        assert_eq!(rows[2]["seqEnd"], 5);
+        assert_eq!(rows[2]["item"]["status"], "completed");
+        assert_eq!(rows[2]["item"]["input"]["cmd"], "ls");
+        assert_eq!(rows[4]["seqStart"], 7);
+        assert_eq!(rows[4]["item"]["input"]["cmd"], "pwd");
+    }
+
+    /// An `entries` seed assigns seqs from the seed floor
+    /// and folds continuations like appends do.
+    #[test]
+    fn create_with_seed_entries_assigns_seqs_from_floor() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        let entry = |item: Value| TimelineEntry::with_turn(item, "t1", "2026-11-25T10:00:00.000Z");
+        let head = b
+            .create(
+                &scope,
+                TimelineSeed {
+                    entries: vec![
+                        entry(json!({"type":"user_message","text":"hi","messageId":"m1","clientMessageId":"m1"})),
+                        entry(json!({"type":"assistant_message","text":"Hel"})),
+                        entry(json!({"type":"assistant_message","text":"lo"})),
+                    ],
+                    next_seq: Some(10),
+                    epoch: Some("e2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(head.epoch, "e2");
+        assert_eq!(
+            (head.seq, head.min_seq, head.next_seq, head.size),
+            (12, 10, 13, 2)
+        );
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows[0]["seqStart"], 10);
+        assert_eq!(rows[1]["seqStart"], 11);
+        assert_eq!(rows[1]["seqEnd"], 12);
+        assert_eq!(rows[1]["item"]["text"], "Hello");
+        let appended = b
+            .append(
+                &scope,
+                &[entry(json!({"type":"user_message","text":"next","messageId":"m2","clientMessageId":"m2"}))],
+            )
+            .unwrap();
+        assert_eq!(appended.head.seq, 13);
+    }
+
+    /// An empty seed still honors its epoch and `next_seq`
+    /// floor (the gap before the first append is preserved).
+    #[test]
+    fn create_empty_seed_honors_epoch_and_next_seq_floor() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        let head = b
+            .create(
+                &scope,
+                TimelineSeed {
+                    next_seq: Some(7),
+                    epoch: Some("e3".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(head.epoch, "e3");
+        assert_eq!(
+            (head.seq, head.min_seq, head.next_seq, head.size),
+            (6, 0, 7, 0)
+        );
+        let appended = b
+            .append(
+                &scope,
+                &[TimelineEntry::with_turn(
+                    json!({"type":"user_message","text":"first","messageId":"m1","clientMessageId":"m1"}),
+                    "t1",
+                    "2026-11-25T10:00:00.000Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!(appended.head.seq, 7);
+        assert_eq!(appended.head.min_seq, 7);
+    }
+
+    /// Creating over an existing scope replaces it: old rows
+    /// and dependents are gone, the new seed is the whole
+    /// history.
+    #[test]
+    fn create_replaces_existing_scope() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("old".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        b.append(
+            &scope,
+            &[TimelineEntry::with_turn(
+                json!({"type":"user_message","text":"old row","messageId":"m1","clientMessageId":"m1"}),
+                "t1",
+                "2026-11-25T10:00:00.000Z",
+            )],
+        )
+        .unwrap();
+        let head = b
+            .create(
+                &scope,
+                TimelineSeed {
+                    rows: vec![source_row(1, json!({"type":"system","text":"new history"}))],
+                    epoch: Some("new".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(head.epoch, "new");
+        assert_eq!((head.seq, head.size, head.next_seq), (1, 1, 2));
+        let rows = b.read_rows(&scope).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["item"]["text"], "new history");
+    }
+
+    /// A seed row with a corrupt seq (0, negative,
+    /// `i64::MAX`, or missing) is rejected and the existing
+    /// scope is left untouched — the same fail-closed rule
+    /// migration staging enforces.
+    #[test]
+    fn create_with_corrupt_seed_seq_is_rejected_and_scope_untouched() {
+        let b = SqliteTimelineBackend::open_in_memory().unwrap();
+        let scope = TimelineScope::root("agent");
+        b.create(
+            &scope,
+            TimelineSeed {
+                epoch: Some("keep".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        b.append(
+            &scope,
+            &[TimelineEntry::with_turn(
+                json!({"type":"user_message","text":"keep me","messageId":"m1","clientMessageId":"m1"}),
+                "t1",
+                "2026-11-25T10:00:00.000Z",
+            )],
+        )
+        .unwrap();
+        let head_before = b.head(&scope).unwrap().unwrap();
+        let rows_before = b.read_rows(&scope).unwrap();
+
+        for bad in [
+            source_row(0, json!({"type":"system","text":"zero"})),
+            source_row(-3, json!({"type":"system","text":"negative"})),
+            source_row(i64::MAX, json!({"type":"system","text":"max"})),
+            json!({"timestamp":"2026-11-25T10:00:00.000Z","item":{"type":"system","text":"no seq"}}),
+        ] {
+            let err = b
+                .create(
+                    &scope,
+                    TimelineSeed {
+                        rows: vec![source_row(1, json!({"type":"system","text":"valid"})), bad],
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("seq"),
+                "corrupt seed seq must be named: {err}"
+            );
+            assert_eq!(b.head(&scope).unwrap().unwrap(), head_before);
+            assert_eq!(b.read_rows(&scope).unwrap(), rows_before);
+        }
+        let staged_tables: i64 = b
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
+                params![STAGING_TABLE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_tables, 0);
+    }
+}
