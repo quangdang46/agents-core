@@ -2690,20 +2690,16 @@ struct Inner {
     /// is when listen/provider-registry resolution reads the
     /// same file (docs/data-model.md §2).
     config_store: Arc<DaemonConfigStore>,
-    /// Agent registry behind two locks: `registry_order`
-    /// (tokio) serializes async callers — the write guard is
-    /// held across the `spawn_blocking` await in
-    /// `registry_blocking`, so ordering is unchanged — and
-    /// the std rwlock lets the registry itself move to a
-    /// blocking thread by `Arc` clone instead of being
-    /// taken out of the core. The `Arc` sits outside the
-    /// tokio lock so the sync `snapshot`/`list_snapshots`
-    /// reads can take the std lock directly: they wait out
-    /// an in-flight blocking save instead of reporting the
-    /// agent missing / the list empty for its whole flock
-    /// wait, which the held-across-await tokio guard would
-    /// otherwise make observable.
-    registry: Arc<std::sync::RwLock<AgentRegistry>>,
+    /// Agent registry, sharded per agent inside
+    /// `AgentRegistry`: each id's flock wait + persist runs
+    /// under only that id's lock, reads clone the last
+    /// committed record, and disk scans reconcile under
+    /// per-id version guards. `registry_order` no longer
+    /// serializes operations; its write side is held only
+    /// across load/merge applies (brief in-memory reconciles
+    /// after a detached scan) and start-time machine
+    /// seeding, so applies never interleave each other.
+    registry: Arc<AgentRegistry>,
     registry_order: RwLock<()>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
@@ -3057,7 +3053,7 @@ fn apply_status_mutation(
 /// cannot reorder against saves); a save error propagates
 /// and nothing is published.
 fn registry_set_status(
-    registry: &mut AgentRegistry,
+    registry: &AgentRegistry,
     bus: &EventBus,
     id: &str,
     status: AgentStatus,
@@ -3065,7 +3061,6 @@ fn registry_set_status(
 ) -> Result<()> {
     let mut record = registry
         .get(id)
-        .cloned()
         .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
     apply_status_mutation(&mut record, status, attention);
     registry.save(&record)?;
@@ -3117,7 +3112,7 @@ struct TurnSettle {
 /// (`require_record` unset) or a guard settle with nothing
 /// left to change.
 fn registry_settle_turn(
-    registry: &mut AgentRegistry,
+    registry: &AgentRegistry,
     bus: &EventBus,
     id: &str,
     settle: TurnSettle,
@@ -3128,7 +3123,7 @@ fn registry_settle_turn(
         }
         return Ok(false);
     };
-    let mut record = current.clone();
+    let mut record = current;
     let mut changed = false;
     if !settle.status_only_if_running || record.last_status == AgentStatus::Running {
         apply_status_mutation(&mut record, settle.status, Some(settle.attention));
@@ -3318,7 +3313,7 @@ impl AgentsCore {
             inner: Arc::new(Inner {
                 config_store: Arc::new(DaemonConfigStore::new(&home)),
                 config,
-                registry: Arc::new(std::sync::RwLock::new(AgentRegistry::new(home.clone()))),
+                registry: Arc::new(AgentRegistry::new(home.clone())),
                 registry_order: RwLock::new(()),
                 timelines: TimelineStore::new(home.clone()),
                 #[cfg(feature = "sqlite")]
@@ -3511,27 +3506,24 @@ impl AgentsCore {
     /// blocking pool. Every registry mutator (insert / save /
     /// remove) takes the per-record `record_lock` flock (up
     /// to 10s behind a wedged holder), re-reads the disk
-    /// record, and persists with an atomic fsync write; load
-    /// and merge scan every project dir and record file (up
-    /// to 4MiB each), with quarantine/migration renames on
-    /// load. This is the hottest path in the core (every
-    /// status transition saves), and none of it may pin an
-    /// async worker. The outer tokio write guard is held
-    /// across the await, so operations keep their previous
-    /// global serialization and ordering; only the worker
-    /// is freed. The closure must not call back into the
-    /// core (it would deadlock on the held guard).
+    /// record, and persists with an atomic fsync write. This
+    /// is the hottest path in the core (every status
+    /// transition saves), and none of it may pin an async
+    /// worker. No global order guard is taken: the registry
+    /// shards per agent, so one record's flock wait stalls
+    /// only that agent's operations. The closure must not
+    /// call back into the core.
     ///
-    /// Cancellation caveat: dropping this future releases
-    /// the tokio guard while the blocking operation still
-    /// runs to completion (`spawn_blocking` cannot be
-    /// cancelled), so the caller loses the result but the
-    /// mutation may still land. The inner std rwlock then
-    /// serializes every later registry operation behind the
-    /// dropped one, so data and apply order are preserved.
+    /// Cancellation caveat: dropping this future does not
+    /// cancel the blocking operation (`spawn_blocking`
+    /// cannot be cancelled), so the caller loses the result
+    /// but the mutation may still land. The registry's
+    /// per-id lock serializes same-id operations behind the
+    /// dropped one, and a stale same-id save conflicts
+    /// instead of overwriting, so data stays consistent.
     async fn registry_blocking<T, F>(&self, op: F) -> T
     where
-        F: FnOnce(&mut AgentRegistry) -> T + Send + 'static,
+        F: FnOnce(&AgentRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
         self.registry_blocking_gated(None, move |registry, _guard| op(registry))
@@ -3547,77 +3539,91 @@ impl AgentsCore {
     /// refusal leaves the in-memory record untouched.
     async fn registry_blocking_gated<T, F>(&self, commit_guard: Option<CommitGuard>, op: F) -> T
     where
-        F: FnOnce(&mut AgentRegistry, Option<&CommitGuard>) -> T + Send + 'static,
+        F: FnOnce(&AgentRegistry, Option<&CommitGuard>) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let guard = self.inner.registry_order.write().await;
-        let result = Self::registry_blocking_on(self.inner.registry.clone(), move |registry| {
+        Self::registry_blocking_on(self.inner.registry.clone(), move |registry| {
             op(registry, commit_guard.as_ref())
         })
-        .await;
-        drop(guard);
-        result
+        .await
     }
 
     /// [`AgentsCore::registry_blocking`] on an already-cloned
-    /// registry `Arc`, for the few callers that must hold the
-    /// tokio guard across follow-up async work after the
-    /// blocking operation (archive's queue clear, start's
-    /// machine seeding), exactly as they held the write
-    /// guard before.
-    async fn registry_blocking_on<T, F>(registry: Arc<std::sync::RwLock<AgentRegistry>>, op: F) -> T
+    /// registry `Arc`, for the few callers that hold the
+    /// registry-order write guard across follow-up async
+    /// work after the blocking operation (start's machine
+    /// seeding).
+    async fn registry_blocking_on<T, F>(registry: Arc<AgentRegistry>, op: F) -> T
     where
-        F: FnOnce(&mut AgentRegistry) -> T + Send + 'static,
+        F: FnOnce(&AgentRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
-        tokio::task::spawn_blocking(move || {
-            let mut registry = registry.write().expect("agent registry lock poisoned");
-            op(&mut registry)
-        })
-        .await
-        .expect("agent registry blocking task panicked")
+        tokio::task::spawn_blocking(move || op(&registry))
+            .await
+            .expect("agent registry blocking task panicked")
     }
 
-    /// In-memory agent-registry read: the std lock is taken
-    /// briefly under the tokio read guard, inline on the
-    /// async worker. Contention on the std lock is only
-    /// possible after a dropped `registry_blocking` future
-    /// (see its caveat); that case waits on the blocking
-    /// pool instead of pinning the worker behind the
-    /// orphaned operation's flock wait.
+    /// Load the agent registry from disk: the scan (every
+    /// project dir and record file, up to 4MiB each, with
+    /// quarantine renames) runs detached on the blocking
+    /// pool holding no registry lock; the reconcile then
+    /// applies briefly under the registry-order write guard,
+    /// skipping ids committed mid-scan. Legacy migration
+    /// runs after the apply when `migrate_legacy` is set.
+    async fn registry_load_blocking(&self, migrate_legacy: bool) -> Result<usize> {
+        let registry = self.inner.registry.clone();
+        let scan = tokio::task::spawn_blocking(move || registry.scan_disk())
+            .await
+            .expect("agent registry scan task panicked")?;
+        let _guard = self.inner.registry_order.write().await;
+        let registry = self.inner.registry.clone();
+        tokio::task::spawn_blocking(move || registry.apply_load(scan, migrate_legacy))
+            .await
+            .expect("agent registry load-apply task panicked")
+    }
+
+    /// Merge external disk state into the registry: detached
+    /// scan, then a brief apply under the registry-order
+    /// write guard (see [`Self::registry_load_blocking`]).
+    async fn registry_merge_blocking(
+        &self,
+        live: &HashSet<String>,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let registry = self.inner.registry.clone();
+        let scan = tokio::task::spawn_blocking(move || registry.scan_disk())
+            .await
+            .expect("agent registry scan task panicked")?;
+        let _guard = self.inner.registry_order.write().await;
+        let registry = self.inner.registry.clone();
+        let live = live.clone();
+        let merged = tokio::task::spawn_blocking(move || registry.apply_merge(scan, &live))
+            .await
+            .expect("agent registry merge-apply task panicked");
+        Ok(merged)
+    }
+
+    /// In-memory agent-registry read. The sharded registry
+    /// serves reads from brief per-shard locks (clone the
+    /// last committed record), so a read never queues
+    /// behind a flock wait, fsync, or disk scan — it returns
+    /// the fully-old or fully-new committed state. Runs
+    /// inline: no lock it takes is held across IO.
     async fn registry_read<T, F>(&self, op: F) -> T
     where
         F: FnOnce(&AgentRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let guard = self.inner.registry_order.read().await;
-        let result = Self::registry_read_on(self.inner.registry.clone(), op).await;
-        drop(guard);
-        result
+        Self::registry_read_on(self.inner.registry.clone(), op).await
     }
 
     /// [`AgentsCore::registry_read`] on an already-cloned
-    /// registry `Arc`, for callers holding the tokio read
-    /// guard across follow-up async work (external-refresh
-    /// machine seeding), as they held it before.
-    async fn registry_read_on<T, F>(registry: Arc<std::sync::RwLock<AgentRegistry>>, op: F) -> T
+    /// registry `Arc`.
+    async fn registry_read_on<T, F>(registry: Arc<AgentRegistry>, op: F) -> T
     where
         F: FnOnce(&AgentRegistry) -> T + Send + 'static,
         T: Send + 'static,
     {
-        match registry.try_read() {
-            Ok(registry) => return op(&registry),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                panic!("agent registry lock poisoned")
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        tokio::task::spawn_blocking(move || {
-            let registry = registry.read().expect("agent registry lock poisoned");
-            op(&registry)
-        })
-        .await
-        .expect("agent registry read task panicked")
+        op(&registry)
     }
 
     /// Run one synchronous SQLite operation on the blocking
@@ -4550,14 +4556,7 @@ impl AgentsCore {
         }
         // Only the primary migrates legacy record files; a
         // secondary/read-only load is a pure read of the registry.
-        self.registry_blocking(move |registry| {
-            if mode.is_primary() {
-                registry.load_from_disk()
-            } else {
-                registry.load_from_disk_without_migration()
-            }
-        })
-        .await?;
+        self.registry_load_blocking(mode.is_primary()).await?;
         // Only the primary recovers a leftover label transaction;
         // secondary/read-only loads are pure reads that freeze
         // writes instead of racing the daemon's compound commit.
@@ -4635,11 +4634,10 @@ impl AgentsCore {
                             .map(|r| r.id.clone())
                             .collect();
                         for id in &stale {
-                            if let Some(record) = registry.get_mut(id) {
+                            if let Some(mut record) = registry.get(id) {
                                 record.last_status = AgentStatus::Closed;
                                 record.touch();
-                                let snapshot = record.clone();
-                                if let Err(e) = registry.save(&snapshot) {
+                                if let Err(e) = registry.save(&record) {
                                     result = Err(e);
                                     break;
                                 }
@@ -4850,8 +4848,7 @@ impl AgentsCore {
             }
             None => return Err(AgentsError::NotStarted),
         }
-        self.registry_blocking(|registry| registry.load_from_disk_without_migration())
-            .await?;
+        self.registry_load_blocking(false).await?;
         self.workspace_reload_read_only().await?;
         self.load_schedules().await?;
         // Seed machines for agents that appeared since load;
@@ -4945,19 +4942,30 @@ impl AgentsCore {
             return;
         }
         // Coalesce concurrent refreshes (list reads arrive in
-        // bursts) and skip the merge entirely when no registry
-        // file changed since the last successful pass. The
-        // fingerprint is stat-only (path + shared stat mix) over
-        // the agent record files and the workspace registry
-        // files, computed before merging: a change landing
-        // mid-merge changes the next fingerprint, so it is
-        // picked up by the following read instead of being
-        // marked merged. No time-based throttle: an external
-        // create is visible on the very next list.
-        let mut last_fingerprint = self.inner.external_refresh.lock().await;
-        // Stat walk off the async workers: concurrent list
-        // callers queue on the refresh lock (async), and the
-        // fingerprint itself must not pin a runtime thread.
+        // bursts) without queueing behind an in-flight one:
+        // when another refresh holds the lock, this call
+        // returns at once and its caller serves the last
+        // committed state; the in-flight refresh publishes
+        // its merge when it lands, and the next uncontended
+        // refresh picks up anything it missed. Refresh is a
+        // freshness pass, never a correctness gate — own
+        // writes are already in memory before their futures
+        // resolve — so skipping under contention cannot lose
+        // a write. When uncontended, skip the merge entirely
+        // when no registry file changed since the last
+        // successful pass. The fingerprint is stat-only (path
+        // + shared stat mix) over the agent record files and
+        // the workspace registry files, computed before
+        // merging: a change landing mid-merge changes the
+        // next fingerprint, so it is picked up by the
+        // following read instead of being marked merged. No
+        // time-based throttle: an external create is visible
+        // on the very next uncontended list.
+        let Ok(mut last_fingerprint) = self.inner.external_refresh.try_lock() else {
+            return;
+        };
+        // Stat walk off the async workers: the fingerprint
+        // itself must not pin a runtime thread.
         let fingerprint = {
             let home = self.home().to_path_buf();
             match tokio::task::spawn_blocking(move || external_state_fingerprint(&home)).await {
@@ -4979,42 +4987,38 @@ impl AgentsCore {
             }
             live
         };
-        let merged = self
-            .registry_blocking(move |registry| registry.merge_from_disk(&live))
-            .await;
+        let merged = self.registry_merge_blocking(&live).await;
         if merged.is_err() {
             merged_ok = false;
         }
         if let Ok((added, updated, removed)) = merged {
             if !added.is_empty() {
-                // Read guard held across the machine seeding,
-                // as before, so a delete cannot interleave
-                // between the status read and the insert.
-                let guard = self.inner.registry_order.read().await;
-                let owned_added = added.clone();
-                let statuses =
-                    Self::registry_read_on(self.inner.registry.clone(), move |registry| {
-                        owned_added
-                            .iter()
-                            .filter_map(|id| {
-                                registry
-                                    .get(id)
-                                    .map(|record| (id.clone(), record.last_status))
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .await;
-                let mut machines = self.inner.machines.lock().await;
-                for (id, status) in statuses {
-                    machines.entry(id.clone()).or_insert(ManagedAgent {
-                        id,
-                        status,
-                        active_turn_id: None,
-                        run_generation: 0,
-                    });
+                // Seed machines for newly merged agents under
+                // each agent's operation lock, rechecking the
+                // record still exists: delete/archive hold
+                // the same lock across their teardown, so a
+                // delete cannot interleave between the status
+                // read and the insert and leave a machine
+                // entry for a gone agent.
+                for id in &added {
+                    let lock = self.agent_op_lock(id).await;
+                    let _op_guard = lock.lock().await;
+                    let owned_id = id.clone();
+                    let status =
+                        Self::registry_read_on(self.inner.registry.clone(), move |registry| {
+                            registry.get(&owned_id).map(|record| record.last_status)
+                        })
+                        .await;
+                    if let Some(status) = status {
+                        let mut machines = self.inner.machines.lock().await;
+                        machines.entry(id.clone()).or_insert(ManagedAgent {
+                            id: id.clone(),
+                            status,
+                            active_turn_id: None,
+                            run_generation: 0,
+                        });
+                    }
                 }
-                drop(machines);
-                drop(guard);
             }
             for id in added.into_iter().chain(updated) {
                 self.inner
@@ -5881,7 +5885,7 @@ impl AgentsCore {
         if existing {
             let existing_record = {
                 let owned_id = assigned_id.clone();
-                self.registry_read(move |registry| registry.get(&owned_id).cloned())
+                self.registry_read(move |registry| registry.get(&owned_id))
                     .await
             };
             if let Some(record) = existing_record {
@@ -5958,7 +5962,7 @@ impl AgentsCore {
         pending: &std::collections::HashMap<String, usize>,
         id: &str,
     ) -> Option<AgentSnapshot> {
-        let record = registry.get(id)?.clone();
+        let record = registry.get(id)?;
         Some(AgentSnapshot {
             runtime_info: record.runtime_info.clone(),
             pending_permissions: pending.get(id).copied().unwrap_or(0),
@@ -5989,7 +5993,7 @@ impl AgentsCore {
             .iter()
             .map(|r| AgentSnapshot {
                 runtime_info: r.runtime_info.clone(),
-                record: (*r).clone(),
+                record: r.clone(),
                 pending_permissions: pending.get(&r.id).copied().unwrap_or(0),
                 children: child_counts.get(&r.id).copied().unwrap_or(0),
             })
@@ -5998,30 +6002,16 @@ impl AgentsCore {
 
     pub fn snapshot(&self, id: &str) -> Option<AgentSnapshot> {
         // Sync in-memory read for sync contexts (the
-        // `AgentsHandle` facade, tests). This waits on the std
-        // lock behind an in-flight blocking-pool save (its
-        // flock wait included) rather than reporting the agent
-        // missing for the save's duration; the save completes
-        // independently on the blocking pool, so this cannot
-        // deadlock, but a caller on an async worker is pinned
-        // for the wait — async callers use `snapshot_async`.
-        let registry = self
-            .inner
-            .registry
-            .read()
-            .expect("agent registry lock poisoned");
-        Self::snapshot_from(&registry, &self.pending_permission_counts(), id)
+        // `AgentsHandle` facade, tests). The sharded registry
+        // clones the last committed record under a brief
+        // per-shard lock, so this never waits out a save's
+        // flock wait: a snapshot racing a commit returns the
+        // fully-old or fully-new record.
+        Self::snapshot_from(&self.inner.registry, &self.pending_permission_counts(), id)
     }
 
-    /// [`AgentsCore::snapshot`] for async callers: the
-    /// registry read goes through `registry_read`, so a
-    /// wedged in-flight save queues this future (tokio read
-    /// guard, then the blocking pool if the std lock is still
-    /// held) instead of pinning the async worker for the
-    /// save's whole flock wait. Same result, including
-    /// waiting out the save rather than reporting the agent
-    /// missing. Must not be called while holding the
-    /// registry-order guard (see `registry_read`).
+    /// [`AgentsCore::snapshot`] for async callers; same
+    /// committed-state read through `registry_read`.
     pub async fn snapshot_async(&self, id: &str) -> Option<AgentSnapshot> {
         let pending = self.pending_permission_counts();
         let id = id.to_string();
@@ -6034,17 +6024,11 @@ impl AgentsCore {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<AgentSnapshot> {
-        // Waits behind an in-flight save, like `snapshot`:
-        // an empty list for a save's whole flock wait would
-        // read as every agent deleted. Sync contexts only;
-        // async callers use `list_snapshots_async`.
-        let registry = self
-            .inner
-            .registry
-            .read()
-            .expect("agent registry lock poisoned");
+        // Committed-state list, like `snapshot`: never waits
+        // out an in-flight save or merge scan. Sync contexts
+        // only; async callers use `list_snapshots_async`.
         Self::snapshots_from(
-            &registry,
+            &self.inner.registry,
             &self.pending_permission_counts(),
             include_archived,
             include_background,
@@ -6316,7 +6300,7 @@ impl AgentsCore {
         }
         let record = {
             let owned_id = id.to_string();
-            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+            self.registry_read(move |registry| registry.get(&owned_id))
                 .await
         }
         .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
@@ -8099,7 +8083,7 @@ impl AgentsCore {
         let record = {
             let owned_id = id.to_string();
             match self
-                .registry_read(move |registry| registry.get(&owned_id).cloned())
+                .registry_read(move |registry| registry.get(&owned_id))
                 .await
             {
                 Some(record) => record,
@@ -9230,10 +9214,9 @@ impl AgentsCore {
                     let owned_id = agent_id.to_string();
                     let owned_metrics = metrics.clone();
                     self.registry_blocking(move |registry| {
-                        if let Some(record) = registry.get_mut(&owned_id) {
+                        if let Some(mut record) = registry.get(&owned_id) {
                             record.session_metrics = Some(owned_metrics);
-                            let snapshot = record.clone();
-                            let _ = registry.save(&snapshot);
+                            let _ = registry.save(&record);
                         }
                     })
                     .await;
@@ -9350,26 +9333,24 @@ impl AgentsCore {
             } else {
                 format!("Subagent {child_id} failed its work.")
             };
-            // Hold the registry read guard across the parent
-            // check and, on the queued path, the admit +
-            // persist: archive stamps `archived_at` and clears
-            // the queue under the write guard, and delete
-            // removes the record under it before clearing the
-            // queue, so either teardown lands first (the check
-            // below sees it and no notice queues) or it lands
-            // after and clears the notice with the rest of the
-            // queue — never a ghost row for a gone parent.
-            let registry_guard = core.inner.registry_order.read().await;
-            let parent_running = {
-                let owned_id = parent_id.clone();
-                AgentsCore::registry_read_on(core.inner.registry.clone(), move |registry| {
-                    registry
-                        .get(&owned_id)
-                        .filter(|r| !r.is_archived())
-                        .map(|r| r.last_status == AgentStatus::Running)
-                })
-                .await
-            };
+            // Hold the parent's queue persist lock across the
+            // parent recheck and, on the queued path, the
+            // admit + persist: archive/delete stamp or remove
+            // the record, then clear the queue and persist
+            // the cleared state under the same lock, so
+            // either teardown lands first (the recheck below
+            // sees the archived/gone parent and no notice
+            // queues) or the notice lands first and teardown
+            // clears it with the rest of the queue — never a
+            // ghost row for a gone parent.
+            let persist_lock = core.queue_persist_lock(&parent_id).await;
+            let _persist_guard = persist_lock.lock().await;
+            let parent_running = core
+                .inner
+                .registry
+                .get(&parent_id)
+                .filter(|r| !r.is_archived())
+                .map(|r| r.last_status == AgentStatus::Running);
             let Some(parent_running) = parent_running else {
                 return;
             };
@@ -9410,11 +9391,12 @@ impl AgentsCore {
                     );
                     return;
                 }
-                core.persist_queue_logged(&parent_id).await;
+                if let Err(e) = core.persist_queue_locked(&parent_id, None).await {
+                    eprintln!("warning: queue persist for agent {parent_id} failed: {e}");
+                }
                 core.publish_queue_changed(&parent_id);
-                drop(registry_guard);
             } else {
-                drop(registry_guard);
+                drop(_persist_guard);
                 // Captured generation, not a fresh capture: a
                 // stop+restart before the op lock is taken
                 // refuses instead of running in the new epoch.
@@ -10279,7 +10261,6 @@ impl AgentsCore {
             // was, not acknowledged-but-unpersisted.
             let mut record = registry
                 .get(&owned_id)
-                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             match attention {
                 Some(reason) => {
@@ -12269,26 +12250,29 @@ impl AgentsCore {
                 m.status = AgentStatus::Closed;
             }
         }
-        // The tokio write guard stays held across the queue
-        // clear below, as before; the mutate + save (and the
-        // AgentState publish, previously under the guard) run
-        // on the blocking pool.
-        let guard = self.inner.registry_order.write().await;
+        // The caller holds the agent's operation lock across
+        // this save and the queue clear below, which is what
+        // excludes the finish-notice admit for this agent
+        // (it takes the queue persist lock and rechecks the
+        // record): either the notice lands first and the
+        // clear removes it, or the archive stamp lands first
+        // and the notice's recheck sees it. The mutate +
+        // save (and the AgentState publish) run on the
+        // blocking pool under only this record's shard lock.
         let owned_id = id.to_string();
         let bus = self.inner.bus.clone();
         let snapshot = Self::registry_blocking_on(
             self.inner.registry.clone(),
             move |registry| -> Result<AgentRecord> {
-                let record = registry
-                    .get_mut(&owned_id)
+                let mut record = registry
+                    .get(&owned_id)
                     .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
                 record.archived_at = Some(Utc::now());
                 record.last_status = AgentStatus::Closed;
                 record.touch();
-                let snapshot = record.clone();
-                registry.save(&snapshot)?;
+                registry.save(&record)?;
                 bus.publish(CoreEvent::AgentState { agent_id: owned_id });
-                Ok(snapshot)
+                Ok(record)
             },
         )
         .await?;
@@ -12296,7 +12280,6 @@ impl AgentsCore {
         self.inner.queues.lock().await.remove(id);
         self.persist_queue_logged(id).await;
         self.publish_queue_changed(id);
-        drop(guard);
         // Native archive hook, best-effort and after the record
         // is durably archived: only when the record carries a
         // persistence handle and its provider client is still
@@ -12332,7 +12315,6 @@ impl AgentsCore {
         self.registry_blocking_gated(guard, move |registry, guard| {
             let mut record = registry
                 .get(&owned_id)
-                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             label_remove_both(&mut record.labels, "parent-agent-id");
             record
@@ -12518,7 +12500,7 @@ impl AgentsCore {
         }
         let record = {
             let owned_id = id.to_string();
-            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+            self.registry_read(move |registry| registry.get(&owned_id))
                 .await
                 .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
         };
@@ -12558,7 +12540,6 @@ impl AgentsCore {
         self.registry_blocking(move |registry| {
             let mut record = registry
                 .get(&owned_id)
-                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             record.last_mode_id = Some(owned_mode.clone());
             record.config.get_or_insert_with(Default::default).mode_id = Some(owned_mode.clone());
@@ -12635,7 +12616,6 @@ impl AgentsCore {
         self.registry_blocking(move |registry| {
             let mut record = registry
                 .get(&owned_id)
-                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             record.config.get_or_insert_with(Default::default).model = owned_model;
             match &mut record.runtime_info {
@@ -12779,10 +12759,7 @@ impl AgentsCore {
             // any journal is unpublished; if the refresh fails,
             // record existence is unproven and every journal
             // stays for the next start.
-            if let Err(e) = self
-                .registry_blocking(|registry| registry.merge_from_disk(&HashSet::new()))
-                .await
-            {
+            if let Err(e) = self.registry_merge_blocking(&HashSet::new()).await {
                 eprintln!(
                     "warning: registry refresh before fork journal reconciliation \
                      failed: {e}; journals kept for next start"
@@ -12863,7 +12840,7 @@ impl AgentsCore {
         self.require_writable("fork_agent")?;
         let record = {
             let owned_id = id.to_string();
-            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+            self.registry_read(move |registry| registry.get(&owned_id))
                 .await
         }
         .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
@@ -13068,7 +13045,7 @@ impl AgentsCore {
         self.require_writable("rewind_agent")?;
         let record = {
             let owned_id = id.to_string();
-            self.registry_read(move |registry| registry.get(&owned_id).cloned())
+            self.registry_read(move |registry| registry.get(&owned_id))
                 .await
         }
         .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
@@ -13613,7 +13590,7 @@ impl AgentsCore {
             let owned_id = agent_id.to_string();
             let owned_handle = handle.clone();
             self.registry_blocking(move |registry| -> Result<()> {
-                if let Some(record) = registry.get_mut(&owned_id) {
+                if let Some(mut record) = registry.get(&owned_id) {
                     if record.persistence.as_ref().map(|h| &h.session_id)
                         != Some(&owned_handle.session_id)
                     {
@@ -13622,8 +13599,7 @@ impl AgentsCore {
                         }
                         record.persistence = Some(owned_handle);
                         record.touch();
-                        let snapshot = record.clone();
-                        registry.save(&snapshot)?;
+                        registry.save(&record)?;
                     }
                 }
                 Ok(())
@@ -13842,7 +13818,7 @@ impl AgentsCore {
             let owned_id = id.to_string();
             let adopt = self
                 .registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                    let Some(mut record) = registry.get(&owned_id).cloned() else {
+                    let Some(mut record) = registry.get(&owned_id) else {
                         return Ok(None);
                     };
                     let previous = (
@@ -13891,7 +13867,7 @@ impl AgentsCore {
                         Some((persistence, runtime_session)) => {
                             let owned_id = id.to_string();
                             self.registry_blocking(move |registry| -> Result<()> {
-                                if let Some(mut record) = registry.get(&owned_id).cloned() {
+                                if let Some(mut record) = registry.get(&owned_id) {
                                     record.persistence = persistence;
                                     if let (Some(info), Some(session_id)) =
                                         (record.runtime_info.as_mut(), runtime_session)
@@ -14714,7 +14690,6 @@ impl AgentsCore {
             .registry_blocking_gated(guard, move |registry, guard| -> Result<AgentRecord> {
                 let mut record = registry
                     .get(&owned_id)
-                    .cloned()
                     .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
                 record.metadata = metadata;
                 record.touch();
@@ -14754,7 +14729,6 @@ impl AgentsCore {
         self.registry_blocking_gated(guard, move |registry, guard| {
             let mut record = registry
                 .get(&owned_id)
-                .cloned()
                 .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
             if notify {
                 label_remove_both(&mut record.labels, "notify-on-finish");
@@ -15273,7 +15247,7 @@ impl AgentsCore {
                 let owned_workspace = workspace_id.to_string();
                 let stamped = self
                     .registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                        if let Some(mut record) = registry.get(&owned_id).cloned() {
+                        if let Some(mut record) = registry.get(&owned_id) {
                             label_insert_both(
                                 &mut record.labels,
                                 "archived-by-workspace",
@@ -15718,7 +15692,7 @@ impl AgentsCore {
             let bus = self.inner.bus.clone();
             let result = self
                 .registry_blocking(move |registry| -> Result<()> {
-                    if let Some(mut record) = registry.get(&owned_id).cloned() {
+                    if let Some(mut record) = registry.get(&owned_id) {
                         record.archived_at = Some(Utc::now());
                         label_insert_both(
                             &mut record.labels,
@@ -15823,7 +15797,7 @@ impl AgentsCore {
             let owned_id = agent_id.clone();
             let bus = self.inner.bus.clone();
             self.registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                if let Some(mut record) = registry.get(&owned_id).cloned() {
+                if let Some(mut record) = registry.get(&owned_id) {
                     record.archived_at = None;
                     label_remove_both(&mut record.labels, "archived-by-workspace");
                     record.touch();
@@ -16309,9 +16283,7 @@ impl AgentsCore {
                     .await
             };
             if !exists && !matches!(self.start_mode(), Some(StartMode::Primary)) {
-                let _ = self
-                    .registry_blocking(|registry| registry.load_from_disk_without_migration())
-                    .await;
+                let _ = self.registry_load_blocking(false).await;
             }
             // A schedule targeting an archived agent could only
             // fail every run (archived agents take no turn), so
@@ -18295,9 +18267,10 @@ mod idle_collection_tests {
         {
             let owned_id = record.id.clone();
             core.registry_blocking(move |registry| {
-                let r = registry.get_mut(&owned_id).unwrap();
-                r.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
-                r.updated_at = Utc::now() - chrono::Duration::hours(2);
+                registry.mutate_record_for_test(&owned_id, |r| {
+                    r.last_activity_at = Some(Utc::now() - chrono::Duration::hours(2));
+                    r.updated_at = Utc::now() - chrono::Duration::hours(2);
+                });
             })
             .await;
         }
@@ -18462,7 +18435,7 @@ mod idle_collection_tests {
     /// error/persistence, for the turn-settle helper tests.
     fn turn_settle_registry() -> (tempfile::TempDir, AgentRegistry, EventBus) {
         let home = tempfile::tempdir().unwrap();
-        let mut registry = AgentRegistry::new(home.path());
+        let registry = AgentRegistry::new(home.path());
         let mut record = AgentRecord::new("a1".into(), "mock".into(), "/tmp/work".into());
         record.last_status = AgentStatus::Running;
         record.last_error = Some("old error".into());
@@ -18495,9 +18468,9 @@ mod idle_collection_tests {
 
     #[test]
     fn turn_settle_saves_status_attention_error_persistence_once_then_publishes() {
-        let (home, mut registry, bus) = turn_settle_registry();
+        let (home, registry, bus) = turn_settle_registry();
         let mut events = bus.subscribe();
-        assert!(registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap());
+        assert!(registry_settle_turn(&registry, &bus, "a1", turn_settle_failed()).unwrap());
         // One save for all four fields, not one per field.
         assert_eq!(registry.save_attempts(), 1);
         // Exactly one publish, after the save.
@@ -18523,7 +18496,7 @@ mod idle_collection_tests {
             Some("new-session")
         );
         // The single save carried every field to disk.
-        let mut reloaded = AgentRegistry::new(home.path());
+        let reloaded = AgentRegistry::new(home.path());
         reloaded.load_from_disk().unwrap();
         let record = reloaded.get("a1").unwrap();
         assert_eq!(record.last_status, AgentStatus::Error);
@@ -18540,13 +18513,12 @@ mod idle_collection_tests {
         // the settle save refuses. The error must surface, no
         // AgentState may publish, and neither memory nor disk
         // may claim the settled fields.
-        let (_home, mut registry, bus) = turn_settle_registry();
-        let path = registry.path_for(registry.get("a1").unwrap());
+        let (_home, registry, bus) = turn_settle_registry();
+        let path = registry.path_for(&registry.get("a1").unwrap());
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, "{not json").unwrap();
         let mut events = bus.subscribe();
-        let err =
-            registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap_err();
+        let err = registry_settle_turn(&registry, &bus, "a1", turn_settle_failed()).unwrap_err();
         assert!(
             matches!(err, AgentsError::AgentRecordCorrupt { .. }),
             "{err:?}"
@@ -18574,7 +18546,7 @@ mod idle_collection_tests {
         // lands whole, proving the failure left it retryable
         // instead of half-settled.
         std::fs::write(&path, &original).unwrap();
-        assert!(registry_settle_turn(&mut registry, &bus, "a1", turn_settle_failed()).unwrap());
+        assert!(registry_settle_turn(&registry, &bus, "a1", turn_settle_failed()).unwrap());
         assert_eq!(registry.save_attempts(), 2);
         assert!(events.try_recv().is_ok(), "retry settle did not publish");
         let record = registry.get("a1").unwrap();
@@ -18587,12 +18559,12 @@ mod idle_collection_tests {
         // Guard mode on a record a newer owner already settled:
         // status/attention stay, error/persistence still land
         // in the same single save.
-        let (_home, mut registry, bus) = turn_settle_registry();
-        registry.get_mut("a1").unwrap().last_status = AgentStatus::Idle;
+        let (_home, registry, bus) = turn_settle_registry();
+        registry.mutate_record_for_test("a1", |r| r.last_status = AgentStatus::Idle);
         let mut settle = turn_settle_failed();
         settle.status_only_if_running = true;
         settle.require_record = false;
-        assert!(registry_settle_turn(&mut registry, &bus, "a1", settle).unwrap());
+        assert!(registry_settle_turn(&registry, &bus, "a1", settle).unwrap());
         assert_eq!(registry.save_attempts(), 1);
         let record = registry.get("a1").unwrap();
         assert_eq!(record.last_status, AgentStatus::Idle);
@@ -18605,8 +18577,8 @@ mod idle_collection_tests {
 
         // Guard mode with nothing left to change: no save, no
         // publish.
-        let (_home, mut registry, bus) = turn_settle_registry();
-        registry.get_mut("a1").unwrap().last_status = AgentStatus::Idle;
+        let (_home, registry, bus) = turn_settle_registry();
+        registry.mutate_record_for_test("a1", |r| r.last_status = AgentStatus::Idle);
         let mut events = bus.subscribe();
         let settle = TurnSettle {
             status: AgentStatus::Idle,
@@ -18616,7 +18588,7 @@ mod idle_collection_tests {
             status_only_if_running: true,
             require_record: false,
         };
-        assert!(!registry_settle_turn(&mut registry, &bus, "a1", settle).unwrap());
+        assert!(!registry_settle_turn(&registry, &bus, "a1", settle).unwrap());
         assert_eq!(registry.save_attempts(), 0);
         assert!(events.try_recv().is_err());
 
@@ -18630,9 +18602,8 @@ mod idle_collection_tests {
             status_only_if_running: true,
             require_record: false,
         };
-        assert!(!registry_settle_turn(&mut registry, &bus, "gone", settle).unwrap());
-        let err =
-            registry_settle_turn(&mut registry, &bus, "gone", turn_settle_failed()).unwrap_err();
+        assert!(!registry_settle_turn(&registry, &bus, "gone", settle).unwrap());
+        let err = registry_settle_turn(&registry, &bus, "gone", turn_settle_failed()).unwrap_err();
         assert!(matches!(err, AgentsError::AgentNotFound(_)), "{err:?}");
         assert_eq!(registry.save_attempts(), 0);
     }
@@ -18666,7 +18637,7 @@ mod idle_collection_tests {
         // exactly running-status + settle + guard retry.
         core.run_agent(&record.id, "warmup").await.unwrap();
         behavior.persistence.store(true, Ordering::SeqCst);
-        let path = core.inner.registry.read().unwrap().path_for(&record);
+        let path = core.inner.registry.path_for(&record);
         let saved = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
         {
             let path = path.clone();
@@ -18679,7 +18650,7 @@ mod idle_collection_tests {
                 }
             }));
         }
-        let attempts = |core: &AgentsCore| core.inner.registry.read().unwrap().save_attempts();
+        let attempts = |core: &AgentsCore| core.inner.registry.save_attempts();
         let baseline = attempts(&core);
         let err = core.run_agent(&record.id, "hi").await.unwrap_err();
         assert!(err.to_string().contains("corrupt"), "{err}");
@@ -18771,10 +18742,10 @@ mod idle_collection_tests {
             .get(&record.id)
             .cloned()
             .expect("session live after turn");
-        let path = core.inner.registry.read().unwrap().path_for(&record);
+        let path = core.inner.registry.path_for(&record);
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, "{not json").unwrap();
-        let attempts = |core: &AgentsCore| core.inner.registry.read().unwrap().save_attempts();
+        let attempts = |core: &AgentsCore| core.inner.registry.save_attempts();
         let baseline = attempts(&core);
         let core_generation = core.current_generation().unwrap();
         let drop_guard = |core: &AgentsCore| {
@@ -18909,9 +18880,10 @@ mod idle_collection_tests {
     async fn backdate(core: &AgentsCore, id: &str, hours: i64) {
         let owned_id = id.to_string();
         core.registry_blocking(move |registry| {
-            let record = registry.get_mut(&owned_id).unwrap();
-            record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(hours));
-            record.updated_at = Utc::now() - chrono::Duration::hours(hours);
+            registry.mutate_record_for_test(&owned_id, |record| {
+                record.last_activity_at = Some(Utc::now() - chrono::Duration::hours(hours));
+                record.updated_at = Utc::now() - chrono::Duration::hours(hours);
+            });
         })
         .await;
     }
@@ -19054,7 +19026,8 @@ mod idle_collection_tests {
         {
             let owned_id = grandchild.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+                registry
+                    .mutate_record_for_test(&owned_id, |r| r.last_status = AgentStatus::Running);
             })
             .await;
         }
@@ -19065,7 +19038,7 @@ mod idle_collection_tests {
         {
             let owned_id = grandchild.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Idle;
+                registry.mutate_record_for_test(&owned_id, |r| r.last_status = AgentStatus::Idle);
             })
             .await;
         }
@@ -19440,11 +19413,13 @@ mod idle_collection_tests {
         {
             let owned_id = record.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
-                    provider: "mock".into(),
-                    session_id: "native-1".into(),
-                    native_handle: None,
-                    metadata: None,
+                registry.mutate_record_for_test(&owned_id, |r| {
+                    r.persistence = Some(crate::PersistenceHandle {
+                        provider: "mock".into(),
+                        session_id: "native-1".into(),
+                        native_handle: None,
+                        metadata: None,
+                    })
                 });
             })
             .await;
@@ -20055,7 +20030,7 @@ mod idle_collection_tests {
             )
             .unwrap()
         };
-        let record_path = core.inner.registry.read().unwrap().path_for(&record);
+        let record_path = core.inner.registry.path_for(&record);
         let hold_record_flock = |path: &std::path::Path| {
             agents_fs::file_lock::FileLock::acquire(
                 &agents_fs::file_lock::lock_path_for(path),
@@ -20493,16 +20468,11 @@ mod idle_collection_tests {
             } else {
                 "gated-agent-evict"
             };
-            let record_path = core
-                .inner
-                .registry
-                .read()
-                .unwrap()
-                .path_for(&AgentRecord::new(
-                    id.to_string(),
-                    "mock".into(),
-                    cwd.clone(),
-                ));
+            let record_path = core.inner.registry.path_for(&AgentRecord::new(
+                id.to_string(),
+                "mock".into(),
+                cwd.clone(),
+            ));
             let gate = CommitGate::new();
             let g = Some(CommitGuard::new(
                 gate.clone(),
@@ -20613,7 +20583,7 @@ mod idle_collection_tests {
         // Workspace archive cascade, evicted/aborted while
         // the agent stamp queues on the record flock: the
         // agent and workspace stay active and unstamped.
-        let agent_path = core.inner.registry.read().unwrap().path_for(&agent);
+        let agent_path = core.inner.registry.path_for(&agent);
         for abort in [false, true] {
             let gate = CommitGate::new();
             let g = Some(CommitGuard::new(
@@ -21617,7 +21587,7 @@ mod schedule_safety_tests {
         assert!(core.list_schedules().await.is_empty());
         // Existing agent (record on disk, core never started:
         // the existence check re-reads the registry) is accepted.
-        let mut registry = AgentRegistry::new(home.path().to_path_buf());
+        let registry = AgentRegistry::new(home.path().to_path_buf());
         registry
             .insert(AgentRecord::new(
                 "real-agent".into(),
@@ -22419,7 +22389,7 @@ mod start_mode_tests {
             home.to_string_lossy().into_owned(),
         );
         record.last_status = AgentStatus::Running;
-        let mut registry = AgentRegistry::new(home.to_path_buf());
+        let registry = AgentRegistry::new(home.to_path_buf());
         let record = registry.insert(record).unwrap();
         let record_path = registry.path_for(&record);
         let record_bytes = std::fs::read(&record_path).unwrap();
@@ -23405,11 +23375,13 @@ mod start_mode_tests {
         {
             let owned_id = record.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
-                    provider: "mock".into(),
-                    session_id: "old".into(),
-                    native_handle: None,
-                    metadata: None,
+                registry.mutate_record_for_test(&owned_id, |r| {
+                    r.persistence = Some(crate::PersistenceHandle {
+                        provider: "mock".into(),
+                        session_id: "old".into(),
+                        native_handle: None,
+                        metadata: None,
+                    })
                 });
             })
             .await;
@@ -23467,11 +23439,13 @@ mod start_mode_tests {
         {
             let owned_id = record.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().persistence = Some(crate::PersistenceHandle {
-                    provider: "mock".into(),
-                    session_id: "old".into(),
-                    native_handle: None,
-                    metadata: None,
+                registry.mutate_record_for_test(&owned_id, |r| {
+                    r.persistence = Some(crate::PersistenceHandle {
+                        provider: "mock".into(),
+                        session_id: "old".into(),
+                        native_handle: None,
+                        metadata: None,
+                    })
                 });
             })
             .await;
@@ -24276,9 +24250,10 @@ mod start_mode_tests {
         {
             let owned_id = parent.id.clone();
             core.registry_blocking(move |registry| {
-                let record = registry.get_mut(&owned_id).unwrap();
-                record.archived_at = Some(Utc::now());
-                record.last_status = AgentStatus::Running;
+                registry.mutate_record_for_test(&owned_id, |record| {
+                    record.archived_at = Some(Utc::now());
+                    record.last_status = AgentStatus::Running;
+                });
             })
             .await;
         }
@@ -24335,7 +24310,8 @@ mod start_mode_tests {
         {
             let owned_id = parent.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+                registry
+                    .mutate_record_for_test(&owned_id, |r| r.last_status = AgentStatus::Running);
             })
             .await;
         }
@@ -24379,7 +24355,8 @@ mod start_mode_tests {
         {
             let owned_id = parent.id.clone();
             core.registry_blocking(move |registry| {
-                registry.get_mut(&owned_id).unwrap().last_status = AgentStatus::Running;
+                registry
+                    .mutate_record_for_test(&owned_id, |r| r.last_status = AgentStatus::Running);
             })
             .await;
         }
@@ -24744,10 +24721,11 @@ mod start_mode_tests {
             );
             core.registry_blocking(move |registry| {
                 for id in [&parent_id, &child_id, &grandchild_id, &already_id] {
-                    registry.get_mut(id).unwrap().workspace_id = Some("ws-1".into());
+                    registry.mutate_record_for_test(id, |r| r.workspace_id = Some("ws-1".into()));
                 }
-                registry.get_mut(&cross_id).unwrap().workspace_id = Some("ws-2".into());
-                registry.get_mut(&already_id).unwrap().archived_at = Some(already_at);
+                registry
+                    .mutate_record_for_test(&cross_id, |r| r.workspace_id = Some("ws-2".into()));
+                registry.mutate_record_for_test(&already_id, |r| r.archived_at = Some(already_at));
             })
             .await;
         }
@@ -24776,11 +24754,9 @@ mod start_mode_tests {
         {
             let (a_id, b_id) = (a.id.clone(), b.id.clone());
             core.registry_blocking(move |registry| {
-                label_insert_both(
-                    &mut registry.get_mut(&a_id).unwrap().labels,
-                    "parent-agent-id",
-                    b_id,
-                );
+                registry.mutate_record_for_test(&a_id, |r| {
+                    label_insert_both(&mut r.labels, "parent-agent-id", b_id);
+                });
             })
             .await;
         }
@@ -25078,12 +25054,11 @@ mod start_mode_tests {
         );
         // The daemon settles the agent in another process.
         {
-            let mut registry = AgentRegistry::new(home.path().to_path_buf());
+            let registry = AgentRegistry::new(home.path().to_path_buf());
             registry.load_from_disk_without_migration().unwrap();
-            let record = registry.get_mut(&seeded.agent_id).unwrap();
+            let mut record = registry.get(&seeded.agent_id).unwrap();
             record.last_status = AgentStatus::Idle;
-            let snapshot = record.clone();
-            registry.save(&snapshot).unwrap();
+            registry.save(&record).unwrap();
         }
         // Stale until reload (what `agents wait` does per poll).
         assert_eq!(
@@ -25575,7 +25550,7 @@ mod start_mode_tests {
             r#"{"agents":{"resumeOnStartup":true}}"#,
         )
         .unwrap();
-        let mut registry = AgentRegistry::new(home.path().to_path_buf());
+        let registry = AgentRegistry::new(home.path().to_path_buf());
         for i in 0..6 {
             let mut record = AgentRecord::new(
                 format!("stale-running-{i}"),
@@ -26298,7 +26273,7 @@ mod start_mode_tests {
         // Another process rewrites the record: delete must refuse.
         let record_path = {
             let owned_id = record.id.clone();
-            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+            core.registry_read(move |registry| registry.path_for(&registry.get(&owned_id).unwrap()))
                 .await
         };
         let mut disk: AgentRecord =
@@ -29821,7 +29796,7 @@ mod queue_track_tests {
         let record_path = {
             let owned_id = f.agent_id.clone();
             f.core
-                .registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+                .registry_read(move |registry| registry.path_for(&registry.get(&owned_id).unwrap()))
                 .await
         };
         std::fs::write(&record_path, "not json").unwrap();
@@ -31882,13 +31857,15 @@ mod queue_track_tests {
     }
 
     /// Agent-registry saves run their per-record flock wait +
-    /// persist on the blocking pool: on a current-thread
-    /// runtime an unrelated timer still ticks while an
-    /// external holder wedges the record's `.lock`. Dropping
-    /// the first save's future releases the tokio guard while
-    /// its blocking operation runs on; the inner std rwlock
-    /// must still serialize the next save (and a read) behind
-    /// it, so the metadata lands in spawn order.
+    /// persist on the blocking pool under only that record's
+    /// shard lock: on a current-thread runtime an unrelated
+    /// timer still ticks while an external holder wedges
+    /// the record's `.lock`. Dropping the first save's
+    /// future does not cancel its blocking operation; the
+    /// per-id lock serializes the next same-id save behind
+    /// it, so the metadata lands in spawn order, while a
+    /// read serves the last committed state immediately
+    /// instead of queueing behind either save.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn agent_save_waits_on_record_flock_without_blocking_worker_or_reordering() {
@@ -31897,7 +31874,7 @@ mod queue_track_tests {
         let registry = core.inner.registry.clone();
         let record_path = {
             let owned_id = f.agent_id.clone();
-            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+            core.registry_read(move |registry| registry.path_for(&registry.get(&owned_id).unwrap()))
                 .await
         };
         let external = agents_fs::file_lock::FileLock::acquire(
@@ -31918,17 +31895,17 @@ mod queue_track_tests {
                 .set_agent_metadata(&first_id, metadata("first"))
                 .await
         });
-        // Wait until the blocking closure holds the std lock
-        // (it is in, or about to enter, the flock wait, which
-        // the external holder makes unwinnable for now).
+        // Wait until the first save holds the id lock (it is
+        // in, or about to enter, the flock wait, which the
+        // external holder makes unwinnable for now).
         for _ in 0..400 {
-            if registry.try_write().is_err() {
+            if registry.id_lock_held(&f.agent_id) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(
-            registry.try_write().is_err(),
+            registry.id_lock_held(&f.agent_id),
             "first save never reached the blocking pool"
         );
         tokio::time::timeout(
@@ -31938,10 +31915,11 @@ mod queue_track_tests {
         .await
         .expect("timer starved by agent record flock wait");
         assert!(!first.is_finished(), "first save should wait on the flock");
-        // Drop the future: the tokio guard is released, the
-        // blocking operation is not cancelled.
+        // Drop the future: the blocking operation is not
+        // cancelled and keeps the id lock.
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
+        let attempts_before = registry.save_attempts();
         let second_core = core.clone();
         let second_id = f.agent_id.clone();
         let second = tokio::spawn(async move {
@@ -31950,26 +31928,15 @@ mod queue_track_tests {
                 .await
         });
         for _ in 0..400 {
-            if core.inner.registry_order.try_write().is_err() {
+            if registry.save_attempts() > attempts_before {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(
-            core.inner.registry_order.try_write().is_err(),
-            "second save never took the tokio guard"
+            registry.save_attempts() > attempts_before,
+            "second save never entered save_gated"
         );
-        let read_core = core.clone();
-        let read_id = f.agent_id.clone();
-        let read = tokio::spawn(async move {
-            read_core
-                .registry_read(move |registry| {
-                    registry
-                        .get(&read_id)
-                        .and_then(|r| r.metadata.get("k").cloned())
-                })
-                .await
-        });
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             tokio::time::sleep(std::time::Duration::from_millis(50)),
@@ -31980,7 +31947,20 @@ mod queue_track_tests {
             !second.is_finished(),
             "second save must queue behind the dropped first"
         );
-        assert!(!read.is_finished(), "read must queue behind both saves");
+        // A read serves the last committed state at once:
+        // neither save has landed, so no metadata yet.
+        let read_value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.snapshot_async(&f.agent_id),
+        )
+        .await
+        .expect("read queued behind the wedged saves")
+        .expect("agent snapshot present")
+        .record
+        .metadata
+        .get("k")
+        .cloned();
+        assert_eq!(read_value, None, "read serves pre-save committed state");
         drop(external);
         let second_record = tokio::time::timeout(std::time::Duration::from_secs(5), second)
             .await
@@ -31991,10 +31971,14 @@ mod queue_track_tests {
             second_record.metadata.get("k"),
             Some(&serde_json::Value::String("second".into()))
         );
-        let read_value = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        let read_value = core
+            .snapshot_async(&f.agent_id)
             .await
-            .expect("read did not finish after flock release")
-            .unwrap();
+            .expect("agent snapshot present")
+            .record
+            .metadata
+            .get("k")
+            .cloned();
         assert_eq!(
             read_value,
             Some(serde_json::Value::String("second".into())),
@@ -32010,98 +31994,10 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
-    /// External-refresh merge runs its full disk rescan on
-    /// the blocking pool: a concurrent registry list waits
-    /// behind the merge's write guard (so it observes the
-    /// externally created record, never a pre-merge list),
-    /// while the current-thread timer keeps ticking. The
-    /// merge is wedged deterministically by holding the
-    /// inner std write lock, standing in for a slow rescan
-    /// behind a dropped mutator (see `registry_blocking`).
-    // The wedged std write guard is held across awaits on
-    // purpose: it stands in for a slow merge rescan.
-    #[allow(clippy::await_holding_lock)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn external_merge_blocks_list_ordering_without_blocking_worker() {
-        let f = fixture().await;
-        let core = f.core.clone();
-        // Another process creates an agent record on disk.
-        {
-            let mut external = AgentRegistry::new(f._home.path().to_path_buf());
-            external.load_from_disk_without_migration().unwrap();
-            external
-                .insert(AgentRecord::new(
-                    "external-agent".into(),
-                    "mock".into(),
-                    f._home.path().to_string_lossy().into_owned(),
-                ))
-                .unwrap();
-        }
-        assert!(core.snapshot("external-agent").is_none());
-        let registry = core.inner.registry.clone();
-        let wedged = registry.write().unwrap();
-        let refresh_core = core.clone();
-        let refresh = tokio::spawn(async move {
-            refresh_core.refresh_external_state().await;
-        });
-        // Wait until the merge holds the tokio write guard
-        // (its blocking closure is queued on the std lock).
-        for _ in 0..400 {
-            if core.inner.registry_order.try_write().is_err() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(
-            core.inner.registry_order.try_write().is_err(),
-            "merge never took the tokio guard"
-        );
-        let list_core = core.clone();
-        let list = tokio::spawn(async move {
-            list_core
-                .registry_read(|registry| {
-                    registry
-                        .list(true, true)
-                        .iter()
-                        .map(|r| r.id.clone())
-                        .collect::<Vec<_>>()
-                })
-                .await
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            tokio::time::sleep(std::time::Duration::from_millis(50)),
-        )
-        .await
-        .expect("timer starved behind the wedged merge");
-        assert!(!refresh.is_finished(), "merge should wait on the std lock");
-        assert!(
-            !list.is_finished(),
-            "list must queue behind the merge, not read pre-merge state"
-        );
-        drop(wedged);
-        tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
-            .await
-            .expect("merge did not finish after std lock release")
-            .unwrap();
-        let ids = tokio::time::timeout(std::time::Duration::from_secs(5), list)
-            .await
-            .expect("list did not finish after merge")
-            .unwrap();
-        assert!(
-            ids.iter().any(|id| id == "external-agent"),
-            "list after merge sees the external record: {ids:?}"
-        );
-        assert!(ids.iter().any(|id| id == &f.agent_id), "{ids:?}");
-        core.stop().await.unwrap();
-    }
-
-    /// Loop 59 H1 RED: a wedged record flock for agent A
-    /// must not stall agent B's status save, snapshot, or
-    /// list. Today every registry operation serializes on
-    /// one global write guard held across A's flock wait,
-    /// so B's operations queue behind it and these bounded
-    /// awaits time out.
+    /// Loop 59 H1: a wedged record flock for agent A must
+    /// not stall agent B's status save, snapshot, or list.
+    /// The registry shards per agent, so A's flock wait
+    /// holds only A's shard lock.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn other_agent_ops_do_not_queue_behind_wedged_record_flock() {
@@ -32117,7 +32013,7 @@ mod queue_track_tests {
             .unwrap();
         let record_path = {
             let owned_id = f.agent_id.clone();
-            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+            core.registry_read(move |registry| registry.path_for(&registry.get(&owned_id).unwrap()))
                 .await
         };
         let external = agents_fs::file_lock::FileLock::acquire(
@@ -32132,18 +32028,18 @@ mod queue_track_tests {
                 .set_status(&wedged_id, AgentStatus::Idle, None)
                 .await
         });
-        // Wait until the wedged save's blocking closure holds
-        // the registry std lock (it is in, or about to enter,
-        // the flock wait the external holder makes unwinnable).
+        // Wait until the wedged save holds A's id lock (it is
+        // in, or about to enter, the flock wait the external
+        // holder makes unwinnable).
         let registry = core.inner.registry.clone();
         for _ in 0..400 {
-            if registry.try_write().is_err() {
+            if registry.id_lock_held(&f.agent_id) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(
-            registry.try_write().is_err(),
+            registry.id_lock_held(&f.agent_id),
             "wedged save never reached the blocking pool"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -32185,25 +32081,22 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
-    /// Loop 59 M9 RED: while one external refresh is parked
-    /// mid-merge, a second refresh must return bounded with
-    /// the last committed state instead of queueing behind
-    /// the first, and a list must serve that committed state
-    /// rather than wait out the merge. Today the refresh
-    /// mutex and the merge's global write guard make both
-    /// queue, so these bounded awaits time out. The merge
-    /// is wedged by holding the inner std write lock,
-    /// standing in for a slow rescan.
-    // The wedged std write guard is held across awaits on
-    // purpose: it stands in for a slow merge rescan.
-    #[allow(clippy::await_holding_lock)]
+    /// Loop 59 H1+M9: the external-refresh merge scans disk
+    /// detached (no registry lock across the rescan) and
+    /// applies briefly. While one refresh is parked
+    /// mid-scan, a second refresh returns bounded instead
+    /// of queueing, a list serves the last committed state,
+    /// and an unrelated save still lands; once the parked
+    /// refresh is released it publishes the external record.
+    /// The scan is parked deterministically with the
+    /// registry scan test gate.
     #[tokio::test(flavor = "current_thread")]
     async fn second_external_refresh_returns_bounded_while_first_merge_parked() {
         let f = fixture().await;
         let core = f.core.clone();
         // Another process creates an agent record on disk.
         {
-            let mut external = AgentRegistry::new(f._home.path().to_path_buf());
+            let external = AgentRegistry::new(f._home.path().to_path_buf());
             external.load_from_disk_without_migration().unwrap();
             external
                 .insert(AgentRecord::new(
@@ -32214,24 +32107,19 @@ mod queue_track_tests {
                 .unwrap();
         }
         assert!(core.snapshot("external-agent").is_none());
-        let registry = core.inner.registry.clone();
-        let wedged = registry.write().unwrap();
+        let gate = Arc::new(crate::registry::RegistryScanTestGate::new());
+        core.inner.registry.install_scan_test_gate(gate.clone());
         let refresh_core = core.clone();
         let first = tokio::spawn(async move {
             refresh_core.refresh_external_state().await;
         });
-        // Wait until the first refresh holds the tokio write
-        // guard (its merge closure is queued on the std lock).
         for _ in 0..400 {
-            if core.inner.registry_order.try_write().is_err() {
+            if gate.entered() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert!(
-            core.inner.registry_order.try_write().is_err(),
-            "first refresh never reached the merge"
-        );
+        assert!(gate.entered(), "first refresh never reached the scan");
         assert!(!first.is_finished(), "first refresh should be parked");
 
         tokio::time::timeout(
@@ -32252,7 +32140,17 @@ mod queue_track_tests {
             "list under contention serves the last committed state"
         );
 
-        drop(wedged);
+        // An unrelated save lands while the scan is parked;
+        // the parked scan's apply must not clobber it.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.set_status(&f.agent_id, AgentStatus::Idle, None),
+        )
+        .await
+        .expect("save queued behind the parked merge")
+        .unwrap();
+
+        gate.release();
         tokio::time::timeout(std::time::Duration::from_secs(5), first)
             .await
             .expect("first refresh did not finish after release")
@@ -32260,6 +32158,11 @@ mod queue_track_tests {
         assert!(
             core.snapshot("external-agent").is_some(),
             "external record visible after the parked refresh lands"
+        );
+        assert_eq!(
+            core.snapshot(&f.agent_id).unwrap().record.last_status,
+            AgentStatus::Idle,
+            "mid-scan save survived the merge apply"
         );
         core.stop().await.unwrap();
     }
@@ -32330,42 +32233,82 @@ mod queue_track_tests {
         assert_eq!(timeline.load_items("agent-7").unwrap().len(), 1);
     }
 
-    /// Async snapshot/list queue behind a wedged registry
-    /// save instead of pinning the worker: the std write lock
-    /// stands in for the save's flock wait, a current-thread
-    /// timer fires while both reads wait, and both then
-    /// answer with the record (never missing/empty).
-    #[allow(clippy::await_holding_lock)]
+    /// Async snapshot/list serve the last committed state
+    /// while a save for the same agent is wedged on its
+    /// record flock: neither read queues behind the save
+    /// nor pins the worker, the agent never reads as
+    /// missing, and once the flock releases the save lands
+    /// and reads observe it.
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn snapshot_async_waits_out_wedged_save_without_blocking_worker() {
+    async fn snapshot_async_serves_committed_state_during_wedged_save() {
         let f = fixture().await;
         let core = f.core.clone();
-        let wedged = core.inner.registry.write().unwrap();
-        let snap_core = core.clone();
-        let snap_id = f.agent_id.clone();
-        let snap = tokio::spawn(async move { snap_core.snapshot_async(&snap_id).await });
-        let list_core = core.clone();
-        let list = tokio::spawn(async move { list_core.list_snapshots_async(true, true).await });
+        let record_path = {
+            let owned_id = f.agent_id.clone();
+            core.registry_read(move |registry| registry.path_for(&registry.get(&owned_id).unwrap()))
+                .await
+        };
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&record_path),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let before = core.snapshot(&f.agent_id).unwrap().record.last_status;
+        let save_core = core.clone();
+        let save_id = f.agent_id.clone();
+        let save = tokio::spawn(async move {
+            save_core
+                .set_status(&save_id, AgentStatus::Idle, None)
+                .await
+        });
+        for _ in 0..400 {
+            if core.inner.registry.id_lock_held(&f.agent_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            core.inner.registry.id_lock_held(&f.agent_id),
+            "save never reached the flock wait"
+        );
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             tokio::time::sleep(std::time::Duration::from_millis(100)),
         )
         .await
         .expect("timer starved behind the wedged save");
-        assert!(!snap.is_finished(), "snapshot must wait out the save");
-        assert!(!list.is_finished(), "list must wait out the save");
-        drop(wedged);
-        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), snap)
-            .await
-            .expect("snapshot did not finish after lock release")
-            .unwrap()
-            .expect("agent must not read as missing");
+        assert!(!save.is_finished(), "save should wait on the flock");
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.snapshot_async(&f.agent_id),
+        )
+        .await
+        .expect("snapshot queued behind the wedged save")
+        .expect("agent must not read as missing");
         assert_eq!(snapshot.record.id, f.agent_id);
-        let agents = tokio::time::timeout(std::time::Duration::from_secs(5), list)
-            .await
-            .expect("list did not finish after lock release")
-            .unwrap();
+        assert_eq!(
+            snapshot.record.last_status, before,
+            "snapshot serves the pre-save committed state"
+        );
+        let agents = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.list_snapshots_async(true, true),
+        )
+        .await
+        .expect("list queued behind the wedged save");
         assert!(agents.iter().any(|s| s.record.id == f.agent_id));
+        drop(external);
+        tokio::time::timeout(std::time::Duration::from_secs(5), save)
+            .await
+            .expect("save did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            core.snapshot(&f.agent_id).unwrap().record.last_status,
+            AgentStatus::Idle,
+            "save lands after flock release"
+        );
         core.stop().await.unwrap();
     }
 }
