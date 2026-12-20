@@ -43,3 +43,6 @@ chrono.workspace = true
 [dev-dependencies]
 tempfile = "3"
 agents-store = { path = "../agents-store" }
+# test-util is dev-only: paused-time tests (write-stall
+# bound runs on virtual time instead of wall-clock margins).
+tokio = { workspace = true, features = ["test-util"] }

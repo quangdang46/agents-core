@@ -2896,6 +2896,14 @@ struct Inner {
     /// blocking closure until the test releases it.
     #[cfg(test)]
     queue_persist_test_gate: std::sync::Mutex<Option<Arc<QueuePersistTestGate>>>,
+    /// Test seam: `(capacity, queued-bytes budget)` for the
+    /// per-turn event channel, replacing the production
+    /// limits so the budget-abort path can be exercised at
+    /// kilobyte scale instead of flooding 80 MiB through
+    /// serde byte counting and SQLite appends (which left
+    /// the test a 1.35x margin to its timeout).
+    #[cfg(test)]
+    turn_event_channel_test_limits: std::sync::Mutex<Option<(usize, usize)>>,
     /// Fingerprint of each agent's queue+held as of the last
     /// *successful* durable sync in this process, so a persist
     /// with nothing changed (interrupt/rewind reopen paths
@@ -3462,6 +3470,8 @@ impl AgentsCore {
                 queue_sync_gates: Mutex::new(WeakEntryMap::new()),
                 #[cfg(test)]
                 queue_persist_test_gate: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                turn_event_channel_test_limits: std::sync::Mutex::new(None),
                 queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 queue_store_error: Mutex::new(None),
                 queue_frozen_agents: Mutex::new(HashMap::new()),
@@ -7442,6 +7452,23 @@ impl AgentsCore {
         }
     }
 
+    /// One turn's bounded event channel: production limits,
+    /// or the test seam's when installed (see
+    /// `turn_event_channel_test_limits`).
+    fn turn_event_channel(
+        &self,
+    ) -> (
+        crate::provider::AgentEventSink,
+        crate::provider::AgentEventReceiver,
+    ) {
+        #[cfg(test)]
+        if let Some((capacity, budget)) = *self.inner.turn_event_channel_test_limits.lock().unwrap()
+        {
+            return crate::provider::agent_event_channel_with_limits(capacity, budget);
+        }
+        crate::provider::agent_event_channel()
+    }
+
     /// [`AgentsCore::persist_queue`] logging instead of failing:
     /// dispatch already happened, so a mirror failure must not
     /// undo it; the next mutation re-syncs the whole queue.
@@ -8995,7 +9022,7 @@ impl AgentsCore {
         // further events, and the loop below aborts the provider
         // task with a budget error instead of buffering a turn
         // without bound in daemon memory.
-        let (tx, mut rx) = crate::provider::agent_event_channel();
+        let (tx, mut rx) = self.turn_event_channel();
         let sink = tx.clone();
         let run_session = session.clone();
         let prompt_owned = prompt.to_string();
@@ -28325,12 +28352,14 @@ mod turn_event_budget_tests {
     struct FloodingClient {
         sessions: Arc<AtomicUsize>,
         closed: Arc<AtomicUsize>,
+        refused: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
     struct FloodingSession {
         index: usize,
         closed: Arc<AtomicUsize>,
+        refused: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
@@ -28351,23 +28380,33 @@ mod turn_event_budget_tests {
             events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             if self.index == 1 {
-                // 80 MiB of timeline events with no await between
-                // sends: the consumer cannot drain concurrently,
-                // so the queued-byte budget must refuse the tail.
-                for _ in 0..80 {
-                    let _ = events.send(AgentStreamEvent::Timeline {
-                        item: TimelineItem::new(
-                            Some("t".into()),
-                            TimelineKind::AssistantMessage {
-                                message_id: "m".into(),
-                                text: "x".repeat(1024 * 1024),
-                            },
-                        ),
-                        provider: "mock".into(),
-                        turn_id: Some("t".into()),
-                        timestamp: None,
-                        turn_metrics: None,
-                    });
+                // 32 KiB of timeline events with no await
+                // between sends, against the test seam's 8 KiB
+                // queued-byte budget: the consumer cannot drain
+                // concurrently, so the budget must refuse the
+                // tail. Same code path as the production
+                // 64 MiB budget, at kilobyte scale; refusals
+                // are counted so overflow is a precondition the
+                // test asserts, not a speed race.
+                for _ in 0..32 {
+                    if events
+                        .send(AgentStreamEvent::Timeline {
+                            item: TimelineItem::new(
+                                Some("t".into()),
+                                TimelineKind::AssistantMessage {
+                                    message_id: "m".into(),
+                                    text: "x".repeat(1024),
+                                },
+                            ),
+                            provider: "mock".into(),
+                            turn_id: Some("t".into()),
+                            timestamp: None,
+                            turn_metrics: None,
+                        })
+                        .is_err()
+                    {
+                        self.refused.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 // Hang: only the orchestrator's budget abort can
                 // end this turn.
@@ -28446,6 +28485,7 @@ mod turn_event_budget_tests {
             Ok(Arc::new(FloodingSession {
                 index,
                 closed: self.closed.clone(),
+                refused: self.refused.clone(),
                 flags: self.flags.clone(),
             }))
         }
@@ -28469,10 +28509,16 @@ mod turn_event_budget_tests {
         let home = tempfile::tempdir().unwrap();
         let sessions = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        // Test-scale channel limits: 64 slots, 8 KiB queued
+        // bytes (production: 4096 / 64 MiB, pinned in
+        // provider tests).
+        *core.inner.turn_event_channel_test_limits.lock().unwrap() = Some((64, 8 * 1024));
         core.register_provider(Arc::new(FloodingClient {
             sessions: sessions.clone(),
             closed: closed.clone(),
+            refused: refused.clone(),
             flags: Default::default(),
         }))
         .await;
@@ -28487,7 +28533,7 @@ mod turn_event_budget_tests {
             .unwrap();
 
         // The flooding turn fails with the budget error instead
-        // of hanging or buffering 80 MiB in the daemon. The
+        // of hanging or buffering the flood in the daemon. The
         // whole flood+abort must also stay far inside the
         // timeout: at production limits this took ~15s
         // isolated (1.35x margin to the 20s timeout) and
@@ -28505,6 +28551,10 @@ mod turn_event_budget_tests {
             flood_started.elapsed() < std::time::Duration::from_secs(3),
             "budget abort took {:?}; the flood must run at test scale",
             flood_started.elapsed()
+        );
+        assert!(
+            refused.load(Ordering::SeqCst) > 0,
+            "sink never refused an event: the flood did not overflow the budget"
         );
         assert_ne!(result.final_text, "ok");
         let snapshot = core.snapshot(&record.id).unwrap();
@@ -29489,16 +29539,23 @@ mod queue_track_tests {
     }
 
     async fn wait_running(f: &Fixture) {
-        for _ in 0..200 {
+        // Deadline, not a fixed poll count: 200x5ms = 1s
+        // flaked under parallel build load (aborted_drain
+        // family, loop 59 H1 verify).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if f.core
                 .snapshot(&f.agent_id)
                 .is_some_and(|s| s.record.last_status == AgentStatus::Running)
             {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent never reached running"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("agent never reached running");
     }
 
     async fn admit_queued(f: &Fixture, message_id: &str, text: &str) {
@@ -29879,25 +29936,33 @@ mod queue_track_tests {
     }
 
     async fn wait_gate_entered(gate: &QueuePersistTestGate) {
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if gate.entered() {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue persist never reached the test gate"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("queue persist never reached the test gate");
     }
 
     async fn wait_snapshot(f: &Fixture, pred: impl Fn(&QueueSnapshot) -> bool) -> QueueSnapshot {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        for _ in 0..400 {
+        loop {
             if pred(&snapshot) {
                 return snapshot;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue snapshot never matched: {snapshot:?}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
         }
-        panic!("queue snapshot never matched: {snapshot:?}");
     }
 
     /// Durable queue rows (ids, held) as a restart would load.

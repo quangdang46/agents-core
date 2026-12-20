@@ -3174,7 +3174,12 @@ mod bind_policy_tests {
         assert_eq!(MAX_FANOUT_BATCH, 128);
     }
 
-    #[tokio::test]
+    // Paused clock: everything under test is tokio time
+    // (ticker sleeps, write sleep, stall windows), so
+    // virtual time runs the exact 15/60/160ms schedule
+    // instead of depending on a loaded 1.5-CPU VM never
+    // starving the ticker for one 60ms window.
+    #[tokio::test(start_paused = true)]
     async fn write_stall_bound_kills_silence_not_progress() {
         // No bytes written for a whole stall window: the
         // write is abandoned (slow/dead consumer) instead of
