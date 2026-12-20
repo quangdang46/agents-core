@@ -2660,6 +2660,57 @@ impl<T> WeakEntryMap<T> {
     }
 }
 
+/// Test seam parking the first idempotent creation to reach
+/// its post-claim point (see `Inner::creation_test_gate`):
+/// the deterministic stand-in for a slow creation — a
+/// worktree add on a slow disk, a wedged record insert —
+/// holding its creation lock while other creations arrive.
+#[cfg(test)]
+struct CreationTestGate {
+    claimed: AtomicBool,
+    entered: AtomicBool,
+    released: AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl CreationTestGate {
+    fn new() -> Self {
+        CreationTestGate {
+            claimed: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    /// Creation side: the first creation to arrive waits for
+    /// release; every later creation returns immediately.
+    async fn park_once(&self) {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.release.notified();
+        tokio::pin!(notified);
+        // Register before publishing `entered`, so a release
+        // racing the wait cannot be missed.
+        notified.as_mut().enable();
+        self.entered.store(true, Ordering::SeqCst);
+        if !self.released.load(Ordering::SeqCst) {
+            notified.await;
+        }
+    }
+}
+
 /// Published workspace read state: the snapshot pure reads
 /// serve from, plus a publish counter. Publishing swaps the
 /// whole `Arc` under the slot lock, so a reader always sees
@@ -2875,6 +2926,11 @@ struct Inner {
     /// Serializes idempotent creation in this process so
     /// concurrent retries share one operation (docs/hub.md).
     creation_lock: Mutex<()>,
+    /// Test seam: when installed, the first idempotent
+    /// creation to pass its receipt claim parks until the
+    /// gate releases (see `CreationTestGate`).
+    #[cfg(test)]
+    creation_test_gate: std::sync::Mutex<Option<Arc<CreationTestGate>>>,
     /// Per-agent operation lock: serializes turn dispatch (run +
     /// queue drain, provider-switch execution) against archive /
     /// close / delete for the same agent, so a switch can never
@@ -3353,6 +3409,8 @@ impl AgentsCore {
                 #[cfg(test)]
                 fail_next_steer_receipt_transition: AtomicBool::new(false),
                 creation_lock: Mutex::new(()),
+                #[cfg(test)]
+                creation_test_gate: std::sync::Mutex::new(None),
                 op_locks: Mutex::new(WeakEntryMap::new()),
                 workspace_lanes: Mutex::new(WeakEntryMap::new()),
                 session_creations: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4243,6 +4301,25 @@ impl AgentsCore {
     /// serialize while other ids proceed independently.
     async fn schedule_lock(&self, id: &str) -> Arc<Mutex<()>> {
         Self::weak_entry(&self.inner.schedule_locks, id, || Arc::new(Mutex::new(()))).await
+    }
+
+    #[cfg(test)]
+    fn install_creation_test_gate(&self, gate: Arc<CreationTestGate>) {
+        *self.inner.creation_test_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// Park at the creation test gate when one is installed
+    /// (test builds only; a no-op otherwise). Called inside
+    /// each idempotent creation's critical section, right
+    /// after the receipt claim.
+    async fn creation_test_gate_park(&self) {
+        #[cfg(test)]
+        {
+            let gate = self.inner.creation_test_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.park_once().await;
+            }
+        }
     }
 
     /// Apply one schedule map insert under the load gate's
@@ -5898,6 +5975,7 @@ impl AgentsCore {
                 guard.clone(),
             )
             .await?;
+        self.creation_test_gate_park().await;
         if existing {
             let existing_record = {
                 let owned_id = assigned_id.clone();
@@ -14464,6 +14542,7 @@ impl AgentsCore {
                 guard.clone(),
             )
             .await?;
+        self.creation_test_gate_park().await;
         if existing {
             if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
                 check_guard(guard.as_ref())?;
@@ -15131,6 +15210,7 @@ impl AgentsCore {
                 guard.clone(),
             )
             .await?;
+        self.creation_test_gate_park().await;
         if existing {
             if let Some(workspace) = self.lookup_workspace_refreshed(&assigned_id).await {
                 check_guard(guard.as_ref())?;
@@ -31195,6 +31275,104 @@ mod queue_track_tests {
                 "{err}"
             );
         }
+        core.stop().await.unwrap();
+    }
+
+    /// Loop 59 H4: idempotent creation serializes per
+    /// (namespace, key), not globally. One creation parked
+    /// after its receipt claim (the slow-create window: a
+    /// worktree add, a wedged record insert) must not queue
+    /// a different key's creation — or the same key string
+    /// in another namespace — while a same-key retry still
+    /// waits and then observes the first creation's receipt
+    /// as a duplicate. Outcomes are recorded before the
+    /// gate releases so a failure reports the queueing
+    /// instead of stranding the parked creation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn different_key_creation_does_not_queue_behind_parked_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let core = started_fake_core(home.path()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let gate = Arc::new(CreationTestGate::new());
+        core.install_creation_test_gate(gate.clone());
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+        let parked_core = core.clone();
+        let parked_config = config.clone();
+        let parked = tokio::spawn(async move {
+            parked_core
+                .create_agent_idempotent(parked_config, "parked-key")
+                .await
+        });
+        for _ in 0..400 {
+            if gate.entered() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(gate.entered(), "parked creation never reached the gate");
+        assert!(!parked.is_finished(), "parked creation should be parked");
+
+        // A different key in the same namespace proceeds.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.create_agent_idempotent(config.clone(), "other-key"),
+        )
+        .await;
+
+        // A same-key retry still serializes behind the
+        // parked creation.
+        let retry_core = core.clone();
+        let retry_config = config.clone();
+        let retry = tokio::spawn(async move {
+            retry_core
+                .create_agent_idempotent(retry_config, "parked-key")
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let retry_waited = !retry.is_finished();
+
+        // The same key string in another namespace proceeds.
+        let workspace = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.create_workspace_idempotent(
+                &project.project_id,
+                cwd.clone(),
+                WorkspaceKind::Directory,
+                "parked-key",
+            ),
+        )
+        .await;
+
+        gate.release();
+        let (first, duplicate) = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("parked creation did not finish after release")
+            .unwrap()
+            .unwrap();
+        assert!(!duplicate);
+        let (retried, duplicate) = tokio::time::timeout(std::time::Duration::from_secs(5), retry)
+            .await
+            .expect("same-key retry did not finish after release")
+            .unwrap()
+            .unwrap();
+        assert!(duplicate, "same-key retry observes the first receipt");
+        assert_eq!(retried.id, first.id);
+        assert!(retry_waited, "same-key creation must serialize");
+
+        let other = other.expect("different-key creation queued behind the parked creation");
+        let (other, duplicate) = other.unwrap();
+        assert!(!duplicate);
+        assert_ne!(other.id, first.id);
+        let workspace =
+            workspace.expect("other-namespace creation queued behind the parked creation");
+        let (workspace, duplicate) = workspace.unwrap();
+        assert!(!duplicate);
+        assert_eq!(workspace.project_id, project.project_id);
         core.stop().await.unwrap();
     }
 
