@@ -401,6 +401,40 @@ fn validate_host_target(target: &HostTarget, legacy_load: bool) -> crate::Result
 pub struct HostRegistry {
     path: PathBuf,
     lock: Mutex<()>,
+    /// Bumped on every committed mutation (see
+    /// [`Self::update_file`]). Lets the link layer publish
+    /// against a snapshot taken off-lock and detect, under
+    /// its own lock, that the registry moved underneath the
+    /// snapshot. External edits (another process) do not
+    /// bump it; [`Self::file_fingerprint`] covers those.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+/// Identity of the `hosts.json` file state a snapshot was
+/// read from. Registry writes are rename-atomic, so a
+/// changed inode/length/mtime means a different committed
+/// state than the one read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostsFileFingerprint {
+    inode: u64,
+    len: u64,
+    modified_nanos: u128,
+}
+
+/// One registration read together with the registry state
+/// it was read from, for publish-time revalidation under a
+/// foreign lock (the host-link links lock).
+pub struct HostInternalSnapshot {
+    pub registration: Option<HostRegistration>,
+    /// Registry generation at read time.
+    pub generation: u64,
+    /// File fingerprint at read time (`None`: no file).
+    pub fingerprint: Option<HostsFileFingerprint>,
+    /// The file did not change across the read, so
+    /// `registration` is the state `generation` +
+    /// `fingerprint` name. An unstable snapshot must be
+    /// re-taken, never published against.
+    pub stable: bool,
 }
 
 impl HostRegistry {
@@ -408,7 +442,39 @@ impl HostRegistry {
         HostRegistry {
             path: home.join(HOSTS_FILENAME),
             lock: Mutex::new(()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Committed-mutation counter; see the field docs.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Cheap `stat` of the registry file — no lock, no
+    /// flock, no read. `None` when the file is absent (the
+    /// empty-registry state `load` defaults to) or cannot
+    /// be stat'ed.
+    pub fn file_fingerprint(&self) -> Option<HostsFileFingerprint> {
+        let metadata = std::fs::metadata(&self.path).ok()?;
+        let modified_nanos = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+        Some(HostsFileFingerprint {
+            inode,
+            len: metadata.len(),
+            modified_nanos,
+        })
     }
 
     fn load(&self) -> crate::Result<HostsFile> {
@@ -442,7 +508,8 @@ impl HostRegistry {
         mutate: impl FnOnce(&mut HostsFile) -> crate::Result<(T, bool)>,
     ) -> crate::Result<T> {
         let _guard = self.lock.lock().unwrap();
-        agents_fs::file_lock::update_json_atomic(
+        let mut dirty = false;
+        let result = agents_fs::file_lock::update_json_atomic(
             &self.path,
             crate::MAX_STATE_FILE_BYTES,
             std::time::Duration::from_secs(10),
@@ -453,9 +520,20 @@ impl HostRegistry {
                 // Commit point: claim gate + epoch inside the
                 // flock, before anything mutates.
                 claim_guard(guard)?;
-                mutate(file)
+                let (value, changed) = mutate(file)?;
+                dirty = changed;
+                Ok((value, changed))
             },
-        )
+        );
+        // Bump while still holding the instance mutex, after
+        // the write landed: a snapshot that takes the mutex
+        // after this point reads the new file under the new
+        // generation, never one without the other.
+        if result.is_ok() && dirty {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
     }
 
     pub fn list(&self) -> crate::Result<Vec<HostView>> {
@@ -557,6 +635,34 @@ impl HostRegistry {
             .registrations
             .into_iter()
             .find(|r| r.registration_id == registration_id))
+    }
+
+    /// [`Self::get_internal`] plus the registry state it was
+    /// read from. The fingerprint is sampled on both sides
+    /// of the load under the instance mutex: local commits
+    /// cannot interleave (they need the mutex), and an
+    /// external rename-atomic write changes the fingerprint,
+    /// so `stable` certifies the registration is exactly the
+    /// state the stamp names.
+    pub fn get_internal_snapshot(
+        &self,
+        registration_id: &str,
+    ) -> crate::Result<HostInternalSnapshot> {
+        let _guard = self.lock.lock().unwrap();
+        let generation = self.generation();
+        let before = self.file_fingerprint();
+        let registration = self
+            .load()?
+            .registrations
+            .into_iter()
+            .find(|r| r.registration_id == registration_id);
+        let after = self.file_fingerprint();
+        Ok(HostInternalSnapshot {
+            registration,
+            generation,
+            fingerprint: after,
+            stable: before == after && self.generation() == generation,
+        })
     }
 
     /// Unguarded local/CLI path; daemon RPCs use
@@ -761,6 +867,15 @@ impl HostRegistry {
             .await
     }
 
+    /// [`Self::get_internal_snapshot`] on the blocking pool.
+    pub async fn get_internal_snapshot_async(
+        self: &Arc<Self>,
+        registration_id: String,
+    ) -> crate::Result<HostInternalSnapshot> {
+        self.run_blocking(move |registry| registry.get_internal_snapshot(&registration_id))
+            .await
+    }
+
     /// [`Self::update`] on the blocking pool.
     pub async fn update_async(
         self: &Arc<Self>,
@@ -842,6 +957,56 @@ mod tests {
             auth_kind: None,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn generation_bumps_only_on_committed_change() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        assert_eq!(registry.generation(), 0);
+        assert_eq!(registry.file_fingerprint(), None);
+        let view = registry
+            .add(
+                "producer",
+                "key-1",
+                None,
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(registry.generation(), 1);
+        let fingerprint = registry.file_fingerprint();
+        assert!(fingerprint.is_some());
+        // A no-op repeat add commits nothing: no bump, no
+        // fingerprint move.
+        registry
+            .add(
+                "producer",
+                "key-1",
+                None,
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(registry.generation(), 1);
+        assert_eq!(registry.file_fingerprint(), fingerprint);
+        // A snapshot names the state it read, stably.
+        let snapshot = registry
+            .get_internal_snapshot(&view.registration_id)
+            .unwrap();
+        assert!(snapshot.stable);
+        assert_eq!(snapshot.generation, 1);
+        assert_eq!(snapshot.fingerprint, fingerprint);
+        assert_eq!(
+            snapshot.registration.unwrap().registration_id,
+            view.registration_id
+        );
+        // A committed update bumps and moves the fingerprint.
+        registry
+            .update(&view.registration_id, None, Some(false), false)
+            .unwrap();
+        assert_eq!(registry.generation(), 2);
+        assert_ne!(registry.file_fingerprint(), fingerprint);
     }
 
     #[test]

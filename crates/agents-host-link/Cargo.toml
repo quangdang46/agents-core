@@ -29,4 +29,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 uuid.workspace = true
 
 [dev-dependencies]
+agents-fs.workspace = true
 tempfile = "3"
