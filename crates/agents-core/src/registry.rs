@@ -4,6 +4,16 @@
 //! per agent at `$HOME/agents/{sanitized-cwd}/{agent-id}.json`, written
 //! atomically (temp file in the target directory, then rename).
 //! Timeline rows live separately (see [`crate::timeline::TimelineStore`]).
+//!
+//! Concurrency: records are sharded per agent. Each id has its
+//! own in-process lock serializing that record's flock wait,
+//! disk re-read, and persist, so one wedged record flock
+//! stalls only that agent's operations. The shared state lock
+//! is held only for brief in-memory shard swaps — never across
+//! flock waits, fsyncs, or disk scans. Disk scans (load/merge)
+//! run detached and reconcile under per-id version guards: a
+//! record committed while a scan was in flight is never lost,
+//! clobbered, or resurrected by the scan's apply.
 
 use crate::agent::AgentRecord;
 use crate::commit_gate::{claim_guard, CommitGuard};
@@ -11,22 +21,41 @@ use crate::error::{AgentsError, Result};
 use crate::ids::project_dir_name_from_cwd;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// JSON agent store rooted at `$HOME/agents`.
-#[derive(Debug, Clone)]
 pub struct AgentRegistry {
     root: PathBuf,
-    /// In-memory index: agent id -> record (source of truth for reads;
-    /// every mutation also writes the file).
-    agents: HashMap<String, AgentRecord>,
-    /// Serialized record as last loaded/written by this
-    /// instance, per agent. Saves compare the fresh disk
-    /// record against it under the record flock: if another
-    /// process (daemon vs secondary CLI) changed the record
-    /// meanwhile, the save refuses and refreshes memory
-    /// instead of persisting a stale whole-record copy over
-    /// that change.
-    baseline: HashMap<String, serde_json::Value>,
+    state: RwLock<RegistryState>,
+    /// Per-id operation locks (weak entries, swept amortized
+    /// like the orchestrator's `WeakEntryMap`): a fresh lock
+    /// is minted only when no holder/waiter remains, which is
+    /// exactly when minting one cannot split the critical
+    /// section.
+    id_locks: Mutex<IdLockMap>,
+    /// Test seam: `save_gated` attempts (successful or not),
+    /// so settle tests can prove a multi-field mutation
+    /// persists with exactly one save instead of one per field.
+    #[cfg(test)]
+    save_attempts: std::sync::atomic::AtomicUsize,
+    /// Test seam: when installed, the next disk scan parks
+    /// after capturing per-id versions and before reading
+    /// record files, so merge/refresh tests can interleave a
+    /// concurrent commit or a second refresh deterministically.
+    #[cfg(test)]
+    scan_gate: Mutex<Option<Arc<RegistryScanTestGate>>>,
+}
+
+struct RegistryState {
+    shards: HashMap<String, Arc<Mutex<Shard>>>,
+    /// Per-id commit version, bumped by every shard mutation
+    /// (insert/save/remove/load-apply/merge-apply). Entries
+    /// survive shard removal (tombstones) so a scan that
+    /// started before a concurrent remove can tell the id
+    /// changed instead of resurrecting it from its stale
+    /// snapshot. Bounded by the number of agent ids this
+    /// process has seen.
+    versions: HashMap<String, u64>,
     /// Agent ids (record file stems) whose on-disk record was
     /// present but unparseable at the last load/merge. A corrupt
     /// record is not a deleted one: merges never tombstone these
@@ -35,11 +64,96 @@ pub struct AgentRegistry {
     /// `AgentNotFound`. The file is left untouched for manual
     /// recovery; explicit `remove` still deletes it.
     corrupt_ids: HashSet<String>,
-    /// Test seam: `save_gated` attempts (successful or not),
-    /// so settle tests can prove a multi-field mutation
-    /// persists with exactly one save instead of one per field.
-    #[cfg(test)]
-    save_attempts: usize,
+}
+
+struct Shard {
+    /// In-memory record (source of truth for reads; every
+    /// mutation also writes the file). Always the last
+    /// committed state: callers mutate clones and save them,
+    /// so a shard never holds an uncommitted edit.
+    record: AgentRecord,
+    /// Serialized record as last loaded/written by this
+    /// instance. Saves compare the fresh disk record against
+    /// it under the record flock: if another process (daemon
+    /// vs secondary CLI) changed the record meanwhile, the
+    /// save refuses and refreshes memory instead of
+    /// persisting a stale whole-record copy over that change.
+    baseline: Option<serde_json::Value>,
+}
+
+#[derive(Default)]
+struct IdLockMap {
+    entries: HashMap<String, Weak<Mutex<()>>>,
+    accesses_since_sweep: usize,
+    sweep_at_len: usize,
+}
+
+impl IdLockMap {
+    fn lock_for(&mut self, id: &str) -> Arc<Mutex<()>> {
+        const SWEEP_THRESHOLD: usize = 64;
+        self.accesses_since_sweep = self.accesses_since_sweep.saturating_add(1);
+        if self.entries.len() >= self.sweep_at_len.max(SWEEP_THRESHOLD + 1)
+            || (self.entries.len() > SWEEP_THRESHOLD
+                && self.accesses_since_sweep >= self.entries.len())
+        {
+            self.entries.retain(|_, entry| entry.strong_count() > 0);
+            self.accesses_since_sweep = 0;
+            self.sweep_at_len = self
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(SWEEP_THRESHOLD + 1);
+        }
+        if let Some(entry) = self.entries.get(id).and_then(Weak::upgrade) {
+            return entry;
+        }
+        let entry = Arc::new(Mutex::new(()));
+        self.entries.insert(id.to_string(), Arc::downgrade(&entry));
+        entry
+    }
+}
+
+/// Test seam parking one disk scan (see `scan_gate`).
+#[cfg(test)]
+pub(crate) struct RegistryScanTestGate {
+    claimed: std::sync::atomic::AtomicBool,
+    state: Mutex<(bool, bool)>, // (entered, released)
+    condvar: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl RegistryScanTestGate {
+    pub(crate) fn new() -> Self {
+        RegistryScanTestGate {
+            claimed: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new((false, false)),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn entered(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    pub(crate) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.condvar.notify_all();
+    }
+
+    /// Scan side: the first scan to arrive waits for
+    /// release; every later scan returns immediately.
+    fn block_once(&self) {
+        use std::sync::atomic::Ordering;
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.condvar.notify_all();
+        while !state.1 {
+            state = self.condvar.wait(state).unwrap();
+        }
+    }
 }
 
 /// What one record file on disk actually is. `Missing` and
@@ -53,15 +167,39 @@ enum DiskRecord {
     Corrupt { path: PathBuf, reason: String },
 }
 
+/// One detached disk scan: every record file read without
+/// holding any registry lock, plus the per-id versions as of
+/// scan start. Applies reconcile against those versions, so
+/// a commit landing mid-scan wins over the scan's stale view.
+pub(crate) struct DiskScan {
+    agents: HashMap<String, AgentRecord>,
+    corrupt_ids: HashSet<String>,
+    loaded: Vec<(PathBuf, AgentRecord)>,
+    versions_at_start: HashMap<String, u64>,
+}
+
+impl std::fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRegistry")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AgentRegistry {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         AgentRegistry {
             root: home.into().join("agents"),
-            agents: HashMap::new(),
-            baseline: HashMap::new(),
-            corrupt_ids: HashSet::new(),
+            state: RwLock::new(RegistryState {
+                shards: HashMap::new(),
+                versions: HashMap::new(),
+                corrupt_ids: HashSet::new(),
+            }),
+            id_locks: Mutex::new(IdLockMap::default()),
             #[cfg(test)]
-            save_attempts: 0,
+            save_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_gate: Mutex::new(None),
         }
     }
 
@@ -69,27 +207,168 @@ impl AgentRegistry {
         &self.root
     }
 
+    fn id_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.id_locks
+            .lock()
+            .expect("agent registry id lock map poisoned")
+            .lock_for(id)
+    }
+
+    fn shard(&self, id: &str) -> Option<Arc<Mutex<Shard>>> {
+        self.state
+            .read()
+            .expect("agent registry state lock poisoned")
+            .shards
+            .get(id)
+            .cloned()
+    }
+
+    fn version_of(state: &RegistryState, id: &str) -> u64 {
+        state.versions.get(id).copied().unwrap_or(0)
+    }
+
+    fn bump_version(state: &mut RegistryState, id: &str) {
+        *state.versions.entry(id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Install `record` as the id's committed state (creating
+    /// the shard when absent) and bump its version. Brief:
+    /// no IO under the state lock.
+    fn set_shard(&self, record: AgentRecord, baseline: Option<serde_json::Value>) {
+        let mut state = self
+            .state
+            .write()
+            .expect("agent registry state lock poisoned");
+        Self::set_shard_locked(&mut state, record, baseline);
+    }
+
+    fn set_shard_locked(
+        state: &mut RegistryState,
+        record: AgentRecord,
+        baseline: Option<serde_json::Value>,
+    ) {
+        let id = record.id.clone();
+        match state.shards.get(&id) {
+            Some(shard) => {
+                let mut shard = shard.lock().expect("agent shard lock poisoned");
+                shard.record = record;
+                shard.baseline = baseline;
+            }
+            None => {
+                state
+                    .shards
+                    .insert(id.clone(), Arc::new(Mutex::new(Shard { record, baseline })));
+            }
+        }
+        Self::bump_version(state, &id);
+    }
+
+    fn remove_shard(&self, id: &str) {
+        let mut state = self
+            .state
+            .write()
+            .expect("agent registry state lock poisoned");
+        Self::remove_shard_locked(&mut state, id);
+    }
+
+    fn remove_shard_locked(state: &mut RegistryState, id: &str) {
+        state.shards.remove(id);
+        Self::bump_version(state, id);
+    }
+
+    fn mark_corrupt(&self, id: &str) {
+        self.state
+            .write()
+            .expect("agent registry state lock poisoned")
+            .corrupt_ids
+            .insert(id.to_string());
+    }
+
+    fn unmark_corrupt(&self, id: &str) {
+        self.state
+            .write()
+            .expect("agent registry state lock poisoned")
+            .corrupt_ids
+            .remove(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_corrupt(&self, id: &str) -> bool {
+        self.state
+            .read()
+            .expect("agent registry state lock poisoned")
+            .corrupt_ids
+            .contains(id)
+    }
+
+    /// Whether the id's operation lock is currently held
+    /// (test probe for "the save reached its flock wait").
+    #[cfg(test)]
+    pub(crate) fn id_lock_held(&self, id: &str) -> bool {
+        self.id_lock(id).try_lock().is_err()
+    }
+
+    /// Test-only in-place record mutation without a save:
+    /// stands in for the pre-sharding `get_mut` edits tests
+    /// use to stage in-memory states (backdated activity,
+    /// archived-while-running) that no production path
+    /// creates without persisting.
+    #[cfg(test)]
+    pub(crate) fn mutate_record_for_test(&self, id: &str, f: impl FnOnce(&mut AgentRecord)) {
+        // Under the id lock, like a real update: staging a
+        // state must serialize against in-flight saves
+        // instead of landing between their clone and save.
+        let lock = self.id_lock(id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        let shard = self.shard(id).expect("mutate_record_for_test: unknown id");
+        f(&mut shard.lock().expect("agent shard lock poisoned").record);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_scan_test_gate(&self, gate: Arc<RegistryScanTestGate>) {
+        *self.scan_gate.lock().unwrap() = Some(gate);
+    }
+
     /// Load every agent record from disk (used at core start and by the
     /// CLI, which reads the registry without a running core).
     /// Legacy-named record files are migrated to the canonical path.
-    pub fn load_from_disk(&mut self) -> Result<usize> {
-        self.load_from_disk_inner(true)
+    pub fn load_from_disk(&self) -> Result<usize> {
+        let scan = self.scan_disk()?;
+        self.apply_load(scan, true)
     }
 
     /// [`AgentRegistry::load_from_disk`] without the legacy-file
     /// migration: a pure read that creates, moves, and deletes
     /// nothing. Secondary/read-only cores load this way so they
     /// never write to a home a primary daemon owns.
-    pub fn load_from_disk_without_migration(&mut self) -> Result<usize> {
-        self.load_from_disk_inner(false)
+    pub fn load_from_disk_without_migration(&self) -> Result<usize> {
+        let scan = self.scan_disk()?;
+        self.apply_load(scan, false)
     }
 
-    fn load_from_disk_inner(&mut self, migrate_legacy: bool) -> Result<usize> {
-        // Build into locals and swap only on success: a load that
-        // fails midway (permission error, …) must not blank the
-        // records this instance already serves. A file or
-        // directory deleted by another process between listing
-        // and reading is `Missing`, not an error — the listing
+    /// Read every record file into a detached scan. No
+    /// registry lock is held across the file IO (the version
+    /// snapshot is taken first, briefly), so concurrent
+    /// per-agent operations proceed during the scan; the
+    /// apply reconciles against the snapshot. Duplicate-twin
+    /// quarantine renames happen here, as they did when the
+    /// scan ran inside the load.
+    pub(crate) fn scan_disk(&self) -> Result<DiskScan> {
+        let versions_at_start = self
+            .state
+            .read()
+            .expect("agent registry state lock poisoned")
+            .versions
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = self.scan_gate.lock().unwrap().clone() {
+            gate.block_once();
+        }
+        // Build into locals: a scan that fails midway
+        // (permission error, …) must not blank the records
+        // this instance already serves. A file or directory
+        // deleted by another process between listing and
+        // reading is `Missing`, not an error — the listing
         // helpers and `read_file` classify it that way.
         let mut agents: HashMap<String, AgentRecord> = HashMap::new();
         let mut corrupt_ids: HashSet<String> = HashSet::new();
@@ -174,16 +453,73 @@ impl AgentRegistry {
                     .or_insert_with(|| record.clone());
             }
         }
-        let baseline = agents
-            .values()
-            .map(|record| (record.id.clone(), record_json(record)))
-            .collect();
-        let count = agents.len();
-        self.agents = agents;
-        self.baseline = baseline;
-        self.corrupt_ids = corrupt_ids;
+        Ok(DiskScan {
+            agents,
+            corrupt_ids,
+            loaded,
+            versions_at_start,
+        })
+    }
+
+    fn version_unchanged(state: &RegistryState, scan: &DiskScan, id: &str) -> bool {
+        Self::version_of(state, id) == scan.versions_at_start.get(id).copied().unwrap_or(0)
+    }
+
+    /// Reconcile the corrupt set after a scan apply: the
+    /// scan's set, plus marks earned by operations that
+    /// committed mid-scan (their version moved) for ids the
+    /// scan did not read as healthy records and that still
+    /// have a shard — a mid-scan repair+save drops its mark
+    /// instead of the stale scan re-marking it.
+    fn reconcile_corrupt(state: &mut RegistryState, scan: &DiskScan) {
+        let mut corrupt = scan.corrupt_ids.clone();
+        for id in &state.corrupt_ids {
+            if !Self::version_unchanged(state, scan, id)
+                && state.shards.contains_key(id)
+                && !scan.agents.contains_key(id)
+            {
+                corrupt.insert(id.clone());
+            }
+        }
+        state.corrupt_ids = corrupt;
+    }
+
+    /// Apply a scan as a load: the scan is authoritative for
+    /// every id whose version did not move during the scan;
+    /// ids committed mid-scan keep their newer in-memory
+    /// state (their own commit already persisted it, and the
+    /// next load/merge converges). Returns the resulting
+    /// record count.
+    pub(crate) fn apply_load(&self, scan: DiskScan, migrate_legacy: bool) -> Result<usize> {
+        let count = {
+            let mut state = self
+                .state
+                .write()
+                .expect("agent registry state lock poisoned");
+            for (id, record) in &scan.agents {
+                if Self::version_unchanged(&state, &scan, id) {
+                    let baseline = Some(record_json(record));
+                    Self::set_shard_locked(&mut state, record.clone(), baseline);
+                }
+            }
+            let gone: Vec<String> = state
+                .shards
+                .keys()
+                .filter(|id| {
+                    !scan.agents.contains_key(*id)
+                        && !scan.corrupt_ids.contains(*id)
+                        && Self::version_unchanged(&state, &scan, id)
+                })
+                .cloned()
+                .collect();
+            for id in gone {
+                Self::remove_shard_locked(&mut state, &id);
+            }
+            Self::reconcile_corrupt(&mut state, &scan);
+            state.shards.len()
+        };
         if migrate_legacy {
-            self.migrate_legacy_files(&loaded);
+            self.migrate_legacy_files(&scan.loaded);
         }
         Ok(count)
     }
@@ -284,65 +620,106 @@ impl AgentRegistry {
     /// stays until the file is repaired or explicitly deleted).
     /// Returns (added, updated, removed) ids.
     pub fn merge_from_disk(
-        &mut self,
+        &self,
         live: &HashSet<String>,
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let mut disk = AgentRegistry {
-            root: self.root.clone(),
-            agents: HashMap::new(),
-            baseline: HashMap::new(),
-            corrupt_ids: HashSet::new(),
-            #[cfg(test)]
-            save_attempts: 0,
-        };
-        disk.load_from_disk_without_migration()?;
+        let scan = self.scan_disk()?;
+        Ok(self.apply_merge(scan, live))
+    }
+
+    /// Apply a scan as a merge. Ids whose version moved
+    /// during the scan are skipped entirely: the concurrent
+    /// commit already updated memory and disk, so the scan's
+    /// view of that id is stale by construction and the next
+    /// merge converges. This is what keeps a mid-scan commit
+    /// from being lost (stale update applied over it),
+    /// resurrected (removed id re-added from the scan), or
+    /// tombstoned (just-inserted id absent from the scan).
+    pub(crate) fn apply_merge(
+        &self,
+        scan: DiskScan,
+        live: &HashSet<String>,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut state = self
+            .state
+            .write()
+            .expect("agent registry state lock poisoned");
         let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, record) in &disk.agents {
+        for (id, record) in &scan.agents {
+            if !Self::version_unchanged(&state, &scan, id) {
+                continue;
+            }
             // Serialize the disk record once per merge pass.
             let disk_json = record_json(record);
-            match self.agents.get(id) {
+            match state.shards.get(id) {
                 None => {
-                    self.agents.insert(id.clone(), record.clone());
-                    self.baseline.insert(id.clone(), disk_json);
+                    Self::set_shard_locked(&mut state, record.clone(), Some(disk_json));
                     added.push(id.clone());
                 }
                 Some(_) if live.contains(id) => {}
-                Some(current)
-                    if record_json(current) != disk_json
-                        && self.baseline.get(id) != Some(&disk_json) =>
-                {
-                    self.agents.insert(id.clone(), record.clone());
-                    self.baseline.insert(id.clone(), disk_json);
-                    updated.push(id.clone());
+                Some(shard) => {
+                    let (current_json, baseline) = {
+                        let shard = shard.lock().expect("agent shard lock poisoned");
+                        (record_json(&shard.record), shard.baseline.clone())
+                    };
+                    if current_json != disk_json && baseline.as_ref() != Some(&disk_json) {
+                        Self::set_shard_locked(&mut state, record.clone(), Some(disk_json));
+                        updated.push(id.clone());
+                    }
                 }
-                _ => {}
             }
         }
-        let gone: Vec<String> = self
-            .agents
+        let gone: Vec<String> = state
+            .shards
             .keys()
             .filter(|id| {
-                !disk.agents.contains_key(*id)
-                    && !disk.corrupt_ids.contains(*id)
+                !scan.agents.contains_key(*id)
+                    && !scan.corrupt_ids.contains(*id)
                     && !live.contains(*id)
+                    && Self::version_unchanged(&state, &scan, id)
             })
             .cloned()
             .collect();
         for id in gone {
-            self.agents.remove(&id);
-            self.baseline.remove(&id);
+            Self::remove_shard_locked(&mut state, &id);
             removed.push(id);
         }
-        self.corrupt_ids = disk.corrupt_ids;
-        Ok((added, updated, removed))
+        Self::reconcile_corrupt(&mut state, &scan);
+        (added, updated, removed)
     }
 
-    pub fn get(&self, id: &str) -> Option<&AgentRecord> {
-        self.agents.get(id)
+    /// The id's last committed record, cloned. A read racing
+    /// a commit returns the fully-old or fully-new record,
+    /// never a mix, and never waits out another agent's (or
+    /// this agent's) flock wait.
+    pub fn get(&self, id: &str) -> Option<AgentRecord> {
+        self.shard(id).map(|shard| {
+            shard
+                .lock()
+                .expect("agent shard lock poisoned")
+                .record
+                .clone()
+        })
     }
 
-    pub fn get_mut(&mut self, id: &str) -> Option<&mut AgentRecord> {
-        self.agents.get_mut(id)
+    fn all_records(&self) -> Vec<AgentRecord> {
+        let shards: Vec<Arc<Mutex<Shard>>> = {
+            let state = self
+                .state
+                .read()
+                .expect("agent registry state lock poisoned");
+            state.shards.values().cloned().collect()
+        };
+        shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .expect("agent shard lock poisoned")
+                    .record
+                    .clone()
+            })
+            .collect()
     }
 
     /// Deterministic listing order: most recently updated first,
@@ -350,7 +727,7 @@ impl AgentRegistry {
     /// sharing an `updated_at` (same-second creates, restored
     /// records) listed in HashMap order, which changes per
     /// process and reshuffles CLI/MCP/daemon output between runs.
-    fn sort_listing(out: &mut [&AgentRecord]) {
+    fn sort_listing(out: &mut [AgentRecord]) {
         out.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
@@ -361,10 +738,10 @@ impl AgentRegistry {
     /// All agents, optionally including archived and background ones.
     /// Default listings exclude both (see `AgentDirectory` in
     /// `docs/agent-lifecycle.md`).
-    pub fn list(&self, include_archived: bool, include_background: bool) -> Vec<&AgentRecord> {
-        let mut out: Vec<&AgentRecord> = self
-            .agents
-            .values()
+    pub fn list(&self, include_archived: bool, include_background: bool) -> Vec<AgentRecord> {
+        let mut out: Vec<AgentRecord> = self
+            .all_records()
+            .into_iter()
             .filter(|a| include_archived || !a.is_archived())
             .filter(|a| include_background || a.background != Some(true))
             .collect();
@@ -372,10 +749,10 @@ impl AgentRegistry {
         out
     }
 
-    pub fn list_for_workspace(&self, workspace_id: &str) -> Vec<&AgentRecord> {
-        let mut out: Vec<&AgentRecord> = self
-            .agents
-            .values()
+    pub fn list_for_workspace(&self, workspace_id: &str) -> Vec<AgentRecord> {
+        let mut out: Vec<AgentRecord> = self
+            .all_records()
+            .into_iter()
             .filter(|a| a.workspace_id.as_deref() == Some(workspace_id))
             .filter(|a| !a.is_archived())
             .collect();
@@ -384,10 +761,10 @@ impl AgentRegistry {
     }
 
     /// Children of a parent agent (subagents track).
-    pub fn children_of(&self, parent_id: &str) -> Vec<&AgentRecord> {
-        let mut out: Vec<&AgentRecord> = self
-            .agents
-            .values()
+    pub fn children_of(&self, parent_id: &str) -> Vec<AgentRecord> {
+        let mut out: Vec<AgentRecord> = self
+            .all_records()
+            .into_iter()
             .filter(|a| a.parent_agent_id() == Some(parent_id))
             .filter(|a| !a.is_archived())
             .collect();
@@ -400,9 +777,9 @@ impl AgentRegistry {
     /// Descendant walks (archive cascade, rewind child retire)
     /// calling `children_of` per node rescanned and re-sorted
     /// the whole registry for every descendant.
-    pub fn children_map(&self) -> HashMap<String, Vec<&AgentRecord>> {
-        let mut map: HashMap<String, Vec<&AgentRecord>> = HashMap::new();
-        for record in self.agents.values() {
+    pub fn children_map(&self) -> HashMap<String, Vec<AgentRecord>> {
+        let mut map: HashMap<String, Vec<AgentRecord>> = HashMap::new();
+        for record in self.all_records() {
             if record.is_archived() {
                 continue;
             }
@@ -441,8 +818,8 @@ impl AgentRegistry {
         }
     }
 
-    fn corrupt_error(&mut self, id: &str, path: PathBuf, reason: String) -> AgentsError {
-        self.corrupt_ids.insert(id.to_string());
+    fn corrupt_error(&self, id: &str, path: PathBuf, reason: String) -> AgentsError {
+        self.mark_corrupt(id);
         AgentsError::AgentRecordCorrupt {
             id: id.to_string(),
             path: path.display().to_string(),
@@ -450,17 +827,18 @@ impl AgentRegistry {
         }
     }
 
-    fn conflict(&mut self, disk: AgentRecord) -> AgentsError {
+    fn conflict(&self, disk: AgentRecord) -> AgentsError {
         let id = disk.id.clone();
-        self.baseline.insert(id.clone(), record_json(&disk));
-        self.agents.insert(id.clone(), disk);
+        let baseline = Some(record_json(&disk));
+        self.set_shard(disk, baseline);
         AgentsError::Other(format!(
-            "agent '{id}' changed on disk in another process;              local copy refreshed, retry the operation"
+            "agent '{id}' changed on disk in another process; \
+             local copy refreshed, retry the operation"
         ))
     }
 
     /// Insert a new record (fails if the id already exists) and persist it.
-    pub fn insert(&mut self, record: AgentRecord) -> Result<AgentRecord> {
+    pub fn insert(&self, record: AgentRecord) -> Result<AgentRecord> {
         self.insert_gated(record, None)
     }
 
@@ -473,11 +851,13 @@ impl AgentRegistry {
     /// the record after eviction. `None` is the unguarded
     /// local/CLI/MCP path.
     pub fn insert_gated(
-        &mut self,
+        &self,
         mut record: AgentRecord,
         guard: Option<&CommitGuard>,
     ) -> Result<AgentRecord> {
-        if self.agents.contains_key(&record.id) {
+        let lock = self.id_lock(&record.id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        if self.shard(&record.id).is_some() {
             return Err(AgentsError::AgentAlreadyExists(record.id.clone()));
         }
         let _lock = self.record_lock(&record)?;
@@ -485,8 +865,8 @@ impl AgentRegistry {
             DiskRecord::Present(disk) => {
                 let disk = *disk;
                 let id = disk.id.clone();
-                self.baseline.insert(id.clone(), record_json(&disk));
-                self.agents.insert(id.clone(), disk);
+                let baseline = Some(record_json(&disk));
+                self.set_shard(disk, baseline);
                 return Err(AgentsError::AgentAlreadyExists(id));
             }
             // Never overwrite a corrupt record with a fresh one:
@@ -499,10 +879,9 @@ impl AgentRegistry {
         claim_guard(guard)?;
         record.touch();
         self.persist(&record)?;
-        self.corrupt_ids.remove(&record.id);
-        self.baseline
-            .insert(record.id.clone(), record_json(&record));
-        self.agents.insert(record.id.clone(), record.clone());
+        self.unmark_corrupt(&record.id);
+        let baseline = Some(record_json(&record));
+        self.set_shard(record.clone(), baseline);
         Ok(record)
     }
 
@@ -514,7 +893,7 @@ impl AgentRegistry {
     /// keeps the in-memory copy, and is never overwritten — the
     /// two must not be conflated, or one bad write blanks the
     /// agent everywhere.
-    pub fn save(&mut self, record: &AgentRecord) -> Result<()> {
+    pub fn save(&self, record: &AgentRecord) -> Result<()> {
         self.save_gated(record, None)
     }
 
@@ -522,7 +901,7 @@ impl AgentRegistry {
     /// the `save_attempts` field).
     #[cfg(test)]
     pub(crate) fn save_attempts(&self) -> usize {
-        self.save_attempts
+        self.save_attempts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// [`Self::save`] with a commit guard claimed inside the
@@ -535,21 +914,73 @@ impl AgentRegistry {
     /// persist failure — callers that mutated a clone leave
     /// the in-memory record untouched either way. `None` is
     /// the unguarded local/CLI/MCP path.
-    pub fn save_gated(&mut self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
+    ///
+    /// Same-id saves serialize on the id lock. A save whose
+    /// record predates the durable record (a concurrent
+    /// same-id save landed first with a newer `updated_at`)
+    /// conflicts and refreshes instead of overwriting the
+    /// newer commit with its stale copy.
+    pub fn save_gated(&self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
+        let lock = self.id_lock(&record.id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        self.save_locked(record, guard)
+    }
+
+    /// Atomic per-id read-modify-write: clone the committed
+    /// record, mutate it, and save it, all under the id
+    /// lock, so a concurrent same-id save cannot land
+    /// between the clone and the save and be overwritten by
+    /// the stale clone (the failure mode sharding would
+    /// otherwise open versus the old global lock). The
+    /// mutation reports whether it changed anything; an
+    /// unchanged record saves nothing. `after_save` runs
+    /// under the id lock after a successful save, for
+    /// publish-after-save ordering. Returns the record as
+    /// saved (or as read, when unchanged) and whether a
+    /// save landed.
+    pub fn update_gated(
+        &self,
+        id: &str,
+        guard: Option<&CommitGuard>,
+        mutate: impl FnOnce(&mut AgentRecord) -> Result<bool>,
+        after_save: impl FnOnce(&AgentRecord),
+    ) -> Result<(AgentRecord, bool)> {
+        let lock = self.id_lock(id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        let mut record = self
+            .get(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if !mutate(&mut record)? {
+            return Ok((record, false));
+        }
+        self.save_locked(&record, guard)?;
+        after_save(&record);
+        Ok((record, true))
+    }
+
+    /// [`Self::save_gated`] body with the id lock already
+    /// held by the caller.
+    fn save_locked(&self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
         #[cfg(test)]
-        {
-            self.save_attempts += 1;
-        }
-        if !self.agents.contains_key(&record.id) {
+        self.save_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let Some(shard) = self.shard(&record.id) else {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
-        }
+        };
+        let baseline = shard
+            .lock()
+            .expect("agent shard lock poisoned")
+            .baseline
+            .clone();
         let _lock = self.record_lock(record)?;
         match self.read_disk_record(record)? {
             DiskRecord::Present(disk) => {
                 let disk = *disk;
                 let disk_json = record_json(&disk);
-                if self.baseline.get(&record.id) != Some(&disk_json)
-                    && disk_json != record_json(record)
+                let record_json_value = record_json(record);
+                let stale = record.updated_at < disk.updated_at;
+                if disk_json != record_json_value
+                    && (baseline.as_ref() != Some(&disk_json) || stale)
                 {
                     return Err(self.conflict(disk));
                 }
@@ -557,50 +988,47 @@ impl AgentRegistry {
             DiskRecord::Corrupt { path, reason } => {
                 return Err(self.corrupt_error(&record.id.clone(), path, reason));
             }
-            DiskRecord::Missing if self.baseline.contains_key(&record.id) => {
+            DiskRecord::Missing if baseline.is_some() => {
                 // Deleted by another process: do not resurrect.
-                self.agents.remove(&record.id);
-                self.baseline.remove(&record.id);
-                self.corrupt_ids.remove(&record.id);
+                self.remove_shard(&record.id);
+                self.unmark_corrupt(&record.id);
                 return Err(AgentsError::AgentNotFound(record.id.clone()));
             }
             DiskRecord::Missing => {}
         }
         // Claim inside the flock. A refusal restores the
-        // in-memory entry as it was before this call (a
-        // caller that mutated it in place does not keep a
-        // change its revoked session never committed).
+        // in-memory entry to the durable baseline (a caller
+        // that mutated a clone never touched it, but the
+        // restore keeps the invariant explicit).
         if let Err(e) = claim_guard(guard) {
-            if let Some(json) = self.baseline.get(&record.id).cloned() {
-                if let Ok(baseline) = serde_json::from_value::<AgentRecord>(json) {
-                    self.agents.insert(record.id.clone(), baseline);
-                }
-            }
+            self.rollback_to_baseline(&record.id, &baseline);
             return Err(e);
         }
         if let Err(e) = self.persist(record) {
             // Roll memory back to the last durable baseline:
-            // callers mutate the in-memory record before save,
-            // so leaving it mutated would ack-on-retry a change
-            // that never landed.
-            match self
-                .baseline
-                .get(&record.id)
-                .and_then(|json| serde_json::from_value::<AgentRecord>(json.clone()).ok())
-            {
-                Some(baseline) => {
-                    self.agents.insert(record.id.clone(), baseline);
-                }
-                None => {
-                    self.agents.remove(&record.id);
-                }
-            }
+            // leaving a mutated copy would ack-on-retry a
+            // change that never landed.
+            self.rollback_to_baseline(&record.id, &baseline);
             return Err(e);
         }
-        self.corrupt_ids.remove(&record.id);
-        self.baseline.insert(record.id.clone(), record_json(record));
-        self.agents.insert(record.id.clone(), record.clone());
+        self.unmark_corrupt(&record.id);
+        let new_baseline = Some(record_json(record));
+        self.set_shard(record.clone(), new_baseline);
         Ok(())
+    }
+
+    fn rollback_to_baseline(&self, id: &str, baseline: &Option<serde_json::Value>) {
+        match baseline
+            .as_ref()
+            .and_then(|json| serde_json::from_value::<AgentRecord>(json.clone()).ok())
+        {
+            Some(baseline_record) => {
+                self.set_shard(baseline_record, baseline.clone());
+            }
+            None => {
+                self.remove_shard(id);
+            }
+        }
     }
 
     /// Remove a record entirely (delete). Archive is preferred; see
@@ -610,7 +1038,7 @@ impl AgentRegistry {
     /// that is the operator's cleanup path — and the files go
     /// before the in-memory entry, so a failed removal leaves
     /// the agent fully present instead of memory-gone/file-left.
-    pub fn remove(&mut self, id: &str) -> Result<AgentRecord> {
+    pub fn remove(&self, id: &str) -> Result<AgentRecord> {
         self.remove_gated(id, None)
     }
 
@@ -622,15 +1050,22 @@ impl AgentRegistry {
     /// flock removes nothing (`permission_denied`) and the
     /// agent stays intact. Once claimed, the caller's
     /// detached unit owns the teardown that follows.
-    pub fn remove_gated(&mut self, id: &str, guard: Option<&CommitGuard>) -> Result<AgentRecord> {
+    pub fn remove_gated(&self, id: &str, guard: Option<&CommitGuard>) -> Result<AgentRecord> {
+        let lock = self.id_lock(id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
         let record = self
-            .agents
             .get(id)
-            .cloned()
             .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        let baseline = self.shard(id).and_then(|shard| {
+            shard
+                .lock()
+                .expect("agent shard lock poisoned")
+                .baseline
+                .clone()
+        });
         let _lock = self.record_lock(&record)?;
         if let DiskRecord::Present(disk) = self.read_disk_record(&record)? {
-            if self.baseline.get(id) != Some(&record_json(&disk)) {
+            if baseline.as_ref() != Some(&record_json(&disk)) {
                 return Err(self.conflict(*disk));
             }
         }
@@ -642,9 +1077,8 @@ impl AgentRegistry {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.agents.remove(id);
-        self.baseline.remove(id);
-        self.corrupt_ids.remove(id);
+        self.remove_shard(id);
+        self.unmark_corrupt(id);
         Ok(record)
     }
 
@@ -816,24 +1250,24 @@ mod tests {
     #[test]
     fn insert_list_and_reload_round_trip() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let rec = AgentRecord::new("a1".into(), "codex".into(), "/tmp/work".into());
         reg.insert(rec).unwrap();
         assert_eq!(reg.list(false, false).len(), 1);
 
-        let mut reg2 = AgentRegistry::new(dir.path());
+        let reg2 = AgentRegistry::new(dir.path());
         assert_eq!(reg2.load_from_disk().unwrap(), 1);
         let loaded = reg2.get("a1").unwrap();
         assert_eq!(loaded.provider, "codex");
         assert_eq!(loaded.last_status, AgentStatus::Initializing);
         // file lives under the sanitized cwd directory
-        assert!(reg2.path_for(loaded).ends_with("agents/tmp-work/a1.json"));
+        assert!(reg2.path_for(&loaded).ends_with("agents/tmp-work/a1.json"));
     }
 
     #[test]
     fn list_order_is_updated_desc_then_id() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let stamp = AgentRecord::new("seed".into(), "mock".into(), "/tmp/work".into()).updated_at;
         // Insert in reverse id order with one shared updated_at:
         // listing must not follow insertion/HashMap order.
@@ -855,7 +1289,7 @@ mod tests {
         reg.insert(newer).unwrap();
 
         let ids =
-            |records: Vec<&AgentRecord>| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+            |records: Vec<AgentRecord>| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let expected = vec![
             "z-agent".to_string(),
             "a-agent".to_string(),
@@ -870,7 +1304,7 @@ mod tests {
     #[test]
     fn children_map_matches_children_of_and_excludes_archived() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let stamp = AgentRecord::new("seed".into(), "mock".into(), "/tmp/work".into()).updated_at;
         for (id, parent, archived) in [
             ("b-child", "parent-1", false),
@@ -890,7 +1324,7 @@ mod tests {
         }
         let map = reg.children_map();
         let ids =
-            |records: &[&AgentRecord]| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+            |records: &[AgentRecord]| records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         // Same order/filtering as children_of per parent; the
         // archived child is absent, its would-be siblings stay.
         assert_eq!(ids(&map["parent-1"]), ids(&reg.children_of("parent-1")));
@@ -903,7 +1337,7 @@ mod tests {
     #[test]
     fn mismatched_stem_quarantined_and_duplicate_twin_renamed() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let rec = reg
             .insert(AgentRecord::new(
                 "a1".into(),
@@ -923,7 +1357,7 @@ mod tests {
         std::fs::copy(&canonical, twin_dir.join("a1.json")).unwrap();
         std::fs::copy(&canonical, twin_dir.join("zz.json")).unwrap();
 
-        let mut reg2 = AgentRegistry::new(dir.path());
+        let reg2 = AgentRegistry::new(dir.path());
         assert_eq!(reg2.load_from_disk().unwrap(), 1);
         assert_eq!(
             reg2.get("a1").unwrap().extra["futureField"],
@@ -934,7 +1368,7 @@ mod tests {
         assert!(twin_dir.join("a1.json.duplicate").exists());
         assert!(twin_dir.join("zz.json").exists(), "mismatch preserved");
         // Save round-trips the unknown field.
-        let snapshot = reg2.get("a1").unwrap().clone();
+        let snapshot = reg2.get("a1").unwrap();
         reg2.save(&snapshot).unwrap();
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&canonical).unwrap()).unwrap();
@@ -944,7 +1378,7 @@ mod tests {
     #[test]
     fn duplicate_insert_rejected() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let rec = AgentRecord::new("a1".into(), "claude".into(), "/tmp/w".into());
         reg.insert(rec.clone()).unwrap();
         assert!(matches!(
@@ -956,7 +1390,7 @@ mod tests {
     #[test]
     fn stale_save_conflicts_and_refreshes_instead_of_clobbering() {
         let dir = tmp_home();
-        let mut daemon = AgentRegistry::new(dir.path());
+        let daemon = AgentRegistry::new(dir.path());
         let rec = daemon
             .insert(AgentRecord::new(
                 "a1".into(),
@@ -964,7 +1398,7 @@ mod tests {
                 "/tmp/w".into(),
             ))
             .unwrap();
-        let mut cli = AgentRegistry::new(dir.path());
+        let cli = AgentRegistry::new(dir.path());
         cli.load_from_disk_without_migration().unwrap();
 
         // Daemon updates the record; stale CLI save must refuse
@@ -972,30 +1406,30 @@ mod tests {
         let mut daemon_rec = rec.clone();
         daemon_rec.title = Some("daemon".into());
         daemon.save(&daemon_rec).unwrap();
-        let mut cli_rec = cli.get("a1").unwrap().clone();
+        let mut cli_rec = cli.get("a1").unwrap();
         cli_rec.title = Some("cli".into());
         let err = cli.save(&cli_rec).unwrap_err();
         assert!(err.to_string().contains("changed on disk"), "{err}");
         assert_eq!(cli.get("a1").unwrap().title.as_deref(), Some("daemon"));
         // Retry on the refreshed copy succeeds.
-        let mut retry = cli.get("a1").unwrap().clone();
+        let mut retry = cli.get("a1").unwrap();
         retry.title = Some("cli".into());
         cli.save(&retry).unwrap();
-        let mut check = AgentRegistry::new(dir.path());
+        let check = AgentRegistry::new(dir.path());
         check.load_from_disk_without_migration().unwrap();
         assert_eq!(check.get("a1").unwrap().title.as_deref(), Some("cli"));
 
         // Remove with a stale baseline also refuses; insert of
         // an id another process created is AlreadyExists even
         // when this instance never loaded it.
-        let mut stale = AgentRegistry::new(dir.path());
+        let stale = AgentRegistry::new(dir.path());
         stale.load_from_disk_without_migration().unwrap();
-        let mut newer = check.get("a1").unwrap().clone();
+        let mut newer = check.get("a1").unwrap();
         newer.title = Some("newer".into());
         check.save(&newer).unwrap();
         assert!(stale.remove("a1").is_err());
         assert_eq!(stale.get("a1").unwrap().title.as_deref(), Some("newer"));
-        let mut blind = AgentRegistry::new(dir.path());
+        let blind = AgentRegistry::new(dir.path());
         assert!(matches!(
             blind.insert(AgentRecord::new("a1".into(), "x".into(), "/tmp/w".into())),
             Err(AgentsError::AgentAlreadyExists(_))
@@ -1005,7 +1439,7 @@ mod tests {
     #[test]
     fn archived_and_background_filtered_by_default() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let mut a = AgentRecord::new("a1".into(), "claude".into(), "/tmp/w".into());
         reg.insert(a.clone()).unwrap();
         a.id = "a2".into();
@@ -1034,12 +1468,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         assert_eq!(reg.load_from_disk().unwrap(), 1);
         let canonical = dir.path().join("agents").join("C-work-app").join("a1.json");
         assert!(canonical.exists(), "record migrated to canonical path");
         assert!(!legacy_dir.join("a1.json").exists(), "legacy file moved");
-        assert_eq!(reg.path_for(reg.get("a1").unwrap()), canonical);
+        assert_eq!(reg.path_for(&reg.get("a1").unwrap()), canonical);
 
         // A stale legacy duplicate next to the canonical file is
         // removed on load and never wins over the canonical record.
@@ -1050,7 +1484,7 @@ mod tests {
             serde_json::to_string_pretty(&stale).unwrap(),
         )
         .unwrap();
-        let mut reg2 = AgentRegistry::new(dir.path());
+        let reg2 = AgentRegistry::new(dir.path());
         assert_eq!(reg2.load_from_disk().unwrap(), 1);
         assert_eq!(reg2.get("a1").unwrap().provider, "codex");
         assert!(!legacy_dir.join("a1.json").exists(), "duplicate removed");
@@ -1062,15 +1496,15 @@ mod tests {
         let agents = dir.path().join("agents").join("tmp-w");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("bad.json"), "{not json").unwrap();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         assert_eq!(reg.load_from_disk().unwrap(), 0);
-        assert!(reg.corrupt_ids.contains("bad"));
+        assert!(reg.is_corrupt("bad"));
     }
 
     #[test]
     fn corrupt_record_never_tombstones_on_merge_and_save_names_corrupt() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let record = reg
             .insert(AgentRecord::new(
                 "a1".into(),
@@ -1120,7 +1554,7 @@ mod tests {
         let agents = dir.path().join("agents").join("tmp-w");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("a1.json"), "{not json").unwrap();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         let err = reg
             .insert(AgentRecord::new(
                 "a1".into(),
@@ -1158,23 +1592,23 @@ mod tests {
         let agents = dir.path().join("agents").join("tmp-w");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("bad.json"), "{not json").unwrap();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         reg.insert(AgentRecord::new(
             "a1".into(),
             "codex".into(),
             "/tmp/w".into(),
         ))
         .unwrap();
-        let mut reg2 = AgentRegistry::new(dir.path());
+        let reg2 = AgentRegistry::new(dir.path());
         assert_eq!(reg2.load_from_disk_without_migration().unwrap(), 1);
         assert!(reg2.get("a1").is_some());
-        assert!(reg2.corrupt_ids.contains("bad"));
+        assert!(reg2.is_corrupt("bad"));
     }
 
     #[test]
     fn dot_cwd_records_stay_inside_agents_root_and_empty_id_never_loads() {
         let dir = tmp_home();
-        let mut reg = AgentRegistry::new(dir.path());
+        let reg = AgentRegistry::new(dir.path());
         // cwd ".." previously derived the directory name "..":
         // the record landed in the home root, outside agents/.
         let rec = reg
@@ -1194,9 +1628,233 @@ mod tests {
             serde_json::to_string(&empty).unwrap(),
         )
         .unwrap();
-        let mut reg2 = AgentRegistry::new(dir.path());
+        let reg2 = AgentRegistry::new(dir.path());
         assert_eq!(reg2.load_from_disk_without_migration().unwrap(), 1);
         assert!(reg2.get("").is_none());
-        assert!(!reg2.corrupt_ids.contains(""));
+        assert!(!reg2.is_corrupt(""));
+    }
+
+    /// Loop 59 H1: a commit landing while a merge scan is in
+    /// flight is never lost, clobbered, or resurrected by
+    /// the scan's apply. The scan/apply split makes the
+    /// interleave deterministic: scan first, commit, apply.
+    #[test]
+    fn merge_apply_never_clobbers_or_resurrects_mid_scan_commits() {
+        let dir = tmp_home();
+        let reg = AgentRegistry::new(dir.path());
+        let kept = reg
+            .insert(AgentRecord::new(
+                "kept".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        reg.insert(AgentRecord::new(
+            "removed".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+
+        // Scan captures the pre-commit disk state.
+        let scan = reg.scan_disk().unwrap();
+
+        // Mid-scan commits: update one record, remove
+        // another, insert a third.
+        let mut edited = kept.clone();
+        edited.title = Some("mid-scan".into());
+        edited.touch();
+        reg.save(&edited).unwrap();
+        reg.remove("removed").unwrap();
+        reg.insert(AgentRecord::new(
+            "inserted".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+
+        // The stale scan apply must skip all three ids.
+        let (added, updated, removed) = reg.apply_merge(scan, &HashSet::new());
+        assert!(added.is_empty(), "stale scan added: {added:?}");
+        assert!(updated.is_empty(), "stale scan updated: {updated:?}");
+        assert!(removed.is_empty(), "stale scan removed: {removed:?}");
+        assert_eq!(
+            reg.get("kept").unwrap().title.as_deref(),
+            Some("mid-scan"),
+            "mid-scan commit clobbered by stale scan"
+        );
+        assert!(reg.get("removed").is_none(), "removed id resurrected");
+        assert!(reg.get("inserted").is_some(), "mid-scan insert tombstoned");
+
+        // The next merge converges on the committed state.
+        let (added, updated, removed) = reg.merge_from_disk(&HashSet::new()).unwrap();
+        assert!(added.is_empty() && updated.is_empty() && removed.is_empty());
+        assert_eq!(reg.get("kept").unwrap().title.as_deref(), Some("mid-scan"));
+    }
+
+    /// Loop 59 H1: merge still picks up external create,
+    /// update, and delete when nothing local races it, and
+    /// a live id is never clobbered.
+    #[test]
+    fn merge_picks_up_external_create_update_delete_and_spares_live() {
+        let dir = tmp_home();
+        let reg = AgentRegistry::new(dir.path());
+        let mine = reg
+            .insert(AgentRecord::new(
+                "mine".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        reg.insert(AgentRecord::new(
+            "live".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+
+        let external = AgentRegistry::new(dir.path());
+        external.load_from_disk_without_migration().unwrap();
+        external
+            .insert(AgentRecord::new(
+                "external".into(),
+                "mock".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        let mut edited = mine.clone();
+        edited.title = Some("external edit".into());
+        edited.touch();
+        external.save(&edited).unwrap();
+        let mut live_edit = external.get("live").unwrap();
+        live_edit.title = Some("must not clobber".into());
+        live_edit.touch();
+        external.save(&live_edit).unwrap();
+
+        let live: HashSet<String> = ["live".to_string()].into_iter().collect();
+        let (added, updated, removed) = reg.merge_from_disk(&live).unwrap();
+        assert_eq!(added, vec!["external".to_string()]);
+        assert_eq!(updated, vec!["mine".to_string()]);
+        assert!(removed.is_empty());
+        assert_eq!(
+            reg.get("mine").unwrap().title.as_deref(),
+            Some("external edit")
+        );
+        assert_eq!(reg.get("live").unwrap().title, None, "live id clobbered");
+
+        external.remove("external").unwrap();
+        let (_, _, removed) = reg.merge_from_disk(&live).unwrap();
+        assert_eq!(removed, vec!["external".to_string()]);
+        assert!(reg.get("external").is_none());
+    }
+
+    /// Loop 59 H1: concurrent saves for different agents
+    /// proceed independently; concurrent saves for the same
+    /// agent serialize, and a stale save (older `updated_at`
+    /// than the durable record) conflicts instead of
+    /// overwriting the newer commit.
+    #[test]
+    fn concurrent_saves_shard_by_agent_and_stale_same_id_save_conflicts() {
+        let dir = tmp_home();
+        let reg = Arc::new(AgentRegistry::new(dir.path()));
+        let a = reg
+            .insert(AgentRecord::new(
+                "a".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+        let b = reg
+            .insert(AgentRecord::new(
+                "b".into(),
+                "codex".into(),
+                "/tmp/w".into(),
+            ))
+            .unwrap();
+
+        // Different agents: both saves land.
+        let reg_a = reg.clone();
+        let mut a_edit = a.clone();
+        a_edit.title = Some("a edit".into());
+        a_edit.touch();
+        let reg_b = reg.clone();
+        let mut b_edit = b.clone();
+        b_edit.title = Some("b edit".into());
+        b_edit.touch();
+        let ta = std::thread::spawn(move || reg_a.save(&a_edit));
+        let tb = std::thread::spawn(move || reg_b.save(&b_edit));
+        ta.join().unwrap().unwrap();
+        tb.join().unwrap().unwrap();
+        assert_eq!(reg.get("a").unwrap().title.as_deref(), Some("a edit"));
+        assert_eq!(reg.get("b").unwrap().title.as_deref(), Some("b edit"));
+
+        // Same agent: the newer save lands; the stale one
+        // (older updated_at, based on the pre-edit record)
+        // conflicts and refreshes instead of overwriting.
+        let mut newer = reg.get("a").unwrap();
+        newer.title = Some("newer".into());
+        newer.touch();
+        reg.save(&newer).unwrap();
+        let mut stale = a.clone();
+        stale.title = Some("stale".into());
+        stale.updated_at = newer.updated_at - chrono::Duration::seconds(5);
+        let err = reg.save(&stale).unwrap_err();
+        assert!(err.to_string().contains("changed on disk"), "{err}");
+        assert_eq!(reg.get("a").unwrap().title.as_deref(), Some("newer"));
+        let on_disk: AgentRecord =
+            serde_json::from_str(&std::fs::read_to_string(reg.path_for(&newer)).unwrap()).unwrap();
+        assert_eq!(on_disk.title.as_deref(), Some("newer"));
+    }
+
+    /// Loop 59 H1: concurrent per-id updates each read the
+    /// freshest record under the id lock, so two updates
+    /// touching different fields both land — the stale-clone
+    /// lost-update the sharded get→save window would open.
+    #[test]
+    fn concurrent_updates_for_one_agent_do_not_lose_fields() {
+        let dir = tmp_home();
+        let reg = Arc::new(AgentRegistry::new(dir.path()));
+        reg.insert(AgentRecord::new(
+            "a".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+        let reg_title = reg.clone();
+        let reg_mode = reg.clone();
+        let t1 = std::thread::spawn(move || {
+            reg_title.update_gated(
+                "a",
+                None,
+                |record| {
+                    record.title = Some("titled".into());
+                    record.touch();
+                    Ok(true)
+                },
+                |_| {},
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            reg_mode.update_gated(
+                "a",
+                None,
+                |record| {
+                    record.last_mode_id = Some("plan".into());
+                    record.touch();
+                    Ok(true)
+                },
+                |_| {},
+            )
+        });
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        let record = reg.get("a").unwrap();
+        assert_eq!(record.title.as_deref(), Some("titled"));
+        assert_eq!(record.last_mode_id.as_deref(), Some("plan"));
+        // Unchanged updates save nothing.
+        let attempts = reg.save_attempts();
+        let (_, saved) = reg.update_gated("a", None, |_| Ok(false), |_| {}).unwrap();
+        assert!(!saved);
+        assert_eq!(reg.save_attempts(), attempts);
     }
 }
