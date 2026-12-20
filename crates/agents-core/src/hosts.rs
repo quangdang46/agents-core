@@ -5,8 +5,11 @@
 //! Mutations reload under an exclusive flock on the sibling
 //! `hosts.json.lock` (`agents_fs::file_lock::update_json_atomic`),
 //! so daemon and CLI writers sharing a home cannot lose each
-//! other's registrations; reads take no lock because the atomic
-//! rename always exposes a complete old or new file.
+//! other's registrations. Pure reads first try a lock-free fast
+//! path (generation + fingerprint sampled around the load) and
+//! fall back to the instance mutex if the file moved mid-read:
+//! the atomic rename always exposes a complete old or new file,
+//! so a read never queues behind a writer's flock wait.
 //! Read APIs return a safe view that never includes the credential.
 //! The authenticated producer owns its source key: repeating an
 //! unchanged add returns the saved entry (including a user's disabled
@@ -408,6 +411,38 @@ pub struct HostRegistry {
     /// snapshot. External edits (another process) do not
     /// bump it; [`Self::file_fingerprint`] covers those.
     generation: std::sync::atomic::AtomicU64,
+    /// One-shot gate parking a fast-path read between its load
+    /// and its stability re-sample, so tests can commit a
+    /// writer in exactly that window.
+    #[cfg(test)]
+    fast_path_gate: Mutex<Option<Arc<FastPathGate>>>,
+}
+
+#[cfg(test)]
+struct FastPathGate {
+    reached: std::sync::Barrier,
+    release: std::sync::Barrier,
+}
+
+/// A fast-path load certified stable: neither the generation
+/// nor the file fingerprint moved across the read, so `file`
+/// is exactly the state the stamp names.
+struct FastPathLoad {
+    file: HostsFile,
+    generation: u64,
+    fingerprint: Option<HostsFileFingerprint>,
+}
+
+/// Fingerprint sample that distinguishes "no file" from
+/// "cannot stat": the fast path only certifies stability on
+/// a sample it could actually take, so an unstat-able file
+/// falls back to the mutex path instead of comparing two
+/// `None`s and calling that stable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FingerprintSample {
+    Absent,
+    Present(HostsFileFingerprint),
+    Unknown,
 }
 
 /// Identity of the `hosts.json` file state a snapshot was
@@ -439,10 +474,22 @@ pub struct HostInternalSnapshot {
 
 impl HostRegistry {
     pub fn new(home: &Path) -> Self {
-        HostRegistry {
-            path: home.join(HOSTS_FILENAME),
-            lock: Mutex::new(()),
-            generation: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(test)]
+        {
+            HostRegistry {
+                path: home.join(HOSTS_FILENAME),
+                lock: Mutex::new(()),
+                generation: std::sync::atomic::AtomicU64::new(0),
+                fast_path_gate: Mutex::new(None),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            HostRegistry {
+                path: home.join(HOSTS_FILENAME),
+                lock: Mutex::new(()),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            }
         }
     }
 
@@ -456,13 +503,28 @@ impl HostRegistry {
     /// empty-registry state `load` defaults to) or cannot
     /// be stat'ed.
     pub fn file_fingerprint(&self) -> Option<HostsFileFingerprint> {
-        let metadata = std::fs::metadata(&self.path).ok()?;
-        let modified_nanos = metadata
+        match self.fingerprint_sample() {
+            FingerprintSample::Present(fingerprint) => Some(fingerprint),
+            FingerprintSample::Absent | FingerprintSample::Unknown => None,
+        }
+    }
+
+    fn fingerprint_sample(&self) -> FingerprintSample {
+        let metadata = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return FingerprintSample::Absent;
+            }
+            Err(_) => return FingerprintSample::Unknown,
+        };
+        let modified_nanos = match metadata
             .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            Some(duration) => duration.as_nanos(),
+            None => return FingerprintSample::Unknown,
+        };
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -470,7 +532,7 @@ impl HostRegistry {
         };
         #[cfg(not(unix))]
         let inode = 0;
-        Some(HostsFileFingerprint {
+        FingerprintSample::Present(HostsFileFingerprint {
             inode,
             len: metadata.len(),
             modified_nanos,
@@ -488,6 +550,66 @@ impl HostRegistry {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HostsFile::default()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Lock-free read attempt: sample the generation and the
+    /// file fingerprint, load, then re-sample. Registry writes
+    /// are rename-atomic, so the load itself always parses one
+    /// complete committed state; the re-sample certifies that
+    /// state is the one the stamp names. Returns `None` when
+    /// either stamp moved during the read (a local commit
+    /// bumps the generation, an external rename moves the
+    /// fingerprint) — the caller falls back to the mutex path.
+    /// A load error under a stable stamp is returned as-is:
+    /// corrupt state errors exactly as the locked path errors.
+    fn load_fast_path(&self) -> Option<crate::Result<FastPathLoad>> {
+        let generation = self.generation();
+        let sample = self.fingerprint_sample();
+        if sample == FingerprintSample::Unknown {
+            return None;
+        }
+        let result = self.load();
+        #[cfg(test)]
+        self.await_fast_path_gate();
+        if self.generation() != generation || self.fingerprint_sample() != sample {
+            return None;
+        }
+        let fingerprint = match sample {
+            FingerprintSample::Present(fingerprint) => Some(fingerprint),
+            FingerprintSample::Absent | FingerprintSample::Unknown => None,
+        };
+        Some(result.map(|file| FastPathLoad {
+            file,
+            generation,
+            fingerprint,
+        }))
+    }
+
+    #[cfg(test)]
+    fn await_fast_path_gate(&self) {
+        let gate = self.fast_path_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.reached.wait();
+            gate.release.wait();
+        }
+    }
+
+    /// The pre-fast-path read: load under the instance mutex.
+    /// Mutations never use this (they reload inside
+    /// `update_file`'s flock); it is the fallback when a
+    /// fast-path read observed the file move mid-load.
+    fn load_locked(&self) -> crate::Result<HostsFile> {
+        let _guard = self.lock.lock().unwrap();
+        self.load()
+    }
+
+    /// Read entry point for pure reads: fast path first, mutex
+    /// path when the file moved during the fast-path load.
+    fn load_for_read(&self) -> crate::Result<HostsFile> {
+        if let Some(fast) = self.load_fast_path() {
+            return fast.map(|fast| fast.file);
+        }
+        self.load_locked()
     }
 
     /// Reload-mutate-rename under the cross-process flock (plus
@@ -537,9 +659,8 @@ impl HostRegistry {
     }
 
     pub fn list(&self) -> crate::Result<Vec<HostView>> {
-        let _guard = self.lock.lock().unwrap();
         Ok(self
-            .load()?
+            .load_for_read()?
             .registrations
             .iter()
             .map(HostView::from)
@@ -629,22 +750,47 @@ impl HostRegistry {
     /// Internal view including credential, for the link layer only.
     /// Never serialize this into an RPC response.
     pub fn get_internal(&self, registration_id: &str) -> crate::Result<Option<HostRegistration>> {
-        let _guard = self.lock.lock().unwrap();
         Ok(self
-            .load()?
+            .load_for_read()?
             .registrations
             .into_iter()
             .find(|r| r.registration_id == registration_id))
     }
 
     /// [`Self::get_internal`] plus the registry state it was
-    /// read from. The fingerprint is sampled on both sides
-    /// of the load under the instance mutex: local commits
-    /// cannot interleave (they need the mutex), and an
+    /// read from. Tries the lock-free fast path first: a
+    /// certified-stable fast load names its state exactly, so
+    /// the snapshot is stable without taking the instance
+    /// mutex (a writer queued on the flock cannot delay it).
+    /// When the file moved mid-load, falls back to the locked
+    /// snapshot below.
+    pub fn get_internal_snapshot(
+        &self,
+        registration_id: &str,
+    ) -> crate::Result<HostInternalSnapshot> {
+        if let Some(fast) = self.load_fast_path() {
+            let fast = fast?;
+            return Ok(HostInternalSnapshot {
+                registration: fast
+                    .file
+                    .registrations
+                    .into_iter()
+                    .find(|r| r.registration_id == registration_id),
+                generation: fast.generation,
+                fingerprint: fast.fingerprint,
+                stable: true,
+            });
+        }
+        self.get_internal_snapshot_locked(registration_id)
+    }
+
+    /// Locked snapshot: the fingerprint is sampled on both
+    /// sides of the load under the instance mutex: local
+    /// commits cannot interleave (they need the mutex), and an
     /// external rename-atomic write changes the fingerprint,
     /// so `stable` certifies the registration is exactly the
     /// state the stamp names.
-    pub fn get_internal_snapshot(
+    fn get_internal_snapshot_locked(
         &self,
         registration_id: &str,
     ) -> crate::Result<HostInternalSnapshot> {
@@ -770,6 +916,32 @@ impl HostRegistry {
         expected_target: Option<&HostTarget>,
     ) -> crate::Result<HostView> {
         check_host_field("serverId", server_id, MAX_HOST_SERVER_ID_BYTES)?;
+        // Connect re-pins the identity it just verified on
+        // every link establishment. When the pin already
+        // matches, the write is a no-op: serve it from the
+        // lock-free fast path instead of taking the
+        // cross-process flock, so a contended registry cannot
+        // fail an otherwise-healthy connect. A registration
+        // retargeted after this snapshot is still caught by
+        // the link layer's publish-time revalidation; any
+        // state that needs a write (or an error) falls
+        // through to the flock path below, which rechecks
+        // everything under the lock.
+        if let Some(Ok(fast)) = self.load_fast_path() {
+            if let Some(existing) = fast
+                .file
+                .registrations
+                .iter()
+                .find(|r| r.registration_id == registration_id)
+            {
+                let target_ok = expected_target.is_none_or(|expected| {
+                    existing.enabled && existing.target.same_modeled(expected)
+                });
+                if target_ok && existing.server_id.as_deref() == Some(server_id) {
+                    return Ok(HostView::from(existing));
+                }
+            }
+        }
         // Identity pinning is link-layer work with no issuing
         // session, so it stays on the unguarded path.
         self.update_file(None, |file| {
@@ -794,6 +966,10 @@ impl HostRegistry {
                         "host identity changed: pinned '{pinned}', destination reports '{server_id}'; explicit replacement required"
                     )));
                 }
+                Some(pinned) if pinned == server_id => {
+                    // Already pinned: no write, no generation bump.
+                    return Ok((HostView::from(&*existing), false));
+                }
                 _ => existing.server_id = Some(server_id.to_string()),
             }
             Ok((HostView::from(&*existing), true))
@@ -802,14 +978,16 @@ impl HostRegistry {
 
     // -- async wrappers ------------------------------------------------------
     //
-    // The sync operations above take the instance mutex and, for
-    // mutations, wait up to 10s on the cross-process flock and
-    // fsync on write. Running them inline on an async worker
-    // pins that worker for the whole wait, so async callers use
-    // these wrappers: the registry is cloned as an `Arc` (owned
+    // The sync mutations above take the instance mutex and
+    // wait up to 10s on the cross-process flock and fsync on
+    // write; pure reads try the lock-free fast path first and
+    // take the mutex only when the file moved mid-load.
+    // Running a mutation inline on an async worker pins that
+    // worker for the whole wait, so async callers use these
+    // wrappers: the registry is cloned as an `Arc` (owned
     // data only) and the sync operation runs on the blocking
     // pool. Serialization is unchanged — the same instance
-    // mutex + flock order the operations; only the waiting
+    // mutex + flock order the mutations; only the waiting
     // thread differs. The sync API stays for CLI/MCP callers
     // with no runtime worker to protect.
 
@@ -1007,6 +1185,207 @@ mod tests {
             .unwrap();
         assert_eq!(registry.generation(), 2);
         assert_ne!(registry.file_fingerprint(), fingerprint);
+    }
+
+    /// A pure registry read must not queue behind a mutation
+    /// that holds the instance mutex while waiting for the
+    /// cross-process flock: the file is rename-atomic, so the
+    /// last committed state can be read while the writer is
+    /// still waiting to commit.
+    #[cfg(unix)]
+    #[test]
+    fn reads_do_not_queue_behind_mutation_waiting_on_flock() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let seed = registry
+            .add(
+                "producer",
+                "key-1",
+                Some("Seed".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        let mut external = Some(
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+        );
+        let mutation = {
+            let registry = registry.clone();
+            let registration_id = seed.registration_id.clone();
+            std::thread::spawn(move || {
+                registry.update(&registration_id, Some(Some("New".into())), None, false)
+            })
+        };
+        // The mutation holds the instance mutex while it waits
+        // for the externally held flock.
+        let mut queued = false;
+        for _ in 0..400 {
+            if registry.lock.try_lock().is_err() {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(queued, "mutation never queued on the hosts flock");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let reader = {
+            let registry = registry.clone();
+            let registration_id = seed.registration_id.clone();
+            std::thread::spawn(move || {
+                let _ = started_tx.send(());
+                let summary = (|| -> std::result::Result<String, String> {
+                    let listed = registry.list().map_err(|e| e.to_string())?;
+                    let internal = registry
+                        .get_internal(&registration_id)
+                        .map_err(|e| e.to_string())?;
+                    let snapshot = registry
+                        .get_internal_snapshot(&registration_id)
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!(
+                        "{}|{:?}|{:?}|{}|{}",
+                        listed.len(),
+                        listed.first().and_then(|view| view.label.clone()),
+                        internal.and_then(|registration| registration.label),
+                        snapshot.stable,
+                        snapshot.generation
+                    ))
+                })();
+                let _ = result_tx.send(summary);
+            })
+        };
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader thread never started");
+        let started = std::time::Instant::now();
+        let prompt = result_rx.recv_timeout(std::time::Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        let timed_out = prompt.is_err();
+        let summary = match prompt {
+            Ok(summary) => summary,
+            Err(_) => {
+                drop(external.take());
+                result_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("reader never completed after flock release")
+            }
+        };
+        if !timed_out {
+            drop(external.take());
+        }
+        mutation.join().unwrap().unwrap();
+        reader.join().unwrap();
+        assert!(
+            !timed_out,
+            "registry reads queued behind the flock-waiting mutation for {elapsed:?}; \
+             completed with {summary:?} after release"
+        );
+        assert_eq!(summary.unwrap(), "1|Some(\"Seed\")|Some(\"Seed\")|true|1");
+        assert_eq!(
+            registry.list().unwrap()[0].label.as_deref(),
+            Some("New"),
+            "queued mutation did not commit after the reads"
+        );
+    }
+
+    /// A writer committing while a fast-path read is between
+    /// its load and its stability re-sample must not produce
+    /// a mixed result: the fingerprint move sends the reader
+    /// to the locked fallback, which returns the fully-new
+    /// state (label, enabled, and identity pin all from the
+    /// same commit).
+    #[test]
+    fn fast_path_read_never_mixes_states_when_writer_commits_mid_read() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let seed = registry
+            .add(
+                "producer",
+                "key-1",
+                Some("Old".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        registry
+            .pin_server_id(&seed.registration_id, "server-1", false)
+            .unwrap();
+        let gate = Arc::new(FastPathGate {
+            reached: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        });
+        *registry.fast_path_gate.lock().unwrap() = Some(gate.clone());
+        let reader = {
+            let registry = registry.clone();
+            std::thread::spawn(move || registry.list())
+        };
+        gate.reached.wait();
+        // External writer (separate instance, as a CLI process
+        // would be): one commit changing three fields at once.
+        let external = HostRegistry::new(home.path());
+        external
+            .update(
+                &seed.registration_id,
+                Some(Some("New".into())),
+                Some(false),
+                true,
+            )
+            .unwrap();
+        gate.release.wait();
+        let listed = reader.join().unwrap().unwrap();
+        assert_eq!(listed.len(), 1);
+        let view = &listed[0];
+        assert_eq!(
+            (
+                view.label.as_deref(),
+                view.enabled,
+                view.server_id.as_deref()
+            ),
+            (Some("New"), false, None),
+            "reader returned a mix of the old and new commits"
+        );
+        // The post-commit snapshot certifies the new state.
+        let snapshot = registry
+            .get_internal_snapshot(&seed.registration_id)
+            .unwrap();
+        assert!(snapshot.stable);
+        assert_eq!(snapshot.generation, registry.generation());
+        assert_eq!(snapshot.fingerprint, registry.file_fingerprint());
+        assert_eq!(snapshot.registration.unwrap().label.as_deref(), Some("New"));
+    }
+
+    /// Fast-path reads keep the locked path's file semantics:
+    /// a missing file is the empty registry, and a corrupt
+    /// file errors (never silently reads as empty) and is
+    /// left untouched.
+    #[test]
+    fn fast_path_reads_preserve_missing_and_corrupt_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = HostRegistry::new(home.path());
+        let path = home.path().join(HOSTS_FILENAME);
+        assert!(registry.list().unwrap().is_empty());
+        assert!(registry.get_internal("missing").unwrap().is_none());
+        let snapshot = registry.get_internal_snapshot("missing").unwrap();
+        assert!(snapshot.stable);
+        assert_eq!(snapshot.generation, 0);
+        assert_eq!(snapshot.fingerprint, None);
+        assert!(snapshot.registration.is_none());
+
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(registry.list().is_err());
+        assert!(registry.get_internal("missing").is_err());
+        assert!(registry.get_internal_snapshot("missing").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(registry.list().unwrap().is_empty());
     }
 
     #[test]
@@ -1455,6 +1834,56 @@ mod tests {
             .pin_server_id(&view.registration_id, "server-3", false)
             .unwrap();
         assert_eq!(relearned.server_id.as_deref(), Some("server-3"));
+    }
+
+    /// Regression: connect re-pins the identity it just
+    /// verified on every link establishment. When the pin
+    /// already matches, that is a no-op — it must not take
+    /// the cross-process flock (a contended registry would
+    /// otherwise fail an otherwise-healthy connect after
+    /// the 10s flock timeout) and must not rewrite the file
+    /// or bump the generation.
+    #[cfg(unix)]
+    #[test]
+    fn noop_identity_pin_does_not_wait_for_flock() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let view = registry
+            .add("p", "k", None, target("ws://127.0.0.1:6767"), false)
+            .unwrap();
+        registry
+            .pin_server_id(&view.registration_id, "server-1", false)
+            .unwrap();
+        let generation = registry.generation();
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pin_registry = registry.clone();
+        let registration_id = view.registration_id.clone();
+        let pin = std::thread::spawn(move || {
+            let result = pin_registry.pin_server_id_if_target(
+                &registration_id,
+                "server-1",
+                &target("ws://127.0.0.1:6767"),
+            );
+            let _ = tx.send(result);
+        });
+        let pinned = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("no-op pin must not wait for the flock")
+            .unwrap();
+        assert_eq!(pinned.server_id.as_deref(), Some("server-1"));
+        assert_eq!(registry.generation(), generation);
+        drop(held);
+        pin.join().unwrap();
+        // A pin that changes state still goes through the
+        // flock path and errors on identity change.
+        assert!(registry
+            .pin_server_id(&view.registration_id, "server-2", false)
+            .is_err());
     }
 
     #[test]

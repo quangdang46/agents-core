@@ -3068,26 +3068,32 @@ mod tests {
                 registry.update(&id, Some(Some("renamed".into())), None, false)
             })
         };
-        // A probe `get_internal` only blocks on the registry
-        // mutex (the load is one capped read), so a probe
-        // that does not return proves the mutation holds it.
+        // A probe mutation blocks on the registry mutex or
+        // the flock (a remove of an absent id writes nothing
+        // but still takes both), so a probe that does not
+        // return proves a mutation is queued on the flock.
+        // Reads cannot probe this anymore: the registry read
+        // fast path serves them without the mutex.
         let mut queued = false;
+        let mut probe = None;
         for _ in 0..40 {
             let (probe_tx, probe_rx) = std::sync::mpsc::channel();
             let registry = registry.clone();
-            let id = view_a.registration_id.clone();
-            std::thread::spawn(move || {
-                let _ = registry.get_internal(&id);
-                let _ = probe_tx.send(());
+            let handle = std::thread::spawn(move || {
+                let removed = registry.remove("probe-nonexistent");
+                let _ = probe_tx.send(removed);
             });
             if probe_rx.recv_timeout(Duration::from_millis(100)).is_err() {
                 queued = true;
+                probe = Some((handle, probe_rx));
                 break;
             }
+            handle.join().unwrap();
         }
         assert!(queued, "mutation never queued on the hosts flock");
-        // Publish A: its snapshot read waits on the registry
-        // (blocking pool), off the links lock.
+        // Publish A: its snapshot read serves the last
+        // committed state via the fast path, off the links
+        // lock, and publish revalidates under the lock.
         let (insert_tx, insert_rx) = oneshot::channel();
         {
             let links = links.clone();
@@ -3120,6 +3126,16 @@ mod tests {
         // and the insert publishes A.
         drop(external);
         mutation.join().unwrap().unwrap();
+        if let Some((handle, probe_rx)) = probe {
+            assert!(
+                !probe_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("probe mutation never completed after flock release")
+                    .unwrap(),
+                "probe remove of an absent id removed something"
+            );
+            handle.join().unwrap();
+        }
         assert!(tokio::time::timeout(Duration::from_secs(5), insert_rx)
             .await
             .unwrap()
