@@ -1,13 +1,102 @@
 # Remaining work
 
-Resumed 2026-12-20; loop 58 merged to main `8e15f15`
-(9 units + docs, PR #749-#758, see Current state).
-Loop 57 merged at PR #748 (`38d9b5d`).
+Resumed 2026-12-21; loop 59 merged to main `a9e3d55`
+(15 PRs #760-#774 + docs, see Current state).
+Loop 58 merged at PR #759 (`072e487`).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 59 (2026-12-20/21, merged to main `a9e3d55`
+  through PR #760-#774, 15 PRs + docs): fairness/bounds
+  completion plus protocol timeline, folding in the
+  unit-0 audit (4 HIGH / 12 MEDIUM / 7 LOW; all HIGH
+  and MEDIUM closed, LOW L1/L2/L3/L6 closed, L7 assessed
+  inherent, L4/L5 recorded as residuals below) — schedule mutations take per-id
+  locks with a separate load gate, CLI config and skills
+  import run off async workers and skills status serves
+  a published snapshot under flock contention; the agent
+  registry is sharded per id (reads serve committed
+  clones, merge scans run detached under per-id version
+  guards, external refresh never queues) and idempotent
+  creates lock per (namespace, key) instead of one
+  global creation lock; creation is capped (10,000
+  agents, 1,024 schedules, schedule agents stamped and
+  pruned to the newest 50 per schedule, admission
+  atomic at the boundary); durable timeline history is
+  budgeted per agent (256MiB active history dropping
+  oldest whole-turn segments, retired payloads purged
+  past the newest 8 retirements, retirement records and
+  keys kept); completed idempotency receipts sweep after
+  30 days at primary startup (admitted/dispatching and
+  the `agent.fork` journal never swept, keys reusable
+  after TTL) and connection fairness is per physical
+  connection (16 long RPCs shared across channels, 8MiB
+  outbound floor per physical, 128MiB parse cap per
+  physical, 32 pre-auth connections per IP); provider
+  turns run under a 64-wide core gate with per-turn
+  budgets (65,536 events / 256MiB) and a 10-minute idle
+  deadline exempting permission waits; `wholeTurns`
+  pages keep the never-split contract under a 64MiB
+  wire-estimated safety ceiling measured in SQL; forge
+  JSON parses charge the shared parse budget and Gitea
+  pages are size-checked, SQLite reads run on per-backend
+  WAL read connections instead of one global mutex, auth
+  reads serve a fingerprint-validated snapshot, MCP
+  live-config refresh publishes off-lock, expired
+  finish-poll slots sweep, retired provider clients
+  prune on idle-collect/archive, queue recipient rows
+  delete with their agent, the store reclaims its
+  freelist incrementally, and inotify tombstones drop
+  at zero; timing flakes de-flaked deterministically
+  (condition waits and test seams replace fixed sleeps,
+  mutation-proved against a false-pass in the
+  password-set abort test); protocol timeline completed
+  — steered and batch-joined prompts record canonical
+  user rows under their client message ids
+  (`canonicalSubmittedPrompts`), `agent.logs` serves
+  projected subagent pages behind a capability gate with
+  sidechain persistence (`projectedSubagentTimeline`),
+  and file observation gained the git-dir canary plus
+  the 30s-doubling setup-timeout ladder (1h cap);
+  hardening — `everyMs` floor 1000ms at admission
+  (persisted below-floor schedules still load and fire),
+  `merge_provider_options` converged into the kernel,
+  16 dead pubs removed, COMPAT `remove after` drift
+  guarded by source-scan tests. Tests 2060 passed /
+  0 failed / 2 ignored measured workspace head (loop 58
+  baseline 1979); fmt and clippy clean on every loop-59
+  branch. Real-agent E2E per unit through the daemon/MCP
+  with OpenRouter free models via the Codex provider
+  (10-key pool, rotated on free-tier 429); E2E found and
+  fixed defects beyond the plan (wholeTurns ceiling
+  measured durable bytes while wire pages ran ~2x,
+  everyMs floor initially skipped legacy schedules at
+  load, one `sqlite`-cfg break from the recipient
+  cleanup). Owner-approved defaults shipped: receipt
+  TTL 30d completed-only, fairness per physical
+  connection, agent cap 10,000 + keep 50/schedule,
+  history budget 256MiB/agent, wholeTurns ceiling
+  64MiB/page. Numbers chosen in-loop and flagged for
+  owner review (not owner-approved): child cap 128 +
+  spawn depth 16, retired-payload retention 8, turn
+  gate/budgets/idle deadline above, file-observation
+  setup deadline 30s, everyMs floor 1000ms, COMPAT
+  remove-after 2027-06-01. Open scope questions for the
+  owner: cap the JSONL degraded fallback's wholeTurns
+  page; prune retired clients on the `delete_agent_gated`
+  path too; kernel-crate definition-only pubs (~44)
+  outside the dead-pub drift scope; F1 residual —
+  `workspace_agent_abort_queued` pre-claim phases still
+  sleep 200/300ms and need a per-gate claim signal in
+  core. Audit residuals still open: L4 (CLI daemon
+  client's ignored-frame loop is deadline-only, no
+  count/byte budget) and L5 (latent full-materialization
+  helpers — `load_items`, `list_all`/`load_queues`,
+  `last_assistant_message` — still uncapped; cap or
+  delete before a production caller lands). Backlog
+  remaining: stretch/owner/external list below.
 - Loop 58 (2026-12-20, merged to main `8e15f15` through
   PR #749-#758, 9 units + docs): resource bounds and lock
   fairness — turn settle counts timeline rows in O(1)
@@ -978,11 +1067,12 @@ from scratch.
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
   committed or left on disk.
-- Tests: 1943 passed / 0 failed / 2 ignored (measured workspace,
-  loop 57 stack head; loop 56 baseline 1903).
+- Tests: 2060 passed / 0 failed / 2 ignored (measured workspace,
+  loop 59 head; loop 58 baseline 1979).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
-  Clippy is advisory in CI, not a required gate (owner
-  decision below).
+  Clippy runs in CI as an advisory job (`continue-on-error`);
+  the workspace is clippy-clean at the pinned toolchain and
+  gating the job is an owner decision below.
 - Providers proven live end-to-end: Codex AppServer, Claude Code
   interactive, OpenCode serve, Pi RPC, ACP generic, custom
   `extends` providers, mock. Dogfooded: daemon auth/pairing,
@@ -1018,21 +1108,32 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 58 is merged to main `8e15f15` (loop 57 baseline
-   1943 tests; loop 58 head 1979 measured; real-agent E2E
-   per unit via OpenRouter free models, unit 8 mock after
-   free-tier quota exhaustion). Backlog: receipt
-   retention TTL (owner); connection-fairness thresholds
-   (owner); schedule per-id lock; schedule/config
-   sync-IO re-check.
-2. Loop-44 audit backlog, if still real on re-check:
-   schedule/config sync IO (flock + read + fsync) inline
-   under global locks on async workers (registry,
-   workspace, MCP, and host-link points closed in
-   loop 58).
-   Timeline wholeTurns has no per-turn cap by documented
-   contract (docs/timeline-sync.md); do not cap it
-   without an owner decision.
+   Loop 59 is merged to main `a9e3d55` (loop 58 baseline
+   1979 tests; loop 59 head 2060 measured; real-agent E2E
+   per unit via OpenRouter free models). The loop-58
+   backlog (receipt TTL, connection fairness, schedule
+   per-id lock, schedule/config sync-IO) and the unit-0
+   audit are closed; see Current state for the
+   owner-review numbers and open scope questions.
+2. Stretch items from the loop 59 proposal, if still real
+   on re-check (verified 2026-12-21): forge `glab`/`tea`
+   explicit-host pinning for facts/PR ops (GitHub pinning
+   and GitLab/Gitea host probes exist; pinning facts/PR
+   ops to explicit hosts and real proof need
+   authenticated CLIs); Gitea `actions_runs` wire into
+   facts (client method exists, library-only today);
+   `wss://` private-CA/SPKI pin (no support in tree);
+   `log.file` sink + rotation (`log.file.path`/`log.level`
+   are stored-no-consumer today); real pagination for
+   grandfathered over-cap queues (cursor sync and honest
+   oversize invalidation exist; row paging does not);
+   audit residuals L4 (CLI daemon client ignored-frame
+   count/byte budget) and L5 (cap or delete the latent
+   full-materialization helpers).
+   Timeline `wholeTurns` pages are capped at 64MiB
+   wire-estimated by owner decision (loop 59); the JSONL
+   degraded fallback's page is uncapped (owner scope
+   question in Current state).
 
 ## Owner / design decisions (do not invent)
 
@@ -1056,18 +1157,39 @@ Summarized to maintainer 2026-12-13, still open (unchanged in loop 37):
   bump with dual-accept.
 - Git wildcard filter/textconv/merge-driver override scope,
   LFS/git-crypt impact acceptance.
-- Timeline retention, agent/workspace caps, plugin clone disk
-  cap, mirror RAM policy, schedule count cap / everyMs floor,
-  queue cap value, grandfathered queue pagination.
-- File observation macOS/Windows native, canary design,
-  setup-timeout ladder, 250k cap. Linux inotify/health landed.
-- Stall/total-turn deadline values.
-- Clippy as required CI gate (recommended yes; currently 0).
+- Timeline retention, agent/schedule caps, mirror RAM
+  policy, queue cap value, stall/total-turn deadlines,
+  and the everyMs floor shipped in loops 58-59 (owner
+  defaults and in-loop chosen numbers in Current state;
+  the chosen numbers await owner review, not a design
+  decision). Still unsettled: workspace count caps,
+  plugin clone disk cap, grandfathered queue pagination
+  (row paging; cursor sync and oversize invalidation
+  exist).
+- File observation macOS/Windows native, 250k cap.
+  Linux inotify/health, git-dir canary, and the
+  setup-timeout ladder landed (loop 59 unit 8; setup
+  deadline 30s chosen in-loop, owner review).
+- Loop 59 scope questions awaiting the owner: cap the
+  JSONL degraded fallback's `wholeTurns` page; prune
+  retired provider clients on the `delete_agent_gated`
+  path (today: idle-collect/archive only); kernel-crate
+  definition-only pubs (~44, TS-ported contract surface)
+  outside the agents-core dead-pub drift scope; F1
+  residual — a per-gate claim signal in core so
+  `workspace_agent_abort_queued` drops its pre-claim
+  200/300ms sleeps.
+- Clippy as required CI gate: CI runs clippy advisory
+  (`continue-on-error`) and the workspace is
+  clippy-clean at the pinned toolchain; gating the job
+  is the open decision.
 - Release channel (prebuilt binaries / crates.io / image /
   source-only), Discord link.
-- `agents-protocol` fmt exclusion permanence, dead public
-  wrappers / CoreConfig gates wire-vs-remove, deeper trim of
-  the four large contract docs.
+- `agents-protocol` fmt exclusion permanence, CoreConfig
+  gates wire-vs-remove, deeper trim of
+  the four large contract docs. (Dead public wrappers in
+  `agents-core` were removed in loop 59 unit 9 and are
+  drift-guarded.)
 - File logging `log.file` rotation/retention.
 - Fork handoff-seed/checkpoint, attachment storage/capability,
   workspace icon upload format/caps.
