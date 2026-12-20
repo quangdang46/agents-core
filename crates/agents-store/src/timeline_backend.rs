@@ -630,6 +630,7 @@ impl SqliteTimelineBackend {
             }
             rows.push(row);
         }
+        enforce_active_history_budget(&tx, &mut record, self.active_history_budget_bytes)?;
         save_scope_counters(&tx, &record)?;
         let head = describe(&record)?;
         tx.commit()?;
@@ -712,6 +713,7 @@ impl SqliteTimelineBackend {
             }
             json_string(&intent)
         });
+        enforce_active_history_budget(&tx, &mut record, self.active_history_budget_bytes)?;
         save_scope_counters(&tx, &record)?;
         tx.execute(
             "UPDATE timeline_scopes SET provider_switch = ?1 WHERE id = ?2",
@@ -765,6 +767,7 @@ impl SqliteTimelineBackend {
             retire_from_seq,
             retired_child_ids,
             retired_count,
+            self.retired_payload_retention,
         )?;
         tx.commit()?;
         Ok(RetireResult {
@@ -844,6 +847,7 @@ impl SqliteTimelineBackend {
             retire_from_seq,
             retired_child_ids,
             retired_count,
+            self.retired_payload_retention,
         )?;
         tx.commit()?;
         Ok(RetireLightResult {
@@ -2126,6 +2130,220 @@ fn add_retired_key(sql: &Connection, scope_id: i64, kind: &str, key: &str) -> Re
     Ok(())
 }
 
+/// Delete retired rows' payload storage (rows + text
+/// chunks) for every retirement older than the newest
+/// `retention` retirements of this scope (loop 59 H3a).
+/// Retirement records, retired keys, and source ranges
+/// stay: stale-cursor clients still reset on the
+/// retirement-count mismatch, late arrivals still dedupe
+/// on the keys, and `select_after` coverage is unchanged
+/// (retired ranges were already nulled at retire time).
+/// Only the dead payloads — unrecoverable by design past
+/// the retention window — go.
+fn purge_retired_payloads(tx: &Transaction<'_>, scope_id: i64, retention: usize) -> Result<()> {
+    let retention = i64::try_from(retention).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM timeline_text WHERE scope_id = ?1 AND seq_start IN ( \
+           SELECT seq_start FROM timeline_rows \
+           WHERE scope_id = ?1 AND retired_by IS NOT NULL AND retired_by NOT IN ( \
+             SELECT seq FROM timeline_retirements WHERE scope_id = ?1 ORDER BY seq DESC LIMIT ?2 \
+           ) \
+         )",
+        params![scope_id, retention],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_rows \
+         WHERE scope_id = ?1 AND retired_by IS NOT NULL AND retired_by NOT IN ( \
+           SELECT seq FROM timeline_retirements WHERE scope_id = ?1 ORDER BY seq DESC LIMIT ?2 \
+         )",
+        params![scope_id, retention],
+    )?;
+    Ok(())
+}
+
+/// Durable active payload bytes for one scope: stored row
+/// JSON bytes plus streamed text chunk bytes of active
+/// rows. `CAST(... AS BLOB)` makes `LENGTH` count bytes,
+/// not characters.
+fn active_durable_bytes(sql: &Connection, scope_id: i64) -> Result<i64> {
+    let rows: i64 = sql.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+         WHERE scope_id = ?1 AND retired_by IS NULL",
+        params![scope_id],
+        |row| row.get(0),
+    )?;
+    let text: i64 = sql.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
+         FROM timeline_text t JOIN timeline_rows r \
+           ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start \
+         WHERE t.scope_id = ?1 AND r.retired_by IS NULL",
+        params![scope_id],
+        |row| row.get(0),
+    )?;
+    Ok(rows.saturating_add(text))
+}
+
+/// One turn segment of active history: consecutive rows
+/// linked by `continues_timeline_turn` (the same grouping
+/// `whole_turn_window_start` walks), with the segment's
+/// durable bytes and its furthest folded `seq_end`.
+struct TurnSegment {
+    start_seq: i64,
+    max_seq_end: i64,
+    bytes: i64,
+    rows: i64,
+}
+
+/// Enforce the per-agent active-history budget (loop 59
+/// H3b) inside the caller's append transaction: while
+/// active durable bytes exceed `budget_bytes`, drop the
+/// oldest whole turn segments and advance `min_seq` to
+/// the first kept row. Rules that keep reads coherent:
+///
+/// - The newest segment is never dropped, so the
+///   in-flight turn (always the newest segment) survives
+///   whole; a single turn may exceed the budget alone.
+/// - A segment is droppable only when every row's folded
+///   `seq_end` ends before the next segment starts. An
+///   identity-folded row (tool completion landing in a
+///   later turn) reaches across the boundary; dropping
+///   its segment would orphan the later turn's source
+///   coverage, so dropping stops there and the history
+///   stays over budget rather than incoherent.
+/// - Dropping deletes the rows, their text chunks, and
+///   source ranges that end before the cut or anchor a
+///   dropped row; the first kept row becomes a span
+///   start so span walks (`span_start_at_or_before`)
+///   still land. `next_seq`, retirement records, and
+///   retired keys are untouched, and clients holding a
+///   pre-truncation cursor hit the existing gap/reset
+///   path (`cursor_seq < min_seq - 1`).
+/// - Kept history always starts at a turn boundary (a
+///   trigger row or a turn-id change), so provider
+///   history rebuilt from the truncated timeline still
+///   opens with a user turn, never mid-turn. A later
+///   identity fold for a dropped row simply anchors a
+///   fresh row at its own seq, as a post-retire fold does.
+///
+/// Counters on `record` are updated in place; the caller
+/// persists them with `save_scope_counters` as usual.
+fn enforce_active_history_budget(
+    tx: &Transaction<'_>,
+    record: &mut ScopeRecord,
+    budget_bytes: usize,
+) -> Result<()> {
+    let budget = i64::try_from(budget_bytes).unwrap_or(i64::MAX);
+    let mut total = active_durable_bytes(tx, record.id)?;
+    if total <= budget {
+        return Ok(());
+    }
+    let mut text_bytes: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq_start, SUM(LENGTH(CAST(text_json AS BLOB))) FROM timeline_text \
+             WHERE scope_id = ?1 GROUP BY seq_start",
+        )?;
+        let chunks = stmt.query_map(params![record.id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for chunk in chunks {
+            let (seq_start, bytes) = chunk?;
+            text_bytes.insert(seq_start, bytes);
+        }
+    }
+    let mut segments: Vec<TurnSegment> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq_start, seq_end, turn_id, turn_trigger, LENGTH(CAST(row AS BLOB)) \
+             FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL ORDER BY seq_start",
+        )?;
+        let rows = stmt.query_map(params![record.id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut previous_turn: Option<Option<String>> = None;
+        for row in rows {
+            let (seq_start, seq_end, turn_id, turn_trigger, row_bytes) = row?;
+            let bytes = row_bytes.saturating_add(text_bytes.get(&seq_start).copied().unwrap_or(0));
+            let continues = match &previous_turn {
+                None => false,
+                Some(previous) => agents_timeline::timeline_turn::continues_timeline_turn(
+                    previous.as_deref(),
+                    turn_id.as_deref(),
+                    turn_trigger == 1,
+                ),
+            };
+            if continues {
+                let segment = segments.last_mut().expect("continues implies a segment");
+                segment.max_seq_end = segment.max_seq_end.max(seq_end);
+                segment.bytes = segment.bytes.saturating_add(bytes);
+                segment.rows += 1;
+            } else {
+                segments.push(TurnSegment {
+                    start_seq: seq_start,
+                    max_seq_end: seq_end,
+                    bytes,
+                    rows: 1,
+                });
+            }
+            previous_turn = Some(turn_id);
+        }
+    }
+    let mut cut: Option<i64> = None;
+    let mut dropped_rows: i64 = 0;
+    let mut remaining = segments.len();
+    for segment in &segments {
+        if total <= budget || remaining <= 1 {
+            break;
+        }
+        let next_start = segments[segments.len() - remaining + 1].start_seq;
+        if segment.max_seq_end >= next_start {
+            break;
+        }
+        total -= segment.bytes;
+        dropped_rows += segment.rows;
+        cut = Some(next_start);
+        remaining -= 1;
+    }
+    let Some(cut) = cut else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM timeline_text WHERE scope_id = ?1 AND seq_start IN ( \
+           SELECT seq_start FROM timeline_rows \
+           WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start < ?2 \
+         )",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start < ?2",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "DELETE FROM timeline_source_ranges WHERE scope_id = ?1 \
+         AND (end_seq < ?2 OR (row_seq_start IS NOT NULL AND row_seq_start < ?2))",
+        params![record.id, cut],
+    )?;
+    tx.execute(
+        "UPDATE timeline_rows SET span_start = 1 WHERE scope_id = ?1 AND seq_start = ?2",
+        params![record.id, cut],
+    )?;
+    record.min_seq = cut;
+    record.active_count = record
+        .active_count
+        .checked_sub(dropped_rows)
+        .ok_or_else(|| {
+            TimelineError::Message("timeline active_count underflow; refusing to wrap".to_string())
+        })?;
+    record.active_max_seq_end = active_max_seq_end(tx, record.id)?;
+    Ok(())
+}
+
 /// Shared retire tail for `retire` / `retire_light`, run
 /// inside the caller's transaction after the suffix rows are
 /// marked retired and their retired keys recorded: null the
@@ -2141,6 +2359,7 @@ fn finalize_retire(
     retire_from_seq: i64,
     retired_child_ids: &[String],
     retired_count: i64,
+    retired_payload_retention: usize,
 ) -> Result<TimelineHead> {
     tx.execute(
         "UPDATE timeline_source_ranges SET row_seq_start = NULL WHERE scope_id = ?1 AND start_seq >= ?2 AND row_seq_start >= ?3",
@@ -2154,6 +2373,7 @@ fn finalize_retire(
         "INSERT INTO timeline_retirements (scope_id, seq, retire_from_seq) VALUES (?1, ?2, ?3)",
         params![record.id, record.next_seq, retire_from_seq],
     )?;
+    purge_retired_payloads(tx, record.id, retired_payload_retention)?;
     for subagent_id in retired_child_ids {
         tx.execute(
             "UPDATE timeline_scopes SET child_retired = 1 WHERE agent_id = ?1 AND subagent_id = ?2",

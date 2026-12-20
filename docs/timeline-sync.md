@@ -343,6 +343,19 @@ session-derived epoch that changes with each retirement, forcing the
 destructive replacement) is not implemented: hello carries no client
 capability declaration to derive it from.
 
+## Durable history bounds
+
+Stored history is bounded per agent. Active rows (row JSON plus streamed text) may not exceed
+256 MiB per agent: on append, the oldest whole turns are dropped and `minSeq` advances to the
+first kept row. The newest turn is never dropped, so one turn can exceed the budget alone, and
+a turn whose identity-folded rows reach into a later turn is kept rather than orphaning that
+turn's coverage. Kept history always starts at a turn boundary, so a provider conversation
+rebuilt from it opens with a user turn. A client cursor from before the truncation answers
+`gap`/`reset` as usual. Retired payloads are kept for the newest 8 retirements; older retired
+rows and their text are deleted at the next retirement, while retirement records and retired
+keys stay, so stale-cursor resets and late-arrival dedupe do not change. A rewind to a dropped
+or purged message answers `message_not_found`.
+
 ## Provider child history
 
 Child transcripts use the same projected-page reconciliation as the main conversation. The client
