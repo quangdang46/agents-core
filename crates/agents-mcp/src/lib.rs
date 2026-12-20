@@ -611,7 +611,7 @@ impl CoreToolExecutor {
     /// to the cap and queues the remainder FIFO for promotion
     /// as observers finish — the excess stays in the store,
     /// never dropped and never spawned unboundedly.
-    fn resume_finish_subscriptions(&self) {
+    async fn resume_finish_subscriptions(&self) {
         // Saturated: every live slot is taken and the excess is
         // already queued (or could not spawn anyway), so
         // re-loading and re-parsing an over-cap store on every
@@ -645,7 +645,7 @@ impl CoreToolExecutor {
         {
             return;
         }
-        match finish_subscriptions::load(self.core.home()) {
+        match finish_subscriptions::load_async(self.core.home().to_path_buf()).await {
             Ok(subscriptions) => {
                 let stored = subscriptions.len();
                 for subscription in subscriptions {
@@ -673,18 +673,19 @@ impl CoreToolExecutor {
     /// Register durable finish intent for a remote child and start
     /// observing it. The store commit happens before the caller is
     /// promised a notification.
-    fn register_finish(
+    async fn register_finish(
         &self,
         caller_agent_id: &str,
         child_agent_id: &str,
         server_id: &str,
     ) -> Result<String, ToolCallError> {
-        let subscription = finish_subscriptions::register(
-            self.core.home(),
-            caller_agent_id,
-            child_agent_id,
-            server_id,
+        let subscription = finish_subscriptions::register_async(
+            self.core.home().to_path_buf(),
+            caller_agent_id.to_string(),
+            child_agent_id.to_string(),
+            server_id.to_string(),
         )
+        .await
         .map_err(ToolCallError)?;
         let id = subscription.id.clone();
         self.spawn_finish_observer(subscription);
@@ -696,18 +697,19 @@ impl CoreToolExecutor {
     /// observer watches immediately, but no terminal reading
     /// counts until acceptance is marked or the child is seen
     /// running. Returns (subscription id, created-by-this-call).
-    fn register_finish_pending(
+    async fn register_finish_pending(
         &self,
         caller_agent_id: &str,
         child_agent_id: &str,
         server_id: &str,
     ) -> Result<(String, bool), ToolCallError> {
-        let (subscription, created) = finish_subscriptions::register_pending(
-            self.core.home(),
-            caller_agent_id,
-            child_agent_id,
-            server_id,
+        let (subscription, created) = finish_subscriptions::register_pending_async(
+            self.core.home().to_path_buf(),
+            caller_agent_id.to_string(),
+            child_agent_id.to_string(),
+            server_id.to_string(),
         )
+        .await
         .map_err(ToolCallError)?;
         let id = subscription.id.clone();
         self.spawn_finish_observer(subscription);
@@ -733,7 +735,7 @@ impl CoreToolExecutor {
     /// Route one tool call to the host selected by `serverId`.
     /// Returns `None` when the call is local (no id, or own id).
     async fn routed_call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolCallError>> {
-        self.resume_finish_subscriptions();
+        self.resume_finish_subscriptions().await;
         let server_id = arg(args, "serverId")?;
         match self.self_server_id() {
             Ok(self_id) if self_id == server_id => {
@@ -867,11 +869,13 @@ impl CoreToolExecutor {
                         // Pending intent + guarded observer before
                         // the prompt; acceptance is marked only
                         // when the destination acknowledges below.
-                        let (id, created) = self.register_finish_pending(
-                            caller_agent_id,
-                            required_arg(args, "agentId")?,
-                            server_id,
-                        )?;
+                        let (id, created) = self
+                            .register_finish_pending(
+                                caller_agent_id,
+                                required_arg(args, "agentId")?,
+                                server_id,
+                            )
+                            .await?;
                         finish_subscription_id = Some(id);
                         finish_created = created;
                     }
@@ -894,8 +898,11 @@ impl CoreToolExecutor {
                             // ambiguous outcome keeps the pending
                             // intent under its guarded observer.
                             if let Some(id) = &finish_subscription_id {
-                                let _ =
-                                    finish_subscriptions::remove(self.core.home(), id);
+                                let _ = finish_subscriptions::remove_async(
+                                    self.core.home().to_path_buf(),
+                                    id.clone(),
+                                )
+                                .await;
                             }
                         }
                         return Err(ToolCallError(error));
@@ -906,7 +913,12 @@ impl CoreToolExecutor {
                         // Prompt accepted: arm the watch and make
                         // sure an observer is live (the pending
                         // spawn may have failed; this retries it).
-                        match finish_subscriptions::mark_accepted(self.core.home(), id) {
+                        match finish_subscriptions::mark_accepted_async(
+                            self.core.home().to_path_buf(),
+                            id.clone(),
+                        )
+                        .await
+                        {
                             Ok(Some(subscription)) => {
                                 self.spawn_finish_observer(subscription)
                             }
@@ -917,11 +929,14 @@ impl CoreToolExecutor {
                                 // register a fresh accepted watch
                                 // so this prompt still notifies.
                                 if let Some(caller_agent_id) = notify_agent_id {
-                                    match self.register_finish(
-                                        caller_agent_id,
-                                        required_arg(args, "agentId")?,
-                                        server_id,
-                                    ) {
+                                    match self
+                                        .register_finish(
+                                            caller_agent_id,
+                                            required_arg(args, "agentId")?,
+                                            server_id,
+                                        )
+                                        .await
+                                    {
                                         Ok(new_id) => {
                                             finish_subscription_id = Some(new_id)
                                         }
@@ -958,6 +973,7 @@ impl CoreToolExecutor {
                         // destination already created the child.
                         finish_subscription_id = Some(
                             self.register_finish(caller_agent_id, child_agent_id, server_id)
+                                .await
                                 .map_err(|e| {
                                     ToolCallError(format!(
                                         "destination created child {child_agent_id} but                                          finish subscription could not be stored: {}",
@@ -7081,7 +7097,7 @@ mod tests {
         finish_subscriptions::register(home.path(), &parent.id, "child-1", "dest-server").unwrap();
         let executor = CoreToolExecutor::new(core.clone())
             .with_finish_poll_interval(std::time::Duration::from_millis(10));
-        executor.resume_finish_subscriptions();
+        executor.resume_finish_subscriptions().await;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -7214,7 +7230,7 @@ mod tests {
         // their first poll, so live/deferred counts are stable.
         let executor = CoreToolExecutor::new(core)
             .with_finish_poll_interval(std::time::Duration::from_secs(60));
-        executor.resume_finish_subscriptions();
+        executor.resume_finish_subscriptions().await;
         {
             let state = executor.finish_observers.lock().unwrap();
             assert_eq!(
@@ -7244,7 +7260,7 @@ mod tests {
         );
         // A second resume scan while saturated neither spawns
         // nor queues duplicates.
-        executor.resume_finish_subscriptions();
+        executor.resume_finish_subscriptions().await;
         let state = executor.finish_observers.lock().unwrap();
         assert_eq!(
             state.live.len(),
