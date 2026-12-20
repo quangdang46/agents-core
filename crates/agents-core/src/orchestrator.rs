@@ -29965,6 +29965,56 @@ mod queue_track_tests {
         }
     }
 
+    /// Wait until the durable queue matches `pred`. The
+    /// in-memory snapshot converges before the detached
+    /// persist sync lands under load, so asserting the
+    /// durable side right after `wait_snapshot` races the
+    /// sync (aborted_drain / aborted_admit_claim flakes).
+    async fn wait_durable(
+        f: &Fixture,
+        pred: impl Fn(&[String], bool) -> bool,
+        what: &str,
+    ) -> (Vec<String>, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (ids, held) = durable_queue(f).await;
+            if pred(&ids, held) {
+                return (ids, held);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: durable={ids:?} held={held}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until the recorded persist fingerprint tracks
+    /// `snapshot` (recorded by the sync closure just after
+    /// its commit lands).
+    async fn wait_fingerprint(f: &Fixture, snapshot: &QueueSnapshot) {
+        let expected = queue_persist_fingerprint(&snapshot.messages, snapshot.held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let fingerprint = f
+                .core
+                .inner
+                .queue_persisted_fingerprints
+                .lock()
+                .unwrap()
+                .get(&f.agent_id)
+                .copied();
+            if fingerprint == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "persist fingerprint never tracked the durable queue: {fingerprint:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Durable queue rows (ids, held) as a restart would load.
     async fn durable_queue(f: &Fixture) -> (Vec<String>, bool) {
         let agent_id = f.agent_id.clone();
@@ -30011,9 +30061,12 @@ mod queue_track_tests {
         // Provider never saw the queued prompt; receipt stays
         // admitted and a retry answers duplicate.
         assert_eq!(f.runs.lock().unwrap().clone(), vec!["first".to_string()]);
-        let (durable, durable_held) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["q1".to_string()]);
-        assert!(durable_held);
+        wait_durable(
+            &f,
+            |ids, held| ids == ["q1".to_string()] && held,
+            "drain rollback never persisted",
+        )
+        .await;
         let retry = f
             .core
             .admit_message(
@@ -30057,8 +30110,12 @@ mod queue_track_tests {
         .await;
         assert!(!snapshot.held, "{snapshot:?}");
         assert!(f.steered.lock().unwrap().is_empty());
-        let (durable, _) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["q1".to_string()]);
+        wait_durable(
+            &f,
+            |ids, _| ids == ["q1".to_string()],
+            "promote rollback never persisted",
+        )
+        .await;
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
         f.core.stop().await.unwrap();
@@ -30087,15 +30144,12 @@ mod queue_track_tests {
         // durably, with q1 back at its old position. Poll
         // the durable side too: the in-memory row returns
         // before the rollback sync lands.
-        let mut durable = Vec::new();
-        for _ in 0..400 {
-            durable = durable_queue(&f).await.0;
-            if durable == vec!["q1".to_string(), "q2".to_string()] {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(durable, vec!["q1".to_string(), "q2".to_string()]);
+        wait_durable(
+            &f,
+            |ids, _| ids == ["q1".to_string(), "q2".to_string()],
+            "withdraw rollback never persisted",
+        )
+        .await;
         let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
         assert_eq!(
             snapshot
@@ -30106,18 +30160,7 @@ mod queue_track_tests {
             vec!["q1", "q2"]
         );
         // Fingerprint tracks the rolled-back durable queue.
-        let fingerprint = f
-            .core
-            .inner
-            .queue_persisted_fingerprints
-            .lock()
-            .unwrap()
-            .get(&f.agent_id)
-            .copied();
-        assert_eq!(
-            fingerprint,
-            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
-        );
+        wait_fingerprint(&f, &snapshot).await;
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
         f.core.stop().await.unwrap();
@@ -30147,15 +30190,12 @@ mod queue_track_tests {
         assert!(snapshot.messages.is_empty(), "{snapshot:?}");
         // Durable side settles empty too (rollback sync after
         // the detached admit sync).
-        let mut durable = vec!["pending".to_string()];
-        for _ in 0..400 {
-            durable = durable_queue(&f).await.0;
-            if durable.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(durable.is_empty(), "{durable:?}");
+        wait_durable(
+            &f,
+            |ids, _| ids.is_empty(),
+            "switch rollback never persisted",
+        )
+        .await;
         assert!(f.runs.lock().unwrap().is_empty());
         f.core.stop().await.unwrap();
     }
@@ -30195,6 +30235,17 @@ mod queue_track_tests {
         })
         .await;
         assert_eq!(snapshot.messages[0].message_id, "c1");
+        // Claim + fingerprint are recorded by the blocking
+        // closure as its commit lands; the in-memory
+        // snapshot can converge first under load, so wait
+        // for the durable side and its records.
+        wait_durable(
+            &f,
+            |ids, held| ids == ["c1".to_string()] && held,
+            "admit claim never persisted",
+        )
+        .await;
+        wait_fingerprint(&f, &snapshot).await;
         assert!(
             f.core.inner.receipt_claims.lock().unwrap().contains(&(
                 PROMPT_RECEIPT_NAMESPACE.to_string(),
@@ -30203,21 +30254,6 @@ mod queue_track_tests {
             )),
             "claim recorded inside the blocking closure"
         );
-        let fingerprint = f
-            .core
-            .inner
-            .queue_persisted_fingerprints
-            .lock()
-            .unwrap()
-            .get(&f.agent_id)
-            .copied();
-        assert_eq!(
-            fingerprint,
-            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
-        );
-        let (durable, durable_held) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["c1".to_string()]);
-        assert!(durable_held);
         let retry = f
             .core
             .admit_message(
@@ -30350,16 +30386,12 @@ mod queue_track_tests {
         assert!(snapshot.held, "{snapshot:?}");
         // Durable side settles held too (guard re-persist
         // ordered after the detached sync by the sync gate).
-        let mut durable_held = false;
-        for _ in 0..400 {
-            let (durable, held) = durable_queue(&f).await;
-            if durable == vec!["q1".to_string()] && held {
-                durable_held = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(durable_held, "hold never persisted");
+        wait_durable(
+            &f,
+            |ids, held| ids == ["q1".to_string()] && held,
+            "hold never persisted",
+        )
+        .await;
         // Turn settles: the held queue does not drain.
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
