@@ -1421,6 +1421,15 @@ pub struct AuthManager {
     /// refresh lock waits only for one bounded parse of a
     /// capped state file.
     password_facts: RwLock<PasswordFactsCache>,
+    /// Fingerprint-validated store snapshot for reads
+    /// (loop 59 M7): `read_store` serves the snapshot
+    /// when the file fingerprint still matches instead of
+    /// taking `store_lock` and re-parsing, so eviction
+    /// reads never queue behind a mutation parked on the
+    /// flock. Outer `None` fingerprint = unknown (never
+    /// matches); refreshed single-flight under
+    /// `password_facts_refresh`.
+    store_snapshot: RwLock<Option<(Option<Option<FileFingerprint>>, Arc<AuthStore>)>>,
     /// Single-flights cache refreshes and internal cache
     /// updates, so a fingerprint change costs one parse, not
     /// one per concurrent caller.
@@ -1471,6 +1480,7 @@ impl AuthManager {
             local_credential: Mutex::new(None),
             store_lock: Mutex::new(()),
             password_facts: RwLock::new(PasswordFactsCache::default()),
+            store_snapshot: RwLock::new(None),
             password_facts_refresh: Mutex::new(()),
             #[cfg(test)]
             password_facts_parses: AtomicU64::new(0),
@@ -1816,10 +1826,7 @@ impl AuthManager {
                 #[cfg(test)]
                 self.password_facts_parses.fetch_add(1, Ordering::SeqCst);
                 let after = file_fingerprint(&self.store_path());
-                let mut cache = self.password_facts.write().expect("password facts lock");
-                cache.store_hash = store.password_hash;
-                cache.legacy_retired = store.legacy_password_retired;
-                cache.store_fingerprint = (before == after).then_some(before);
+                self.publish_store_snapshot(&store, (before == after).then_some(before));
             }
             Err(_) => {
                 // Leave the value; the unknown fingerprint
@@ -1829,29 +1836,66 @@ impl AuthManager {
                     .write()
                     .expect("password facts lock")
                     .store_fingerprint = None;
+                if let Some((fingerprint, _)) =
+                    &mut *self.store_snapshot.write().expect("store snapshot lock")
+                {
+                    *fingerprint = None;
+                }
             }
         }
     }
 
+    /// Publish a freshly loaded store to the read snapshot
+    /// and the password-facts cache. `fingerprint` is the
+    /// validated file fingerprint the parse describes, or
+    /// `None` when it could not be validated (the snapshot
+    /// then never fast-paths). Caller holds
+    /// `password_facts_refresh`.
+    fn publish_store_snapshot(
+        &self,
+        store: &AuthStore,
+        fingerprint: Option<Option<FileFingerprint>>,
+    ) {
+        *self.store_snapshot.write().expect("store snapshot lock") =
+            Some((fingerprint, Arc::new(store.clone())));
+        let mut cache = self.password_facts.write().expect("password facts lock");
+        cache.store_hash = store.password_hash.clone();
+        cache.legacy_retired = store.legacy_password_retired;
+        cache.store_fingerprint = fingerprint;
+    }
+
     fn read_store<T>(&self, f: impl FnOnce(&AuthStore) -> T) -> AuthResult<T> {
-        let _guard = self.store_lock.lock().expect("store lock");
-        // Stat before the load: if an external rename lands
-        // between the two, the cache holds the newer contents
-        // under the older fingerprint and the next facts call
-        // re-parses — never the reverse (stale contents pinned
-        // to the current fingerprint).
+        // Loop 59 M7: fingerprint-validated snapshot reads.
+        // The store file is rename-atomic, so a load always
+        // parses a complete old or new file; the snapshot
+        // is pinned only when the fingerprint is stable
+        // across the load, exactly like the password-facts
+        // cache. Reads never take `store_lock`: a mutation
+        // parked on the external flock cannot delay
+        // eviction reads, and an external write changes
+        // the fingerprint and is picked up on the next
+        // call.
         let fingerprint = file_fingerprint(&self.store_path());
-        let store = self.load_store()?;
-        {
-            let _refresh = self
-                .password_facts_refresh
-                .lock()
-                .expect("password facts refresh lock");
-            let mut cache = self.password_facts.write().expect("password facts lock");
-            cache.store_hash = store.password_hash.clone();
-            cache.legacy_retired = store.legacy_password_retired;
-            cache.store_fingerprint = Some(fingerprint);
+        if let Some((cached, store)) = &*self.store_snapshot.read().expect("store snapshot lock") {
+            if *cached == Some(fingerprint) {
+                return Ok(f(store));
+            }
         }
+        let _refresh = self
+            .password_facts_refresh
+            .lock()
+            .expect("password facts refresh lock");
+        // Another reader may have refreshed while we waited.
+        let fingerprint = file_fingerprint(&self.store_path());
+        if let Some((cached, store)) = &*self.store_snapshot.read().expect("store snapshot lock") {
+            if *cached == Some(fingerprint) {
+                return Ok(f(store));
+            }
+        }
+        let store = self.load_store()?;
+        let after = file_fingerprint(&self.store_path());
+        let validated = (fingerprint == after).then_some(fingerprint);
+        self.publish_store_snapshot(&store, validated);
         Ok(f(&store))
     }
 
@@ -4324,6 +4368,32 @@ mod tests {
         assert_eq!(ids.unwrap(), (0, 0));
         drop(held);
         mutating.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn live_ids_reflect_external_store_writes() {
+        // Snapshot reads must not go stale: an external
+        // writer's rename changes the fingerprint and the
+        // next read reloads.
+        let (auth, home) = manager();
+        let (principals, _) = auth.live_ids().unwrap();
+        assert!(principals.is_empty());
+        let path = home.path().join("daemon-auth.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"principals":[{"id":"p1","permissions":[],"createdAt":0}],"credentials":[],"invitations":[]}"#,
+        )
+        .unwrap();
+        let (principals, _) = auth.live_ids().unwrap();
+        assert!(principals.contains("p1"), "{principals:?}");
+        // Revocation by the external writer is seen too.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"principals":[{"id":"p1","permissions":[],"createdAt":0,"revokedAt":1}],"credentials":[],"invitations":[]}"#,
+        )
+        .unwrap();
+        let (principals, _) = auth.live_ids().unwrap();
+        assert!(principals.is_empty(), "{principals:?}");
     }
 
     #[test]
