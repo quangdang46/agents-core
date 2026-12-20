@@ -3059,14 +3059,19 @@ fn registry_set_status(
     status: AgentStatus,
     attention: Option<AttentionReason>,
 ) -> Result<()> {
-    let mut record = registry
-        .get(id)
-        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-    apply_status_mutation(&mut record, status, attention);
-    registry.save(&record)?;
-    bus.publish(CoreEvent::AgentState {
-        agent_id: id.to_string(),
-    });
+    registry.update_gated(
+        id,
+        None,
+        |record| {
+            apply_status_mutation(record, status, attention);
+            Ok(true)
+        },
+        |record| {
+            bus.publish(CoreEvent::AgentState {
+                agent_id: record.id.clone(),
+            });
+        },
+    )?;
     Ok(())
 }
 
@@ -3117,39 +3122,42 @@ fn registry_settle_turn(
     id: &str,
     settle: TurnSettle,
 ) -> Result<bool> {
-    let Some(current) = registry.get(id) else {
-        if settle.require_record {
-            return Err(AgentsError::AgentNotFound(id.to_string()));
-        }
-        return Ok(false);
-    };
-    let mut record = current;
-    let mut changed = false;
-    if !settle.status_only_if_running || record.last_status == AgentStatus::Running {
-        apply_status_mutation(&mut record, settle.status, Some(settle.attention));
-        changed = true;
+    let require_record = settle.require_record;
+    let result = registry.update_gated(
+        id,
+        None,
+        |record| {
+            let mut changed = false;
+            if !settle.status_only_if_running || record.last_status == AgentStatus::Running {
+                apply_status_mutation(record, settle.status, Some(settle.attention));
+                changed = true;
+            }
+            if let Some((error, code)) = settle.error {
+                record.last_error = Some(error);
+                record.last_error_code = Some(code.unwrap_or_else(|| "turn_failed".into()));
+                changed = true;
+            }
+            if let Some(handle) = settle.persistence {
+                record.persistence = Some(handle);
+                changed = true;
+            }
+            Ok(changed)
+        },
+        // Published under the id lock, after the save, so
+        // AgentState events cannot reorder against same-id
+        // saves and a subscriber refetching the snapshot
+        // sees every settled field at once.
+        |record| {
+            bus.publish(CoreEvent::AgentState {
+                agent_id: record.id.clone(),
+            });
+        },
+    );
+    match result {
+        Ok((_, saved)) => Ok(saved),
+        Err(AgentsError::AgentNotFound(_)) if !require_record => Ok(false),
+        Err(e) => Err(e),
     }
-    if let Some((error, code)) = settle.error {
-        record.last_error = Some(error);
-        record.last_error_code = Some(code.unwrap_or_else(|| "turn_failed".into()));
-        changed = true;
-    }
-    if let Some(handle) = settle.persistence {
-        record.persistence = Some(handle);
-        changed = true;
-    }
-    if !changed {
-        return Ok(false);
-    }
-    registry.save(&record)?;
-    // Published under the registry lock, after the save, so
-    // AgentState events cannot reorder against saves and a
-    // subscriber refetching the snapshot sees every settled
-    // field at once.
-    bus.publish(CoreEvent::AgentState {
-        agent_id: id.to_string(),
-    });
-    Ok(true)
 }
 
 /// Stat-only fingerprint of the on-disk registries
@@ -4634,10 +4642,18 @@ impl AgentsCore {
                             .map(|r| r.id.clone())
                             .collect();
                         for id in &stale {
-                            if let Some(mut record) = registry.get(id) {
-                                record.last_status = AgentStatus::Closed;
-                                record.touch();
-                                if let Err(e) = registry.save(&record) {
+                            match registry.update_gated(
+                                id,
+                                None,
+                                |record| {
+                                    record.last_status = AgentStatus::Closed;
+                                    record.touch();
+                                    Ok(true)
+                                },
+                                |_| {},
+                            ) {
+                                Ok(_) | Err(AgentsError::AgentNotFound(_)) => {}
+                                Err(e) => {
                                     result = Err(e);
                                     break;
                                 }
@@ -8290,9 +8306,57 @@ impl AgentsCore {
         }
         prospective.config = Some(config);
         prospective.touch();
-        self.registry_blocking(move |registry| registry.save(&prospective))
-            .await
-            .map_err(DispatchFailure::return_batch)?;
+        // Apply only the switch-owned fields onto the
+        // freshest record under its id lock: a concurrent
+        // same-id save (metadata, notify label) landing
+        // during the live-session applies above must not be
+        // overwritten by the prospective snapshot.
+        let owned_id = id.to_string();
+        let switch_model = switch.model.clone();
+        let switch_mode = switch.mode_id.clone();
+        let switch_thinking = switch.thinking_option_id.clone();
+        let model_stamp = prospective
+            .runtime_info
+            .as_ref()
+            .and_then(|info| info.model.clone());
+        let thinking_stamp = prospective
+            .runtime_info
+            .as_ref()
+            .and_then(|info| info.thinking_option_id.clone());
+        self.registry_blocking(move |registry| {
+            registry
+                .update_gated(
+                    &owned_id,
+                    None,
+                    |record| {
+                        let cfg = record.config.get_or_insert_with(Default::default);
+                        if switch_model.is_some() {
+                            cfg.model = switch_model.clone();
+                        }
+                        if switch_mode.is_some() {
+                            cfg.mode_id = switch_mode.clone();
+                            record.last_mode_id = switch_mode.clone();
+                        }
+                        if switch_thinking.is_some() {
+                            cfg.thinking_option_id = switch_thinking.clone();
+                        }
+                        if let Some(info) = &mut record.runtime_info {
+                            if switch_model.is_some() {
+                                info.model = model_stamp.clone();
+                            }
+                            if switch_thinking.is_some() {
+                                info.thinking_option_id = thinking_stamp.clone();
+                            }
+                        }
+                        record.touch();
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map(|_| ())
+        })
+        .await
+        .map_err(DispatchFailure::return_batch)?;
         self.inner.bus.publish(CoreEvent::AgentState {
             agent_id: id.to_string(),
         });
@@ -8406,11 +8470,34 @@ impl AgentsCore {
                 extra: None,
             },
         ));
-        // Swap the record (durable + in-memory in one save). A
-        // failure here is still pre-swap: close the new session
-        // and leave the old provider untouched.
+        // Swap the record's provider-owned fields (durable +
+        // in-memory in one atomic per-id update; unrelated
+        // fields a concurrent save landed during session
+        // creation survive). A failure here is still
+        // pre-swap: close the new session and leave the old
+        // provider untouched.
+        let owned_id = id.to_string();
         let save_result = self
-            .registry_blocking(move |registry| registry.save(&prospective))
+            .registry_blocking(move |registry| {
+                registry
+                    .update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            record.provider = prospective.provider.clone();
+                            record.config = prospective.config.clone();
+                            record.last_mode_id = prospective.last_mode_id.clone();
+                            record.persistence = None;
+                            record.runtime_info = prospective.runtime_info.clone();
+                            record.features = None;
+                            record.session_metrics = None;
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            })
             .await;
         if let Err(e) = save_result {
             let _ = new_session.close().await;
@@ -9214,10 +9301,15 @@ impl AgentsCore {
                     let owned_id = agent_id.to_string();
                     let owned_metrics = metrics.clone();
                     self.registry_blocking(move |registry| {
-                        if let Some(mut record) = registry.get(&owned_id) {
-                            record.session_metrics = Some(owned_metrics);
-                            let _ = registry.save(&record);
-                        }
+                        let _ = registry.update_gated(
+                            &owned_id,
+                            None,
+                            |record| {
+                                record.session_metrics = Some(owned_metrics);
+                                Ok(true)
+                            },
+                            |_| {},
+                        );
                     })
                     .await;
                 }
@@ -10256,29 +10348,34 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let bus = self.inner.bus.clone();
         self.registry_blocking_gated(guard, move |registry, guard| {
-            // Clone-mutate-save: a gated refusal inside the
-            // record flock leaves the in-memory record as it
-            // was, not acknowledged-but-unpersisted.
-            let mut record = registry
-                .get(&owned_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            match attention {
-                Some(reason) => {
-                    record.requires_attention = Some(true);
-                    record.attention_reason = Some(reason);
-                    record.attention_timestamp = Some(Utc::now());
-                }
-                None => {
-                    record.requires_attention = Some(false);
-                    record.attention_reason = None;
-                }
-            }
-            record.touch();
-            registry.save_gated(&record, guard)?;
-            bus.publish(CoreEvent::Attention {
-                agent_id: owned_id,
-                reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
-            });
+            // Atomic per-id update: a gated refusal inside
+            // the record flock leaves the in-memory record
+            // as it was, not acknowledged-but-unpersisted.
+            registry.update_gated(
+                &owned_id,
+                guard,
+                |record| {
+                    match attention {
+                        Some(reason) => {
+                            record.requires_attention = Some(true);
+                            record.attention_reason = Some(reason);
+                            record.attention_timestamp = Some(Utc::now());
+                        }
+                        None => {
+                            record.requires_attention = Some(false);
+                            record.attention_reason = None;
+                        }
+                    }
+                    record.touch();
+                    Ok(true)
+                },
+                |record| {
+                    bus.publish(CoreEvent::Attention {
+                        agent_id: record.id.clone(),
+                        reason: attention.map(|r| format!("{r:?}")).unwrap_or_default(),
+                    });
+                },
+            )?;
             Ok(())
         })
         .await
@@ -12264,14 +12361,21 @@ impl AgentsCore {
         let snapshot = Self::registry_blocking_on(
             self.inner.registry.clone(),
             move |registry| -> Result<AgentRecord> {
-                let mut record = registry
-                    .get(&owned_id)
-                    .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-                record.archived_at = Some(Utc::now());
-                record.last_status = AgentStatus::Closed;
-                record.touch();
-                registry.save(&record)?;
-                bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+                let (record, _) = registry.update_gated(
+                    &owned_id,
+                    None,
+                    |record| {
+                        record.archived_at = Some(Utc::now());
+                        record.last_status = AgentStatus::Closed;
+                        record.touch();
+                        Ok(true)
+                    },
+                    |record| {
+                        bus.publish(CoreEvent::AgentState {
+                            agent_id: record.id.clone(),
+                        });
+                    },
+                )?;
                 Ok(record)
             },
         )
@@ -12313,19 +12417,26 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let bus = self.inner.bus.clone();
         self.registry_blocking_gated(guard, move |registry, guard| {
-            let mut record = registry
-                .get(&owned_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            label_remove_both(&mut record.labels, "parent-agent-id");
-            record
-                .labels
-                .remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
-            record
-                .labels
-                .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
-            record.touch();
-            registry.save_gated(&record, guard)?;
-            bus.publish(CoreEvent::AgentState { agent_id: owned_id });
+            registry.update_gated(
+                &owned_id,
+                guard,
+                |record| {
+                    label_remove_both(&mut record.labels, "parent-agent-id");
+                    record
+                        .labels
+                        .remove(agents_tools::agent_labels::LEGACY_PARENT_AGENT_ID_LABEL);
+                    record
+                        .labels
+                        .retain(|k, _| !agents_tools::agent_labels::is_open_agent_tab_label(k));
+                    record.touch();
+                    Ok(true)
+                },
+                |record| {
+                    bus.publish(CoreEvent::AgentState {
+                        agent_id: record.id.clone(),
+                    });
+                },
+            )?;
             Ok(())
         })
         .await
@@ -12538,16 +12649,23 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let owned_mode = mode_id.to_string();
         self.registry_blocking(move |registry| {
-            let mut record = registry
-                .get(&owned_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            record.last_mode_id = Some(owned_mode.clone());
-            record.config.get_or_insert_with(Default::default).mode_id = Some(owned_mode.clone());
-            if let Some(info) = &mut record.runtime_info {
-                info.mode_id = Some(owned_mode);
-            }
-            record.touch();
-            registry.save(&record)
+            registry
+                .update_gated(
+                    &owned_id,
+                    None,
+                    |record| {
+                        record.last_mode_id = Some(owned_mode.clone());
+                        record.config.get_or_insert_with(Default::default).mode_id =
+                            Some(owned_mode.clone());
+                        if let Some(info) = &mut record.runtime_info {
+                            info.mode_id = Some(owned_mode);
+                        }
+                        record.touch();
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map(|_| ())
         })
         .await
     }
@@ -12614,20 +12732,27 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let owned_model = model_id.map(str::to_string);
         self.registry_blocking(move |registry| {
-            let mut record = registry
-                .get(&owned_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            record.config.get_or_insert_with(Default::default).model = owned_model;
-            match &mut record.runtime_info {
-                Some(info) => info.model = effective_model,
-                // No stamp yet but a live session applied
-                // the selection: adopt its reported runtime
-                // so the wire model is the effective model
-                // (the default after a clear), not null.
-                None => record.runtime_info = live_runtime,
-            }
-            record.touch();
-            registry.save(&record)
+            registry
+                .update_gated(
+                    &owned_id,
+                    None,
+                    |record| {
+                        record.config.get_or_insert_with(Default::default).model = owned_model;
+                        match &mut record.runtime_info {
+                            Some(info) => info.model = effective_model,
+                            // No stamp yet but a live session
+                            // applied the selection: adopt its
+                            // reported runtime so the wire
+                            // model is the effective model (the
+                            // default after a clear), not null.
+                            None => record.runtime_info = live_runtime,
+                        }
+                        record.touch();
+                        Ok(true)
+                    },
+                    |_| {},
+                )
+                .map(|_| ())
         })
         .await
     }
@@ -13590,19 +13715,29 @@ impl AgentsCore {
             let owned_id = agent_id.to_string();
             let owned_handle = handle.clone();
             self.registry_blocking(move |registry| -> Result<()> {
-                if let Some(mut record) = registry.get(&owned_id) {
-                    if record.persistence.as_ref().map(|h| &h.session_id)
-                        != Some(&owned_handle.session_id)
-                    {
-                        if let Some(info) = record.runtime_info.as_mut() {
-                            info.session_id = Some(owned_handle.session_id.clone());
+                match registry.update_gated(
+                    &owned_id,
+                    None,
+                    |record| {
+                        if record.persistence.as_ref().map(|h| &h.session_id)
+                            != Some(&owned_handle.session_id)
+                        {
+                            if let Some(info) = record.runtime_info.as_mut() {
+                                info.session_id = Some(owned_handle.session_id.clone());
+                            }
+                            record.persistence = Some(owned_handle);
+                            record.touch();
+                            Ok(true)
+                        } else {
+                            Ok(false)
                         }
-                        record.persistence = Some(owned_handle);
-                        record.touch();
-                        registry.save(&record)?;
-                    }
+                    },
+                    |_| {},
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(AgentsError::AgentNotFound(_)) => Ok(()),
+                    Err(e) => Err(e),
                 }
-                Ok(())
             })
             .await?;
         }
@@ -13818,23 +13953,32 @@ impl AgentsCore {
             let owned_id = id.to_string();
             let adopt = self
                 .registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                    let Some(mut record) = registry.get(&owned_id) else {
-                        return Ok(None);
-                    };
-                    let previous = (
-                        record.persistence.clone(),
-                        record
-                            .runtime_info
-                            .as_ref()
-                            .map(|info| info.session_id.clone()),
+                    let mut previous = None;
+                    let result = registry.update_gated(
+                        &owned_id,
+                        guard,
+                        |record| {
+                            previous = Some((
+                                record.persistence.clone(),
+                                record
+                                    .runtime_info
+                                    .as_ref()
+                                    .map(|info| info.session_id.clone()),
+                            ));
+                            if let Some(info) = record.runtime_info.as_mut() {
+                                info.session_id = Some(handle.session_id.clone());
+                            }
+                            record.persistence = Some(handle);
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
                     );
-                    if let Some(info) = record.runtime_info.as_mut() {
-                        info.session_id = Some(handle.session_id.clone());
+                    match result {
+                        Ok(_) => Ok::<_, AgentsError>(previous),
+                        Err(AgentsError::AgentNotFound(_)) => Ok(None),
+                        Err(e) => Err(e),
                     }
-                    record.persistence = Some(handle);
-                    record.touch();
-                    registry.save_gated(&record, guard)?;
-                    Ok::<_, AgentsError>(Some(previous))
                 })
                 .await;
             match adopt {
@@ -13867,17 +14011,25 @@ impl AgentsCore {
                         Some((persistence, runtime_session)) => {
                             let owned_id = id.to_string();
                             self.registry_blocking(move |registry| -> Result<()> {
-                                if let Some(mut record) = registry.get(&owned_id) {
-                                    record.persistence = persistence;
-                                    if let (Some(info), Some(session_id)) =
-                                        (record.runtime_info.as_mut(), runtime_session)
-                                    {
-                                        info.session_id = session_id;
-                                    }
-                                    record.touch();
-                                    registry.save(&record)?;
+                                match registry.update_gated(
+                                    &owned_id,
+                                    None,
+                                    |record| {
+                                        record.persistence = persistence;
+                                        if let (Some(info), Some(session_id)) =
+                                            (record.runtime_info.as_mut(), runtime_session)
+                                        {
+                                            info.session_id = session_id;
+                                        }
+                                        record.touch();
+                                        Ok(true)
+                                    },
+                                    |_| {},
+                                ) {
+                                    Ok(_) => Ok(()),
+                                    Err(AgentsError::AgentNotFound(_)) => Ok(()),
+                                    Err(e) => Err(e),
                                 }
-                                Ok(())
                             })
                             .await
                             .is_ok()
@@ -14688,12 +14840,16 @@ impl AgentsCore {
         let owned_id = id.to_string();
         let snapshot = self
             .registry_blocking_gated(guard, move |registry, guard| -> Result<AgentRecord> {
-                let mut record = registry
-                    .get(&owned_id)
-                    .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-                record.metadata = metadata;
-                record.touch();
-                registry.save_gated(&record, guard)?;
+                let (record, _) = registry.update_gated(
+                    &owned_id,
+                    guard,
+                    |record| {
+                        record.metadata = metadata;
+                        record.touch();
+                        Ok(true)
+                    },
+                    |_| {},
+                )?;
                 Ok(record)
             })
             .await?;
@@ -14727,16 +14883,24 @@ impl AgentsCore {
         self.require_writable("set_notify_on_finish")?;
         let owned_id = id.to_string();
         self.registry_blocking_gated(guard, move |registry, guard| {
-            let mut record = registry
-                .get(&owned_id)
-                .ok_or_else(|| AgentsError::AgentNotFound(owned_id.clone()))?;
-            if notify {
-                label_remove_both(&mut record.labels, "notify-on-finish");
-            } else {
-                label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
-            }
-            record.touch();
-            registry.save_gated(&record, guard)?;
+            let (record, _) = registry.update_gated(
+                &owned_id,
+                guard,
+                |record| {
+                    if notify {
+                        label_remove_both(&mut record.labels, "notify-on-finish");
+                    } else {
+                        label_insert_both(
+                            &mut record.labels,
+                            "notify-on-finish",
+                            "false".to_string(),
+                        );
+                    }
+                    record.touch();
+                    Ok(true)
+                },
+                |_| {},
+            )?;
             Ok(record)
         })
         .await
@@ -15246,17 +15410,24 @@ impl AgentsCore {
                 let owned_id = agent_id.clone();
                 let owned_workspace = workspace_id.to_string();
                 let stamped = self
-                    .registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                        if let Some(mut record) = registry.get(&owned_id) {
-                            label_insert_both(
-                                &mut record.labels,
-                                "archived-by-workspace",
-                                owned_workspace,
-                            );
-                            record.touch();
-                            registry.save_gated(&record, guard)?;
-                        }
-                        Ok::<(), AgentsError>(())
+                    .registry_blocking_gated(guard.cloned(), move |registry, guard| match registry
+                        .update_gated(
+                            &owned_id,
+                            guard,
+                            |record| {
+                                label_insert_both(
+                                    &mut record.labels,
+                                    "archived-by-workspace",
+                                    owned_workspace,
+                                );
+                                record.touch();
+                                Ok(true)
+                            },
+                            |_| {},
+                        ) {
+                        Ok(_) => Ok::<(), AgentsError>(()),
+                        Err(AgentsError::AgentNotFound(_)) => Ok(()),
+                        Err(e) => Err(e),
                     })
                     .await;
                 if let Err(e) = stamped {
@@ -15692,15 +15863,23 @@ impl AgentsCore {
             let bus = self.inner.bus.clone();
             let result = self
                 .registry_blocking(move |registry| -> Result<()> {
-                    if let Some(mut record) = registry.get(&owned_id) {
-                        record.archived_at = Some(Utc::now());
-                        label_insert_both(
-                            &mut record.labels,
-                            "archived-by-workspace",
-                            owned_workspace,
-                        );
-                        record.touch();
-                        registry.save(&record)?;
+                    match registry.update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            record.archived_at = Some(Utc::now());
+                            label_insert_both(
+                                &mut record.labels,
+                                "archived-by-workspace",
+                                owned_workspace,
+                            );
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
+                    ) {
+                        Ok(_) | Err(AgentsError::AgentNotFound(_)) => {}
+                        Err(e) => return Err(e),
                     }
                     bus.publish(CoreEvent::AgentState { agent_id: owned_id });
                     Ok(())
@@ -15797,11 +15976,19 @@ impl AgentsCore {
             let owned_id = agent_id.clone();
             let bus = self.inner.bus.clone();
             self.registry_blocking_gated(guard.cloned(), move |registry, guard| {
-                if let Some(mut record) = registry.get(&owned_id) {
-                    record.archived_at = None;
-                    label_remove_both(&mut record.labels, "archived-by-workspace");
-                    record.touch();
-                    registry.save_gated(&record, guard)?;
+                match registry.update_gated(
+                    &owned_id,
+                    guard,
+                    |record| {
+                        record.archived_at = None;
+                        label_remove_both(&mut record.labels, "archived-by-workspace");
+                        record.touch();
+                        Ok(true)
+                    },
+                    |_| {},
+                ) {
+                    Ok(_) | Err(AgentsError::AgentNotFound(_)) => {}
+                    Err(e) => return Err(e),
                 }
                 bus.publish(CoreEvent::AgentState { agent_id: owned_id });
                 Ok::<(), AgentsError>(())
@@ -24295,9 +24482,16 @@ mod start_mode_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let timeline = core.timeline_snapshot(&parent.id).await;
-            if timeline
-                .iter()
-                .any(|item| format!("{:?}", item.kind).contains("finished its work"))
+            // Wait for the finish turn to settle too: staging
+            // `Running` before its settle save lands would
+            // let the settle overwrite the staged status.
+            let settled = core
+                .snapshot(&parent.id)
+                .is_some_and(|s| s.record.last_status == AgentStatus::Idle);
+            if settled
+                && timeline
+                    .iter()
+                    .any(|item| format!("{:?}", item.kind).contains("finished its work"))
             {
                 break;
             }
@@ -31919,7 +32113,6 @@ mod queue_track_tests {
         // cancelled and keeps the id lock.
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        let attempts_before = registry.save_attempts();
         let second_core = core.clone();
         let second_id = f.agent_id.clone();
         let second = tokio::spawn(async move {
@@ -31927,15 +32120,14 @@ mod queue_track_tests {
                 .set_agent_metadata(&second_id, metadata("second"))
                 .await
         });
-        for _ in 0..400 {
-            if registry.save_attempts() > attempts_before {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        // The second save queues on the id lock behind the
+        // dropped first (its save attempt only counts once
+        // the lock is acquired, so probe by time + lock
+        // state: it cannot finish while the flock is held).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(
-            registry.save_attempts() > attempts_before,
-            "second save never entered save_gated"
+            registry.id_lock_held(&f.agent_id),
+            "id lock released while first save still wedged"
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(1),

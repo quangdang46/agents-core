@@ -6041,7 +6041,7 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
         home.path().to_string_lossy().into_owned(),
     );
     seeded.last_status = AgentStatus::Running;
-    let mut registry = AgentRegistry::new(home.path().to_path_buf());
+    let registry = AgentRegistry::new(home.path().to_path_buf());
     let seeded = registry.insert(seeded).unwrap();
     let record_path = registry.path_for(&seeded);
     let record_bytes = std::fs::read(&record_path).unwrap();
@@ -7029,7 +7029,7 @@ fn refused_bind_has_no_primary_side_effects() {
         home.path().to_string_lossy().into_owned(),
     );
     seeded.last_status = AgentStatus::Running;
-    let mut registry = AgentRegistry::new(home.path().to_path_buf());
+    let registry = AgentRegistry::new(home.path().to_path_buf());
     let seeded = registry.insert(seeded).unwrap();
     let record_path = registry.path_for(&seeded);
     let record_bytes = std::fs::read(&record_path).unwrap();

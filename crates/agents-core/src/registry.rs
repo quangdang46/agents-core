@@ -315,6 +315,11 @@ impl AgentRegistry {
     /// creates without persisting.
     #[cfg(test)]
     pub(crate) fn mutate_record_for_test(&self, id: &str, f: impl FnOnce(&mut AgentRecord)) {
+        // Under the id lock, like a real update: staging a
+        // state must serialize against in-flight saves
+        // instead of landing between their clone and save.
+        let lock = self.id_lock(id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
         let shard = self.shard(id).expect("mutate_record_for_test: unknown id");
         f(&mut shard.lock().expect("agent shard lock poisoned").record);
     }
@@ -916,11 +921,49 @@ impl AgentRegistry {
     /// conflicts and refreshes instead of overwriting the
     /// newer commit with its stale copy.
     pub fn save_gated(&self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
+        let lock = self.id_lock(&record.id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        self.save_locked(record, guard)
+    }
+
+    /// Atomic per-id read-modify-write: clone the committed
+    /// record, mutate it, and save it, all under the id
+    /// lock, so a concurrent same-id save cannot land
+    /// between the clone and the save and be overwritten by
+    /// the stale clone (the failure mode sharding would
+    /// otherwise open versus the old global lock). The
+    /// mutation reports whether it changed anything; an
+    /// unchanged record saves nothing. `after_save` runs
+    /// under the id lock after a successful save, for
+    /// publish-after-save ordering. Returns the record as
+    /// saved (or as read, when unchanged) and whether a
+    /// save landed.
+    pub fn update_gated(
+        &self,
+        id: &str,
+        guard: Option<&CommitGuard>,
+        mutate: impl FnOnce(&mut AgentRecord) -> Result<bool>,
+        after_save: impl FnOnce(&AgentRecord),
+    ) -> Result<(AgentRecord, bool)> {
+        let lock = self.id_lock(id);
+        let _id_guard = lock.lock().expect("agent id lock poisoned");
+        let mut record = self
+            .get(id)
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if !mutate(&mut record)? {
+            return Ok((record, false));
+        }
+        self.save_locked(&record, guard)?;
+        after_save(&record);
+        Ok((record, true))
+    }
+
+    /// [`Self::save_gated`] body with the id lock already
+    /// held by the caller.
+    fn save_locked(&self, record: &AgentRecord, guard: Option<&CommitGuard>) -> Result<()> {
         #[cfg(test)]
         self.save_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let lock = self.id_lock(&record.id);
-        let _id_guard = lock.lock().expect("agent id lock poisoned");
         let Some(shard) = self.shard(&record.id) else {
             return Err(AgentsError::AgentNotFound(record.id.clone()));
         };
@@ -1761,5 +1804,57 @@ mod tests {
         let on_disk: AgentRecord =
             serde_json::from_str(&std::fs::read_to_string(reg.path_for(&newer)).unwrap()).unwrap();
         assert_eq!(on_disk.title.as_deref(), Some("newer"));
+    }
+
+    /// Loop 59 H1: concurrent per-id updates each read the
+    /// freshest record under the id lock, so two updates
+    /// touching different fields both land — the stale-clone
+    /// lost-update the sharded get→save window would open.
+    #[test]
+    fn concurrent_updates_for_one_agent_do_not_lose_fields() {
+        let dir = tmp_home();
+        let reg = Arc::new(AgentRegistry::new(dir.path()));
+        reg.insert(AgentRecord::new(
+            "a".into(),
+            "codex".into(),
+            "/tmp/w".into(),
+        ))
+        .unwrap();
+        let reg_title = reg.clone();
+        let reg_mode = reg.clone();
+        let t1 = std::thread::spawn(move || {
+            reg_title.update_gated(
+                "a",
+                None,
+                |record| {
+                    record.title = Some("titled".into());
+                    record.touch();
+                    Ok(true)
+                },
+                |_| {},
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            reg_mode.update_gated(
+                "a",
+                None,
+                |record| {
+                    record.last_mode_id = Some("plan".into());
+                    record.touch();
+                    Ok(true)
+                },
+                |_| {},
+            )
+        });
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        let record = reg.get("a").unwrap();
+        assert_eq!(record.title.as_deref(), Some("titled"));
+        assert_eq!(record.last_mode_id.as_deref(), Some("plan"));
+        // Unchanged updates save nothing.
+        let attempts = reg.save_attempts();
+        let (_, saved) = reg.update_gated("a", None, |_| Ok(false), |_| {}).unwrap();
+        assert!(!saved);
+        assert_eq!(reg.save_attempts(), attempts);
     }
 }
