@@ -20,16 +20,6 @@ use crate::error::{AgentsError, Result};
 /// A provider id. `AgentProvider = string` in TS.
 pub type AgentProvider = String;
 
-/// Built-in provider ids (see `docs/architecture.md`).
-pub const PROVIDER_CLAUDE: &str = "claude";
-pub const PROVIDER_CODEX: &str = "codex";
-pub const PROVIDER_COPILOT: &str = "copilot";
-pub const PROVIDER_OPENCODE: &str = "opencode";
-pub const PROVIDER_PI: &str = "pi";
-pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
-pub const PROVIDER_MUSE: &str = "muse";
-/// Generic ACP provider (Cursor, Kimi, Kiro, Trae, …).
-pub const PROVIDER_ACP: &str = "acp";
 /// In-process fake used by tests and `agents run --provider mock`.
 pub const PROVIDER_MOCK: &str = "mock";
 
@@ -1588,44 +1578,24 @@ pub fn validate_known_provider_options(
 /// Deep-merge `providerOptions`: the agent's options over the
 /// provider defaults (docs/custom-providers.md). Plain objects
 /// merge recursively; arrays, scalars, and `null` replace the
-/// base value. Mirrors the contract-tested kernel helper
+/// base value. Delegates to the contract-tested kernel helper
 /// (`agents-provider-model::provider_options::merge_provider_options`);
-/// duplicated here because `agents-core` does not depend on the
-/// kernel crates. An empty result is `None`.
+/// this adapter only converts the core's `HashMap` shape and
+/// maps an empty result to `None`.
 pub fn merge_provider_options(
     base: Option<&HashMap<String, Value>>,
     over: Option<&HashMap<String, Value>>,
 ) -> Option<HashMap<String, Value>> {
-    fn merge_value(base: &Value, over: &Value) -> Value {
-        match (base.as_object(), over.as_object()) {
-            (Some(base), Some(over)) => {
-                let mut merged = base.clone();
-                for (key, value) in over {
-                    let value = match merged.get(key) {
-                        Some(previous) => merge_value(previous, value),
-                        None => value.clone(),
-                    };
-                    merged.insert(key.clone(), value);
-                }
-                Value::Object(merged)
-            }
-            _ => over.clone(),
-        }
-    }
-    let mut merged: HashMap<String, Value> = base.cloned().unwrap_or_default();
-    if let Some(over) = over {
-        for (key, value) in over {
-            let value = match merged.get(key) {
-                Some(previous) => merge_value(previous, value),
-                None => value.clone(),
-            };
-            merged.insert(key.clone(), value);
-        }
-    }
-    if merged.is_empty() {
-        None
-    } else {
-        Some(merged)
+    let to_value = |map: Option<&HashMap<String, Value>>| {
+        map.map(|m| Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
+    };
+    let merged = agents_provider_model::provider_options::merge_provider_options(
+        to_value(base).as_ref(),
+        to_value(over).as_ref(),
+    )?;
+    match merged {
+        Value::Object(map) if !map.is_empty() => Some(map.into_iter().collect()),
+        _ => None,
     }
 }
 
@@ -2417,6 +2387,34 @@ mod tests {
         assert_eq!(merged["cleared"], Value::Null, "null replaces (unset)");
         assert_eq!(merge_provider_options(None, None), None);
         assert_eq!(merge_provider_options(Some(&HashMap::new()), None), None);
+        // Characterization pins for the kernel delegation:
+        // three-level deep merge, scalar replaces object,
+        // object replaces scalar, empty over keeps base.
+        let deep_base: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "l1": { "l2": { "keep": 1, "swap": { "old": true } }, "scalar": 5 }
+        }))
+        .unwrap();
+        let deep_over: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "l1": { "l2": { "swap": "flat", "added": 2 }, "scalar": { "now": "object" } }
+        }))
+        .unwrap();
+        let deep = merge_provider_options(Some(&deep_base), Some(&deep_over)).unwrap();
+        assert_eq!(
+            deep["l1"],
+            serde_json::json!({
+                "l2": { "keep": 1, "swap": "flat", "added": 2 },
+                "scalar": { "now": "object" }
+            })
+        );
+        assert_eq!(
+            merge_provider_options(Some(&deep_base), Some(&HashMap::new())),
+            Some(deep_base.clone())
+        );
+        assert_eq!(
+            merge_provider_options(None, Some(&HashMap::new())),
+            None,
+            "empty result is None"
+        );
         // Unknown-key error names the first unknown key in sorted order.
         let unknown: HashMap<String, Value> =
             serde_json::from_value(serde_json::json!({ "zeta": 1, "alpha": 2 })).unwrap();

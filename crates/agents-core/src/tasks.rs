@@ -137,7 +137,8 @@ impl<'de> Deserialize<'de> for ProviderSwitch {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum ProviderSwitchWire {
-            // COMPAT(provider-switch-string): rows persisted before
+            // COMPAT(provider-switch-string): added in v0.1 (Rust
+            // port), remove after 2027-06-01. Rows persisted before
             // the switch carried settings stored the bare target id.
             Target(String),
             Object(ProviderSwitchObject),

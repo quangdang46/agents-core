@@ -196,12 +196,6 @@ impl ProviderRegistry {
         self.register(client);
     }
 
-    /// Set/replace display metadata for a registered (or
-    /// about-to-be-registered) provider id.
-    pub fn set_metadata(&mut self, provider: &str, metadata: ProviderMetadata) {
-        self.metadata.insert(provider.to_string(), metadata);
-    }
-
     pub fn metadata(&self, provider: &str) -> Option<&ProviderMetadata> {
         self.metadata.get(provider)
     }
@@ -7670,17 +7664,20 @@ impl AgentsCore {
         ) {
             return;
         }
-        if self.queue_freeze_error(id).await.is_some() {
-            return;
-        }
-        let persist_lock = self.queue_persist_lock(id).await;
-        let _persist_guard = persist_lock.lock().await;
-        let id_owned = id.to_string();
-        if let Some(Err(e)) = self
-            .sqlite_blocking(move |sqlite| sqlite.delete_queue_recipient(&id_owned))
-            .await
+        #[cfg(feature = "sqlite")]
         {
-            eprintln!("warning: queue recipient delete for agent {id} failed: {e}");
+            if self.queue_freeze_error(id).await.is_some() {
+                return;
+            }
+            let persist_lock = self.queue_persist_lock(id).await;
+            let _persist_guard = persist_lock.lock().await;
+            let id_owned = id.to_string();
+            if let Some(Err(e)) = self
+                .sqlite_blocking(move |sqlite| sqlite.delete_queue_recipient(&id_owned))
+                .await
+            {
+                eprintln!("warning: queue recipient delete for agent {id} failed: {e}");
+            }
         }
     }
 
@@ -17279,7 +17276,10 @@ impl AgentsCore {
                         // an invalid cron must quarantine (warn +
                         // skip, file left in place), never fire at
                         // the wrong time, spin due-immediately, or
-                        // silently never fire.
+                        // silently never fire. Cadence validation
+                        // here is structural only: the MIN_EVERY_MS
+                        // floor is admission-only, so a legacy
+                        // below-floor interval still loads.
                         // A non-UTF-8 stem previously read as ""
                         // and matched an empty-id record, loading
                         // a schedule under the empty id. Neither
@@ -17771,7 +17771,7 @@ impl AgentsCore {
             validate_schedule_name(name.as_deref())?;
         }
         if let Some(cadence) = &update.cadence {
-            cadence.validate()?;
+            cadence.validate_admission()?;
         }
         if let Some(prompt) = update.prompt.as_deref() {
             validate_schedule_prompt(prompt)?;
@@ -18545,12 +18545,6 @@ impl AgentsCore {
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
         self.require_writable("save_daemon_config")?;
         self.inner.config_store.save_typed(config)
-    }
-
-    /// [`Self::save_daemon_config`] on the blocking pool.
-    pub async fn save_daemon_config_async(&self, config: DaemonConfig) -> Result<()> {
-        self.require_writable("save_daemon_config")?;
-        self.inner.config_store.save_typed_async(config).await
     }
 
     /// Redacted config read view (`daemon.config.get`):
@@ -23095,6 +23089,84 @@ mod schedule_safety_tests {
             assert_eq!(loaded.len(), 1);
             assert!(loaded.iter().all(|s| !s.id.is_empty()));
         }
+    }
+
+    #[tokio::test]
+    async fn load_schedules_keeps_below_floor_legacy_schedule_and_fires_it() {
+        let home = tempfile::tempdir().unwrap();
+        let writer = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let created = writer
+            .create_schedule(
+                "legacy below floor".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let mut legacy = created.clone();
+        legacy.cadence = ScheduleCadence::Every { every_ms: 500 };
+        legacy.created_at = Utc::now() - chrono::Duration::seconds(2);
+        legacy.updated_at = legacy.created_at;
+        legacy.next_run_at = Some(legacy.created_at + chrono::Duration::milliseconds(500));
+        legacy.max_runs = Some(1);
+        writer.persist_schedule(&legacy).unwrap();
+
+        // A fresh core exercises the daemon's real schedule load
+        // path, including its invalid-file skip decision.
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.load_schedules().await.unwrap();
+        let loaded = core
+            .get_schedule(&legacy.id)
+            .await
+            .expect("below-floor legacy schedule was skipped on load");
+        assert_eq!(loaded.cadence, ScheduleCadence::Every { every_ms: 500 });
+        assert_eq!(loaded.status, ScheduleStatus::Active);
+        assert!(loaded.next_run_at.is_some());
+
+        core.tick_schedules(Utc::now()).await;
+        for _ in 0..100 {
+            if core.inner.schedule_running.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let fired = core.get_schedule(&legacy.id).await.unwrap();
+        assert_eq!(fired.total_runs, 1, "legacy schedule was not claimed");
+        assert_eq!(fired.runs.len(), 1, "legacy schedule did not fire");
+
+        // Admission still applies to writes: a non-cadence
+        // update can maintain the legacy record, but replacing
+        // its cadence with another below-floor value is refused.
+        let renamed = core
+            .update_schedule(
+                &legacy.id,
+                ScheduleUpdate {
+                    name: Some(Some("legacy renamed".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.cadence, ScheduleCadence::Every { every_ms: 500 });
+        let err = core
+            .update_schedule(
+                &legacy.id,
+                ScheduleUpdate {
+                    cadence: Some(ScheduleCadence::Every { every_ms: 500 }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentsError::InvalidConfig(_))
+                && err.to_string().contains("everyMs must be between 1000"),
+            "{err:?}"
+        );
+        assert_eq!(
+            core.get_schedule(&legacy.id).await.unwrap().cadence,
+            ScheduleCadence::Every { every_ms: 500 }
+        );
     }
 
     #[test]

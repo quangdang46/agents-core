@@ -21,6 +21,15 @@ use std::collections::HashMap;
 /// the `as i64` cast / date addition in `next_after`.
 pub const MAX_EVERY_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 
+/// Smallest rolling interval accepted for a new or updated
+/// schedule: 1s. Sub-second values are never meaningful —
+/// the daemon ticks every 15s and coalesces missed intervals
+/// — they only manufacture a permanently-due schedule that
+/// re-arms every tick. This is an admission floor only: a
+/// persisted value from 1 through this floor still loads and
+/// fires, while 0 remains structurally invalid.
+pub const MIN_EVERY_MS: u64 = 1_000;
+
 /// Largest accepted schedule prompt. The schedule record is a
 /// state file read back capped at
 /// [`crate::MAX_STATE_FILE_BYTES`]; a prompt near/over that
@@ -644,7 +653,7 @@ impl Schedule {
     pub fn new(prompt: String, cadence: ScheduleCadence, target: ScheduleTarget) -> Result<Self> {
         validate_schedule_prompt(&prompt)?;
         target.validate_admission()?;
-        cadence.validate()?;
+        cadence.validate_admission()?;
         let now = Utc::now();
         // next_run_at is computed at creation, not left null
         // until the first tick settles it.
@@ -876,6 +885,12 @@ impl Schedule {
 }
 
 impl ScheduleCadence {
+    /// Structural validation for a cadence already persisted
+    /// on disk. This preserves the pre-floor load contract:
+    /// cron expressions/timezones must be executable, and a
+    /// rolling interval must be nonzero and no larger than
+    /// [`MAX_EVERY_MS`]. A legacy `everyMs` below
+    /// [`MIN_EVERY_MS`] therefore still loads and fires.
     pub fn validate(&self) -> Result<()> {
         match self {
             ScheduleCadence::Cron {
@@ -908,6 +923,23 @@ impl ScheduleCadence {
                 Ok(())
             }
         }
+    }
+
+    /// Admission validation for creating a schedule or
+    /// replacing its cadence: structural validation plus the
+    /// [`MIN_EVERY_MS`] floor. Persisted cadences use
+    /// [`Self::validate`] instead so an upgrade does not
+    /// quarantine a schedule that was valid when written.
+    pub fn validate_admission(&self) -> Result<()> {
+        self.validate()?;
+        if let ScheduleCadence::Every { every_ms } = self {
+            if *every_ms < MIN_EVERY_MS {
+                return Err(AgentsError::InvalidConfig(format!(
+                    "everyMs must be between {MIN_EVERY_MS} and {MAX_EVERY_MS}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Next fire time strictly after `from`.
@@ -1869,11 +1901,41 @@ mod tests {
     }
 
     #[test]
+    fn every_ms_floor_is_admission_only() {
+        let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
+        // Sub-second rolling intervals are pathological for a
+        // new schedule: the daemon ticks every 15s and
+        // coalesces, so they only manufacture a
+        // permanently-due schedule.
+        assert!(every(1).validate_admission().is_err());
+        assert!(every(999).validate_admission().is_err());
+        assert!(every(1_000).validate_admission().is_ok());
+        assert!(Schedule::new(
+            "below floor".into(),
+            every(500),
+            ScheduleTarget::Agent {
+                agent_id: "a1".into(),
+            },
+        )
+        .is_err());
+        // The same values remain structurally valid when read
+        // back from disk, so a schedule written before the
+        // floor existed still loads and computes a next fire.
+        assert!(every(1).validate().is_ok());
+        assert!(every(500).validate().is_ok());
+        assert!(every(999).validate().is_ok());
+        let from = Utc.with_ymd_and_hms(2026, 12, 11, 9, 0, 0).unwrap();
+        assert!(every(500).next_after(from).is_some());
+    }
+
+    #[test]
     fn every_ms_bound_and_checked_next_after() {
         let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
         assert!(every(1).validate().is_ok());
+        assert!(every(MIN_EVERY_MS).validate().is_ok());
         assert!(every(MAX_EVERY_MS).validate().is_ok());
         assert!(every(0).validate().is_err());
+        assert!(every(0).validate_admission().is_err());
         assert!(every(MAX_EVERY_MS + 1).validate().is_err());
         assert!(every(u64::MAX).validate().is_err());
         let from = Utc.with_ymd_and_hms(2026, 12, 11, 9, 0, 0).unwrap();

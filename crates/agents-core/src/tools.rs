@@ -62,13 +62,6 @@ impl ToolCatalog {
         out
     }
 
-    pub fn list_group(&self, group: &str) -> Vec<&ToolDefinition> {
-        self.list()
-            .into_iter()
-            .filter(|t| t.group.as_deref() == Some(group))
-            .collect()
-    }
-
     /// Apply a tool policy (global + per-provider): disabled groups/tools
     /// are omitted. Absent policy means everything is enabled.
     pub fn filtered(&self, policy: &ToolPolicy) -> Vec<&ToolDefinition> {

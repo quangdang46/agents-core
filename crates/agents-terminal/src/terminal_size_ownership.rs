@@ -8,8 +8,9 @@
 //! `applyTerminalSize` decision (accept/reject + claim + resize needed) is
 //! the pure part.
 
-/// `resolveTerminalSizeIntent`; absent intent defaults to `"claim"`
-/// (COMPAT(terminalSizeOwnership), v0.2.6).
+/// `resolveTerminalSizeIntent`; absent intent defaults to `"claim"`.
+/// COMPAT(terminalSizeOwnership): added in v0.2.6, remove after
+/// 2027-06-01.
 pub fn resolve_terminal_size_intent(intent: Option<&str>) -> &'static str {
     match intent {
         Some("update") => "update",

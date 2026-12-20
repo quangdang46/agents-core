@@ -128,10 +128,6 @@ impl AuthorityEpochSnapshot {
         Self { epoch, captured }
     }
 
-    pub fn from_parts(epoch: Arc<AtomicU64>, captured: u64) -> Self {
-        Self { epoch, captured }
-    }
-
     pub fn is_current(&self) -> bool {
         self.epoch.load(Ordering::SeqCst) == self.captured
     }
@@ -151,20 +147,6 @@ impl CommitGuard {
     pub fn new(gate: Arc<CommitGate>, authority: AuthorityEpochSnapshot) -> Self {
         Self {
             gate: Some(gate),
-            authority: Some(authority),
-        }
-    }
-
-    pub fn gate_only(gate: Arc<CommitGate>) -> Self {
-        Self {
-            gate: Some(gate),
-            authority: None,
-        }
-    }
-
-    pub fn authority_only(authority: AuthorityEpochSnapshot) -> Self {
-        Self {
-            gate: None,
             authority: Some(authority),
         }
     }

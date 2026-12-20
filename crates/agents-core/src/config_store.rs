@@ -363,12 +363,6 @@ impl DaemonConfigStore {
         self.run_blocking(|store| store.get()).await
     }
 
-    /// [`Self::save_typed`] on the blocking pool.
-    pub async fn save_typed_async(self: &Arc<Self>, config: DaemonConfig) -> Result<()> {
-        self.run_blocking(move |store| store.save_typed(&config))
-            .await
-    }
-
     /// [`Self::apply_patch`] on the blocking pool.
     pub async fn apply_patch_async(self: &Arc<Self>, patch: Value) -> Result<ConfigPatchResult> {
         self.apply_patch_gated_async(patch, None).await

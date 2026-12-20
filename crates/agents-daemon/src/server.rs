@@ -1823,8 +1823,9 @@ async fn fanout_loop(
             // Serialize once into shared bytes: every recipient
             // clones the `Utf8Bytes` handle, not the frame.
             // COMPAT(timelineRewindOperations): added in v0.1 (Rust
-            // daemon); clients without the feature learn of a
-            // retirement through the range-less `agent.timeline.retired`
+            // daemon), remove after 2027-06-01. Clients without the
+            // feature learn of a retirement through the range-less
+            // `agent.timeline.retired`
             // and refetch, so it is sent beside the ranged
             // `agent.timeline.rewind` until those clients are gone.
             let mut texts: Vec<Utf8Bytes> =

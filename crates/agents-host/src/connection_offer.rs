@@ -1,5 +1,7 @@
 //! Port of `packages/protocol/src/connection-offer-wire.ts`.
-//! COMPAT(relayProtectedSecurity) preserved.
+//! COMPAT(relayProtectedSecurity): added in v0.1 (Rust port),
+//! remove after 2027-06-01. The legacy security-mode spelling
+//! is accepted on decode until then.
 
 use serde_json::{Map, Value};
 
