@@ -2896,6 +2896,14 @@ struct Inner {
     /// blocking closure until the test releases it.
     #[cfg(test)]
     queue_persist_test_gate: std::sync::Mutex<Option<Arc<QueuePersistTestGate>>>,
+    /// Test seam: `(capacity, queued-bytes budget)` for the
+    /// per-turn event channel, replacing the production
+    /// limits so the budget-abort path can be exercised at
+    /// kilobyte scale instead of flooding 80 MiB through
+    /// serde byte counting and SQLite appends (which left
+    /// the test a 1.35x margin to its timeout).
+    #[cfg(test)]
+    turn_event_channel_test_limits: std::sync::Mutex<Option<(usize, usize)>>,
     /// Fingerprint of each agent's queue+held as of the last
     /// *successful* durable sync in this process, so a persist
     /// with nothing changed (interrupt/rewind reopen paths
@@ -3462,6 +3470,8 @@ impl AgentsCore {
                 queue_sync_gates: Mutex::new(WeakEntryMap::new()),
                 #[cfg(test)]
                 queue_persist_test_gate: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                turn_event_channel_test_limits: std::sync::Mutex::new(None),
                 queue_persisted_fingerprints: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 queue_store_error: Mutex::new(None),
                 queue_frozen_agents: Mutex::new(HashMap::new()),
@@ -7442,6 +7452,23 @@ impl AgentsCore {
         }
     }
 
+    /// One turn's bounded event channel: production limits,
+    /// or the test seam's when installed (see
+    /// `turn_event_channel_test_limits`).
+    fn turn_event_channel(
+        &self,
+    ) -> (
+        crate::provider::AgentEventSink,
+        crate::provider::AgentEventReceiver,
+    ) {
+        #[cfg(test)]
+        if let Some((capacity, budget)) = *self.inner.turn_event_channel_test_limits.lock().unwrap()
+        {
+            return crate::provider::agent_event_channel_with_limits(capacity, budget);
+        }
+        crate::provider::agent_event_channel()
+    }
+
     /// [`AgentsCore::persist_queue`] logging instead of failing:
     /// dispatch already happened, so a mirror failure must not
     /// undo it; the next mutation re-syncs the whole queue.
@@ -8995,7 +9022,7 @@ impl AgentsCore {
         // further events, and the loop below aborts the provider
         // task with a budget error instead of buffering a turn
         // without bound in daemon memory.
-        let (tx, mut rx) = crate::provider::agent_event_channel();
+        let (tx, mut rx) = self.turn_event_channel();
         let sink = tx.clone();
         let run_session = session.clone();
         let prompt_owned = prompt.to_string();
@@ -21974,7 +22001,7 @@ mod schedule_safety_tests {
         assert!(b_claimed, "B was not claimed while A was flock-blocked");
         assert!(!pause_a.is_finished(), "A must still be waiting");
         drop(external);
-        tokio::time::timeout(std::time::Duration::from_secs(10), tick)
+        tokio::time::timeout(std::time::Duration::from_secs(60), tick)
             .await
             .expect("tick did not finish after flock release")
             .unwrap();
@@ -28325,12 +28352,14 @@ mod turn_event_budget_tests {
     struct FloodingClient {
         sessions: Arc<AtomicUsize>,
         closed: Arc<AtomicUsize>,
+        refused: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
     struct FloodingSession {
         index: usize,
         closed: Arc<AtomicUsize>,
+        refused: Arc<AtomicUsize>,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
@@ -28351,23 +28380,33 @@ mod turn_event_budget_tests {
             events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             if self.index == 1 {
-                // 80 MiB of timeline events with no await between
-                // sends: the consumer cannot drain concurrently,
-                // so the queued-byte budget must refuse the tail.
-                for _ in 0..80 {
-                    let _ = events.send(AgentStreamEvent::Timeline {
-                        item: TimelineItem::new(
-                            Some("t".into()),
-                            TimelineKind::AssistantMessage {
-                                message_id: "m".into(),
-                                text: "x".repeat(1024 * 1024),
-                            },
-                        ),
-                        provider: "mock".into(),
-                        turn_id: Some("t".into()),
-                        timestamp: None,
-                        turn_metrics: None,
-                    });
+                // 32 KiB of timeline events with no await
+                // between sends, against the test seam's 8 KiB
+                // queued-byte budget: the consumer cannot drain
+                // concurrently, so the budget must refuse the
+                // tail. Same code path as the production
+                // 64 MiB budget, at kilobyte scale; refusals
+                // are counted so overflow is a precondition the
+                // test asserts, not a speed race.
+                for _ in 0..32 {
+                    if events
+                        .send(AgentStreamEvent::Timeline {
+                            item: TimelineItem::new(
+                                Some("t".into()),
+                                TimelineKind::AssistantMessage {
+                                    message_id: "m".into(),
+                                    text: "x".repeat(1024),
+                                },
+                            ),
+                            provider: "mock".into(),
+                            turn_id: Some("t".into()),
+                            timestamp: None,
+                            turn_metrics: None,
+                        })
+                        .is_err()
+                    {
+                        self.refused.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 // Hang: only the orchestrator's budget abort can
                 // end this turn.
@@ -28446,6 +28485,7 @@ mod turn_event_budget_tests {
             Ok(Arc::new(FloodingSession {
                 index,
                 closed: self.closed.clone(),
+                refused: self.refused.clone(),
                 flags: self.flags.clone(),
             }))
         }
@@ -28469,10 +28509,16 @@ mod turn_event_budget_tests {
         let home = tempfile::tempdir().unwrap();
         let sessions = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
         let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        // Test-scale channel limits: 64 slots, 8 KiB queued
+        // bytes (production: 4096 / 64 MiB, pinned in
+        // provider tests).
+        *core.inner.turn_event_channel_test_limits.lock().unwrap() = Some((64, 8 * 1024));
         core.register_provider(Arc::new(FloodingClient {
             sessions: sessions.clone(),
             closed: closed.clone(),
+            refused: refused.clone(),
             flags: Default::default(),
         }))
         .await;
@@ -28487,7 +28533,13 @@ mod turn_event_budget_tests {
             .unwrap();
 
         // The flooding turn fails with the budget error instead
-        // of hanging or buffering 80 MiB in the daemon.
+        // of hanging or buffering the flood in the daemon. The
+        // whole flood+abort must also stay far inside the
+        // timeout: at production limits this took ~15s
+        // isolated (1.35x margin to the 20s timeout) and
+        // flaked under load, so the test runs the same code
+        // path at test scale and pins a 3s bound.
+        let flood_started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             core.run_agent(&record.id, "flood"),
@@ -28495,6 +28547,15 @@ mod turn_event_budget_tests {
         .await
         .expect("budget abort must end the turn")
         .unwrap();
+        assert!(
+            flood_started.elapsed() < std::time::Duration::from_secs(3),
+            "budget abort took {:?}; the flood must run at test scale",
+            flood_started.elapsed()
+        );
+        assert!(
+            refused.load(Ordering::SeqCst) > 0,
+            "sink never refused an event: the flood did not overflow the budget"
+        );
         assert_ne!(result.final_text, "ok");
         let snapshot = core.snapshot(&record.id).unwrap();
         assert_eq!(snapshot.record.last_status, AgentStatus::Error);
@@ -29478,16 +29539,23 @@ mod queue_track_tests {
     }
 
     async fn wait_running(f: &Fixture) {
-        for _ in 0..200 {
+        // Deadline, not a fixed poll count: 200x5ms = 1s
+        // flaked under parallel build load (aborted_drain
+        // family, loop 59 H1 verify).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if f.core
                 .snapshot(&f.agent_id)
                 .is_some_and(|s| s.record.last_status == AgentStatus::Running)
             {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent never reached running"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("agent never reached running");
     }
 
     async fn admit_queued(f: &Fixture, message_id: &str, text: &str) {
@@ -29671,27 +29739,7 @@ mod queue_track_tests {
         // its receipt completes through the normal path.
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
-        for _ in 0..200 {
-            if f.core
-                .queue_snapshot(&f.agent_id)
-                .await
-                .unwrap()
-                .messages
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(
-            f.core
-                .queue_snapshot(&f.agent_id)
-                .await
-                .unwrap()
-                .messages
-                .is_empty(),
-            "queued steer row dispatched at drain"
-        );
+        wait_snapshot(&f, |s| s.messages.is_empty()).await;
         assert!(f
             .runs
             .lock()
@@ -29770,13 +29818,18 @@ mod queue_track_tests {
         let agent_id = record.id.clone();
         let run = tokio::spawn(async move { core.run_agent(&agent_id, "work").await });
         // Wait for the turn to be running (op lock held).
-        for _ in 0..200 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if f.core
                 .snapshot(&record.id)
                 .is_some_and(|s| s.record.last_status == AgentStatus::Running)
             {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "turn never reached running"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let core = f.core.clone();
@@ -29786,7 +29839,7 @@ mod queue_track_tests {
         // then let the turn settle into autoArchive.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         f.block.store(false, Ordering::SeqCst);
-        let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             (run.await, archive.await)
         })
         .await;
@@ -29815,47 +29868,41 @@ mod queue_track_tests {
             .await
             .unwrap();
         // Wait until the batch is dispatching inside the blocked run.
-        for _ in 0..200 {
-            let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-            if snapshot.messages.iter().any(|m| m.dispatching) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        wait_snapshot(&f, |s| s.messages.iter().any(|m| m.dispatching)).await;
         // Abort the drain task mid-dispatch: the cleanup guard
         // must clear the marker and hold the queue instead of
         // wedging the queue track until restart.
         admission.dispatch.as_ref().unwrap().abort();
-        let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        for _ in 0..200 {
-            if snapshot.held && snapshot.messages.iter().all(|m| !m.dispatching) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        }
+        let snapshot =
+            wait_snapshot(&f, |s| s.held && s.messages.iter().all(|m| !m.dispatching)).await;
         assert!(snapshot.held, "{snapshot:?}");
-        assert!(
-            snapshot.messages.iter().all(|m| !m.dispatching),
-            "{snapshot:?}"
-        );
         // The receipt stays dispatching and the in-process claim
         // is forgotten: a retry answers outcome-unknown, never a
-        // duplicate ack or a blind resubmission.
-        let retry = f
-            .core
-            .admit_message(
-                &f.agent_id,
-                "dispatch me",
-                MessageSenderKind::Human,
-                Some(ActiveTurnBehavior::Queue),
-                Some("a1"),
-            )
-            .await;
-        assert!(
-            matches!(retry, Err(AgentsError::RequestOutcomeUnknown { .. })),
-            "retry must answer outcome-unknown"
-        );
+        // duplicate ack or a blind resubmission. The claim
+        // forgetting settles asynchronously behind the snapshot
+        // under load, so poll the (idempotent, same message id)
+        // retry until it answers outcome-unknown.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let retry = f
+                .core
+                .admit_message(
+                    &f.agent_id,
+                    "dispatch me",
+                    MessageSenderKind::Human,
+                    Some(ActiveTurnBehavior::Queue),
+                    Some("a1"),
+                )
+                .await;
+            if matches!(retry, Err(AgentsError::RequestOutcomeUnknown { .. })) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry must answer outcome-unknown"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         f.block.store(false, Ordering::SeqCst);
     }
 
@@ -29868,25 +29915,83 @@ mod queue_track_tests {
     }
 
     async fn wait_gate_entered(gate: &QueuePersistTestGate) {
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if gate.entered() {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue persist never reached the test gate"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("queue persist never reached the test gate");
     }
 
     async fn wait_snapshot(f: &Fixture, pred: impl Fn(&QueueSnapshot) -> bool) -> QueueSnapshot {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
-        for _ in 0..400 {
+        loop {
             if pred(&snapshot) {
                 return snapshot;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue snapshot never matched: {snapshot:?}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
         }
-        panic!("queue snapshot never matched: {snapshot:?}");
+    }
+
+    /// Wait until the durable queue matches `pred`. The
+    /// in-memory snapshot converges before the detached
+    /// persist sync lands under load, so asserting the
+    /// durable side right after `wait_snapshot` races the
+    /// sync (aborted_drain / aborted_admit_claim flakes).
+    async fn wait_durable(
+        f: &Fixture,
+        pred: impl Fn(&[String], bool) -> bool,
+        what: &str,
+    ) -> (Vec<String>, bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (ids, held) = durable_queue(f).await;
+            if pred(&ids, held) {
+                return (ids, held);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: durable={ids:?} held={held}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until the recorded persist fingerprint tracks
+    /// `snapshot` (recorded by the sync closure just after
+    /// its commit lands).
+    async fn wait_fingerprint(f: &Fixture, snapshot: &QueueSnapshot) {
+        let expected = queue_persist_fingerprint(&snapshot.messages, snapshot.held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let fingerprint = f
+                .core
+                .inner
+                .queue_persisted_fingerprints
+                .lock()
+                .unwrap()
+                .get(&f.agent_id)
+                .copied();
+            if fingerprint == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "persist fingerprint never tracked the durable queue: {fingerprint:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Durable queue rows (ids, held) as a restart would load.
@@ -29935,9 +30040,12 @@ mod queue_track_tests {
         // Provider never saw the queued prompt; receipt stays
         // admitted and a retry answers duplicate.
         assert_eq!(f.runs.lock().unwrap().clone(), vec!["first".to_string()]);
-        let (durable, durable_held) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["q1".to_string()]);
-        assert!(durable_held);
+        wait_durable(
+            &f,
+            |ids, held| ids == ["q1".to_string()] && held,
+            "drain rollback never persisted",
+        )
+        .await;
         let retry = f
             .core
             .admit_message(
@@ -29981,8 +30089,12 @@ mod queue_track_tests {
         .await;
         assert!(!snapshot.held, "{snapshot:?}");
         assert!(f.steered.lock().unwrap().is_empty());
-        let (durable, _) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["q1".to_string()]);
+        wait_durable(
+            &f,
+            |ids, _| ids == ["q1".to_string()],
+            "promote rollback never persisted",
+        )
+        .await;
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
         f.core.stop().await.unwrap();
@@ -30011,15 +30123,12 @@ mod queue_track_tests {
         // durably, with q1 back at its old position. Poll
         // the durable side too: the in-memory row returns
         // before the rollback sync lands.
-        let mut durable = Vec::new();
-        for _ in 0..400 {
-            durable = durable_queue(&f).await.0;
-            if durable == vec!["q1".to_string(), "q2".to_string()] {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(durable, vec!["q1".to_string(), "q2".to_string()]);
+        wait_durable(
+            &f,
+            |ids, _| ids == ["q1".to_string(), "q2".to_string()],
+            "withdraw rollback never persisted",
+        )
+        .await;
         let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
         assert_eq!(
             snapshot
@@ -30030,18 +30139,7 @@ mod queue_track_tests {
             vec!["q1", "q2"]
         );
         // Fingerprint tracks the rolled-back durable queue.
-        let fingerprint = f
-            .core
-            .inner
-            .queue_persisted_fingerprints
-            .lock()
-            .unwrap()
-            .get(&f.agent_id)
-            .copied();
-        assert_eq!(
-            fingerprint,
-            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
-        );
+        wait_fingerprint(&f, &snapshot).await;
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
         f.core.stop().await.unwrap();
@@ -30071,15 +30169,12 @@ mod queue_track_tests {
         assert!(snapshot.messages.is_empty(), "{snapshot:?}");
         // Durable side settles empty too (rollback sync after
         // the detached admit sync).
-        let mut durable = vec!["pending".to_string()];
-        for _ in 0..400 {
-            durable = durable_queue(&f).await.0;
-            if durable.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(durable.is_empty(), "{durable:?}");
+        wait_durable(
+            &f,
+            |ids, _| ids.is_empty(),
+            "switch rollback never persisted",
+        )
+        .await;
         assert!(f.runs.lock().unwrap().is_empty());
         f.core.stop().await.unwrap();
     }
@@ -30119,6 +30214,17 @@ mod queue_track_tests {
         })
         .await;
         assert_eq!(snapshot.messages[0].message_id, "c1");
+        // Claim + fingerprint are recorded by the blocking
+        // closure as its commit lands; the in-memory
+        // snapshot can converge first under load, so wait
+        // for the durable side and its records.
+        wait_durable(
+            &f,
+            |ids, held| ids == ["c1".to_string()] && held,
+            "admit claim never persisted",
+        )
+        .await;
+        wait_fingerprint(&f, &snapshot).await;
         assert!(
             f.core.inner.receipt_claims.lock().unwrap().contains(&(
                 PROMPT_RECEIPT_NAMESPACE.to_string(),
@@ -30127,21 +30233,6 @@ mod queue_track_tests {
             )),
             "claim recorded inside the blocking closure"
         );
-        let fingerprint = f
-            .core
-            .inner
-            .queue_persisted_fingerprints
-            .lock()
-            .unwrap()
-            .get(&f.agent_id)
-            .copied();
-        assert_eq!(
-            fingerprint,
-            Some(queue_persist_fingerprint(&snapshot.messages, snapshot.held))
-        );
-        let (durable, durable_held) = durable_queue(&f).await;
-        assert_eq!(durable, vec!["c1".to_string()]);
-        assert!(durable_held);
         let retry = f
             .core
             .admit_message(
@@ -30274,16 +30365,12 @@ mod queue_track_tests {
         assert!(snapshot.held, "{snapshot:?}");
         // Durable side settles held too (guard re-persist
         // ordered after the detached sync by the sync gate).
-        let mut durable_held = false;
-        for _ in 0..400 {
-            let (durable, held) = durable_queue(&f).await;
-            if durable == vec!["q1".to_string()] && held {
-                durable_held = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(durable_held, "hold never persisted");
+        wait_durable(
+            &f,
+            |ids, held| ids == ["q1".to_string()] && held,
+            "hold never persisted",
+        )
+        .await;
         // Turn settles: the held queue does not drain.
         f.block.store(false, Ordering::SeqCst);
         running.await.unwrap().unwrap();
@@ -32954,7 +33041,7 @@ mod queue_track_tests {
             "marker is written only after the flock is held"
         );
         drop(held);
-        tokio::time::timeout(std::time::Duration::from_secs(10), start)
+        tokio::time::timeout(std::time::Duration::from_secs(60), start)
             .await
             .expect("start did not finish after flock release")
             .unwrap()

@@ -7264,7 +7264,10 @@ mod tests {
             .with_finish_poll_interval(std::time::Duration::from_millis(10));
         executor.resume_finish_subscriptions().await;
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // 30s: the dispatch includes a real turn append;
+        // a 10s budget expired under parallel build load
+        // with the intent already consumed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let remaining = finish_subscriptions::load(home.path()).unwrap();
             let timeline = format!("{:?}", core.fetch_timeline(&parent.id, 0, 100).await);
@@ -7629,7 +7632,7 @@ mod tests {
         assert!(created["agentId"].is_string(), "{created}");
 
         // The turn settles and releases slot + charge.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while executor.detached_initial_turns.available_permits() != 1 || budget.used_bytes() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,

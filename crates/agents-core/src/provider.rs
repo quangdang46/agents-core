@@ -2487,6 +2487,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn production_event_channel_limits_are_pinned() {
+        // The orchestrator budget-abort test runs at
+        // test-scale limits through a seam; pin the
+        // production values here so the seam can never
+        // silently become the shipped behavior.
+        assert_eq!(TURN_EVENT_CHANNEL_CAPACITY, 4096);
+        assert_eq!(TURN_EVENT_QUEUED_BYTES_BUDGET, 64 * 1024 * 1024);
+    }
+
     #[tokio::test]
     async fn event_sink_capacity_overflow_refuses_and_flags() {
         let (sink, mut rx) = agent_event_channel_with_limits(2, usize::MAX);
