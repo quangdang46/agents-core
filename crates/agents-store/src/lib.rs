@@ -114,6 +114,21 @@ pub(crate) fn apply_writer_pragmas(conn: &rusqlite::Connection) -> rusqlite::Res
     Ok(())
 }
 
+/// Open a read-only connection to an existing database
+/// (loop 59 M5): WAL readers observe committed snapshots
+/// without taking any writer lock.
+pub(crate) fn open_read_connection(
+    path: &std::path::Path,
+) -> Result<rusqlite::Connection, rusqlite::Error> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
+}
+
 /// The daemon database file name inside a core home.
 pub const AGENTS_DB_FILE: &str = "agents-core.db";
 /// Legacy database name, migrated on first writable open.

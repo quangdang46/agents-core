@@ -339,12 +339,19 @@ struct RetirementRecord {
 }
 
 pub struct SqliteTimelineBackend {
-    conn: Connection,
+    /// Writer connection (loop 59 M5): every mutation runs
+    /// under this lock; reads use `read_conn` when present
+    /// so WAL readers never queue behind a writer.
+    conn: std::sync::Mutex<Connection>,
+    /// Read-only connection for file-backed stores; `None`
+    /// for in-memory / caller-supplied connections, where
+    /// reads share the writer connection.
+    read_conn: Option<std::sync::Mutex<Connection>>,
     /// A staged replace is in progress on this connection.
     /// Staging handles borrow the backend shared, so without
     /// this guard a second `begin_staged_replace` would drop
     /// the first handle's staging table out from under it.
-    staging_active: std::cell::Cell<bool>,
+    staging_active: std::sync::atomic::AtomicBool,
     /// Commits landed on this connection (commit hook).
     /// Diagnostics/test instrumentation: batching work is
     /// only real if N appends stop costing N transactions,
@@ -381,9 +388,11 @@ impl SqliteTimelineBackend {
         let mut conn = Connection::open(path)?;
         let commits = install_commit_counter(&mut conn)?;
         Self::setup(&conn)?;
+        let read_conn = crate::open_read_connection(path)?;
         Ok(Self {
-            conn,
-            staging_active: std::cell::Cell::new(false),
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+            staging_active: std::sync::atomic::AtomicBool::new(false),
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
@@ -396,8 +405,9 @@ impl SqliteTimelineBackend {
         let commits = install_commit_counter(&mut conn)?;
         Self::setup(&conn)?;
         Ok(Self {
-            conn,
-            staging_active: std::cell::Cell::new(false),
+            conn: std::sync::Mutex::new(conn),
+            read_conn: None,
+            staging_active: std::sync::atomic::AtomicBool::new(false),
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
@@ -430,9 +440,11 @@ impl SqliteTimelineBackend {
             )));
         }
         let commits = install_commit_counter(&mut conn)?;
+        let read_conn = crate::open_read_connection(path)?;
         Ok(Self {
-            conn,
-            staging_active: std::cell::Cell::new(false),
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+            staging_active: std::sync::atomic::AtomicBool::new(false),
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
@@ -447,8 +459,9 @@ impl SqliteTimelineBackend {
         let commits =
             install_commit_counter(&mut conn).unwrap_or_else(|_| Arc::new(AtomicUsize::new(0)));
         Self {
-            conn,
-            staging_active: std::cell::Cell::new(false),
+            conn: std::sync::Mutex::new(conn),
+            read_conn: None,
+            staging_active: std::sync::atomic::AtomicBool::new(false),
             commits,
             active_history_budget_bytes: MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT,
             retired_payload_retention: RETIRED_PAYLOAD_RETENTION,
@@ -456,8 +469,31 @@ impl SqliteTimelineBackend {
         }
     }
 
-    pub fn connection(&self) -> &Connection {
-        &self.conn
+    pub fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer()
+    }
+
+    /// Read-connection guard for read-only queries that
+    /// must not take (or re-enter) the writer lock.
+    pub fn read_connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.reader()
+    }
+
+    fn writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("timeline writer lock poisoned")
+    }
+
+    /// Read connection guard: the dedicated read-only
+    /// connection for file-backed stores, else the writer
+    /// connection. WAL snapshot isolation applies: a read
+    /// sees the newest committed state at its first
+    /// statement; it never sees uncommitted writer state
+    /// and never waits for the writer lock.
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(read) => read.lock().expect("timeline read lock poisoned"),
+            None => self.writer(),
+        }
     }
 
     /// Shared count of commits landed on this connection
@@ -527,14 +563,14 @@ impl SqliteTimelineBackend {
         Ok(())
     }
 
-    fn begin(&self) -> Result<Transaction<'_>> {
+    fn begin_on<'c>(conn: &'c Connection) -> Result<Transaction<'c>> {
         // IMMEDIATE, not DEFERRED: every caller mutates, and a
         // deferred read-then-write upgrade can fail with
         // SQLITE_BUSY_SNAPSHOT under a concurrent writer even
         // with a busy timeout — the write would be lost after
         // the caller already read its decision state.
         Ok(Transaction::new_unchecked(
-            &self.conn,
+            conn,
             TransactionBehavior::Immediate,
         )?)
     }
@@ -595,30 +631,47 @@ impl SqliteTimelineBackend {
     /// [`StagedTimelineReplace::commit_replace`] once every row
     /// has been staged and validated by the caller.
     pub fn begin_staged_replace(&self) -> Result<StagedTimelineReplace<'_>> {
-        if !self.conn.is_autocommit() {
-            return Err(TimelineError::Message(
-                "staged timeline replace cannot start inside a transaction".into(),
-            ));
-        }
-        if self.staging_active.get() {
+        // Claim exclusivity before the writer lock: a
+        // second attempt must fail fast with the
+        // already-in-progress error, not queue behind the
+        // first handle's writer lock.
+        if self
+            .staging_active
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(TimelineError::Message(
                 "a staged timeline replace is already in progress on this connection".into(),
+            ));
+        }
+        // The handle holds the writer lock for the staging
+        // duration (the TEMP table lives on the writer
+        // connection); reads proceed on the read connection.
+        let conn = self.writer();
+        if !conn.is_autocommit() {
+            self.staging_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(TimelineError::Message(
+                "staged timeline replace cannot start inside a transaction".into(),
             ));
         }
         // A leftover staging table can only be this connection's
         // own aborted attempt (TEMP tables are per-connection);
         // drop it so a retry starts empty.
-        self.conn.execute_batch(&format!(
+        if let Err(e) = conn.execute_batch(&format!(
             "DROP TABLE IF EXISTS temp.{STAGING_TABLE};
              CREATE TEMP TABLE {STAGING_TABLE} (
                seq INTEGER PRIMARY KEY,
                row_json TEXT NOT NULL
              )"
-        ))?;
-        self.staging_active.set(true);
+        )) {
+            self.staging_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e.into());
+        }
         Ok(StagedTimelineReplace {
             backend: self,
-            tx: None,
+            conn,
+            tx_open: false,
             pending_rows: 0,
             pending_bytes: 0,
             cleaned: false,
@@ -628,7 +681,8 @@ impl SqliteTimelineBackend {
     }
 
     pub fn delete(&self, scope: &TimelineScope) -> Result<()> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         if scope.subagent_id.is_none() {
             tx.execute(
                 "DELETE FROM timeline_scopes WHERE agent_id = ?1",
@@ -645,9 +699,8 @@ impl SqliteTimelineBackend {
     }
 
     pub fn head(&self, scope: &TimelineScope) -> Result<Option<TimelineHead>> {
-        find_scope(&self.conn, scope)?
-            .map(|r| describe(&r))
-            .transpose()
+        let conn = self.reader();
+        find_scope(&conn, scope)?.map(|r| describe(&r)).transpose()
     }
 
     /// Read-path head: served from the backend's read
@@ -658,7 +711,8 @@ impl SqliteTimelineBackend {
     }
 
     pub fn append(&self, scope: &TimelineScope, entries: &[TimelineEntry]) -> Result<AppendResult> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         let timestamp = now_iso();
         let mut rows = Vec::with_capacity(entries.len());
@@ -687,9 +741,10 @@ impl SqliteTimelineBackend {
     }
 
     pub fn is_retired(&self, scope: &TimelineScope, entry: &TimelineEntry) -> Result<bool> {
-        let record = require_scope(&self.conn, scope)?;
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
         if let Some(turn_id) = entry.turn_id.as_deref() {
-            if has_retired_key(&self.conn, record.id, "turn", turn_id)? {
+            if has_retired_key(&conn, record.id, "turn", turn_id)? {
                 return Ok(true);
             }
         }
@@ -697,14 +752,15 @@ impl SqliteTimelineBackend {
         let Some(identity) = identity else {
             return Ok(false);
         };
-        if find_identity_row(&self.conn, record.id, &identity)?.is_some() {
+        if find_identity_row(&conn, record.id, &identity)?.is_some() {
             return Ok(false);
         }
-        has_retired_key(&self.conn, record.id, "identity", &identity)
+        has_retired_key(&conn, record.id, "identity", &identity)
     }
 
     pub fn set_rewind(&self, scope: &TimelineScope, rewind: Option<Value>) -> Result<TimelineHead> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         record.rewind = rewind.as_ref().map(json_string);
         tx.execute(
@@ -721,7 +777,8 @@ impl SqliteTimelineBackend {
         scope: &TimelineScope,
         provider_switch: Option<Value>,
     ) -> Result<TimelineHead> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         record.provider_switch = provider_switch.as_ref().map(json_string);
         tx.execute(
@@ -739,7 +796,8 @@ impl SqliteTimelineBackend {
         marker_entry: &TimelineEntry,
         next_intent: Option<Value>,
     ) -> Result<CommitProviderSwitchResult> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         let timestamp = now_iso();
         let row = agents_timeline::source_row::build_source_row_json(
@@ -779,7 +837,8 @@ impl SqliteTimelineBackend {
         retire_from_seq: i64,
         retired_child_ids: &[String],
     ) -> Result<RetireResult> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         let retirement = json!({ "seq": record.next_seq, "retireFromSeq": retire_from_seq });
         let retired_rows = read_active_rows(&tx, record.id, Some(retire_from_seq), None)?;
@@ -853,7 +912,8 @@ impl SqliteTimelineBackend {
         retire_from_seq: i64,
         retired_child_ids: &[String],
     ) -> Result<RetireLightResult> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let mut record = require_scope(&tx, scope)?;
         let retirement = json!({ "seq": record.next_seq, "retireFromSeq": retire_from_seq });
         // Identity keys: one INSERT..SELECT over the active
@@ -907,20 +967,23 @@ impl SqliteTimelineBackend {
     }
 
     pub fn children(&self, agent_id: &str) -> Result<Vec<TimelineChild>> {
-        list_children(&self.conn, agent_id)
+        let conn = self.reader();
+        list_children(&conn, agent_id)
     }
 
     pub fn child(&self, scope: &TimelineScope) -> Result<Option<TimelineChild>> {
         let Some(subagent_id) = scope.subagent_id.as_deref() else {
             return Ok(None);
         };
-        find_scope(&self.conn, scope)?
+        let conn = self.reader();
+        find_scope(&conn, scope)?
             .map(|record| to_child(subagent_id, &record))
             .transpose()
     }
 
     pub fn set_child(&self, scope: &TimelineScope, descriptor: Value) -> Result<()> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let record = match find_scope(&tx, scope)? {
             Some(record) => record,
             None => create_empty_scope(&tx, scope)?,
@@ -940,7 +1003,8 @@ impl SqliteTimelineBackend {
         provider_message_id: &str,
         provider_prompt_text: Option<&str>,
     ) -> Result<Option<Value>> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let scope_id = require_scope(&tx, scope)?.id;
         let Some(record) = find_submitted_prompt_record(&tx, scope_id, client_message_id)? else {
             tx.commit()?;
@@ -964,7 +1028,8 @@ impl SqliteTimelineBackend {
         metrics: &Value,
         turn_id: Option<&str>,
     ) -> Result<Option<Value>> {
-        let tx = self.begin()?;
+        let conn = self.writer();
+        let tx = Self::begin_on(&conn)?;
         let record = require_scope(&tx, scope)?;
         let Some(footer) =
             turn_footer_seq(&tx, record.id, turn_id, record.active_segment_start_seq)?
@@ -992,15 +1057,22 @@ impl SqliteTimelineBackend {
         scope: &TimelineScope,
         client_message_id: &str,
     ) -> Result<Option<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        match find_submitted_prompt_record(&self.conn, record.id, client_message_id)? {
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        match find_submitted_prompt_record(&conn, record.id, client_message_id)? {
             Some(record) => Ok(Some(parse_row(&record)?)),
             None => Ok(None),
         }
     }
 
     pub fn fetch(&self, scope: &TimelineScope, options: Value) -> Result<Value> {
-        let record = require_scope(&self.conn, scope)?;
+        let conn = self.reader();
+        // One deferred snapshot for the whole page read:
+        // scope counters and rows come from the same
+        // committed state even while a writer commits
+        // mid-fetch.
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)?;
+        let record = require_scope(&tx, scope)?;
         let direction = options
             .get("direction")
             .and_then(Value::as_str)
@@ -1043,7 +1115,7 @@ impl SqliteTimelineBackend {
         });
         let page = {
             let selection = StoredPageSelection {
-                sql: &self.conn,
+                sql: &tx,
                 record: &record,
                 whole_turn_ceiling_bytes: self.whole_turn_page_ceiling_bytes,
             };
@@ -1087,8 +1159,10 @@ impl SqliteTimelineBackend {
     }
 
     pub fn read_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        read_active_rows(&self.conn, record.id, None, None)
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let out = read_active_rows(&conn, record.id, None, None);
+        out
     }
 
     /// Targeted rewind cut for `message_id` without loading
@@ -1116,7 +1190,8 @@ impl SqliteTimelineBackend {
         message_id: &str,
         known_item_types: &[&str],
     ) -> Result<Option<RewindCut>> {
-        let record = require_scope(&self.conn, scope)?;
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
         // Indexed candidates first; the foreign-row fallback
         // then only needs rows before the first verified
         // indexed candidate (an earlier foreign duplicate
@@ -1125,7 +1200,7 @@ impl SqliteTimelineBackend {
         // stops at the first true match.
         let find_verified =
             |sql: &str, binds: &[rusqlite::types::Value]| -> Result<Option<(i64, Value)>> {
-                let mut stmt = self.conn.prepare(sql)?;
+                let mut stmt = conn.prepare(sql)?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter().cloned()))?;
                 while let Some(row) = rows.next()? {
                     let seq_start: i64 = row.get(0)?;
@@ -1170,14 +1245,14 @@ impl SqliteTimelineBackend {
         let Some((cut_seq, row)) = cut else {
             return Ok(None);
         };
-        let ordinal: i64 = self.conn.query_row(
+        let ordinal: i64 = conn.query_row(
             "SELECT COUNT(*) FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL \
              AND item_type = 'user_message' AND seq_start < ?2",
             params![record.id, cut_seq],
             |row| row.get(0),
         )?;
-        let removed = self.count_active_known_from(record.id, cut_seq, known_item_types)?;
+        let removed = Self::count_active_known_from(&conn, record.id, cut_seq, known_item_types)?;
         Ok(Some(RewindCut {
             row,
             ordinal,
@@ -1186,7 +1261,7 @@ impl SqliteTimelineBackend {
     }
 
     fn count_active_known_from(
-        &self,
+        conn: &Connection,
         scope_id: i64,
         from_seq: i64,
         known_item_types: &[&str],
@@ -1206,9 +1281,7 @@ impl SqliteTimelineBackend {
                 .iter()
                 .map(|t| rusqlite::types::Value::Text((*t).to_string())),
         );
-        Ok(self
-            .conn
-            .query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?)
+        Ok(conn.query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?)
     }
 
     /// Whether any active typed row sits at/after `from_seq`
@@ -1221,7 +1294,8 @@ impl SqliteTimelineBackend {
         from_seq: i64,
         known_item_types: &[&str],
     ) -> Result<bool> {
-        let record = require_scope(&self.conn, scope)?;
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
         if known_item_types.is_empty() {
             return Ok(false);
         }
@@ -1237,9 +1311,8 @@ impl SqliteTimelineBackend {
                 .iter()
                 .map(|t| rusqlite::types::Value::Text((*t).to_string())),
         );
-        let exists: i64 = self
-            .conn
-            .query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?;
+        let exists: i64 =
+            conn.query_row(&sql, rusqlite::params_from_iter(binds), |row| row.get(0))?;
         Ok(exists != 0)
     }
 
@@ -1255,8 +1328,9 @@ impl SqliteTimelineBackend {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare_cached(
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let mut stmt = conn.prepare_cached(
             "SELECT row FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL \
              ORDER BY seq_start DESC LIMIT ?2 OFFSET ?3",
@@ -1274,7 +1348,7 @@ impl SqliteTimelineBackend {
             rows.push(parse_row(&r?)?);
         }
         drop(stmt);
-        let mut out = with_text_batch(&self.conn, record.id, rows)?;
+        let mut out = with_text_batch(&conn, record.id, rows)?;
         out.reverse();
         Ok(out)
     }
@@ -1295,8 +1369,9 @@ impl SqliteTimelineBackend {
         after_seq_start: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare_cached(
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let mut stmt = conn.prepare_cached(
             "SELECT row FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start > ?2 \
              ORDER BY seq_start LIMIT ?3",
@@ -1314,12 +1389,13 @@ impl SqliteTimelineBackend {
             rows.push(parse_row(&r?)?);
         }
         drop(stmt);
-        with_text_batch(&self.conn, record.id, rows)
+        with_text_batch(&conn, record.id, rows)
     }
 
     pub fn last_item(&self, scope: &TimelineScope) -> Result<Option<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        let Some(last) = last_source_range(&self.conn, record.id)? else {
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let Some(last) = last_source_range(&conn, record.id)? else {
             return Ok(None);
         };
         if last.end_seq != record.next_seq.saturating_sub(1) {
@@ -1328,15 +1404,14 @@ impl SqliteTimelineBackend {
         let Some(row_seq_start) = last.row_seq_start else {
             return Ok(None);
         };
-        let row = read_row(&self.conn, record.id, row_seq_start)?;
+        let row = read_row(&conn, record.id, row_seq_start)?;
         Ok(row.get("item").cloned())
     }
 
     pub fn last_assistant_message(&self, scope: &TimelineScope) -> Result<Option<String>> {
-        let record = require_scope(&self.conn, scope)?;
-        let last_seq_start: Option<i64> = self
-            .conn
-            .query_row(
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let last_seq_start: Option<i64> = conn.query_row(
                 "SELECT seq_start FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'assistant_message' ORDER BY seq_start DESC LIMIT 1",
                 params![record.id],
                 |row| row.get(0),
@@ -1345,7 +1420,7 @@ impl SqliteTimelineBackend {
         let Some(last_seq_start) = last_seq_start else {
             return Ok(None);
         };
-        let mut stmt = self.conn.prepare_cached(
+        let mut stmt = conn.prepare_cached(
             "SELECT item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND seq_start <= ? ORDER BY seq_start DESC",
         )?;
         let records = stmt.query_map(params![record.id, last_seq_start], |row| {
@@ -1360,14 +1435,15 @@ impl SqliteTimelineBackend {
             parsed_rows.push(parse_row_json(&row_json)?);
         }
         drop(stmt);
-        let rows = with_text_batch(&self.conn, record.id, parsed_rows)?;
+        let rows = with_text_batch(&conn, record.id, parsed_rows)?;
         // rows are newest-first; readLastAssistantMessage expects that order.
         Ok(last_assistant_message_from_rows(&rows))
     }
 
     pub fn retired_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare_cached(
+        let conn = self.reader();
+        let record = require_scope(&conn, scope)?;
+        let mut stmt = conn.prepare_cached(
             "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NOT NULL ORDER BY retired_by, seq_start",
         )?;
         let records = stmt.query_map(params![record.id], read_row_record)?;
@@ -1376,7 +1452,7 @@ impl SqliteTimelineBackend {
             rows.push(parse_row(&r?)?);
         }
         drop(stmt);
-        with_text_batch(&self.conn, record.id, rows)
+        with_text_batch(&conn, record.id, rows)
     }
 }
 
@@ -1434,7 +1510,13 @@ pub struct StagedReplaceOutcome {
 /// batch rolls back and the staging table is dropped.
 pub struct StagedTimelineReplace<'a> {
     backend: &'a SqliteTimelineBackend,
-    tx: Option<Transaction<'a>>,
+    /// Writer lock held for the staging duration; the TEMP
+    /// staging table lives on this connection.
+    conn: std::sync::MutexGuard<'a, Connection>,
+    /// A deferred batch transaction is open on `conn`
+    /// (managed with explicit BEGIN/COMMIT because the
+    /// transaction spans `stage_source_row` calls).
+    tx_open: bool,
     pending_rows: usize,
     pending_bytes: usize,
     cleaned: bool,
@@ -1475,19 +1557,16 @@ impl StagedTimelineReplace<'_> {
                 "staged timeline row has corrupt seq {seq}"
             )));
         }
-        if self.tx.is_none() {
+        if !self.tx_open {
             // DEFERRED: staging writes only the TEMP database,
             // so parsing a large source must not hold the main
             // database's write lock between batches. The final
             // replace takes the IMMEDIATE transaction.
-            self.tx = Some(Transaction::new_unchecked(
-                &self.backend.conn,
-                TransactionBehavior::Deferred,
-            )?);
+            self.conn.execute_batch("BEGIN DEFERRED")?;
+            self.tx_open = true;
         }
         {
-            let tx = self.tx.as_ref().expect("batch transaction just opened");
-            let mut stmt = tx.prepare_cached(STAGING_INSERT_SQL)?;
+            let mut stmt = self.conn.prepare_cached(STAGING_INSERT_SQL)?;
             stmt.execute(params![seq, row_json])?;
         }
         self.pending_rows += 1;
@@ -1499,8 +1578,9 @@ impl StagedTimelineReplace<'_> {
     }
 
     fn flush_batch(&mut self) -> Result<()> {
-        if let Some(tx) = self.tx.take() {
-            tx.commit()?;
+        if self.tx_open {
+            self.conn.execute_batch("COMMIT")?;
+            self.tx_open = false;
         }
         self.pending_rows = 0;
         self.pending_bytes = 0;
@@ -1524,7 +1604,7 @@ impl StagedTimelineReplace<'_> {
 
     fn commit_replace_inner(&mut self, scope: &TimelineScope) -> Result<StagedReplaceOutcome> {
         self.flush_batch()?;
-        let (rows_staged, max_seq): (i64, i64) = self.backend.conn.query_row(
+        let (rows_staged, max_seq): (i64, i64) = self.conn.query_row(
             &format!("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM temp.{STAGING_TABLE}"),
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1534,7 +1614,7 @@ impl StagedTimelineReplace<'_> {
         } else {
             checked_inc("next_seq", max_seq)?.max(self.next_seq_floor.unwrap_or(1))
         };
-        let tx = self.backend.begin()?;
+        let tx = SqliteTimelineBackend::begin_on(&self.conn)?;
         if let Some(existing) = find_scope(&tx, scope)? {
             // Explicit dependent deletes, not FK cascade alone:
             // the replace must clear the old scope's rows even
@@ -1622,10 +1702,14 @@ impl StagedTimelineReplace<'_> {
             return;
         }
         self.cleaned = true;
-        drop(self.tx.take());
-        self.backend.staging_active.set(false);
+        if self.tx_open {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.tx_open = false;
+        }
+        self.backend
+            .staging_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = self
-            .backend
             .conn
             .execute_batch(&format!("DROP TABLE IF EXISTS temp.{STAGING_TABLE}"));
     }
@@ -3478,13 +3562,13 @@ mod corrupt_tests {
     #[test]
     fn corrupt_row_json_fails_closed() {
         let b = seeded();
-        b.conn
+        b.connection()
             .execute("UPDATE timeline_rows SET row = '{not json'", [])
             .unwrap();
         let err = b.read_rows(&TimelineScope::root("agent")).unwrap_err();
         assert!(err.to_string().contains("corrupt timeline row"), "{err}");
         // Non-object row is corrupt too, not an empty entry.
-        b.conn
+        b.connection()
             .execute("UPDATE timeline_rows SET row = 'null'", [])
             .unwrap();
         assert!(b.read_rows(&TimelineScope::root("agent")).is_err());
@@ -3493,7 +3577,7 @@ mod corrupt_tests {
     #[test]
     fn corrupt_text_json_fails_closed() {
         let b = seeded();
-        b.conn
+        b.connection()
             .execute("UPDATE timeline_text SET text_json = '{bad'", [])
             .unwrap();
         let err = b.read_rows(&TimelineScope::root("agent")).unwrap_err();
@@ -3521,7 +3605,7 @@ mod corrupt_tests {
         // gone, existing scope untouched, next attempt allowed.
         drop(staging);
         let staged_tables: i64 = b
-            .conn
+            .connection()
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
                 params![STAGING_TABLE],
@@ -3636,7 +3720,7 @@ mod fetch_retire_batch_tests {
         // IN list names only text rows, so assembly orders by
         // chunk seq, a chunkless text row reads "", and the
         // corrupt non-text chunks are never read.
-        b.conn
+        b.connection()
             .execute_batch(
                 "INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
                    SELECT id, 2, 100, '\"!\"' FROM timeline_scopes;
@@ -3813,8 +3897,8 @@ mod fetch_retire_batch_tests {
     }
 
     fn retired_keys(b: &SqliteTimelineBackend, agent: &str) -> Vec<(String, String)> {
-        let mut stmt = b
-            .conn
+        let conn = b.connection();
+        let mut stmt = conn
             .prepare(
                 "SELECT kind, key FROM timeline_retired_keys
                  WHERE scope_id = (SELECT id FROM timeline_scopes
@@ -3964,7 +4048,7 @@ mod fetch_retire_batch_tests {
             ],
         )
         .unwrap();
-        b.conn
+        b.connection()
             .execute_batch(
                 "UPDATE timeline_rows SET row = '{bad' WHERE seq_start = 3;
                  UPDATE timeline_text SET text_json = '{bad';",
@@ -4336,7 +4420,7 @@ mod seed_create_tests {
             assert_eq!(b.read_rows(&scope).unwrap(), rows_before);
         }
         let staged_tables: i64 = b
-            .conn
+            .connection()
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_temp_master WHERE type = 'table' AND name = ?1",
                 params![STAGING_TABLE],
@@ -4400,7 +4484,7 @@ mod budget_tests {
     }
 
     fn scope_id(b: &SqliteTimelineBackend, agent: &str) -> i64 {
-        b.conn
+        b.connection()
             .query_row(
                 "SELECT id FROM timeline_scopes WHERE agent_id = ?1 AND subagent_id IS NULL",
                 params![agent],
@@ -4415,7 +4499,7 @@ mod budget_tests {
     fn active_bytes(b: &SqliteTimelineBackend, agent: &str) -> i64 {
         let id = scope_id(b, agent);
         let rows: i64 = b
-            .conn
+            .connection()
             .query_row(
                 "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
                  WHERE scope_id = ?1 AND retired_by IS NULL",
@@ -4424,7 +4508,7 @@ mod budget_tests {
             )
             .unwrap();
         let text: i64 = b
-            .conn
+            .connection()
             .query_row(
                 "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
                  FROM timeline_text t JOIN timeline_rows r \
@@ -4438,10 +4522,11 @@ mod budget_tests {
     }
 
     fn text_chunks_at(b: &SqliteTimelineBackend, agent: &str, seq_start: i64) -> i64 {
-        b.conn
+        let id = scope_id(b, agent);
+        b.connection()
             .query_row(
                 "SELECT COUNT(*) FROM timeline_text WHERE scope_id = ?1 AND seq_start = ?2",
-                params![scope_id(b, agent), seq_start],
+                params![id, seq_start],
                 |row| row.get(0),
             )
             .unwrap()
@@ -4477,11 +4562,12 @@ mod budget_tests {
         assert_eq!(head.size, 1);
         assert_eq!(head.min_seq, 1);
         assert_eq!(texts(&b.read_rows(&scope).unwrap()), vec!["q1"]);
+        let agent_scope = scope_id(&b, "agent");
         let retirements: i64 = b
-            .conn
+            .connection()
             .query_row(
                 "SELECT COUNT(*) FROM timeline_retirements WHERE scope_id = ?1",
-                params![scope_id(&b, "agent")],
+                params![agent_scope],
                 |row| row.get(0),
             )
             .unwrap();
@@ -4753,7 +4839,7 @@ mod whole_turn_ceiling_tests {
     }
 
     fn scope_id(b: &SqliteTimelineBackend, agent: &str) -> i64 {
-        b.conn
+        b.connection()
             .query_row(
                 "SELECT id FROM timeline_scopes WHERE agent_id = ?1 AND subagent_id IS NULL",
                 params![agent],
@@ -4770,7 +4856,7 @@ mod whole_turn_ceiling_tests {
         let mut total = 0i64;
         for seq in seqs {
             let row_bytes: i64 = b
-                .conn
+                .connection()
                 .query_row(
                     "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
                      WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start = ?2",
@@ -4779,7 +4865,7 @@ mod whole_turn_ceiling_tests {
                 )
                 .unwrap();
             let text_bytes: i64 = b
-                .conn
+                .connection()
                 .query_row(
                     "SELECT COALESCE(SUM(LENGTH(CAST(text_json AS BLOB))),0) FROM timeline_text \
                      WHERE scope_id = ?1 AND seq_start = ?2",

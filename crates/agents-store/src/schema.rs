@@ -196,7 +196,7 @@ mod tests {
 
         // v1 timeline tables + v2 columns, queue tables.
         assert_eq!(
-            normalize(&table_sql(conn, "timeline_scopes")),
+            normalize(&table_sql(&conn, "timeline_scopes")),
             normalize(
                 "CREATE TABLE timeline_scopes ( id INTEGER PRIMARY KEY, agent_id TEXT NOT NULL, \
                  subagent_id TEXT, epoch TEXT NOT NULL, next_seq INTEGER NOT NULL, \
@@ -207,7 +207,7 @@ mod tests {
             )
         );
         assert_eq!(
-            normalize(&table_sql(conn, "timeline_rows")),
+            normalize(&table_sql(&conn, "timeline_rows")),
             normalize(
                 "CREATE TABLE timeline_rows ( scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) \
                  ON DELETE CASCADE, seq_start INTEGER NOT NULL, seq_end INTEGER NOT NULL, \
@@ -218,7 +218,7 @@ mod tests {
             )
         );
         assert_eq!(
-            normalize(&table_sql(conn, "timeline_text")),
+            normalize(&table_sql(&conn, "timeline_text")),
             normalize(
                 "CREATE TABLE timeline_text ( scope_id INTEGER NOT NULL REFERENCES timeline_scopes (id) \
                  ON DELETE CASCADE, seq_start INTEGER NOT NULL, seq INTEGER NOT NULL, \
@@ -226,7 +226,7 @@ mod tests {
             )
         );
         assert_eq!(
-            normalize(&table_sql(conn, "agent_message_queue_items")),
+            normalize(&table_sql(&conn, "agent_message_queue_items")),
             normalize(
                 "CREATE TABLE agent_message_queue_items ( recipient_id TEXT NOT NULL REFERENCES \
                  agent_message_queue_recipients (recipient_id) ON DELETE CASCADE, \
@@ -245,7 +245,7 @@ mod tests {
 
         // Every documented table exists; every documented index exists.
         for table in TABLES {
-            let _: String = table_sql(conn, table);
+            let _: String = table_sql(&conn, table);
         }
         let indexes: Vec<String> = {
             let mut stmt = conn

@@ -2886,7 +2886,7 @@ struct Inner {
     registry_order: RwLock<()>,
     timelines: TimelineStore,
     #[cfg(feature = "sqlite")]
-    sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
+    sqlite_timeline: Mutex<Option<Arc<crate::store::SqliteTimeline>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
     /// Global retained-bytes budget across all mirrors
     /// ([`crate::timeline::MAX_TOTAL_MIRROR_BYTES`] in
@@ -3893,15 +3893,16 @@ impl AgentsCore {
         F: FnOnce(&crate::store::SqliteTimeline) -> T + Send + 'static,
         T: Send + 'static,
     {
-        let guard = self.inner.sqlite_timeline.lock().await;
-        let sqlite = guard.as_ref()?.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let sqlite = sqlite.lock().expect("sqlite timeline lock poisoned");
-            op(&sqlite)
-        })
-        .await
-        .expect("sqlite blocking task panicked");
-        drop(guard);
+        // Loop 59 M5: clone the handle under a brief lock,
+        // then run unlocked. Serialization lives in the
+        // store's per-backend locks (writers per backend,
+        // WAL readers on read connections), so a slow write
+        // no longer convoys unrelated reads or other
+        // backends behind one core-wide mutex.
+        let sqlite = self.inner.sqlite_timeline.lock().await.as_ref()?.clone();
+        let result = tokio::task::spawn_blocking(move || op(&sqlite))
+            .await
+            .expect("sqlite blocking task panicked");
         Some(result)
     }
 
@@ -4795,9 +4796,8 @@ impl AgentsCore {
                 } else {
                     store.path().map(|path| path.to_path_buf())
                 };
-                *self.inner.sqlite_timeline.lock().await = Some(Arc::new(std::sync::Mutex::new(
-                    crate::store::SqliteTimeline::from_store(store),
-                )));
+                *self.inner.sqlite_timeline.lock().await =
+                    Some(Arc::new(crate::store::SqliteTimeline::from_store(store)));
                 // Passive WAL checkpoint worker: writer
                 // connections run wal_autocheckpoint=0 so no
                 // turn pays the checkpoint stall; this worker
@@ -31593,15 +31593,24 @@ mod queue_track_tests {
         // The detached sync (without q1) lands first; the
         // rollback persist must overwrite it, in memory and
         // durably, with q1 back at its old position. Poll
-        // the durable side too: the in-memory row returns
-        // before the rollback sync lands.
+        // both sides: durable reads no longer queue behind
+        // the detached sync (loop 59 M5), so the durable
+        // predicate alone can match the pre-withdraw state
+        // before the rollback restores the in-memory row.
         wait_durable(
             &f,
             |ids, _| ids == ["q1".to_string(), "q2".to_string()],
             "withdraw rollback never persisted",
         )
         .await;
-        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        let snapshot = wait_snapshot(&f, |s| {
+            s.messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>()
+                == vec!["q1", "q2"]
+        })
+        .await;
         assert_eq!(
             snapshot
                 .messages

@@ -333,7 +333,7 @@ impl SqliteStore {
         }
         let conn = self.queue.connection();
         let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
                 .map_err(StoreError::from)?;
         let claim = crate::receipts::claim_on(
             &tx,
@@ -366,7 +366,8 @@ impl SqliteStore {
     /// ("agent_request_receipts", 2, 1), ("timeline", 2, 2)]` (see
     /// [`crate::schema::SCHEMA_VERSIONS`]).
     pub fn schema_versions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
-        let mut stmt = self.timeline.connection().prepare(
+        let conn = self.timeline.read_connection();
+        let mut stmt = conn.prepare(
             "SELECT module, version, min_reader_version FROM schema_versions ORDER BY module",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -496,11 +497,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let tx = rusqlite::Transaction::new_unchecked(
-            backend.connection(),
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .unwrap();
+        let writer = backend.connection();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&writer, rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
         tx.execute(
             "UPDATE timeline_scopes SET epoch = 'e2' WHERE agent_id = 'agent-1'",
             [],
@@ -604,6 +604,92 @@ mod tests {
             .unwrap();
         assert_eq!(mode, 2, "converted to INCREMENTAL");
         assert_eq!(store.schema_versions().unwrap().len(), 3, "data survived");
+    }
+
+    #[test]
+    fn backends_do_not_convoy_behind_one_writer() {
+        // Loop 59 M5: with the timeline writer connection
+        // parked inside an open IMMEDIATE transaction, a
+        // queue write and a timeline read on other threads
+        // still complete (per-backend locks + WAL read
+        // connection; previously one core-wide mutex
+        // serialized all three).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents-core.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).unwrap());
+        let scope = TimelineScope::root("agent-1");
+        store
+            .timeline_backend()
+            .create(
+                &scope,
+                TimelineSeed {
+                    epoch: Some("e1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = writer_store.timeline_backend().connection();
+            let tx = rusqlite::Transaction::new_unchecked(
+                &conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE timeline_scopes SET epoch = 'e2' WHERE agent_id = 'agent-1'",
+                [],
+            )
+            .unwrap();
+            parked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            tx.commit().unwrap();
+        });
+        parked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+        let queue_store = store.clone();
+        let queue_done = done_tx.clone();
+        std::thread::spawn(move || {
+            queue_store
+                .queue_store()
+                .enqueue(queue_input("m1", "fp1"))
+                .unwrap();
+            queue_done.send("queue").unwrap();
+        });
+        let read_store = store.clone();
+        std::thread::spawn(move || {
+            let head = read_store
+                .timeline_backend()
+                .head_read(&TimelineScope::root("agent-1"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.epoch, "e1", "read sees committed state only");
+            done_tx.send("read").unwrap();
+        });
+        // The read completes behind the parked writer. The
+        // queue write still serializes at SQLite's
+        // single-writer lock (inherent), but it no longer
+        // waits on a Rust-level convoy: it lands as soon as
+        // the parked transaction commits, inside its busy
+        // timeout.
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("timeline read completes behind parked writer"),
+            "read"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("queue write lands after writer commits"),
+            "queue"
+        );
+        writer.join().unwrap();
     }
 
     fn queue_input(id: &str, fingerprint: &str) -> EnqueueStoreInput {

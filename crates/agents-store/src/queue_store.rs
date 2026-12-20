@@ -366,7 +366,11 @@ fn sort_by_seq(items: &mut [PersistedQueuedMessage]) {
 /// pragmas as `openDaemonDatabase` that matter for this store (WAL,
 /// foreign_keys, busy_timeout) and the `agent_message_queues` migration.
 pub struct SqliteAgentMessageQueueStore {
-    conn: Connection,
+    /// Writer connection (loop 59 M5); reads use
+    /// `read_conn` when present so WAL readers never queue
+    /// behind a writer.
+    conn: std::sync::Mutex<Connection>,
+    read_conn: Option<std::sync::Mutex<Connection>>,
 }
 
 impl SqliteAgentMessageQueueStore {
@@ -377,14 +381,21 @@ impl SqliteAgentMessageQueueStore {
     pub fn open(path: &Path) -> Result<Self, QueueStoreError> {
         let conn = Connection::open(path).map_err(QueueStoreError::from)?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        let read_conn = crate::open_read_connection(path).map_err(QueueStoreError::from)?;
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+        })
     }
 
     /// In-memory store for tests (same schema setup).
     pub fn open_in_memory() -> Result<Self, QueueStoreError> {
         let conn = Connection::open_in_memory().map_err(QueueStoreError::from)?;
         Self::setup(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: None,
+        })
     }
 
     /// Open an existing database read-only (see
@@ -414,17 +425,35 @@ impl SqliteAgentMessageQueueStore {
                 min_reader.unwrap()
             )));
         }
-        Ok(Self { conn })
+        let read_conn = crate::open_read_connection(path).map_err(QueueStoreError::from)?;
+        Ok(Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: Some(std::sync::Mutex::new(read_conn)),
+        })
     }
 
     /// Wrap an existing connection (e.g. one opened by a future Rust
     /// `DaemonDatabase` owner that already ran pragmas/migrations).
     pub fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn: std::sync::Mutex::new(conn),
+            read_conn: None,
+        }
     }
 
-    pub fn connection(&self) -> &Connection {
-        &self.conn
+    pub fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.writer()
+    }
+
+    fn writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("store writer lock poisoned")
+    }
+
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(read) => read.lock().expect("store read lock poisoned"),
+            None => self.writer(),
+        }
     }
 
     fn setup(conn: &Connection) -> Result<(), QueueStoreError> {
@@ -464,7 +493,8 @@ impl SqliteAgentMessageQueueStore {
     }
 
     pub fn list_all(&self) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
-        let mut stmt = self.conn.prepare(&format!(
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM agent_message_queue_items ORDER BY recipient_id ASC, seq ASC"
         ))?;
         let rows = stmt.query_map([], read_row)?;
@@ -484,7 +514,8 @@ impl SqliteAgentMessageQueueStore {
     /// Recipients whose counter row exists but holds no items
     /// are omitted: there is nothing to restore or clear.
     pub fn list_recipients(&self) -> Result<Vec<QueueRecipientSummary>, QueueStoreError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
             "SELECT items.recipient_id, COUNT(*), \
                     CASE WHEN typeof(MAX(items.seq)) = 'integer' \
                          THEN MAX(items.seq) END, \
@@ -515,8 +546,9 @@ impl SqliteAgentMessageQueueStore {
         &self,
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
+        let conn = self.reader();
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        query_items(&self.conn, "WHERE recipient_id = ?1", &[&recipient_id])
+        query_items(&conn, "WHERE recipient_id = ?1", &[&recipient_id])
     }
 
     pub fn enqueue(&self, input: EnqueueStoreInput) -> Result<EnqueueStoreResult, QueueStoreError> {
@@ -533,7 +565,8 @@ impl SqliteAgentMessageQueueStore {
             ));
         }
 
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let result = self.enqueue_in_tx(&tx, &input)?;
         tx.commit()?;
         Ok(result)
@@ -613,7 +646,8 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let has_items: bool = tx
             .query_row(
                 "SELECT 1 FROM agent_message_queue_items WHERE recipient_id = ?1 LIMIT 1",
@@ -666,7 +700,8 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -688,7 +723,8 @@ impl SqliteAgentMessageQueueStore {
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE agent_message_queue_items SET held = 1, urgency = NULL \
              WHERE recipient_id = ?1 AND (held = 0 OR urgency IS NOT NULL)",
@@ -701,7 +737,7 @@ impl SqliteAgentMessageQueueStore {
 
     pub fn clear_held(&self, recipient_id: &str) -> Result<(), QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        self.conn.execute(
+        self.writer().execute(
             "UPDATE agent_message_queue_items SET held = 0 WHERE recipient_id = ?1 AND held = 1",
             params![recipient_id],
         )?;
@@ -713,7 +749,8 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -737,7 +774,8 @@ impl SqliteAgentMessageQueueStore {
         urgency: QueuedMessageUrgency,
     ) -> Result<PromoteStoreResult, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let target: Option<(i64, String)> = tx
             .query_row(
                 "SELECT seq, state FROM agent_message_queue_items WHERE recipient_id = ?1 AND id_json = ?2",
@@ -775,7 +813,8 @@ impl SqliteAgentMessageQueueStore {
         id: &str,
     ) -> Result<WithdrawStoreResult, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let candidate: Option<RowParts> = tx
             .query_row(
                 &format!(
@@ -807,7 +846,8 @@ impl SqliteAgentMessageQueueStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let mut seen: Vec<&String> = Vec::new();
         for id in ids {
             if seen.contains(&id) {
@@ -845,7 +885,8 @@ impl SqliteAgentMessageQueueStore {
                 ));
             }
         }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let outcome = self.replace_recipient_in_tx(&tx, recipient_id, inputs)?;
         if outcome.is_none() {
             tx.commit()?;
@@ -1264,7 +1305,8 @@ impl SqliteAgentMessageQueueStore {
         recipient_id: &str,
     ) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let items = query_items_tx(&tx, recipient_id)?;
         if items.is_empty() {
             tx.commit()?;
@@ -1285,7 +1327,8 @@ impl SqliteAgentMessageQueueStore {
     /// monotonic across clear/withdraw.
     pub fn delete_recipient(&self, recipient_id: &str) -> Result<(), QueueStoreError> {
         assert_valid_recipient_id(recipient_id).map_err(QueueStoreError::InvalidRecipient)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let conn = self.writer();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         // Items first (explicit, FK-off safe), then the
         // counter row; the FK cascade would do the same.
         tx.execute(
@@ -1858,8 +1901,8 @@ mod diff_sync_tests {
                 [],
             )
             .unwrap();
-        let tx =
-            Transaction::new_unchecked(store.connection(), TransactionBehavior::Immediate).unwrap();
+        let conn = store.connection();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
         for i in 0..150 {
             let seeded = input(&format!("m{i}"), "x");
             insert_row(
@@ -1886,6 +1929,7 @@ mod diff_sync_tests {
             .unwrap();
         }
         tx.commit().unwrap();
+        drop(conn);
         let desired: Vec<EnqueueStoreInput> =
             (0..150).map(|i| input(&format!("m{i}"), "x")).collect();
         // Same size sync (held flip) is grandfathered.

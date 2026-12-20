@@ -702,6 +702,8 @@ mod tests {
             ]
         );
 
+        drop(conn);
+
         // The post-switch tool identity is still live for
         // appends: an update folds into the seq-12 row and
         // continues the sequence without a new row.
@@ -1059,6 +1061,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!((row_count, range_count), (ROWS, ROWS));
+        drop(conn);
 
         // Tail and cursor-after pages read the folded result
         // without materializing the history in the test.
