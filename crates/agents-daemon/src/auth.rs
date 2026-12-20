@@ -1358,6 +1358,11 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+/// One published store snapshot: the validated file
+/// fingerprint it describes (`None` = unvalidated, never
+/// fast-paths) plus the parsed store.
+type StoreSnapshot = (Option<Option<FileFingerprint>>, Arc<AuthStore>);
+
 /// Cached password facts: the store component (`password_hash` +
 /// legacy tombstone) and, only consulted when the store has no
 /// hash and no tombstone, the legacy `config.json` hash. Each
@@ -1429,7 +1434,7 @@ pub struct AuthManager {
     /// flock. Outer `None` fingerprint = unknown (never
     /// matches); refreshed single-flight under
     /// `password_facts_refresh`.
-    store_snapshot: RwLock<Option<(Option<Option<FileFingerprint>>, Arc<AuthStore>)>>,
+    store_snapshot: RwLock<Option<StoreSnapshot>>,
     /// Single-flights cache refreshes and internal cache
     /// updates, so a fingerprint change costs one parse, not
     /// one per concurrent caller.

@@ -1161,8 +1161,7 @@ impl SqliteTimelineBackend {
     pub fn read_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
         let conn = self.reader();
         let record = require_scope(&conn, scope)?;
-        let out = read_active_rows(&conn, record.id, None, None);
-        out
+        read_active_rows(&conn, record.id, None, None)
     }
 
     /// Targeted rewind cut for `message_id` without loading

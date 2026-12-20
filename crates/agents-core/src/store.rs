@@ -955,10 +955,10 @@ impl SqliteTimeline {
             .map_err(|e| store_error(e.into()))
     }
 
-    /// Remove a gone agent's queue recipient entirely (items
-    /// + counter row). Live recipients keep their counter
-    /// row for seq monotonicity; this is only for agent
-    /// delete and restore of unknown recipients.
+    /// Remove a gone agent's queue recipient entirely:
+    /// items and counter row. Live recipients keep their
+    /// counter row for seq monotonicity; this is only for
+    /// agent delete and restore of unknown recipients.
     pub(crate) fn delete_queue_recipient(&self, recipient_id: &str) -> Result<()> {
         self.store
             .queue_store()
