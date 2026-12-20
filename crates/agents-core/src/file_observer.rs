@@ -824,6 +824,7 @@ async fn await_native_setup(
 /// tree, aborting as soon as the attempt goes stale. `None`
 /// degrades to bounded polling.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn setup_native_watcher_blocking(
     cwd: &str,
     exclusions: Vec<PathBuf>,
