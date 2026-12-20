@@ -1676,13 +1676,16 @@ fn local_operation_error(
 /// payload, in the same shape the routed RPC answers. No
 /// core start: the raw view must stay readable (and
 /// repairable via update) when the typed config does not
-/// parse.
+/// parse. The store read runs on the blocking pool
+/// (`daemon_config_view_async`): sync file IO must not pin
+/// an async worker.
 async fn local_daemon_config_get_payload(
     home: PathBuf,
 ) -> Result<serde_json::Value, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
     let view = core
-        .daemon_config_view()
+        .daemon_config_view_async()
+        .await
         .map_err(|error| local_operation_error(error, "daemon_config_get_failed"))?;
     Ok(serde_json::json!({
         "config": view.config,
@@ -1693,14 +1696,20 @@ async fn local_daemon_config_get_payload(
 
 /// Local (no daemon holds the home) `daemon config update`
 /// payload, in the same shape the routed RPC answers: the
-/// patch lands in the file for the next daemon start.
+/// patch lands in the file for the next daemon start. The
+/// patch runs on the blocking pool
+/// (`update_daemon_config_async`): its `config.json` flock
+/// wait (up to 10s) + fsync must not pin an async worker.
+/// Serialization is unchanged — the flock still orders
+/// cross-process writers; only the waiting thread moves.
 async fn local_daemon_config_update_payload(
     home: PathBuf,
     patch: serde_json::Value,
 ) -> Result<serde_json::Value, agents_core::AgentsError> {
     let core = AgentsCore::new(CoreConfig::new(home));
     let result = core
-        .update_daemon_config(&patch)
+        .update_daemon_config_async(patch)
+        .await
         .map_err(|error| local_operation_error(error, "daemon_config_update_failed"))?;
     Ok(serde_json::json!({
         "config": result.config,
