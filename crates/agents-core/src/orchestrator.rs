@@ -32096,6 +32096,174 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
+    /// Loop 59 H1 RED: a wedged record flock for agent A
+    /// must not stall agent B's status save, snapshot, or
+    /// list. Today every registry operation serializes on
+    /// one global write guard held across A's flock wait,
+    /// so B's operations queue behind it and these bounded
+    /// awaits time out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn other_agent_ops_do_not_queue_behind_wedged_record_flock() {
+        let f = fixture().await;
+        let core = f.core.clone();
+        let other = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: f.home.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let record_path = {
+            let owned_id = f.agent_id.clone();
+            core.registry_read(move |registry| registry.path_for(registry.get(&owned_id).unwrap()))
+                .await
+        };
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&record_path),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let wedged_core = core.clone();
+        let wedged_id = f.agent_id.clone();
+        let wedged = tokio::spawn(async move {
+            wedged_core
+                .set_status(&wedged_id, AgentStatus::Idle, None)
+                .await
+        });
+        // Wait until the wedged save's blocking closure holds
+        // the registry std lock (it is in, or about to enter,
+        // the flock wait the external holder makes unwinnable).
+        let registry = core.inner.registry.clone();
+        for _ in 0..400 {
+            if registry.try_write().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            registry.try_write().is_err(),
+            "wedged save never reached the blocking pool"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !wedged.is_finished(),
+            "wedged save should wait on the flock"
+        );
+
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.snapshot_async(&other.id),
+        )
+        .await
+        .expect("snapshot of agent B queued behind agent A's flock wait");
+        assert!(snapshot.is_some(), "agent B snapshot missing");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.set_status(&other.id, AgentStatus::Idle, None),
+        )
+        .await
+        .expect("status save for agent B queued behind agent A's flock wait")
+        .unwrap();
+
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.list_snapshots_async(true, true),
+        )
+        .await
+        .expect("list queued behind agent A's flock wait");
+        assert_eq!(listed.len(), 2, "both agents listed under contention");
+
+        drop(external);
+        tokio::time::timeout(std::time::Duration::from_secs(5), wedged)
+            .await
+            .expect("wedged save did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    /// Loop 59 M9 RED: while one external refresh is parked
+    /// mid-merge, a second refresh must return bounded with
+    /// the last committed state instead of queueing behind
+    /// the first, and a list must serve that committed state
+    /// rather than wait out the merge. Today the refresh
+    /// mutex and the merge's global write guard make both
+    /// queue, so these bounded awaits time out. The merge
+    /// is wedged by holding the inner std write lock,
+    /// standing in for a slow rescan.
+    // The wedged std write guard is held across awaits on
+    // purpose: it stands in for a slow merge rescan.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn second_external_refresh_returns_bounded_while_first_merge_parked() {
+        let f = fixture().await;
+        let core = f.core.clone();
+        // Another process creates an agent record on disk.
+        {
+            let mut external = AgentRegistry::new(f._home.path().to_path_buf());
+            external.load_from_disk_without_migration().unwrap();
+            external
+                .insert(AgentRecord::new(
+                    "external-agent".into(),
+                    "mock".into(),
+                    f._home.path().to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+        }
+        assert!(core.snapshot("external-agent").is_none());
+        let registry = core.inner.registry.clone();
+        let wedged = registry.write().unwrap();
+        let refresh_core = core.clone();
+        let first = tokio::spawn(async move {
+            refresh_core.refresh_external_state().await;
+        });
+        // Wait until the first refresh holds the tokio write
+        // guard (its merge closure is queued on the std lock).
+        for _ in 0..400 {
+            if core.inner.registry_order.try_write().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            core.inner.registry_order.try_write().is_err(),
+            "first refresh never reached the merge"
+        );
+        assert!(!first.is_finished(), "first refresh should be parked");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.refresh_external_state(),
+        )
+        .await
+        .expect("second refresh queued behind the parked first refresh");
+
+        let listed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.list_snapshots_async(true, true),
+        )
+        .await
+        .expect("list queued behind the parked merge");
+        assert!(
+            listed.iter().all(|s| s.record.id != "external-agent"),
+            "list under contention serves the last committed state"
+        );
+
+        drop(wedged);
+        tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first refresh did not finish after release")
+            .unwrap();
+        assert!(
+            core.snapshot("external-agent").is_some(),
+            "external record visible after the parked refresh lands"
+        );
+        core.stop().await.unwrap();
+    }
+
     /// Startup store open/migration runs on the blocking
     /// pool: with the JSONL-migration flock held by another
     /// holder, a current-thread timer still fires while
