@@ -1672,6 +1672,44 @@ fn local_operation_error(
     }
 }
 
+/// Local (no daemon holds the home) `daemon config get`
+/// payload, in the same shape the routed RPC answers. No
+/// core start: the raw view must stay readable (and
+/// repairable via update) when the typed config does not
+/// parse.
+async fn local_daemon_config_get_payload(
+    home: PathBuf,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    let core = AgentsCore::new(CoreConfig::new(home));
+    let view = core
+        .daemon_config_view()
+        .map_err(|error| local_operation_error(error, "daemon_config_get_failed"))?;
+    Ok(serde_json::json!({
+        "config": view.config,
+        "restartRequired": view.restart_required,
+        "storedNoConsumer": view.stored_no_consumer,
+    }))
+}
+
+/// Local (no daemon holds the home) `daemon config update`
+/// payload, in the same shape the routed RPC answers: the
+/// patch lands in the file for the next daemon start.
+async fn local_daemon_config_update_payload(
+    home: PathBuf,
+    patch: serde_json::Value,
+) -> Result<serde_json::Value, agents_core::AgentsError> {
+    let core = AgentsCore::new(CoreConfig::new(home));
+    let result = core
+        .update_daemon_config(&patch)
+        .map_err(|error| local_operation_error(error, "daemon_config_update_failed"))?;
+    Ok(serde_json::json!({
+        "config": result.config,
+        "applied": result.applied,
+        "restartRequired": result.restart_required,
+        "storedNoConsumer": result.stored_no_consumer,
+    }))
+}
+
 /// One agent-setting operation (mode/model/metadata/detach/
 /// attention) in the daemon RPC shape: routed through the
 /// daemon when it holds the home (the live session/publish
@@ -6221,17 +6259,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .await?
                     {
                         Some(payload) => payload,
-                        None => {
-                            let core = AgentsCore::new(CoreConfig::new(home));
-                            let view = core.daemon_config_view().map_err(|error| {
-                                local_operation_error(error, "daemon_config_get_failed")
-                            })?;
-                            serde_json::json!({
-                                "config": view.config,
-                                "restartRequired": view.restart_required,
-                                "storedNoConsumer": view.stored_no_consumer,
-                            })
-                        }
+                        None => local_daemon_config_get_payload(home).await?,
                     };
                     // The document is the output, with or
                     // without --json (workspace inspect /
@@ -6257,18 +6285,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     .await?
                     {
                         Some(payload) => payload,
-                        None => {
-                            let core = AgentsCore::new(CoreConfig::new(home));
-                            let result = core.update_daemon_config(&patch).map_err(|error| {
-                                local_operation_error(error, "daemon_config_update_failed")
-                            })?;
-                            serde_json::json!({
-                                "config": result.config,
-                                "applied": result.applied,
-                                "restartRequired": result.restart_required,
-                                "storedNoConsumer": result.stored_no_consumer,
-                            })
-                        }
+                        None => local_daemon_config_update_payload(home, patch).await?,
                     };
                     if json_mode {
                         print_json(true, &payload);
@@ -8547,6 +8564,133 @@ mod cli_taxonomy_tests {
                 "{message}"
             );
         }
+    }
+
+    fn config_test_home(tag: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("agents-cli-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("config.json"), r#"{"version":1}"#).unwrap();
+        home
+    }
+
+    /// The local `daemon config update` path waits on the
+    /// `config.json` flock (up to 10s) plus fsync. That wait
+    /// must happen on the blocking pool: on a current-thread
+    /// runtime a sibling timer can only fire while the update
+    /// is queued if the worker thread is free. The queued
+    /// update still applies after the external holder
+    /// releases — serialization is unchanged, only the
+    /// waiting thread moves.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_config_update_waits_on_flock_without_pinning_worker() {
+        use std::time::{Duration, Instant};
+        let home = config_test_home("flock");
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.join("config.json")),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        // Release the external flock from another thread after
+        // a delay the sibling timer must beat.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            drop(held);
+        });
+        let update = {
+            let home = home.clone();
+            tokio::spawn(async move {
+                local_daemon_config_update_payload(
+                    home,
+                    serde_json::json!({"daemon": {"appendSystemPrompt": "queued"}}),
+                )
+                .await
+            })
+        };
+        let sibling_started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await
+        .expect("sibling timer must progress while the update waits on the flock");
+        let sibling_elapsed = sibling_started.elapsed();
+        assert!(
+            sibling_elapsed < Duration::from_millis(400),
+            "sibling timer took {sibling_elapsed:?}: the update pinned the worker"
+        );
+        assert!(!update.is_finished(), "update must still wait on the flock");
+        let payload = update.await.unwrap().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(payload["config"]["daemon"]["appendSystemPrompt"], "queued");
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["daemon"]["appendSystemPrompt"], "queued");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Local config get/update round-trip: the update payload
+    /// reports the applied path and the get payload reads the
+    /// stored value back, same shapes as the routed RPCs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_config_get_update_round_trip() {
+        let home = config_test_home("roundtrip");
+        let updated = local_daemon_config_update_payload(
+            home.clone(),
+            serde_json::json!({"daemon": {"appendSystemPrompt": "hello"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["config"]["daemon"]["appendSystemPrompt"], "hello");
+        assert!(
+            updated["applied"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == "daemon.appendSystemPrompt"),
+            "{updated}"
+        );
+        let view = local_daemon_config_get_payload(home.clone()).await.unwrap();
+        assert_eq!(view["config"]["daemon"]["appendSystemPrompt"], "hello");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Two concurrent local updates serialize on the store
+    /// flock: neither field is lost.
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_local_config_updates_lose_no_fields() {
+        let home = config_test_home("concurrent");
+        let first = {
+            let home = home.clone();
+            tokio::spawn(async move {
+                local_daemon_config_update_payload(
+                    home,
+                    serde_json::json!({"daemon": {"appendSystemPrompt": "one"}}),
+                )
+                .await
+            })
+        };
+        let second = {
+            let home = home.clone();
+            tokio::spawn(async move {
+                local_daemon_config_update_payload(
+                    home,
+                    serde_json::json!({"agents": {"idleRuntimeCleanup": false}}),
+                )
+                .await
+            })
+        };
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["daemon"]["appendSystemPrompt"], "one");
+        assert_eq!(stored["agents"]["idleRuntimeCleanup"], false);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
