@@ -39,14 +39,38 @@ pub const MAX_ACTIVE_TIMELINE_BYTES_PER_AGENT: usize = 256 * 1024 * 1024;
 pub const RETIRED_PAYLOAD_RETENTION: usize = 8;
 
 /// Safety ceiling on one `wholeTurns` fetch page's
-/// durable payload bytes (loop 59 M3, owner-approved
-/// 64MiB/page): whole-turn expansion stops at the last
-/// whole-turn boundary that fits, shedding whole turns
-/// from the page's older end. A page still contains only
-/// whole turns, and a single turn larger than the ceiling
-/// is returned alone rather than splitting it or
-/// returning an empty page.
+/// estimated wire payload bytes (loop 59 M3,
+/// owner-approved 64MiB/page): whole-turn expansion
+/// stops at the last whole-turn boundary that fits,
+/// shedding whole turns from the page's older end. A
+/// page still contains only whole turns, and a single
+/// turn larger than the ceiling is returned alone
+/// rather than splitting it or returning an empty page.
+///
+/// The estimate counts the durable payload (stored row
+/// JSON plus text chunk bytes, the H3 accounting)
+/// twice plus per-row framing, because the
+/// `agent.logs` payload carries every row in both its
+/// legacy `items` and its fetch-page `rows` arrays with
+/// text inlined in each. Measuring durable bytes alone
+/// would admit pages whose wire form passes the
+/// daemon's 64MiB outbound budget, and the socket would
+/// close instead of delivering the page.
 pub const MAX_WHOLE_TURN_PAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Per-row framing allowance in the `wholeTurns` page
+/// wire estimate: seq/timestamp/turn keys and array
+/// punctuation across both payload copies of a row.
+const WIRE_ROW_OVERHEAD_BYTES: i64 = 256;
+
+/// Estimated `agent.logs` wire bytes for `rows` rows
+/// holding `durable` payload bytes (see
+/// [`MAX_WHOLE_TURN_PAGE_BYTES`]).
+fn wire_estimate(durable: i64, rows: i64) -> i64 {
+    durable
+        .saturating_mul(2)
+        .saturating_add(rows.saturating_mul(WIRE_ROW_OVERHEAD_BYTES))
+}
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS timeline_scopes (
@@ -2851,8 +2875,8 @@ fn last_assistant_message_from_rows(rows: &[Value]) -> Option<String> {
 struct StoredPageSelection<'a> {
     sql: &'a Connection,
     record: &'a ScopeRecord,
-    /// `wholeTurns` page safety ceiling in durable payload
-    /// bytes (see [`MAX_WHOLE_TURN_PAGE_BYTES`]).
+    /// `wholeTurns` page safety ceiling in estimated wire
+    /// payload bytes (see [`MAX_WHOLE_TURN_PAGE_BYTES`]).
     whole_turn_ceiling_bytes: usize,
 }
 
@@ -3001,8 +3025,8 @@ impl StoredPageSelection<'_> {
     }
 
     /// Advance a wholeTurns window start past whole turns
-    /// until the window's durable payload fits the page
-    /// ceiling (loop 59 M3). `start` is a turn boundary
+    /// until the window's estimated wire payload fits the
+    /// page ceiling (loop 59 M3). `start` is a turn boundary
     /// and `end` the window's last seq; the returned start
     /// is a later turn boundary, or `start` itself when
     /// the window fits or holds a single turn.
@@ -3014,13 +3038,15 @@ impl StoredPageSelection<'_> {
     /// the shed turns. The window's last turn is never
     /// shed: a lone oversized turn forms its own page
     /// rather than splitting or emptying it, mirroring
-    /// the H3 in-flight-segment rule. Bytes use the H3
-    /// durable accounting (stored row JSON plus text
-    /// chunk bytes), measured in SQL so an over-ceiling
-    /// window is never materialized to be measured.
+    /// the H3 in-flight-segment rule. Bytes use the wire
+    /// estimate over the H3 durable accounting (stored
+    /// row JSON plus text chunk bytes, counted for both
+    /// payload copies), measured in SQL so an
+    /// over-ceiling window is never materialized to be
+    /// measured.
     fn cap_whole_turn_start(&self, start: i64, end: i64) -> Result<i64> {
         let ceiling = i64::try_from(self.whole_turn_ceiling_bytes).unwrap_or(i64::MAX);
-        let total = self.window_durable_bytes(start, end)?;
+        let total = self.window_wire_bytes(start, end)?;
         if total <= ceiling {
             return Ok(start);
         }
@@ -3038,9 +3064,9 @@ impl StoredPageSelection<'_> {
                 text_bytes.insert(seq_start, bytes);
             }
         }
-        // (segment start seq, segment durable bytes); the
-        // window start is a turn boundary, so the first
-        // row opens the first segment.
+        // (segment start seq, segment wire-estimate
+        // bytes); the window start is a turn boundary, so
+        // the first row opens the first segment.
         let mut segments: Vec<(i64, i64)> = Vec::new();
         {
             let mut stmt = self.sql.prepare_cached(
@@ -3059,8 +3085,9 @@ impl StoredPageSelection<'_> {
             let mut previous_turn: Option<Option<String>> = None;
             for row in rows {
                 let (seq_start, turn_id, turn_trigger, row_bytes) = row?;
-                let bytes =
+                let durable =
                     row_bytes.saturating_add(text_bytes.get(&seq_start).copied().unwrap_or(0));
+                let bytes = wire_estimate(durable, 1);
                 let continues = match &previous_turn {
                     None => false,
                     Some(previous) => agents_timeline::timeline_turn::continues_timeline_turn(
@@ -3090,17 +3117,18 @@ impl StoredPageSelection<'_> {
             .unwrap_or(start))
     }
 
-    /// Durable payload bytes of active rows with
-    /// `seq_start` in `[start, end]`: stored row JSON plus
-    /// streamed text chunk bytes (the H3 accounting,
-    /// windowed).
-    fn window_durable_bytes(&self, start: i64, end: i64) -> Result<i64> {
-        let rows: i64 = query_row_cached(
+    /// Estimated wire payload bytes of active rows with
+    /// `seq_start` in `[start, end]`: the H3 durable
+    /// accounting (stored row JSON plus streamed text
+    /// chunk bytes, windowed) run through
+    /// [`wire_estimate`].
+    fn window_wire_bytes(&self, start: i64, end: i64) -> Result<i64> {
+        let (rows, row_count): (i64, i64) = query_row_cached(
             self.sql,
-            "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+            "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0), COUNT(*) FROM timeline_rows \
              WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start <= ?3",
             params![self.record.id, start, end],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let text: i64 = query_row_cached(
             self.sql,
@@ -3112,7 +3140,7 @@ impl StoredPageSelection<'_> {
             params![self.record.id, start, end],
             |row| row.get(0),
         )?;
-        Ok(rows.saturating_add(text))
+        Ok(wire_estimate(rows.saturating_add(text), row_count))
     }
 
     fn retirements_in_span(&self, start_seq: i64, end_seq: i64) -> Result<Vec<Value>> {
@@ -4757,6 +4785,18 @@ mod whole_turn_ceiling_tests {
         total
     }
 
+    /// Estimated wire bytes of a page over the given rows:
+    /// the `agent.logs` payload carries every row twice
+    /// (legacy `items` plus fetch-page `rows`, text inlined
+    /// in both), so the wire form is about twice the
+    /// durable payload plus per-row framing. The page
+    /// ceiling enforces this estimate so a capped page
+    /// stays deliverable under the daemon's 64MiB outbound
+    /// budget.
+    fn page_wire_bytes(b: &SqliteTimelineBackend, agent: &str, seqs: &[i64]) -> i64 {
+        2 * page_bytes(b, agent, seqs) + 256 * seqs.len() as i64
+    }
+
     /// Four equal-sized turns (seqs 1-2, 3-4, 5-6, 7-8).
     /// Returns the durable bytes of exactly two turns.
     fn four_turns(b: &SqliteTimelineBackend, scope: &TimelineScope) -> i64 {
@@ -4778,9 +4818,44 @@ mod whole_turn_ceiling_tests {
     }
 
     #[test]
+    fn whole_turn_ceiling_counts_wire_duplication() {
+        let (mut b, scope) = backend_with("agent");
+        let two_turns_durable = four_turns(&b, &scope);
+        let two_turns_wire = page_wire_bytes(&b, "agent", &[1, 2, 3, 4]);
+        let one_turn_wire = page_wire_bytes(&b, "agent", &[7, 8]);
+        assert!(two_turns_wire > two_turns_durable);
+        // Ceiling admits exactly one turn's wire form but
+        // two turns' durable bytes: durable accounting
+        // would keep two turns, whose items + rows wire
+        // form passes the ceiling — the daemon's outbound
+        // budget would close the socket instead of
+        // delivering the page. The page must shed to the
+        // newest turn alone.
+        b.whole_turn_page_ceiling_bytes = one_turn_wire as usize;
+        assert!(two_turns_durable <= one_turn_wire);
+
+        let page = b
+            .fetch(
+                &scope,
+                json!({"direction":"tail","limit":100,"wholeTurns":true}),
+            )
+            .unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(seq_starts(rows), vec![7, 8]);
+        assert_eq!(page["startSeq"], 7);
+        assert_eq!(page["hasOlder"], true);
+        assert!(
+            page_wire_bytes(&b, "agent", &seq_starts(rows)) <= one_turn_wire,
+            "page wire bytes {} over ceiling {one_turn_wire}",
+            page_wire_bytes(&b, "agent", &seq_starts(rows))
+        );
+    }
+
+    #[test]
     fn whole_turn_tail_page_sheds_turns_past_ceiling() {
         let (mut b, scope) = backend_with("agent");
-        let two_turns = four_turns(&b, &scope);
+        four_turns(&b, &scope);
+        let two_turns = page_wire_bytes(&b, "agent", &[1, 2, 3, 4]);
         b.whole_turn_page_ceiling_bytes = two_turns as usize;
 
         // The 4-turn window is twice the ceiling: the page
@@ -4798,9 +4873,9 @@ mod whole_turn_ceiling_tests {
         assert_eq!(page["hasOlder"], true);
         assert_eq!(page["hasNewer"], false);
         assert!(
-            page_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
-            "page bytes {} over ceiling {two_turns}",
-            page_bytes(&b, "agent", &seq_starts(rows))
+            page_wire_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
+            "page wire bytes {} over ceiling {two_turns}",
+            page_wire_bytes(&b, "agent", &seq_starts(rows))
         );
 
         // Backward continuation from the shed page's start
@@ -4822,7 +4897,8 @@ mod whole_turn_ceiling_tests {
     #[test]
     fn whole_turn_before_page_sheds_turns_past_ceiling() {
         let (mut b, scope) = backend_with("agent");
-        let two_turns = four_turns(&b, &scope);
+        four_turns(&b, &scope);
+        let two_turns = page_wire_bytes(&b, "agent", &[1, 2, 3, 4]);
         b.whole_turn_page_ceiling_bytes = two_turns as usize;
 
         // Before the head with a wide limit: same shedding,
@@ -4839,9 +4915,9 @@ mod whole_turn_ceiling_tests {
         assert_eq!(page["endSeq"], 8);
         assert_eq!(page["hasOlder"], true);
         assert!(
-            page_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
-            "page bytes {} over ceiling {two_turns}",
-            page_bytes(&b, "agent", &seq_starts(rows))
+            page_wire_bytes(&b, "agent", &seq_starts(rows)) <= two_turns,
+            "page wire bytes {} over ceiling {two_turns}",
+            page_wire_bytes(&b, "agent", &seq_starts(rows))
         );
 
         // A mid-history before page whose expansion fits
