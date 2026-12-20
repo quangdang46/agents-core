@@ -3006,8 +3006,113 @@ impl StoredPageSelection<'_> {
     /// and `end` the window's last seq; the returned start
     /// is a later turn boundary, or `start` itself when
     /// the window fits or holds a single turn.
-    fn cap_whole_turn_start(&self, start: i64, _end: i64) -> Result<i64> {
-        Ok(start)
+    ///
+    /// Shedding drops whole turns from the window's older
+    /// end, so the page keeps its newest anchor (the tail
+    /// head, or the `before` cursor's turn) and backward
+    /// continuation from the returned start covers exactly
+    /// the shed turns. The window's last turn is never
+    /// shed: a lone oversized turn forms its own page
+    /// rather than splitting or emptying it, mirroring
+    /// the H3 in-flight-segment rule. Bytes use the H3
+    /// durable accounting (stored row JSON plus text
+    /// chunk bytes), measured in SQL so an over-ceiling
+    /// window is never materialized to be measured.
+    fn cap_whole_turn_start(&self, start: i64, end: i64) -> Result<i64> {
+        let ceiling = i64::try_from(self.whole_turn_ceiling_bytes).unwrap_or(i64::MAX);
+        let total = self.window_durable_bytes(start, end)?;
+        if total <= ceiling {
+            return Ok(start);
+        }
+        let mut text_bytes: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        {
+            let mut stmt = self.sql.prepare_cached(
+                "SELECT seq_start, SUM(LENGTH(CAST(text_json AS BLOB))) FROM timeline_text \
+                 WHERE scope_id = ?1 AND seq_start >= ?2 AND seq_start <= ?3 GROUP BY seq_start",
+            )?;
+            let chunks = stmt.query_map(params![self.record.id, start, end], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for chunk in chunks {
+                let (seq_start, bytes) = chunk?;
+                text_bytes.insert(seq_start, bytes);
+            }
+        }
+        // (segment start seq, segment durable bytes); the
+        // window start is a turn boundary, so the first
+        // row opens the first segment.
+        let mut segments: Vec<(i64, i64)> = Vec::new();
+        {
+            let mut stmt = self.sql.prepare_cached(
+                "SELECT seq_start, turn_id, turn_trigger, LENGTH(CAST(row AS BLOB)) \
+                 FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL \
+                 AND seq_start >= ?2 AND seq_start <= ?3 ORDER BY seq_start",
+            )?;
+            let rows = stmt.query_map(params![self.record.id, start, end], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut previous_turn: Option<Option<String>> = None;
+            for row in rows {
+                let (seq_start, turn_id, turn_trigger, row_bytes) = row?;
+                let bytes =
+                    row_bytes.saturating_add(text_bytes.get(&seq_start).copied().unwrap_or(0));
+                let continues = match &previous_turn {
+                    None => false,
+                    Some(previous) => agents_timeline::timeline_turn::continues_timeline_turn(
+                        previous.as_deref(),
+                        turn_id.as_deref(),
+                        turn_trigger == 1,
+                    ),
+                };
+                if continues {
+                    let segment = segments.last_mut().expect("continues implies a segment");
+                    segment.1 = segment.1.saturating_add(bytes);
+                } else {
+                    segments.push((seq_start, bytes));
+                }
+                previous_turn = Some(turn_id);
+            }
+        }
+        let mut remaining = total;
+        let mut first_kept = 0;
+        while remaining > ceiling && segments.len() - first_kept > 1 {
+            remaining -= segments[first_kept].1;
+            first_kept += 1;
+        }
+        Ok(segments
+            .get(first_kept)
+            .map(|segment| segment.0)
+            .unwrap_or(start))
+    }
+
+    /// Durable payload bytes of active rows with
+    /// `seq_start` in `[start, end]`: stored row JSON plus
+    /// streamed text chunk bytes (the H3 accounting,
+    /// windowed).
+    fn window_durable_bytes(&self, start: i64, end: i64) -> Result<i64> {
+        let rows: i64 = query_row_cached(
+            self.sql,
+            "SELECT COALESCE(SUM(LENGTH(CAST(row AS BLOB))),0) FROM timeline_rows \
+             WHERE scope_id = ?1 AND retired_by IS NULL AND seq_start >= ?2 AND seq_start <= ?3",
+            params![self.record.id, start, end],
+            |row| row.get(0),
+        )?;
+        let text: i64 = query_row_cached(
+            self.sql,
+            "SELECT COALESCE(SUM(LENGTH(CAST(t.text_json AS BLOB))),0) \
+             FROM timeline_text t JOIN timeline_rows r \
+               ON r.scope_id = t.scope_id AND r.seq_start = t.seq_start \
+             WHERE t.scope_id = ?1 AND r.retired_by IS NULL \
+               AND t.seq_start >= ?2 AND t.seq_start <= ?3",
+            params![self.record.id, start, end],
+            |row| row.get(0),
+        )?;
+        Ok(rows.saturating_add(text))
     }
 
     fn retirements_in_span(&self, start_seq: i64, end_seq: i64) -> Result<Vec<Value>> {

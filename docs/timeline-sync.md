@@ -114,8 +114,11 @@ Initialization timeouts guard lack of catch-up progress, not the full multi-page
 
 Opening or resuming an agent fetches the latest available turns with a soft target of 40
 projected items. Backward pages and prompt-jump windows also include whole turns, including
-all currently available rows of an active run. There is no per-turn cap: a large run can
-exceed the target. Local history mounting uses the same boundaries so revealing older rows
+all currently available rows of an active run. A turn is never split, so a large run can
+exceed the target; a whole-turn page is still bounded by a 64 MiB safety ceiling on its
+serialized rows — expansion stops at the last whole-turn boundary that fits, shedding whole
+turns from the page's older end, and a single turn larger than the ceiling returns alone.
+Local history mounting uses the same boundaries so revealing older rows
 does not change the collapse state of a turn already displayed.
 
 `agent.logs.request` carries the fetch directly: `direction`
@@ -354,7 +357,10 @@ rebuilt from it opens with a user turn. A client cursor from before the truncati
 `gap`/`reset` as usual. Retired payloads are kept for the newest 8 retirements; older retired
 rows and their text are deleted at the next retirement, while retirement records and retired
 keys stay, so stale-cursor resets and late-arrival dedupe do not change. A rewind to a dropped
-or purged message answers `message_not_found`.
+or purged message answers `message_not_found`. Whole-turn fetch pages carry their own 64 MiB
+safety ceiling (see the fetch contract above): the bound is measured on stored row and text
+bytes before the page is materialized, and backward continuation from a shed page's
+`startSeq` covers the shed turns exactly.
 
 ## Provider child history
 

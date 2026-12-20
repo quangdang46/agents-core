@@ -10771,9 +10771,11 @@ impl AgentsCore {
             == Some(true);
         // Bounded retention: only the requested page slice is
         // held, however long the JSONL history is. wholeTurns
-        // has no per-turn cap by documented contract
-        // (docs/timeline-sync.md), so it alone loads all rows
-        // (still streamed off the async worker).
+        // never splits a turn (docs/timeline-sync.md), so
+        // this fallback alone loads all rows to walk turn
+        // boundaries (still streamed off the async worker);
+        // the SQLite path bounds whole-turn pages at its
+        // 64MiB safety ceiling instead.
         let window = if whole_turns {
             crate::timeline::TimelineWindow::All
         } else {
