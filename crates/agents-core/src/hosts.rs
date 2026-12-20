@@ -1806,6 +1806,56 @@ mod tests {
         assert_eq!(relearned.server_id.as_deref(), Some("server-3"));
     }
 
+    /// Regression: connect re-pins the identity it just
+    /// verified on every link establishment. When the pin
+    /// already matches, that is a no-op — it must not take
+    /// the cross-process flock (a contended registry would
+    /// otherwise fail an otherwise-healthy connect after
+    /// the 10s flock timeout) and must not rewrite the file
+    /// or bump the generation.
+    #[cfg(unix)]
+    #[test]
+    fn noop_identity_pin_does_not_wait_for_flock() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let view = registry
+            .add("p", "k", None, target("ws://127.0.0.1:6767"), false)
+            .unwrap();
+        registry
+            .pin_server_id(&view.registration_id, "server-1", false)
+            .unwrap();
+        let generation = registry.generation();
+        let held = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pin_registry = registry.clone();
+        let registration_id = view.registration_id.clone();
+        let pin = std::thread::spawn(move || {
+            let result = pin_registry.pin_server_id_if_target(
+                &registration_id,
+                "server-1",
+                &target("ws://127.0.0.1:6767"),
+            );
+            let _ = tx.send(result);
+        });
+        let pinned = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("no-op pin must not wait for the flock")
+            .unwrap();
+        assert_eq!(pinned.server_id.as_deref(), Some("server-1"));
+        assert_eq!(registry.generation(), generation);
+        drop(held);
+        pin.join().unwrap();
+        // A pin that changes state still goes through the
+        // flock path and errors on identity change.
+        assert!(registry
+            .pin_server_id(&view.registration_id, "server-2", false)
+            .is_err());
+    }
+
     #[test]
     fn unknown_hosts_fields_preserved_and_newer_version_refused() {
         let home = tempfile::tempdir().unwrap();
