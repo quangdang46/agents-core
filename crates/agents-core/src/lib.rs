@@ -136,8 +136,8 @@ pub use workspace_script::{
 };
 
 pub use hosts::{
-    load_or_create_server_id, HostRegistration, HostRegistry, HostTarget, HostView,
-    MAX_HOST_REGISTRATIONS,
+    load_or_create_server_id, HostInternalSnapshot, HostRegistration, HostRegistry, HostTarget,
+    HostView, HostsFileFingerprint, MAX_HOST_REGISTRATIONS,
 };
 
 /// Environment keys carrying daemon/operator secrets that child

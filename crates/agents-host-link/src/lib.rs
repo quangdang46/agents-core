@@ -1312,6 +1312,11 @@ pub struct HostLinkManager {
     /// See [`ConnectRegistrationGate`]; test-only.
     #[cfg(test)]
     connect_registration_gate: StdMutex<Option<Arc<ConnectRegistrationGate>>>,
+    /// Parks `insert_link_if_current` between its registry
+    /// snapshot and the links-lock publish, once, so a test
+    /// can move the registry in exactly that window.
+    #[cfg(test)]
+    insert_snapshot_gate: StdMutex<Option<Arc<ConnectRegistrationGate>>>,
 }
 
 impl HostLinkManager {
@@ -1339,6 +1344,8 @@ impl HostLinkManager {
             disconnect_epoch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             connect_registration_gate: StdMutex::new(None),
+            #[cfg(test)]
+            insert_snapshot_gate: StdMutex::new(None),
         }
     }
 
@@ -1351,6 +1358,22 @@ impl HostLinkManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    /// One-shot park between the publish snapshot and the
+    /// links lock; the gate is consumed so snapshot retries
+    /// proceed without a second release.
+    #[cfg(test)]
+    async fn await_insert_snapshot_gate(&self) {
+        let gate = self
+            .insert_snapshot_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(gate) = gate {
             gate.reached.notify_one();
             gate.release.notified().await;
@@ -2116,27 +2139,80 @@ impl HostLinkManager {
     }
 
     /// Publish a freshly connected link only if it is still
-    /// current at insert time, checked under the links lock:
-    /// the disconnect epoch still equals the one captured when
-    /// the connect started, and the saved registration still
-    /// exists, is enabled, and still points at the link's
-    /// target. Checking either fact before taking the lock
-    /// left a window where `disconnect_all` bumped the epoch
-    /// and drained an empty map — or a registry commit +
-    /// `invalidate` drained past — and the insert that
-    /// followed resurrected a live link shutdown/revocation
-    /// could no longer reach. `disconnect_all` bumps before
-    /// it drains under this same lock, and `invalidate`
-    /// removes under it after its registry commit, so holding
-    /// the lock across the recheck + insert makes the publish
-    /// atomic against both: either the recheck sees the bump/
-    /// commit and refuses, or the insert lands first and the
-    /// drain/remove that follows takes this link too. The
-    /// registry re-read is the sync load (one capped file
-    /// read, no flock wait) precisely so it can run under the
-    /// std lock with no await point. Returns whether the
-    /// link was published; the caller closes it on `false`.
-    fn insert_link_if_current(&self, registration_id: &str, link: &Arc<Link>, epoch: u64) -> bool {
+    /// current at insert time: the disconnect epoch still
+    /// equals the one captured when the connect started, and
+    /// the saved registration still exists, is enabled, and
+    /// still points at the link's target.
+    ///
+    /// The registry recheck runs as a snapshot taken off
+    /// the links lock (blocking pool), then revalidated
+    /// under the lock against the registry generation and
+    /// the `hosts.json` fingerprint — the links lock itself
+    /// is held only for the epoch check, one `stat`, and
+    /// the map insert. Holding it across the registry read
+    /// stalled every links operation (revocation included)
+    /// behind a registry mutation queued on the
+    /// cross-process flock (up to 10s on the registry
+    /// mutex). Atomicity against the two drain paths is
+    /// preserved: `disconnect_all` bumps the epoch before
+    /// it drains under this lock, so the under-lock epoch
+    /// check either sees the bump or the insert lands first
+    /// and the drain takes this link too. A registry commit
+    /// bumps the generation and rename-replaces the file
+    /// before the caller's `invalidate` drains under this
+    /// lock, so revalidation either sees the commit (and
+    /// the retry re-snapshots the new state) or the publish
+    /// lands first and the drain that follows removes it.
+    /// External edits move the fingerprint the same way.
+    /// Retries are bounded; under continuous registry churn
+    /// the publish falls back to the under-lock sync
+    /// recheck. Returns whether the link was published; the
+    /// caller closes it on `false`.
+    async fn insert_link_if_current(
+        &self,
+        registration_id: &str,
+        link: &Arc<Link>,
+        epoch: u64,
+    ) -> bool {
+        for _ in 0..3 {
+            let snapshot = match self
+                .registry
+                .get_internal_snapshot_async(registration_id.to_string())
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => return false,
+            };
+            #[cfg(test)]
+            self.await_insert_snapshot_gate().await;
+            let mut links = self
+                .links
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self
+                .disconnect_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != epoch
+            {
+                return false;
+            }
+            if snapshot.stable
+                && self.registry.generation() == snapshot.generation
+                && self.registry.file_fingerprint() == snapshot.fingerprint
+            {
+                return match snapshot.registration {
+                    Some(registration)
+                        if registration.enabled && registration.target == link.target =>
+                    {
+                        links.insert(registration_id.to_string(), link.clone());
+                        true
+                    }
+                    _ => false,
+                };
+            }
+            // The registry moved under the snapshot: drop
+            // the lock and re-snapshot the new state.
+        }
         let mut links = self
             .links
             .lock()
@@ -2251,10 +2327,14 @@ impl HostLinkManager {
                     // Removed/disabled/retargeted mid-connect,
                     // or a disconnect across the connect: do
                     // not cache a link that no longer matches
-                    // its registration / epoch. The recheck
-                    // runs under the links lock, atomic with
-                    // the insert (see `insert_link_if_current`).
-                    if self.insert_link_if_current(registration_id, &link, epoch) {
+                    // its registration / epoch. The publish
+                    // revalidates its registry snapshot under
+                    // the links lock (see
+                    // `insert_link_if_current`).
+                    if self
+                        .insert_link_if_current(registration_id, &link, epoch)
+                        .await
+                    {
                         connect_guard.disarm();
                         return Ok(link);
                     }
@@ -2871,7 +2951,11 @@ mod tests {
         let links = HostLinkManager::new(registry.clone(), "self-server".to_string());
         let link = test_link();
         // Current epoch + matching target publishes.
-        assert!(links.insert_link_if_current(&view.registration_id, &link, 0));
+        assert!(
+            links
+                .insert_link_if_current(&view.registration_id, &link, 0)
+                .await
+        );
         assert!(links
             .links
             .lock()
@@ -2881,7 +2965,11 @@ mod tests {
         // still carrying the pre-disconnect epoch refuses.
         links.disconnect_all().await;
         assert!(links.links.lock().unwrap().is_empty());
-        assert!(!links.insert_link_if_current(&view.registration_id, &link, 0));
+        assert!(
+            !links
+                .insert_link_if_current(&view.registration_id, &link, 0)
+                .await
+        );
         assert!(links.links.lock().unwrap().is_empty());
         let epoch = links
             .disconnect_epoch
@@ -2890,7 +2978,11 @@ mod tests {
         registry
             .update(&view.registration_id, None, Some(false), false)
             .unwrap();
-        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        assert!(
+            !links
+                .insert_link_if_current(&view.registration_id, &link, epoch)
+                .await
+        );
         registry
             .update(&view.registration_id, None, Some(true), false)
             .unwrap();
@@ -2899,11 +2991,19 @@ mod tests {
         registry
             .add("producer", "dest", None, target("ws://127.0.0.1:10"), true)
             .unwrap();
-        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        assert!(
+            !links
+                .insert_link_if_current(&view.registration_id, &link, epoch)
+                .await
+        );
         assert!(links.links.lock().unwrap().is_empty());
         // Removed mid-connect refuses.
         registry.remove(&view.registration_id).unwrap();
-        assert!(!links.insert_link_if_current(&view.registration_id, &link, epoch));
+        assert!(
+            !links
+                .insert_link_if_current(&view.registration_id, &link, epoch)
+                .await
+        );
         assert!(links.links.lock().unwrap().is_empty());
     }
 
@@ -2949,7 +3049,11 @@ mod tests {
         ));
         // B is already published; invalidate(B) is the
         // unrelated links-lock-only operation.
-        assert!(links.insert_link_if_current(&view_b.registration_id, &test_link(), 0));
+        assert!(
+            links
+                .insert_link_if_current(&view_b.registration_id, &test_link(), 0)
+                .await
+        );
         // Hold the hosts flock externally so the mutation
         // below queues on it, holding the registry mutex.
         let external = agents_fs::file_lock::FileLock::acquire(
@@ -2982,15 +3086,15 @@ mod tests {
             }
         }
         assert!(queued, "mutation never queued on the hosts flock");
-        // Publish A on its own thread: it reaches the recheck
-        // and waits on the registry.
-        let (insert_tx, insert_rx) = std::sync::mpsc::channel();
+        // Publish A: its snapshot read waits on the registry
+        // (blocking pool), off the links lock.
+        let (insert_tx, insert_rx) = oneshot::channel();
         {
             let links = links.clone();
             let id = view_a.registration_id.clone();
             let link = test_link();
-            std::thread::spawn(move || {
-                let published = links.insert_link_if_current(&id, &link, 0);
+            tokio::spawn(async move {
+                let published = links.insert_link_if_current(&id, &link, 0).await;
                 let _ = insert_tx.send(published);
             });
         }
@@ -3016,12 +3120,79 @@ mod tests {
         // and the insert publishes A.
         drop(external);
         mutation.join().unwrap().unwrap();
-        assert!(insert_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(5), insert_rx)
+            .await
+            .unwrap()
+            .unwrap());
         assert!(links
             .links
             .lock()
             .unwrap()
             .contains_key(&view_a.registration_id));
+    }
+
+    /// The snapshot publish must not resurrect a link whose
+    /// registration was revoked between the snapshot and
+    /// the links lock: the commit bumps the registry
+    /// generation, revalidation under the lock sees the
+    /// move, and the retry re-snapshots the revoked state
+    /// and refuses — even though `invalidate` already
+    /// drained past an empty map.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn insert_refuses_when_registry_changes_between_snapshot_and_publish() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let view = registry
+            .add(
+                "producer",
+                "dest",
+                None,
+                HostTarget {
+                    kind: "direct".into(),
+                    url: "ws://127.0.0.1:9".into(),
+                    credential: None,
+                    auth_kind: None,
+                    extra: Default::default(),
+                },
+                false,
+            )
+            .unwrap();
+        let links = Arc::new(HostLinkManager::new(
+            registry.clone(),
+            "self-server".to_string(),
+        ));
+        let gate = Arc::new(ConnectRegistrationGate {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *links.insert_snapshot_gate.lock().unwrap() = Some(gate.clone());
+        let (insert_tx, insert_rx) = oneshot::channel();
+        {
+            let links = links.clone();
+            let id = view.registration_id.clone();
+            let link = test_link();
+            tokio::spawn(async move {
+                let published = links.insert_link_if_current(&id, &link, 0).await;
+                let _ = insert_tx.send(published);
+            });
+        }
+        // Snapshot taken: enabled, target matches. Now the
+        // registration is disabled and invalidated before
+        // the publish takes the links lock.
+        gate.reached.notified().await;
+        registry
+            .update(&view.registration_id, None, Some(false), false)
+            .unwrap();
+        links.invalidate(&view.registration_id).await;
+        gate.release.notify_one();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(5), insert_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            "publish rode a stale snapshot past a revocation"
+        );
+        assert!(links.links.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
