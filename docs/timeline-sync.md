@@ -116,8 +116,11 @@ Opening or resuming an agent fetches the latest available turns with a soft targ
 projected items. Backward pages and prompt-jump windows also include whole turns, including
 all currently available rows of an active run. A turn is never split, so a large run can
 exceed the target; a whole-turn page is still bounded by a 64 MiB safety ceiling on its
-serialized rows — expansion stops at the last whole-turn boundary that fits, shedding whole
-turns from the page's older end, and a single turn larger than the ceiling returns alone.
+estimated wire payload — the page carries every row in both `items` and `rows`, so stored
+row and text bytes count twice plus framing, keeping a capped page inside the outbound
+buffer budget below. Expansion stops at the last whole-turn boundary that fits, shedding
+whole turns from the page's older end, and a single turn larger than the ceiling returns
+alone.
 Local history mounting uses the same boundaries so revealing older rows
 does not change the collapse state of a turn already displayed.
 
@@ -359,8 +362,8 @@ rows and their text are deleted at the next retirement, while retirement records
 keys stay, so stale-cursor resets and late-arrival dedupe do not change. A rewind to a dropped
 or purged message answers `message_not_found`. Whole-turn fetch pages carry their own 64 MiB
 safety ceiling (see the fetch contract above): the bound is measured on stored row and text
-bytes before the page is materialized, and backward continuation from a shed page's
-`startSeq` covers the shed turns exactly.
+bytes, counted for both payload copies, before the page is materialized, and backward
+continuation from a shed page's `startSeq` covers the shed turns exactly.
 
 ## Provider child history
 
