@@ -23,6 +23,29 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+/// Admission caps enforced when a new agent record is
+/// inserted (production values live in the orchestrator;
+/// tests inject small ones). The caps gate creation only:
+/// loading or merging records already on disk never refuses,
+/// so a home that grew past a cap still starts and serves
+/// its agents — creation resumes once deletes bring the
+/// count back under the cap.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentAdmissionLimits {
+    /// Max agent records in the registry, archived and
+    /// background included: every record occupies a file
+    /// plus an in-memory shard, and load/list/cascade costs
+    /// scale with records ever created, so archiving does
+    /// not free capacity — deleting does.
+    pub max_agents: usize,
+    /// Max non-archived children of one parent agent.
+    pub max_children_per_parent: usize,
+    /// Max parent-chain length of a new agent: a root agent
+    /// is depth 0, its child depth 1, and a create whose
+    /// depth would exceed this refuses.
+    pub max_spawn_depth: usize,
+}
+
 /// JSON agent store rooted at `$HOME/agents`.
 pub struct AgentRegistry {
     root: PathBuf,
@@ -64,6 +87,16 @@ struct RegistryState {
     /// `AgentNotFound`. The file is left untouched for manual
     /// recovery; explicit `remove` still deletes it.
     corrupt_ids: HashSet<String>,
+    /// Admission reservations: ids whose admitted insert is
+    /// in flight (flock wait + persist), mapped to their
+    /// parent id. The check-and-reserve under the state
+    /// lock is what makes the caps race-safe across
+    /// different creation keys: concurrent creates count
+    /// each other's reservations, so exactly one wins the
+    /// last slot. An entry leaves when its insert settles;
+    /// a reservation whose shard already landed (the insert
+    /// published before releasing) is not double-counted.
+    pending_inserts: HashMap<String, Option<String>>,
 }
 
 struct Shard {
@@ -194,6 +227,7 @@ impl AgentRegistry {
                 shards: HashMap::new(),
                 versions: HashMap::new(),
                 corrupt_ids: HashSet::new(),
+                pending_inserts: HashMap::new(),
             }),
             id_locks: Mutex::new(IdLockMap::default()),
             #[cfg(test)]
@@ -840,6 +874,171 @@ impl AgentRegistry {
     /// Insert a new record (fails if the id already exists) and persist it.
     pub fn insert(&self, record: AgentRecord) -> Result<AgentRecord> {
         self.insert_gated(record, None)
+    }
+
+    /// Records counting toward the agent cap: every shard
+    /// (archived included — see [`AgentAdmissionLimits`])
+    /// plus in-flight reservations whose shard has not
+    /// landed yet.
+    fn admitted_count(state: &RegistryState) -> usize {
+        state.shards.len()
+            + state
+                .pending_inserts
+                .keys()
+                .filter(|id| !state.shards.contains_key(*id))
+                .count()
+    }
+
+    /// Parent id of `id` as admission sees it: the shard's
+    /// label, else an in-flight reservation's parent, else
+    /// `None` (a parent label naming no record ends the
+    /// chain — the parent may live on another host).
+    fn admission_parent(state: &RegistryState, id: &str) -> Option<String> {
+        if let Some(shard) = state.shards.get(id) {
+            return shard
+                .lock()
+                .expect("agent shard lock poisoned")
+                .record
+                .parent_agent_id()
+                .map(str::to_string);
+        }
+        state.pending_inserts.get(id).cloned().flatten()
+    }
+
+    /// Depth of `id` (root = 0) by walking parent labels.
+    /// Stops early once past `max_depth` (the caller only
+    /// needs the comparison); a label cycle refuses
+    /// `InvalidConfig` like the archive cascade, instead
+    /// of walking forever.
+    fn admission_depth(state: &RegistryState, id: &str, max_depth: usize) -> Result<usize> {
+        let mut depth = 0usize;
+        let mut current = id.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            if !seen.insert(current.clone()) {
+                return Err(AgentsError::InvalidConfig(format!(
+                    "agent parent cycle detected at '{current}'; \
+                     refusing to create a child under a cyclic ancestry"
+                )));
+            }
+            match Self::admission_parent(state, &current) {
+                None => return Ok(depth),
+                Some(parent) => {
+                    depth += 1;
+                    if depth > max_depth {
+                        return Ok(depth);
+                    }
+                    current = parent;
+                }
+            }
+        }
+    }
+
+    /// Admission checks for a would-be record with parent
+    /// `parent`, against the state as locked. Shared by
+    /// the reservation and the non-reserving preflight.
+    fn check_admission_locked(
+        state: &RegistryState,
+        parent: Option<&str>,
+        limits: &AgentAdmissionLimits,
+    ) -> Result<()> {
+        if Self::admitted_count(state) >= limits.max_agents {
+            return Err(AgentsError::ResourceLimit(format!(
+                "agent limit ({}) reached: delete an agent before creating another",
+                limits.max_agents
+            )));
+        }
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        // Live children: non-archived shards labelled with
+        // this parent, plus reservations for it whose shard
+        // has not landed (a landed one counts via its shard).
+        let mut children = state
+            .pending_inserts
+            .iter()
+            .filter(|(id, pending_parent)| {
+                pending_parent.as_deref() == Some(parent) && !state.shards.contains_key(*id)
+            })
+            .count();
+        for shard in state.shards.values() {
+            let shard = shard.lock().expect("agent shard lock poisoned");
+            if !shard.record.is_archived() && shard.record.parent_agent_id() == Some(parent) {
+                children += 1;
+            }
+        }
+        if children >= limits.max_children_per_parent {
+            return Err(AgentsError::ResourceLimit(format!(
+                "child limit ({}) reached for parent agent '{parent}': \
+                 archive or delete a child before spawning another",
+                limits.max_children_per_parent
+            )));
+        }
+        let depth = Self::admission_depth(state, parent, limits.max_spawn_depth)? + 1;
+        if depth > limits.max_spawn_depth {
+            return Err(AgentsError::ResourceLimit(format!(
+                "spawn depth limit ({}) reached: agent under '{parent}' \
+                 would be depth {depth}",
+                limits.max_spawn_depth
+            )));
+        }
+        Ok(())
+    }
+
+    /// Non-reserving admission preflight for a would-be
+    /// record with parent `parent`: the same refusals
+    /// [`Self::insert_admitted_gated`] makes, without
+    /// holding a slot. For callers with expensive work
+    /// before the insert (fork's timeline copy) to fail
+    /// fast; the insert re-checks authoritatively.
+    pub fn check_admission(
+        &self,
+        parent: Option<&str>,
+        limits: &AgentAdmissionLimits,
+    ) -> Result<()> {
+        let state = self
+            .state
+            .read()
+            .expect("agent registry state lock poisoned");
+        Self::check_admission_locked(&state, parent, limits)
+    }
+
+    /// [`Self::insert_gated`] with admission: the cap
+    /// checks and the slot reservation happen atomically
+    /// under the state lock, the reservation is held
+    /// across the flock wait + persist, and released when
+    /// the insert settles either way. Per-key creation
+    /// locks do not serialize different keys, so this
+    /// reservation — not the creation lock — is what
+    /// admits exactly one of N concurrent creates at the
+    /// boundary. A refusal persists nothing.
+    pub fn insert_admitted_gated(
+        &self,
+        record: AgentRecord,
+        guard: Option<&CommitGuard>,
+        limits: &AgentAdmissionLimits,
+    ) -> Result<AgentRecord> {
+        let id = record.id.clone();
+        {
+            let mut state = self
+                .state
+                .write()
+                .expect("agent registry state lock poisoned");
+            if state.shards.contains_key(&id) || state.pending_inserts.contains_key(&id) {
+                return Err(AgentsError::AgentAlreadyExists(id));
+            }
+            Self::check_admission_locked(&state, record.parent_agent_id(), limits)?;
+            state
+                .pending_inserts
+                .insert(id.clone(), record.parent_agent_id().map(str::to_string));
+        }
+        let result = self.insert_gated(record, guard);
+        self.state
+            .write()
+            .expect("agent registry state lock poisoned")
+            .pending_inserts
+            .remove(&id);
+        result
     }
 
     /// [`Self::insert`] with a commit guard claimed inside

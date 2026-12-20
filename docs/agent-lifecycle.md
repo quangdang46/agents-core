@@ -719,9 +719,19 @@ To keep the agent alive but remove it from the parent's track, use **detach**. T
 
 ## Limitations
 
-### Subagent accumulation under long-lived parents
+### Creation caps
 
-A parent that spawns many subagents accumulates managed children until they are archived or detached; the core does not auto-archive finished subagents.
+Creation is admission-capped; a refusal is the typed `resource_limit` error naming the limit and the remedy. The caps gate creation only — a home already past a cap still loads and serves its agents and schedules, and creation resumes once deletes bring the count back under it.
+
+- **Agents: 10,000 records.** Every record counts, archived, background, internal, forks, and children included, because each occupies a record file and registry memory and every load/list/cascade scales with records ever created. Archiving does not free capacity; deleting does. Concurrent creates admit exactly one at the boundary.
+- **Children: 128 non-archived per parent; spawn depth 16** (root = 0). Archived children stop counting. A parent label naming no record ends the depth chain (the parent may live on another host); a label cycle refuses as invalid config.
+- **Schedules: 1,024.** Deleting a schedule frees capacity.
+
+A parent that spawns many subagents still accumulates managed children until they are archived or detached; the core does not auto-archive finished subagents. The child cap is the backstop, not a cleanup policy.
+
+### Schedule-agent retention
+
+A `new-agent` schedule stamps each agent it creates with `agents.schedule-id`. Before creating the next one, it deletes its own older settled agents (idle/error/closed) past the newest 50, oldest first. A running agent is never deleted by retention; it is pruned on a later run once settled, so the count can sit above 50 while runs are in flight. Agents the operator archived are left alone. Agents created before the stamp existed are found through the schedule's run records. Retention runs on the create path only; there is no startup sweep.
 
 ## Storage
 
@@ -738,6 +748,7 @@ Each agent is a single JSON file. Fields relevant to this doc:
 | `id`                                         | `string`      | Stable identifier                                                                  |
 | `archivedAt`                                 | `string?`     | Soft-delete timestamp (ISO 8601)                                                   |
 | `labels["agents.parent-agent-id"]`            | `string?`     | Parent agent ID, set automatically for agent-scoped creation and removed by detach |
+| `labels["agents.schedule-id"]`                | `string?`     | Schedule that created this agent (`new-agent` run); retention deletes by it        |
 | `labels["agents.open-agent-tab.<client-id>"]` | `string?`     | `"true"` protects an open tab on that client; detach clears every matching label (legacy `paseo.open-agent-tab.*` still read) |
 | `lastStatus`                                 | `AgentStatus` | `initializing` / `idle` / `running` / `error` / `closed`                           |
 

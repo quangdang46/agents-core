@@ -22,6 +22,13 @@ pub const LEGACY_PARENT_SERVER_ID_LABEL: &str = "paseo.parent-server-id";
 pub const PARENT_AGENT_ID_LABEL: &str = "agents.parent-agent-id";
 pub const LEGACY_PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
 
+/// Schedule-ownership label: the schedule that created
+/// this agent (`new-agent` target), stamped by the core
+/// at creation so schedule-agent retention can find its
+/// agents without trusting run history alone.
+pub const SCHEDULE_ID_LABEL: &str = "agents.schedule-id";
+pub const LEGACY_SCHEDULE_ID_LABEL: &str = "paseo.schedule-id";
+
 const OPEN_AGENT_TAB_LABEL_PREFIX: &str = "agents.open-agent-tab.";
 const LEGACY_OPEN_AGENT_TAB_LABEL_PREFIX: &str = "paseo.open-agent-tab.";
 
@@ -132,6 +139,15 @@ pub fn get_parent_agent_id_from_label_map(labels: &HashMap<String, String>) -> O
         .and_then(|value| trimmed_non_empty(value))
 }
 
+/// Typed-map schedule-ownership lookup, same JS trim and
+/// blank-reads-absent policy as the parent lookup.
+pub fn get_schedule_id_from_label_map(labels: &HashMap<String, String>) -> Option<&str> {
+    labels
+        .get(SCHEDULE_ID_LABEL)
+        .or_else(|| labels.get(LEGACY_SCHEDULE_ID_LABEL))
+        .and_then(|value| trimmed_non_empty(value))
+}
+
 /// Typed-map variant of [`has_open_agent_tab`]: an open-tab label only
 /// counts with the exact value `"true"`.
 pub fn has_open_agent_tab_label_map(labels: &HashMap<String, String>) -> bool {
@@ -161,5 +177,13 @@ mod tests {
         assert!(!has_open_agent_tab_label_map(&labels));
         labels.insert("paseo.open-agent-tab.c1".to_string(), "true".to_string());
         assert!(has_open_agent_tab_label_map(&labels));
+        assert_eq!(get_schedule_id_from_label_map(&labels), None);
+        labels.insert(
+            LEGACY_SCHEDULE_ID_LABEL.to_string(),
+            " sched-1 ".to_string(),
+        );
+        assert_eq!(get_schedule_id_from_label_map(&labels), Some("sched-1"));
+        labels.insert(SCHEDULE_ID_LABEL.to_string(), "sched-2".to_string());
+        assert_eq!(get_schedule_id_from_label_map(&labels), Some("sched-2"));
     }
 }

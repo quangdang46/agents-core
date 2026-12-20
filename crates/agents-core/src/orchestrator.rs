@@ -373,6 +373,46 @@ pub struct ProviderCatalogEntry {
 /// endpoint) on every listing.
 const MAX_PROVIDER_CATALOG_PROBES: usize = 6;
 
+/// Max agent records one core admits (owner-approved
+/// 2026-12-20). Counts every record in the registry —
+/// archived, background, internal, forks, and children —
+/// because each occupies a record file and an in-memory
+/// shard and every load/list/cascade is O(records).
+/// Archiving does not free capacity; deleting does, and
+/// schedule-agent retention (below) deletes, so schedules
+/// free their own room. Creation past the cap refuses
+/// `resource_limit`; loading a home already past it still
+/// works (the cap gates creation, not load).
+pub const MAX_AGENTS: usize = 10_000;
+
+/// Newest agents one schedule keeps (owner-approved
+/// 2026-12-20): before a `new-agent` schedule run creates
+/// its agent, older settled agents of that schedule past
+/// this count are deleted (running ones are spared and
+/// pruned on a later run), so a 1-minute schedule holds
+/// ~50 records instead of manufacturing 1,440/day forever.
+pub const MAX_SCHEDULE_AGENTS_KEPT: usize = 50;
+
+/// Max schedules one core admits. Per-file storage makes
+/// the ticker and listings O(schedules); creation past
+/// the cap refuses `resource_limit`, deleting frees room,
+/// and schedule files already on disk past the cap still
+/// load (the cap gates creation, not load).
+pub const MAX_SCHEDULES: usize = 1_024;
+
+/// Max spawn depth of a new agent (root = 0, its child =
+/// 1, …). Bounds model-driven child-spawn loops that
+/// recurse without limit. Chosen default (no Paseo/docs
+/// anchor found); flagged for owner review.
+pub const MAX_AGENT_SPAWN_DEPTH: usize = 16;
+
+/// Max non-archived children of one parent agent. Bounds
+/// one parent fanning out without limit; archived
+/// children stop counting, so archiving frees room.
+/// Chosen default (no Paseo/docs anchor found); flagged
+/// for owner review.
+pub const MAX_CHILDREN_PER_PARENT: usize = 128;
+
 /// One provider's catalog listing inputs, snapshotted from
 /// the registry before probing (the registry lock is never
 /// held across a probe).
@@ -3027,6 +3067,17 @@ struct Inner {
     /// leave a schedule permanently blocked by a stale Running
     /// record.
     schedule_running: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Creation admission caps (production: [`MAX_AGENTS`],
+    /// [`MAX_CHILDREN_PER_PARENT`], [`MAX_AGENT_SPAWN_DEPTH`],
+    /// [`MAX_SCHEDULE_AGENTS_KEPT`], [`MAX_SCHEDULES`]).
+    /// Atomic so tests can inject small caps without
+    /// creating the production counts, like
+    /// `mirror_budget_bytes`.
+    max_agents: AtomicUsize,
+    max_children_per_parent: AtomicUsize,
+    max_spawn_depth: AtomicUsize,
+    schedule_agent_retention: AtomicUsize,
+    max_schedules: AtomicUsize,
     providers: RwLock<ProviderRegistry>,
     /// Clients retired by a registry replace (provider
     /// removed/disabled, or same id rebuilt from new config)
@@ -3443,6 +3494,11 @@ impl AgentsCore {
                 schedules_load_gate: RwLock::new(()),
                 schedules_state: Mutex::new(ScheduleIoState::default()),
                 schedule_running: Arc::new(std::sync::Mutex::new(HashSet::new())),
+                max_agents: AtomicUsize::new(MAX_AGENTS),
+                max_children_per_parent: AtomicUsize::new(MAX_CHILDREN_PER_PARENT),
+                max_spawn_depth: AtomicUsize::new(MAX_AGENT_SPAWN_DEPTH),
+                schedule_agent_retention: AtomicUsize::new(MAX_SCHEDULE_AGENTS_KEPT),
+                max_schedules: AtomicUsize::new(MAX_SCHEDULES),
                 providers: RwLock::new(ProviderRegistry::new()),
                 retired_clients: Mutex::new(Vec::new()),
                 bus: EventBus::new(),
@@ -4356,6 +4412,25 @@ impl AgentsCore {
             .lock()
             .await
             .insert(schedule.id.clone(), schedule);
+    }
+
+    /// [`Self::insert_schedule`] for a brand-new schedule,
+    /// refusing when the map already holds `cap` schedules.
+    /// The check and the insert are one map-lock critical
+    /// section, so concurrent creates admit exactly `cap`
+    /// between them; the caller rolls its persisted file
+    /// back on refusal. Existing-schedule inserts (claims,
+    /// refreshes, loads) never come through here — the cap
+    /// gates creation, not load, so a home already past
+    /// the cap still loads and fires.
+    async fn insert_schedule_capped(&self, schedule: Schedule, cap: usize) -> bool {
+        let _gate = self.inner.schedules_load_gate.read().await;
+        let mut map = self.inner.schedules.lock().await;
+        if map.len() >= cap && !map.contains_key(&schedule.id) {
+            return false;
+        }
+        map.insert(schedule.id.clone(), schedule);
+        true
     }
 
     /// Apply one schedule map removal under the load gate's
@@ -5635,6 +5710,37 @@ impl AgentsCore {
         id: String,
         guard: Option<CommitGuard>,
     ) -> Result<AgentRecord> {
+        self.create_agent_with_id_gated_inner(config, id, guard, None)
+            .await
+    }
+
+    /// Create the agent for one `new-agent` schedule run,
+    /// stamping the schedule-ownership label retention
+    /// keys on. Internal only: the stamp is not a wire
+    /// field, so a client cannot mark its agent as a
+    /// schedule's (and have retention delete it) or dodge
+    /// retention by omitting it.
+    async fn create_agent_for_schedule(
+        &self,
+        config: AgentSessionConfig,
+        schedule_id: &str,
+    ) -> Result<AgentRecord> {
+        self.create_agent_with_id_gated_inner(
+            config,
+            new_agent_id(),
+            None,
+            Some(schedule_id.to_string()),
+        )
+        .await
+    }
+
+    async fn create_agent_with_id_gated_inner(
+        &self,
+        config: AgentSessionConfig,
+        id: String,
+        guard: Option<CommitGuard>,
+        schedule_id: Option<String>,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("create_agent")?;
         // Epoch check before the first commit (and before
@@ -5680,15 +5786,25 @@ impl AgentsCore {
         if let Some(parent) = &config.parent_agent_id {
             label_insert_both(&mut record.labels, "parent-agent-id", parent.clone());
         }
+        if let Some(schedule_id) = &schedule_id {
+            label_insert_both(&mut record.labels, "schedule-id", schedule_id.clone());
+        }
         if config.notify_on_finish == Some(false) {
             label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
         }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
         }
+        // Admission (agent/child/depth caps) reserves its
+        // slot inside the insert, atomically with the cap
+        // checks, so concurrent creates under different
+        // creation keys admit exactly one at the boundary.
+        // A cap refusal persists nothing and, on the
+        // idempotent path, rolls the fresh receipt back.
+        let limits = self.agent_admission_limits();
         let record = self
             .registry_blocking_gated(guard, move |registry, guard| {
-                registry.insert_gated(record, guard)
+                registry.insert_admitted_gated(record, guard, &limits)
             })
             .await?;
         self.inner
@@ -9610,6 +9726,17 @@ impl AgentsCore {
         self.inner.mirror_budget_bytes.load(Ordering::SeqCst)
     }
 
+    /// Agent creation admission caps currently in force
+    /// (production: [`MAX_AGENTS`] /
+    /// [`MAX_CHILDREN_PER_PARENT`] / [`MAX_AGENT_SPAWN_DEPTH`]).
+    fn agent_admission_limits(&self) -> crate::registry::AgentAdmissionLimits {
+        crate::registry::AgentAdmissionLimits {
+            max_agents: self.inner.max_agents.load(Ordering::SeqCst),
+            max_children_per_parent: self.inner.max_children_per_parent.load(Ordering::SeqCst),
+            max_spawn_depth: self.inner.max_spawn_depth.load(Ordering::SeqCst),
+        }
+    }
+
     /// Mirror row count without cloning the rows: the
     /// settle path reports this as the run result's
     /// `timeline_count`.
@@ -13102,6 +13229,18 @@ impl AgentsCore {
         // The claim at the journal below is the commit point
         // that catches eviction during the wait itself.
         check_guard(guard.as_ref())?;
+        // Admission preflight: a fork counts toward the
+        // agent cap like any create, so refuse at the cap
+        // before the provider fork and timeline copy spend
+        // work the publish insert would refuse anyway. The
+        // insert re-checks authoritatively (a create may
+        // take the last slot during the copy; the existing
+        // rollback then discards the copy).
+        {
+            let limits = self.agent_admission_limits();
+            self.registry_read(move |registry| registry.check_admission(None, &limits))
+                .await?;
+        }
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         let session = self.ensure_session(id, generation).await?;
@@ -13194,9 +13333,10 @@ impl AgentsCore {
         // eviction during the copy or the flock wait refuses
         // the insert and the rollback below discards the
         // copied timeline and journal.
+        let limits = self.agent_admission_limits();
         let forked = match self
             .registry_blocking_gated(guard, move |registry, guard| {
-                registry.insert_gated(forked, guard)
+                registry.insert_admitted_gated(forked, guard, &limits)
             })
             .await
         {
@@ -16631,10 +16771,20 @@ impl AgentsCore {
         guard: Option<CommitGuard>,
     ) -> Result<Schedule> {
         let dir = self.schedules_path();
+        let cap = self.inner.max_schedules.load(Ordering::SeqCst);
         let mut first = Some(schedule.id.clone());
         for _ in 0..16 {
             let taken: HashSet<String> =
                 self.inner.schedules.lock().await.keys().cloned().collect();
+            // Fast fail at the cap before spending a persist;
+            // the authoritative check is the capped insert
+            // after the persist (concurrent creates may both
+            // pass this one).
+            if taken.len() >= cap {
+                return Err(AgentsError::ResourceLimit(format!(
+                    "schedule limit ({cap}) reached: delete a schedule before creating another"
+                )));
+            }
             // Pick a candidate id on the blocking pool: the
             // file-exists probes are sync IO. 8-hex ids
             // collide by birthday; retry instead of failing
@@ -16697,7 +16847,41 @@ impl AgentsCore {
             })
             .await
             .map_err(|e| AgentsError::Other(format!("schedule create task failed: {e}")))??;
-            self.insert_schedule(schedule.clone()).await;
+            if !self.insert_schedule_capped(schedule.clone(), cap).await {
+                // A concurrent create took the last slot
+                // while this one persisted: roll the file
+                // back under its flock (the per-id lock is
+                // still held) so the refused schedule does
+                // not load on the next tick.
+                let rollback_dir = dir.clone();
+                let rollback_id = schedule.id.clone();
+                let rolled_back = tokio::task::spawn_blocking(move || {
+                    let _lock = Self::acquire_schedule_file_lock(&rollback_dir, &rollback_id)?;
+                    match agents_fs::atomic_file::remove_file_durable(
+                        &rollback_dir.join(format!("{rollback_id}.json")),
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(AgentsError::from(e)),
+                    }
+                })
+                .await;
+                match rolled_back {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!(
+                        "warning: schedule {} refused at the cap but its file \
+                         could not be rolled back: {e}",
+                        schedule.id
+                    ),
+                    Err(e) => eprintln!(
+                        "warning: schedule {} cap rollback task failed: {e}",
+                        schedule.id
+                    ),
+                }
+                return Err(AgentsError::ResourceLimit(format!(
+                    "schedule limit ({cap}) reached: delete a schedule before creating another"
+                )));
+            }
             return Ok(schedule);
         }
         Err(AgentsError::Other(
@@ -17019,6 +17203,91 @@ impl AgentsCore {
     /// claim each due run with a
     /// create-new claim file so two cores on one home cannot
     /// double-fire, record the run, then execute it.
+    /// Non-archived agents owned by `schedule_id`, newest
+    /// first (creation time, then id, both descending so
+    /// same-instant creates order deterministically).
+    /// Ownership is the `agents.schedule-id` stamp; agents
+    /// created before the stamp existed are found through
+    /// the schedule's run records instead (their agent ids
+    /// are the only linkage those runs kept).
+    async fn schedule_owned_agents(&self, schedule_id: &str) -> Vec<AgentRecord> {
+        let run_agent_ids: HashSet<String> = self
+            .get_schedule(schedule_id)
+            .await
+            .map(|schedule| {
+                schedule
+                    .runs
+                    .iter()
+                    .filter_map(|run| run.agent_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owned_id = schedule_id.to_string();
+        self.registry_read(move |registry| {
+            let mut owned: Vec<AgentRecord> = registry
+                .list(true, true)
+                .into_iter()
+                .filter(|record| !record.is_archived())
+                .filter(|record| {
+                    record.schedule_id() == Some(owned_id.as_str())
+                        || run_agent_ids.contains(&record.id)
+                })
+                .collect();
+            owned.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            owned
+        })
+        .await
+    }
+
+    /// Schedule-agent retention, run on the schedule-create
+    /// path just before a `new-agent` run creates its
+    /// agent: delete oldest settled agents of this
+    /// schedule until fewer than the retention count
+    /// remain, so the incoming agent lands within the
+    /// newest-K window instead of past it — and a schedule
+    /// at the global agent cap frees its own room instead
+    /// of wedging. Running/initializing agents are never
+    /// deleted: they are skipped and pruned on a later
+    /// run once settled, so the count can sit above K
+    /// while runs are in flight. Archived agents are the
+    /// operator's soft-delete and stay out of retention's
+    /// reach (they still count toward the agent cap).
+    /// Best-effort: a failed delete warns and the run
+    /// proceeds; the next run retries.
+    async fn prune_schedule_agents(&self, schedule_id: &str) {
+        let keep = self
+            .inner
+            .schedule_agent_retention
+            .load(Ordering::SeqCst)
+            .max(1);
+        let owned = self.schedule_owned_agents(schedule_id).await;
+        let mut remaining = owned.len();
+        // Oldest first: the tail of the newest-first list.
+        for candidate in owned.iter().rev() {
+            if remaining < keep {
+                break;
+            }
+            if !matches!(
+                candidate.last_status,
+                AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
+            ) {
+                continue;
+            }
+            match self.delete_agent(&candidate.id).await {
+                Ok(_) => remaining -= 1,
+                Err(e) => eprintln!(
+                    "warning: schedule {schedule_id} retention could not delete \
+                     agent {}: {e}",
+                    candidate.id
+                ),
+            }
+        }
+    }
+
     pub async fn tick_schedules(&self, now: DateTime<Utc>) {
         // Firing schedules is primary-daemon work; a secondary or
         // read-only core never ticks (its explicit schedule edits
@@ -17315,6 +17584,12 @@ impl AgentsCore {
                 // instead of firing/merging after stop.
                 return;
             }
+            // The agent this run created, kept even when
+            // its turn then fails: the run record names it
+            // (retention's legacy linkage and the operator's
+            // audit trail both read it), where a failed run
+            // previously recorded no agent at all.
+            let mut created_agent_id: Option<String> = None;
             let outcome: Result<String> = async {
                 match &schedule.target {
                     ScheduleTarget::Agent { agent_id } => {
@@ -17333,6 +17608,12 @@ impl AgentsCore {
                         system_prompt,
                         mcp_servers,
                     } => {
+                        // Retention first: prune this
+                        // schedule's older settled agents so
+                        // the new one lands inside the
+                        // newest-K window (and frees room at
+                        // the global agent cap).
+                        core.prune_schedule_agents(&schedule.id).await;
                         // Every documented target config field
                         // reaches the run's agent. Legacy
                         // `featureValues` fold under explicit
@@ -17341,26 +17622,30 @@ impl AgentsCore {
                         // `foldFeatureValues`; the merged map
                         // is what persists on the agent record.
                         let record = core
-                            .create_agent(AgentSessionConfig {
-                                provider: provider.clone(),
-                                cwd: cwd.clone(),
-                                model: model.clone(),
-                                mode_id: mode_id.clone(),
-                                thinking_option_id: thinking_option_id.clone(),
-                                system_prompt: system_prompt.clone(),
-                                provider_options: crate::provider::merge_provider_options(
-                                    feature_values.as_ref(),
-                                    provider_options.as_ref(),
-                                ),
-                                mcp_servers: mcp_servers.clone(),
-                                title: title
-                                    .clone()
-                                    .filter(|t| !t.trim().is_empty())
-                                    .or_else(|| schedule.name.clone())
-                                    .or_else(|| Some(format!("schedule {}", schedule.id))),
-                                ..Default::default()
-                            })
+                            .create_agent_for_schedule(
+                                AgentSessionConfig {
+                                    provider: provider.clone(),
+                                    cwd: cwd.clone(),
+                                    model: model.clone(),
+                                    mode_id: mode_id.clone(),
+                                    thinking_option_id: thinking_option_id.clone(),
+                                    system_prompt: system_prompt.clone(),
+                                    provider_options: crate::provider::merge_provider_options(
+                                        feature_values.as_ref(),
+                                        provider_options.as_ref(),
+                                    ),
+                                    mcp_servers: mcp_servers.clone(),
+                                    title: title
+                                        .clone()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .or_else(|| schedule.name.clone())
+                                        .or_else(|| Some(format!("schedule {}", schedule.id))),
+                                    ..Default::default()
+                                },
+                                &schedule.id,
+                            )
                             .await?;
+                        created_agent_id = Some(record.id.clone());
                         core.run_agent(&record.id, &schedule.prompt).await?;
                         Ok(record.id)
                     }
@@ -17392,7 +17677,11 @@ impl AgentsCore {
                 let merge_weak = core.downgrade();
                 let settled = match &outcome {
                     Ok(agent_id) => (ScheduleRunStatus::Succeeded, Some(agent_id.clone()), None),
-                    Err(e) => (ScheduleRunStatus::Failed, None, Some(e.to_string())),
+                    Err(e) => (
+                        ScheduleRunStatus::Failed,
+                        created_agent_id.clone(),
+                        Some(e.to_string()),
+                    ),
                 };
                 let outcome = tokio::task::spawn_blocking(move || {
                     let _lock = match Self::acquire_schedule_file_lock(&dir, &schedule_id) {
@@ -33244,6 +33533,569 @@ mod mirror_global_budget_tests {
             4,
             "merged fetch serves evicted rows from disk"
         );
+        core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod creation_caps_tests {
+    use super::*;
+
+    /// Minimal mock session/client for cap tests: turns
+    /// settle instantly, fork is supported.
+    struct CapsSession {
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for CapsSession {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn id(&self) -> Option<String> {
+            Some("caps-fake".into())
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn run(
+            &self,
+            _p: &str,
+            _e: &crate::provider::AgentEventSink,
+        ) -> Result<AgentRunResult> {
+            Ok(AgentRunResult {
+                session_id: "caps-fake".into(),
+                final_text: "ok".into(),
+                usage: None,
+                timeline_count: 0,
+                canceled: false,
+                error: None,
+                code: None,
+            })
+        }
+        async fn steer_active_turn(&self, _p: &str, _t: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn get_runtime_info(&self) -> Result<RuntimeInfo> {
+            Ok(RuntimeInfo {
+                provider: "mock".into(),
+                session_id: None,
+                model: None,
+                thinking_option_id: None,
+                mode_id: None,
+                extra: None,
+            })
+        }
+        async fn get_available_modes(&self) -> Result<Vec<crate::AgentMode>> {
+            Ok(Vec::new())
+        }
+        async fn get_current_mode(&self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn set_mode(&self, _m: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn set_model(&self, _m: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn get_pending_permissions(&self) -> Vec<crate::provider::AgentPermissionRequest> {
+            Vec::new()
+        }
+        async fn respond_to_permission(
+            &self,
+            _r: &str,
+            _x: AgentPermissionResponse,
+        ) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
+            None
+        }
+        async fn fork_current(&self) -> Result<crate::PersistenceHandle> {
+            Ok(crate::PersistenceHandle {
+                provider: "mock".into(),
+                session_id: "caps-fork".into(),
+                native_handle: None,
+                metadata: None,
+            })
+        }
+    }
+
+    struct CapsClient {
+        flags: crate::provider::AgentCapabilityFlags,
+    }
+
+    impl CapsClient {
+        fn new() -> Self {
+            CapsClient {
+                flags: crate::provider::AgentCapabilityFlags {
+                    supports_system_prompt: Some(true),
+                    supports_thinking_option: Some(true),
+                    supports_provider_options: Some(true),
+                    supports_fork_current: Some(true),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for CapsClient {
+        fn provider(&self) -> &str {
+            "mock"
+        }
+        fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
+            &self.flags
+        }
+        async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(CapsSession {
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn resume_session(
+            &self,
+            _h: &crate::PersistenceHandle,
+            _c: &AgentSessionConfig,
+        ) -> Result<Arc<dyn AgentSession>> {
+            Ok(Arc::new(CapsSession {
+                flags: self.flags.clone(),
+            }))
+        }
+        async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            Ok(crate::provider::ProviderCatalog::default())
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    async fn caps_core() -> (AgentsCore, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(CapsClient::new())).await;
+        core.start().await.unwrap();
+        (core, home)
+    }
+
+    fn config(home: &std::path::Path) -> AgentSessionConfig {
+        AgentSessionConfig {
+            provider: "mock".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn child_config(home: &std::path::Path, parent: &str) -> AgentSessionConfig {
+        AgentSessionConfig {
+            parent_agent_id: Some(parent.to_string()),
+            notify_on_finish: Some(false),
+            ..config(home)
+        }
+    }
+
+    fn assert_resource_limit(err: &AgentsError, what: &str) {
+        assert!(
+            matches!(err, AgentsError::ResourceLimit(_)),
+            "{what}: {err:?}"
+        );
+        assert_eq!(err.wire_code(), "resource_limit", "{what}");
+    }
+
+    #[tokio::test]
+    async fn agent_cap_refuses_create_beyond_limit_and_delete_frees_capacity() {
+        let (core, home) = caps_core().await;
+        core.inner.max_agents.store(2, Ordering::SeqCst);
+        let first = core.create_agent(config(home.path())).await.unwrap();
+        let second = core.create_agent(config(home.path())).await.unwrap();
+        // Existing agents are unaffected at the cap.
+        core.run_agent(&first.id, "hello").await.unwrap();
+        let err = core.create_agent(config(home.path())).await.unwrap_err();
+        assert_resource_limit(&err, "third create at cap 2");
+        assert!(
+            err.to_string().contains('2'),
+            "error names the limit: {err}"
+        );
+        // Archiving does not free capacity: the record still
+        // occupies the registry.
+        core.archive_agent(&second.id).await.unwrap();
+        let err = core.create_agent(config(home.path())).await.unwrap_err();
+        assert_resource_limit(&err, "create after archive at cap");
+        // Deleting frees capacity.
+        core.delete_agent(&second.id).await.unwrap();
+        core.create_agent(config(home.path())).await.unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_cap_concurrent_creates_at_boundary_admit_exactly_one() {
+        let (core, home) = caps_core().await;
+        core.inner.max_agents.store(3, Ordering::SeqCst);
+        core.create_agent(config(home.path())).await.unwrap();
+        core.create_agent(config(home.path())).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let core = core.clone();
+            let cfg = config(home.path());
+            tasks.push(tokio::spawn(async move { core.create_agent(cfg).await }));
+        }
+        let mut admitted = 0;
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => admitted += 1,
+                Err(err) => {
+                    assert_resource_limit(&err, "concurrent create past cap");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 1, "exactly one create wins the last slot");
+        assert_eq!(refused, 5);
+        assert_eq!(core.list_snapshots(true, true).len(), 3);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_cap_gates_creation_not_load() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.inner.max_agents.store(2, Ordering::SeqCst);
+        core.register_provider(Arc::new(CapsClient::new())).await;
+        // Seed three records directly, past the cap of 2.
+        for i in 0..3 {
+            core.inner
+                .registry
+                .insert(AgentRecord::new(
+                    format!("seed-{i}"),
+                    "mock".into(),
+                    home.path().to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+        }
+        // Start still loads and serves every record.
+        core.start().await.unwrap();
+        assert_eq!(core.list_snapshots(true, true).len(), 3);
+        let err = core.create_agent(config(home.path())).await.unwrap_err();
+        assert_resource_limit(&err, "create over pre-existing over-cap state");
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_cap_and_spawn_depth_refuse_beyond_limits() {
+        let (core, home) = caps_core().await;
+        core.inner
+            .max_children_per_parent
+            .store(2, Ordering::SeqCst);
+        core.inner.max_spawn_depth.store(2, Ordering::SeqCst);
+        let root = core.create_agent(config(home.path())).await.unwrap();
+        let c1 = core
+            .create_agent(child_config(home.path(), &root.id))
+            .await
+            .unwrap();
+        let c2 = core
+            .create_agent(child_config(home.path(), &root.id))
+            .await
+            .unwrap();
+        let err = core
+            .create_agent(child_config(home.path(), &root.id))
+            .await
+            .unwrap_err();
+        assert_resource_limit(&err, "third child at child cap 2");
+        // Depth: grandchild is depth 2 (allowed), its child
+        // would be depth 3 (refused).
+        let g1 = core
+            .create_agent(child_config(home.path(), &c1.id))
+            .await
+            .unwrap();
+        let err = core
+            .create_agent(child_config(home.path(), &g1.id))
+            .await
+            .unwrap_err();
+        assert_resource_limit(&err, "depth 3 at depth cap 2");
+        // Archived children stop counting toward the child cap.
+        core.archive_agent(&c2.id).await.unwrap();
+        core.create_agent(child_config(home.path(), &root.id))
+            .await
+            .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_depth_walk_refuses_parent_cycle() {
+        let (core, home) = caps_core().await;
+        // A parent label naming no record is allowed today
+        // (the parent may live on another host); the chain
+        // simply ends there.
+        let a = core
+            .create_agent(child_config(home.path(), "missing-parent"))
+            .await
+            .unwrap();
+        let b = core
+            .create_agent(child_config(home.path(), &a.id))
+            .await
+            .unwrap();
+        // Forge a cycle a -> b -> a through the labels.
+        {
+            let (a_id, b_id) = (a.id.clone(), b.id.clone());
+            core.registry_blocking(move |registry| {
+                registry.mutate_record_for_test(&a_id, |r| {
+                    label_insert_both(&mut r.labels, "parent-agent-id", b_id);
+                });
+            })
+            .await;
+        }
+        let err = core
+            .create_agent(child_config(home.path(), &a.id))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentsError::InvalidConfig(message) if message.contains("cycle")),
+            "cycle create: {err:?}"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_counts_toward_agent_cap() {
+        let (core, home) = caps_core().await;
+        core.inner.max_agents.store(2, Ordering::SeqCst);
+        let source = core.create_agent(config(home.path())).await.unwrap();
+        core.fork_agent(&source.id, None).await.unwrap();
+        assert_eq!(core.list_snapshots(true, true).len(), 2);
+        let err = core.fork_agent(&source.id, None).await.unwrap_err();
+        assert_resource_limit(&err, "second fork at cap 2");
+        assert_eq!(
+            core.list_snapshots(true, true).len(),
+            2,
+            "refused fork left no record"
+        );
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotent_retry_at_cap_returns_existing_and_fresh_key_rolls_back() {
+        let (core, home) = caps_core().await;
+        core.inner.max_agents.store(1, Ordering::SeqCst);
+        let (record, duplicate) = core
+            .create_agent_idempotent(config(home.path()), "cap-key-1")
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        // A duplicate retry creates nothing, so the cap does
+        // not refuse it.
+        let (again, duplicate) = core
+            .create_agent_idempotent(config(home.path()), "cap-key-1")
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(again.id, record.id);
+        // A fresh key at the cap refuses, and its receipt
+        // rolls back so the key stays usable.
+        let err = core
+            .create_agent_idempotent(config(home.path()), "cap-key-2")
+            .await
+            .unwrap_err();
+        assert_resource_limit(&err, "fresh idempotent key at cap 1");
+        core.delete_agent(&record.id).await.unwrap();
+        let (_, duplicate) = core
+            .create_agent_idempotent(config(home.path()), "cap-key-2")
+            .await
+            .unwrap();
+        assert!(!duplicate, "rolled-back key creates fresh after delete");
+        core.stop().await.unwrap();
+    }
+
+    fn schedule_target(home: &std::path::Path) -> ScheduleTarget {
+        ScheduleTarget::NewAgent {
+            provider: "mock".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            model: None,
+            mode_id: None,
+            thinking_option_id: None,
+            title: None,
+            provider_options: None,
+            feature_values: None,
+            system_prompt: None,
+            mcp_servers: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_cap_refuses_beyond_limit_and_delete_frees_capacity() {
+        let (core, home) = caps_core().await;
+        core.inner.max_schedules.store(2, Ordering::SeqCst);
+        let first = core
+            .create_schedule(
+                "one".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                schedule_target(home.path()),
+            )
+            .await
+            .unwrap();
+        core.create_schedule(
+            "two".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            schedule_target(home.path()),
+        )
+        .await
+        .unwrap();
+        let err = core
+            .create_schedule(
+                "three".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                schedule_target(home.path()),
+            )
+            .await
+            .unwrap_err();
+        assert_resource_limit(&err, "third schedule at cap 2");
+        assert_eq!(core.list_schedules().await.len(), 2);
+        core.delete_schedule(&first.id).await.unwrap();
+        core.create_schedule(
+            "three".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            schedule_target(home.path()),
+        )
+        .await
+        .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_cap_concurrent_creates_admit_exactly_cap() {
+        let (core, home) = caps_core().await;
+        core.inner.max_schedules.store(2, Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for i in 0..5 {
+            let core = core.clone();
+            let target = schedule_target(home.path());
+            tasks.push(tokio::spawn(async move {
+                core.create_schedule(
+                    format!("s{i}"),
+                    ScheduleCadence::Every { every_ms: 60_000 },
+                    target,
+                )
+                .await
+            }));
+        }
+        let mut admitted = 0;
+        let mut refused = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => admitted += 1,
+                Err(err) => {
+                    assert_resource_limit(&err, "concurrent schedule past cap");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, 2);
+        assert_eq!(refused, 3);
+        assert_eq!(core.list_schedules().await.len(), 2);
+        core.stop().await.unwrap();
+    }
+
+    /// Tick once and wait for the spawned run to settle;
+    /// returns the run's agent id.
+    async fn tick_and_settle(core: &AgentsCore, schedule_id: &str, at: DateTime<Utc>) -> String {
+        core.tick_schedules(at).await;
+        for _ in 0..200 {
+            let settled = core
+                .get_schedule(schedule_id)
+                .await
+                .and_then(|s| s.runs.last().cloned())
+                .filter(|run| run.ended_at.is_some());
+            let running = core
+                .inner
+                .schedule_running
+                .lock()
+                .unwrap()
+                .contains(schedule_id);
+            if let (Some(run), false) = (settled, running) {
+                return run.agent_id.expect("settled run names its agent");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("schedule run never settled");
+    }
+
+    fn schedule_agent_ids(core: &AgentsCore, schedule_id: &str) -> Vec<String> {
+        core.list_snapshots(true, true)
+            .into_iter()
+            .filter(|s| s.record.schedule_id() == Some(schedule_id))
+            .map(|s| s.record.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn schedule_retention_keeps_newest_k_across_ticks() {
+        let (core, home) = caps_core().await;
+        core.inner
+            .schedule_agent_retention
+            .store(2, Ordering::SeqCst);
+        let schedule = core
+            .create_schedule(
+                "tick".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                schedule_target(home.path()),
+            )
+            .await
+            .unwrap();
+        let base = Utc::now();
+        let a = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(2)).await;
+        let b = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(5)).await;
+        // Created agents carry the schedule stamp.
+        assert_eq!(
+            core.snapshot(&a).unwrap().record.schedule_id(),
+            Some(schedule.id.as_str())
+        );
+        let c = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(8)).await;
+        let d = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(11)).await;
+        let kept = schedule_agent_ids(&core, &schedule.id);
+        assert_eq!(kept.len(), 2, "retention keeps newest 2: {kept:?}");
+        assert!(kept.contains(&c) && kept.contains(&d), "{kept:?}");
+        assert!(core.snapshot(&a).is_none(), "oldest pruned");
+        assert!(core.snapshot(&b).is_none(), "second-oldest pruned");
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn schedule_retention_spares_running_and_prunes_oldest_settled() {
+        let (core, home) = caps_core().await;
+        core.inner
+            .schedule_agent_retention
+            .store(2, Ordering::SeqCst);
+        let schedule = core
+            .create_schedule(
+                "tick".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                schedule_target(home.path()),
+            )
+            .await
+            .unwrap();
+        let base = Utc::now();
+        let a = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(2)).await;
+        let b = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(5)).await;
+        // Stage the oldest agent as running: retention must
+        // skip it and prune the next-oldest settled agent.
+        {
+            let a_id = a.clone();
+            core.registry_blocking(move |registry| {
+                registry.mutate_record_for_test(&a_id, |r| {
+                    r.last_status = AgentStatus::Running;
+                });
+            })
+            .await;
+        }
+        let c = tick_and_settle(&core, &schedule.id, base + chrono::Duration::seconds(8)).await;
+        assert!(core.snapshot(&a).is_some(), "running agent spared");
+        assert!(core.snapshot(&b).is_none(), "oldest settled pruned");
+        assert!(core.snapshot(&c).is_some(), "new agent created");
         core.stop().await.unwrap();
     }
 }
