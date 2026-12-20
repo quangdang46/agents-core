@@ -1102,6 +1102,15 @@ impl AgentEventReceiver {
         Some(event)
     }
 
+    /// [`Self::recv`] plus the event's serialized byte
+    /// size, for the orchestrator's cumulative per-turn
+    /// budget accounting (loop 59 M2).
+    pub async fn recv_counted(&mut self) -> Option<(AgentStreamEvent, usize)> {
+        let (event, bytes) = self.rx.recv().await?;
+        self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
+        Some((event, bytes))
+    }
+
     pub fn try_recv(
         &mut self,
     ) -> std::result::Result<AgentStreamEvent, tokio::sync::mpsc::error::TryRecvError> {
