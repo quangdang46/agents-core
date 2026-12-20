@@ -1009,6 +1009,114 @@ mod tests {
         assert_ne!(registry.file_fingerprint(), fingerprint);
     }
 
+    /// A pure registry read must not queue behind a mutation
+    /// that holds the instance mutex while waiting for the
+    /// cross-process flock: the file is rename-atomic, so the
+    /// last committed state can be read while the writer is
+    /// still waiting to commit.
+    #[cfg(unix)]
+    #[test]
+    fn reads_do_not_queue_behind_mutation_waiting_on_flock() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let seed = registry
+            .add(
+                "producer",
+                "key-1",
+                Some("Seed".into()),
+                target("ws://127.0.0.1:6767"),
+                false,
+            )
+            .unwrap();
+        let mut external = Some(
+            agents_fs::file_lock::FileLock::acquire(
+                &agents_fs::file_lock::lock_path_for(&home.path().join(HOSTS_FILENAME)),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+        );
+        let mutation = {
+            let registry = registry.clone();
+            let registration_id = seed.registration_id.clone();
+            std::thread::spawn(move || {
+                registry.update(&registration_id, Some(Some("New".into())), None, false)
+            })
+        };
+        // The mutation holds the instance mutex while it waits
+        // for the externally held flock.
+        let mut queued = false;
+        for _ in 0..400 {
+            if registry.lock.try_lock().is_err() {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(queued, "mutation never queued on the hosts flock");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let reader = {
+            let registry = registry.clone();
+            let registration_id = seed.registration_id.clone();
+            std::thread::spawn(move || {
+                let _ = started_tx.send(());
+                let summary = (|| -> std::result::Result<String, String> {
+                    let listed = registry.list().map_err(|e| e.to_string())?;
+                    let internal = registry
+                        .get_internal(&registration_id)
+                        .map_err(|e| e.to_string())?;
+                    let snapshot = registry
+                        .get_internal_snapshot(&registration_id)
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!(
+                        "{}|{:?}|{:?}|{}|{}",
+                        listed.len(),
+                        listed.first().and_then(|view| view.label.clone()),
+                        internal.and_then(|registration| registration.label),
+                        snapshot.stable,
+                        snapshot.generation
+                    ))
+                })();
+                let _ = result_tx.send(summary);
+            })
+        };
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader thread never started");
+        let started = std::time::Instant::now();
+        let prompt = result_rx.recv_timeout(std::time::Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        let timed_out = prompt.is_err();
+        let summary = match prompt {
+            Ok(summary) => summary,
+            Err(_) => {
+                drop(external.take());
+                result_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("reader never completed after flock release")
+            }
+        };
+        if !timed_out {
+            drop(external.take());
+        }
+        mutation.join().unwrap().unwrap();
+        reader.join().unwrap();
+        assert!(
+            !timed_out,
+            "registry reads queued behind the flock-waiting mutation for {elapsed:?}; \
+             completed with {summary:?} after release"
+        );
+        assert_eq!(summary.unwrap(), "1|Some(\"Seed\")|Some(\"Seed\")|true|1");
+        assert_eq!(
+            registry.list().unwrap()[0].label.as_deref(),
+            Some("New"),
+            "queued mutation did not commit after the reads"
+        );
+    }
+
     #[test]
     fn server_id_persists() {
         let home = tempfile::tempdir().unwrap();
