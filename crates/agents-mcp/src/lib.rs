@@ -200,6 +200,15 @@ pub struct CoreToolExecutor {
     /// from the injection argv, not from model-supplied args.
     caller_agent_id: Option<String>,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
+    /// This home's server identity, resolved once per process.
+    /// The id is write-once per home (peers pin against it), so
+    /// repeat resolutions serve from here instead of re-taking
+    /// the `server-id` flock on every routed call. Only a
+    /// successful resolution is cached: a corrupt/unreadable
+    /// identity file errors per call until fixed, and a home
+    /// re-init that rotates the file is picked up on process
+    /// restart, matching the stable-identity contract.
+    self_server_id_cache: tokio::sync::OnceCell<String>,
     /// Finish-observer admission (see [`FinishObserverState`]):
     /// live ids spawn once, excess stored intent queues FIFO
     /// instead of spawning past the cap. Entries leave when the
@@ -496,6 +505,7 @@ impl CoreToolExecutor {
             core,
             caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
+            self_server_id_cache: tokio::sync::OnceCell::new(),
             finish_observers: Arc::new(std::sync::Mutex::new(FinishObserverState::default())),
             finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
@@ -612,6 +622,11 @@ impl CoreToolExecutor {
     /// as observers finish — the excess stays in the store,
     /// never dropped and never spawned unboundedly.
     async fn resume_finish_subscriptions(&self) {
+        // Warm the server-id cache off-worker: observer spawn
+        // reaches host_links() synchronously, and a cold sync
+        // identity load there would stall this worker on the
+        // flock. Errors surface again at spawn, as before.
+        let _ = self.self_server_id().await;
         // Saturated: every live slot is taken and the excess is
         // already queued (or could not spawn anyway), so
         // re-loading and re-parsing an over-cap store on every
@@ -716,17 +731,50 @@ impl CoreToolExecutor {
         Ok((id, created))
     }
 
-    fn self_server_id(&self) -> Result<String, ToolCallError> {
-        agents_core::load_or_create_server_id(self.core.home()).map_err(ToolCallError::from)
+    /// Resolve this home's server identity, cached after the
+    /// first successful resolution (see `self_server_id_cache`).
+    /// The first resolution runs the sync flock+read (up to a
+    /// 5s flock wait) on the blocking pool so it cannot stall
+    /// an async worker; concurrent first callers share one
+    /// resolution. Errors are not cached.
+    async fn self_server_id(&self) -> Result<String, ToolCallError> {
+        self.self_server_id_cache
+            .get_or_try_init(|| async {
+                let home = self.core.home().clone();
+                tokio::task::spawn_blocking(move || agents_core::load_or_create_server_id(&home))
+                    .await
+                    .map_err(|e| {
+                        ToolCallError::from(agents_core::AgentsError::Other(format!(
+                            "server-id resolution task failed: {e}"
+                        )))
+                    })?
+                    .map_err(ToolCallError::from)
+            })
+            .await
+            .cloned()
     }
 
     fn host_links(&self) -> Result<Arc<agents_host_link::HostLinkManager>, ToolCallError> {
         if let Some(links) = self.host_links.get() {
             return Ok(links.clone());
         }
+        // Sync callers (finish-observer spawn) reach here with
+        // the cache already warmed by the async resolution on
+        // the routed/resume paths; the cold branch only runs
+        // outside a runtime or before any async resolution,
+        // where the one-time sync load matches prior behavior.
+        let self_id = match self.self_server_id_cache.get() {
+            Some(id) => id.clone(),
+            None => {
+                let id = agents_core::load_or_create_server_id(self.core.home())
+                    .map_err(ToolCallError::from)?;
+                let _ = self.self_server_id_cache.set(id.clone());
+                id
+            }
+        };
         let manager = Arc::new(agents_host_link::HostLinkManager::new(
             Arc::new(agents_core::HostRegistry::new(self.core.home())),
-            self.self_server_id()?,
+            self_id,
         ));
         let _ = self.host_links.set(manager);
         Ok(self.host_links.get().unwrap().clone())
@@ -737,7 +785,7 @@ impl CoreToolExecutor {
     async fn routed_call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolCallError>> {
         self.resume_finish_subscriptions().await;
         let server_id = arg(args, "serverId")?;
-        match self.self_server_id() {
+        match self.self_server_id().await {
             Ok(self_id) if self_id == server_id => {
                 // A local call has no remote child to observe:
                 // notifyAgentId must not be silently ignored.
@@ -3718,10 +3766,9 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({ "agentId": agent_id, "requestId": request_id, "followUp": follow_up }))
             }
             "list_hosts" => {
-                let registry = agents_core::HostRegistry::new(self.core.home());
-                let hosts = registry.list().map_err(ToolCallError::from)?;
-                let self_id = agents_core::load_or_create_server_id(self.core.home())
-                    .map_err(ToolCallError::from)?;
+                let registry = Arc::new(agents_core::HostRegistry::new(self.core.home()));
+                let hosts = registry.list_async().await.map_err(ToolCallError::from)?;
+                let self_id = self.self_server_id().await?;
                 Ok(json!({
                     "self": { "serverId": self_id },
                     "hosts": serde_json::to_value(hosts).unwrap_or_default(),
@@ -5932,6 +5979,124 @@ mod tests {
         assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn self_server_id_repeat_resolution_does_not_stall_under_lock_contention() {
+        // The server id is write-once per home, so a repeat
+        // resolution must serve from cache: with the server-id
+        // flock held by another process, the second resolution
+        // returns promptly and sibling tasks keep running.
+        // One worker thread makes the stall observable: an
+        // inline flock poll blocks the sibling until release.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = Arc::new(CoreToolExecutor::new(core));
+        let first = executor.self_server_id().await.unwrap();
+
+        let lock_path = agents_fs::file_lock::lock_path_for(&home.path().join("server-id"));
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _lock = agents_fs::file_lock::FileLock::acquire(
+                &lock_path,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+        held_rx.recv().unwrap();
+
+        let resolve_executor = executor.clone();
+        let started = std::time::Instant::now();
+        let resolve = tokio::spawn(async move { resolve_executor.self_server_id().await });
+        let sibling = tokio::spawn(async {});
+        // Both must finish well before the flock releases at
+        // ~600ms: the sibling proves the worker is not blocked,
+        // the resolution proves the repeat call never waited
+        // on the flock (it served the cached identity). The
+        // wall-clock bound is the discriminator: on a blocked
+        // single worker the timeout timers starve too, so a
+        // timeout alone cannot tell "waited for the flock"
+        // from "served from cache".
+        tokio::time::timeout(std::time::Duration::from_millis(300), sibling)
+            .await
+            .expect("sibling task stalled behind repeat server-id resolution")
+            .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_millis(300), resolve)
+            .await
+            .expect("repeat server-id resolution waited on the flock")
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "repeat resolution took {:?} under flock contention",
+            started.elapsed()
+        );
+        holder.join().unwrap();
+        assert_eq!(second, first);
+    }
+
+    #[tokio::test]
+    async fn self_server_id_cache_survives_identity_file_removal() {
+        // Repeat resolution serves the cached identity: it
+        // must not re-read (or recreate) the identity file.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core);
+        let first = executor.self_server_id().await.unwrap();
+        std::fs::remove_file(home.path().join("server-id")).unwrap();
+        let second = executor.self_server_id().await.unwrap();
+        assert_eq!(second, first, "repeat resolution re-read the identity file");
+    }
+
+    #[tokio::test]
+    async fn self_server_id_error_is_not_cached() {
+        // A corrupt identity file errors; fixing it must let
+        // the next resolution succeed (no negative caching),
+        // and the recovered id is then the cached one.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core);
+        std::fs::write(home.path().join("server-id"), "").unwrap();
+        assert!(executor.self_server_id().await.is_err());
+        std::fs::write(home.path().join("server-id"), "pinned-id\n").unwrap();
+        assert_eq!(executor.self_server_id().await.unwrap(), "pinned-id");
+    }
+
+    #[tokio::test]
+    async fn list_hosts_matches_sync_registry_listing() {
+        // list_hosts output shape is pinned against the sync
+        // registry listing: same hosts, same order and fields,
+        // plus this home's own server id.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        let executor = CoreToolExecutor::new(core);
+        let registry = agents_core::HostRegistry::new(home.path());
+        for (key, label) in [("dest-a", "A"), ("dest-b", "B")] {
+            registry
+                .add(
+                    "producer",
+                    key,
+                    Some(label.to_string()),
+                    agents_core::HostTarget {
+                        kind: "direct".into(),
+                        url: format!("ws://127.0.0.1:9/{key}"),
+                        credential: None,
+                        auth_kind: None,
+                        extra: Default::default(),
+                    },
+                    false,
+                )
+                .unwrap();
+        }
+        let listed = executor.call("list_hosts", json!({})).await.unwrap();
+        let expected = serde_json::to_value(registry.list().unwrap()).unwrap();
+        assert_eq!(listed["hosts"], expected);
+        assert_eq!(
+            listed["self"]["serverId"],
+            json!(agents_core::load_or_create_server_id(home.path()).unwrap())
+        );
+    }
+
     #[test]
     fn parity_validators_and_schemas() {
         // create_agent accepts the full config surface.
@@ -6772,7 +6937,7 @@ mod tests {
             .unwrap_err();
         assert!(err.0.contains("no connected host"), "{}", err.0);
         // Own id selects local execution.
-        let self_id = executor.self_server_id().unwrap();
+        let self_id = executor.self_server_id().await.unwrap();
         let local = executor
             .call("list_agents", json!({ "serverId": self_id }))
             .await
