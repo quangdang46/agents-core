@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use agents_timeline::timeline_projection::{
     coalesce_timeline_retirements, fold_timeline_row, fold_timeline_row_owned,
-    select_projected_entries_after, TimelineProjection,
+    select_projected_entries_after,
 };
 
 pub const DEFAULT_TIMELINE_FETCH_LIMIT: i64 = 200;
@@ -465,10 +465,52 @@ impl SqliteTimelineBackend {
     }
 
     pub fn create(&self, scope: &TimelineScope, seed: TimelineSeed) -> Result<TimelineHead> {
-        let tx = self.begin()?;
-        let head = describe(&create_scope(&tx, scope, seed)?)?;
-        tx.commit()?;
-        Ok(head)
+        // Seeds stream through the staged replace like
+        // migration does: source rows stage one at a time
+        // into the TEMP table (seq-keyed, so ascending order
+        // and later-duplicate-wins canonicalization match
+        // the JSONL load), then one transaction folds them
+        // into the fresh scope. No in-RAM projection of the
+        // seeded history is built. The seed's epoch and
+        // `next_seq` floor carry into the new scope; a seed
+        // row with a corrupt or missing seq fails closed
+        // before the existing scope is touched.
+        let TimelineSeed {
+            entries,
+            rows: seed_rows,
+            next_seq: seed_next_seq,
+            epoch: seed_epoch,
+            timestamp: seed_timestamp,
+        } = seed;
+        let timestamp = seed_timestamp.unwrap_or_else(now_iso);
+        let start_seq = seed_next_seq.unwrap_or(1);
+        let mut staging = self.begin_staged_replace()?;
+        if let Some(epoch) = seed_epoch {
+            staging = staging.with_epoch(epoch);
+        }
+        staging = staging.with_next_seq_floor(start_seq);
+        if !seed_rows.is_empty() {
+            for row in seed_rows {
+                let Some(seq) = seq_of(&row, "seq") else {
+                    return Err(TimelineError::Message(
+                        "timeline seed row has no integer seq".to_string(),
+                    ));
+                };
+                staging.stage_source_row(seq, &json_string(&row))?;
+            }
+        } else {
+            for (index, entry) in entries.iter().enumerate() {
+                let seq = start_seq.checked_add(index as i64).ok_or_else(|| {
+                    TimelineError::Message(
+                        "timeline seed seq exhausted; refusing to wrap".to_string(),
+                    )
+                })?;
+                let row =
+                    agents_timeline::source_row::build_source_row_json(entry, seq, &timestamp);
+                staging.stage_source_row(seq, &json_string(&row))?;
+            }
+        }
+        Ok(staging.commit_replace(scope)?.head)
     }
 
     /// Begin a staged scope replace: source rows stream into a
@@ -505,6 +547,8 @@ impl SqliteTimelineBackend {
             pending_rows: 0,
             pending_bytes: 0,
             cleaned: false,
+            epoch: None,
+            next_seq_floor: None,
         })
     }
 
@@ -574,19 +618,6 @@ impl SqliteTimelineBackend {
             return Ok(false);
         }
         has_retired_key(&self.conn, record.id, "identity", &identity)
-    }
-
-    pub fn prompt_rows(&self, scope: &TimelineScope) -> Result<Vec<Value>> {
-        let record = require_scope(&self.conn, scope)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL AND item_type = 'user_message' ORDER BY seq_start",
-        )?;
-        let rows = stmt.query_map(params![record.id], |row| Ok(RowRecord { row: row.get(0)? }))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(parse_row(&row?)?);
-        }
-        Ok(out)
     }
 
     pub fn set_rewind(&self, scope: &TimelineScope, rewind: Option<Value>) -> Result<TimelineHead> {
@@ -806,7 +837,7 @@ impl SqliteTimelineBackend {
         let tx = self.begin()?;
         let record = match find_scope(&tx, scope)? {
             Some(record) => record,
-            None => create_scope(&tx, scope, TimelineSeed::default())?,
+            None => create_empty_scope(&tx, scope)?,
         };
         tx.execute(
             "UPDATE timeline_scopes SET descriptor = ?1 WHERE id = ?2",
@@ -1320,9 +1351,30 @@ pub struct StagedTimelineReplace<'a> {
     pending_rows: usize,
     pending_bytes: usize,
     cleaned: bool,
+    /// Epoch for the replacement scope; `None` mints a
+    /// fresh one at commit (migration). Seeded creates pin
+    /// the seed's epoch instead.
+    epoch: Option<String>,
+    /// Lower bound for the replacement scope's `next_seq`;
+    /// `None` means `max_seq + 1`. Seeded creates pass the
+    /// seed floor so a gap before the first append survives.
+    next_seq_floor: Option<i64>,
 }
 
 impl StagedTimelineReplace<'_> {
+    /// Pin the replacement scope's epoch (seeded creates).
+    pub fn with_epoch(mut self, epoch: String) -> Self {
+        self.epoch = Some(epoch);
+        self
+    }
+
+    /// Pin the replacement scope's `next_seq` floor (seeded
+    /// creates): the committed `next_seq` is the floor when
+    /// nothing was staged, else `max(floor, max_seq + 1)`.
+    pub fn with_next_seq_floor(mut self, floor: i64) -> Self {
+        self.next_seq_floor = Some(floor);
+        self
+    }
     /// Stage one kernel source row (`{"seq", "timestamp",
     /// "turnId"?, "item"}` as JSON text). A row staged later
     /// with the same `seq` replaces the earlier one.
@@ -1370,11 +1422,13 @@ impl StagedTimelineReplace<'_> {
 
     /// Replace `scope` with the staged rows in one transaction:
     /// delete the old scope, then fold the staging cursor in
-    /// ascending `seq` order into a fresh scope (new epoch,
-    /// counters reset, `next_seq` after the highest staged
-    /// seq). Any failure rolls the whole replace back, leaving
-    /// the pre-existing scope untouched; the staging table is
-    /// dropped either way.
+    /// ascending `seq` order into a fresh scope (new epoch
+    /// unless pinned with [`Self::with_epoch`], counters
+    /// reset, `next_seq` after the highest staged seq or at
+    /// the [`Self::with_next_seq_floor`] floor). Any failure
+    /// rolls the whole replace back, leaving the pre-existing
+    /// scope untouched; the staging table is dropped either
+    /// way.
     pub fn commit_replace(mut self, scope: &TimelineScope) -> Result<StagedReplaceOutcome> {
         let result = self.commit_replace_inner(scope);
         self.cleanup();
@@ -1388,7 +1442,11 @@ impl StagedTimelineReplace<'_> {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let next_seq = checked_inc("next_seq", max_seq)?;
+        let next_seq = if rows_staged == 0 {
+            self.next_seq_floor.unwrap_or(1)
+        } else {
+            checked_inc("next_seq", max_seq)?.max(self.next_seq_floor.unwrap_or(1))
+        };
         let tx = self.backend.begin()?;
         if let Some(existing) = find_scope(&tx, scope)? {
             // Explicit dependent deletes, not FK cascade alone:
@@ -1414,7 +1472,7 @@ impl StagedTimelineReplace<'_> {
         }
         let mut record = ScopeRecord {
             id: 0,
-            epoch: default_uuid(),
+            epoch: self.epoch.clone().unwrap_or_else(default_uuid),
             next_seq,
             min_seq: 0,
             active_count: 0,
@@ -2122,138 +2180,31 @@ fn cover_source_seq(sql: &Connection, rec: &mut ScopeRecord, seq: i64, row: &Val
     Ok(())
 }
 
-fn create_scope(
-    sql: &Connection,
-    scope: &TimelineScope,
-    seed: TimelineSeed,
-) -> Result<ScopeRecord> {
-    if let Some(existing) = find_scope(sql, scope)? {
-        sql.execute(
-            "DELETE FROM timeline_scopes WHERE id = ?1",
-            params![existing.id],
-        )?;
-    }
-    // Destructure the seed by value: `seed.rows` moves into
-    // the projection instead of cloning the seeded history
-    // beside it, and the projected rows move back out via
-    // `into_rows`. (JSONL migration does not seed through
-    // here; it streams via `StagedTimelineReplace`.)
-    let TimelineSeed {
-        entries,
-        rows: seed_rows,
-        next_seq: seed_next_seq,
-        epoch: seed_epoch,
-        timestamp: seed_timestamp,
-    } = seed;
-    let timestamp = seed_timestamp.unwrap_or_else(now_iso);
-    let start_seq = seed_next_seq.unwrap_or(1);
-    let source_rows: Vec<Value> = if !seed_rows.is_empty() {
-        seed_rows
-    } else {
-        let mut rows = Vec::with_capacity(entries.len());
-        for (index, entry) in entries.iter().enumerate() {
-            let seq = start_seq.checked_add(index as i64).ok_or_else(|| {
-                TimelineError::Message("timeline seed seq exhausted; refusing to wrap".to_string())
-            })?;
-            rows.push(agents_timeline::source_row::build_source_row_json(
-                entry, seq, &timestamp,
-            ));
-        }
-        rows
-    };
-    let mut next_seq = start_seq;
-    for row in &source_rows {
-        let candidate = checked_inc("next_seq", seq_of(row, "seq").unwrap_or(0))?;
-        next_seq = next_seq.max(candidate);
-    }
-    let projection = TimelineProjection::from_owned_rows(source_rows);
-    let active_segment_start_seq = projection.get_active_segment_start_seq();
-    let rows = projection.into_rows();
+/// Insert a fresh empty scope inside the caller's
+/// transaction (child-scope creation). Seeded creates go
+/// through [`SqliteTimelineBackend::create`], which streams
+/// the seed through the staged replace instead.
+fn create_empty_scope(sql: &Connection, scope: &TimelineScope) -> Result<ScopeRecord> {
     let mut record = ScopeRecord {
         id: 0,
-        epoch: seed_epoch.unwrap_or_else(default_uuid),
-        next_seq,
-        min_seq: rows
-            .first()
-            .and_then(|row| seq_of(row, "seqStart"))
-            .unwrap_or(0),
-        active_count: rows.len() as i64,
+        epoch: default_uuid(),
+        next_seq: 1,
+        min_seq: 0,
+        active_count: 0,
         active_max_seq_end: 0,
         retirement_count: 0,
         rewind: None,
         provider_switch: None,
-        active_segment_start_seq,
+        active_segment_start_seq: 0,
         descriptor: None,
         child_retired: 0,
         last_covered_range: None,
     };
     record.id = sql.query_row(
-        "INSERT INTO timeline_scopes (agent_id, subagent_id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, active_segment_start_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7) RETURNING id",
-        params![
-            scope.agent_id,
-            scope.subagent_id,
-            record.epoch,
-            record.next_seq,
-            record.min_seq,
-            record.active_count,
-            record.active_segment_start_seq
-        ],
+        "INSERT INTO timeline_scopes (agent_id, subagent_id, epoch, next_seq, min_seq, active_count, active_max_seq_end, retirement_count, active_segment_start_seq) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0) RETURNING id",
+        params![scope.agent_id, scope.subagent_id, record.epoch, record.next_seq],
         |row| row.get(0),
     )?;
-
-    let mut live_identity_at: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
-    for row in &rows {
-        if let Some(identity) =
-            agents_timeline::timeline_identity::timeline_item_identity(&row["item"])
-        {
-            if row["item"].get("type").and_then(Value::as_str) == Some("tool_call")
-                && seq_of(row, "seqStart").unwrap_or(0) <= active_segment_start_seq
-            {
-                continue;
-            }
-            live_identity_at.insert(identity, seq_of(row, "seqStart").unwrap_or(0));
-        }
-    }
-
-    let mut ranges: Vec<(i64, i64, i64)> = Vec::new();
-    for row in &rows {
-        let seq_start = seq_of(row, "seqStart").unwrap_or(0);
-        let identity = agents_timeline::timeline_identity::timeline_item_identity(&row["item"]);
-        insert_row(
-            sql,
-            record.id,
-            row,
-            record.active_max_seq_end < seq_start,
-            identity
-                .as_ref()
-                .is_some_and(|id| live_identity_at.get(id) == Some(&seq_start)),
-        )?;
-        let item_type = row["item"]
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if is_text_item_type(item_type) {
-            insert_text(sql, record.id, seq_start, seq_start, row)?;
-        }
-        record.active_max_seq_end = record
-            .active_max_seq_end
-            .max(seq_of(row, "seqEnd").unwrap_or(0));
-        if let Some(source_ranges) = row.get("sourceSeqRanges").and_then(Value::as_array) {
-            for range in source_ranges {
-                ranges.push((
-                    range.get("startSeq").and_then(Value::as_i64).unwrap_or(0),
-                    range.get("endSeq").and_then(Value::as_i64).unwrap_or(0),
-                    seq_start,
-                ));
-            }
-        }
-    }
-    ranges.sort_by_key(|(start, _, _)| *start);
-    for (start, end, row_seq_start) in ranges {
-        insert_source_range(sql, record.id, start, end, Some(row_seq_start))?;
-    }
-    save_scope_counters(sql, &record)?;
     Ok(record)
 }
 
