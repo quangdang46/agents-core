@@ -4414,6 +4414,25 @@ impl AgentsCore {
             .insert(schedule.id.clone(), schedule);
     }
 
+    /// [`Self::insert_schedule`] for a brand-new schedule,
+    /// refusing when the map already holds `cap` schedules.
+    /// The check and the insert are one map-lock critical
+    /// section, so concurrent creates admit exactly `cap`
+    /// between them; the caller rolls its persisted file
+    /// back on refusal. Existing-schedule inserts (claims,
+    /// refreshes, loads) never come through here — the cap
+    /// gates creation, not load, so a home already past
+    /// the cap still loads and fires.
+    async fn insert_schedule_capped(&self, schedule: Schedule, cap: usize) -> bool {
+        let _gate = self.inner.schedules_load_gate.read().await;
+        let mut map = self.inner.schedules.lock().await;
+        if map.len() >= cap && !map.contains_key(&schedule.id) {
+            return false;
+        }
+        map.insert(schedule.id.clone(), schedule);
+        true
+    }
+
     /// Apply one schedule map removal under the load gate's
     /// read side (see [`Self::insert_schedule`]).
     async fn remove_schedule(&self, id: &str) {
@@ -5691,6 +5710,37 @@ impl AgentsCore {
         id: String,
         guard: Option<CommitGuard>,
     ) -> Result<AgentRecord> {
+        self.create_agent_with_id_gated_inner(config, id, guard, None)
+            .await
+    }
+
+    /// Create the agent for one `new-agent` schedule run,
+    /// stamping the schedule-ownership label retention
+    /// keys on. Internal only: the stamp is not a wire
+    /// field, so a client cannot mark its agent as a
+    /// schedule's (and have retention delete it) or dodge
+    /// retention by omitting it.
+    async fn create_agent_for_schedule(
+        &self,
+        config: AgentSessionConfig,
+        schedule_id: &str,
+    ) -> Result<AgentRecord> {
+        self.create_agent_with_id_gated_inner(
+            config,
+            new_agent_id(),
+            None,
+            Some(schedule_id.to_string()),
+        )
+        .await
+    }
+
+    async fn create_agent_with_id_gated_inner(
+        &self,
+        config: AgentSessionConfig,
+        id: String,
+        guard: Option<CommitGuard>,
+        schedule_id: Option<String>,
+    ) -> Result<AgentRecord> {
         self.require_started()?;
         self.require_writable("create_agent")?;
         // Epoch check before the first commit (and before
@@ -5736,15 +5786,25 @@ impl AgentsCore {
         if let Some(parent) = &config.parent_agent_id {
             label_insert_both(&mut record.labels, "parent-agent-id", parent.clone());
         }
+        if let Some(schedule_id) = &schedule_id {
+            label_insert_both(&mut record.labels, "schedule-id", schedule_id.clone());
+        }
         if config.notify_on_finish == Some(false) {
             label_insert_both(&mut record.labels, "notify-on-finish", "false".to_string());
         }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
         }
+        // Admission (agent/child/depth caps) reserves its
+        // slot inside the insert, atomically with the cap
+        // checks, so concurrent creates under different
+        // creation keys admit exactly one at the boundary.
+        // A cap refusal persists nothing and, on the
+        // idempotent path, rolls the fresh receipt back.
+        let limits = self.agent_admission_limits();
         let record = self
             .registry_blocking_gated(guard, move |registry, guard| {
-                registry.insert_gated(record, guard)
+                registry.insert_admitted_gated(record, guard, &limits)
             })
             .await?;
         self.inner
@@ -13169,6 +13229,18 @@ impl AgentsCore {
         // The claim at the journal below is the commit point
         // that catches eviction during the wait itself.
         check_guard(guard.as_ref())?;
+        // Admission preflight: a fork counts toward the
+        // agent cap like any create, so refuse at the cap
+        // before the provider fork and timeline copy spend
+        // work the publish insert would refuse anyway. The
+        // insert re-checks authoritatively (a create may
+        // take the last slot during the copy; the existing
+        // rollback then discards the copy).
+        {
+            let limits = self.agent_admission_limits();
+            self.registry_read(move |registry| registry.check_admission(None, &limits))
+                .await?;
+        }
         let lock = self.agent_op_lock(id).await;
         let _guard = lock.lock().await;
         let session = self.ensure_session(id, generation).await?;
@@ -13261,9 +13333,10 @@ impl AgentsCore {
         // eviction during the copy or the flock wait refuses
         // the insert and the rollback below discards the
         // copied timeline and journal.
+        let limits = self.agent_admission_limits();
         let forked = match self
             .registry_blocking_gated(guard, move |registry, guard| {
-                registry.insert_gated(forked, guard)
+                registry.insert_admitted_gated(forked, guard, &limits)
             })
             .await
         {
@@ -16698,10 +16771,20 @@ impl AgentsCore {
         guard: Option<CommitGuard>,
     ) -> Result<Schedule> {
         let dir = self.schedules_path();
+        let cap = self.inner.max_schedules.load(Ordering::SeqCst);
         let mut first = Some(schedule.id.clone());
         for _ in 0..16 {
             let taken: HashSet<String> =
                 self.inner.schedules.lock().await.keys().cloned().collect();
+            // Fast fail at the cap before spending a persist;
+            // the authoritative check is the capped insert
+            // after the persist (concurrent creates may both
+            // pass this one).
+            if taken.len() >= cap {
+                return Err(AgentsError::ResourceLimit(format!(
+                    "schedule limit ({cap}) reached: delete a schedule before creating another"
+                )));
+            }
             // Pick a candidate id on the blocking pool: the
             // file-exists probes are sync IO. 8-hex ids
             // collide by birthday; retry instead of failing
@@ -16764,7 +16847,41 @@ impl AgentsCore {
             })
             .await
             .map_err(|e| AgentsError::Other(format!("schedule create task failed: {e}")))??;
-            self.insert_schedule(schedule.clone()).await;
+            if !self.insert_schedule_capped(schedule.clone(), cap).await {
+                // A concurrent create took the last slot
+                // while this one persisted: roll the file
+                // back under its flock (the per-id lock is
+                // still held) so the refused schedule does
+                // not load on the next tick.
+                let rollback_dir = dir.clone();
+                let rollback_id = schedule.id.clone();
+                let rolled_back = tokio::task::spawn_blocking(move || {
+                    let _lock = Self::acquire_schedule_file_lock(&rollback_dir, &rollback_id)?;
+                    match agents_fs::atomic_file::remove_file_durable(
+                        &rollback_dir.join(format!("{rollback_id}.json")),
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(AgentsError::from(e)),
+                    }
+                })
+                .await;
+                match rolled_back {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!(
+                        "warning: schedule {} refused at the cap but its file \
+                         could not be rolled back: {e}",
+                        schedule.id
+                    ),
+                    Err(e) => eprintln!(
+                        "warning: schedule {} cap rollback task failed: {e}",
+                        schedule.id
+                    ),
+                }
+                return Err(AgentsError::ResourceLimit(format!(
+                    "schedule limit ({cap}) reached: delete a schedule before creating another"
+                )));
+            }
             return Ok(schedule);
         }
         Err(AgentsError::Other(
@@ -17086,6 +17203,91 @@ impl AgentsCore {
     /// claim each due run with a
     /// create-new claim file so two cores on one home cannot
     /// double-fire, record the run, then execute it.
+    /// Non-archived agents owned by `schedule_id`, newest
+    /// first (creation time, then id, both descending so
+    /// same-instant creates order deterministically).
+    /// Ownership is the `agents.schedule-id` stamp; agents
+    /// created before the stamp existed are found through
+    /// the schedule's run records instead (their agent ids
+    /// are the only linkage those runs kept).
+    async fn schedule_owned_agents(&self, schedule_id: &str) -> Vec<AgentRecord> {
+        let run_agent_ids: HashSet<String> = self
+            .get_schedule(schedule_id)
+            .await
+            .map(|schedule| {
+                schedule
+                    .runs
+                    .iter()
+                    .filter_map(|run| run.agent_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owned_id = schedule_id.to_string();
+        self.registry_read(move |registry| {
+            let mut owned: Vec<AgentRecord> = registry
+                .list(true, true)
+                .into_iter()
+                .filter(|record| !record.is_archived())
+                .filter(|record| {
+                    record.schedule_id() == Some(owned_id.as_str())
+                        || run_agent_ids.contains(&record.id)
+                })
+                .collect();
+            owned.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            owned
+        })
+        .await
+    }
+
+    /// Schedule-agent retention, run on the schedule-create
+    /// path just before a `new-agent` run creates its
+    /// agent: delete oldest settled agents of this
+    /// schedule until fewer than the retention count
+    /// remain, so the incoming agent lands within the
+    /// newest-K window instead of past it — and a schedule
+    /// at the global agent cap frees its own room instead
+    /// of wedging. Running/initializing agents are never
+    /// deleted: they are skipped and pruned on a later
+    /// run once settled, so the count can sit above K
+    /// while runs are in flight. Archived agents are the
+    /// operator's soft-delete and stay out of retention's
+    /// reach (they still count toward the agent cap).
+    /// Best-effort: a failed delete warns and the run
+    /// proceeds; the next run retries.
+    async fn prune_schedule_agents(&self, schedule_id: &str) {
+        let keep = self
+            .inner
+            .schedule_agent_retention
+            .load(Ordering::SeqCst)
+            .max(1);
+        let owned = self.schedule_owned_agents(schedule_id).await;
+        let mut remaining = owned.len();
+        // Oldest first: the tail of the newest-first list.
+        for candidate in owned.iter().rev() {
+            if remaining < keep {
+                break;
+            }
+            if !matches!(
+                candidate.last_status,
+                AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
+            ) {
+                continue;
+            }
+            match self.delete_agent(&candidate.id).await {
+                Ok(_) => remaining -= 1,
+                Err(e) => eprintln!(
+                    "warning: schedule {schedule_id} retention could not delete \
+                     agent {}: {e}",
+                    candidate.id
+                ),
+            }
+        }
+    }
+
     pub async fn tick_schedules(&self, now: DateTime<Utc>) {
         // Firing schedules is primary-daemon work; a secondary or
         // read-only core never ticks (its explicit schedule edits
@@ -17382,6 +17584,12 @@ impl AgentsCore {
                 // instead of firing/merging after stop.
                 return;
             }
+            // The agent this run created, kept even when
+            // its turn then fails: the run record names it
+            // (retention's legacy linkage and the operator's
+            // audit trail both read it), where a failed run
+            // previously recorded no agent at all.
+            let mut created_agent_id: Option<String> = None;
             let outcome: Result<String> = async {
                 match &schedule.target {
                     ScheduleTarget::Agent { agent_id } => {
@@ -17400,6 +17608,12 @@ impl AgentsCore {
                         system_prompt,
                         mcp_servers,
                     } => {
+                        // Retention first: prune this
+                        // schedule's older settled agents so
+                        // the new one lands inside the
+                        // newest-K window (and frees room at
+                        // the global agent cap).
+                        core.prune_schedule_agents(&schedule.id).await;
                         // Every documented target config field
                         // reaches the run's agent. Legacy
                         // `featureValues` fold under explicit
@@ -17408,26 +17622,30 @@ impl AgentsCore {
                         // `foldFeatureValues`; the merged map
                         // is what persists on the agent record.
                         let record = core
-                            .create_agent(AgentSessionConfig {
-                                provider: provider.clone(),
-                                cwd: cwd.clone(),
-                                model: model.clone(),
-                                mode_id: mode_id.clone(),
-                                thinking_option_id: thinking_option_id.clone(),
-                                system_prompt: system_prompt.clone(),
-                                provider_options: crate::provider::merge_provider_options(
-                                    feature_values.as_ref(),
-                                    provider_options.as_ref(),
-                                ),
-                                mcp_servers: mcp_servers.clone(),
-                                title: title
-                                    .clone()
-                                    .filter(|t| !t.trim().is_empty())
-                                    .or_else(|| schedule.name.clone())
-                                    .or_else(|| Some(format!("schedule {}", schedule.id))),
-                                ..Default::default()
-                            })
+                            .create_agent_for_schedule(
+                                AgentSessionConfig {
+                                    provider: provider.clone(),
+                                    cwd: cwd.clone(),
+                                    model: model.clone(),
+                                    mode_id: mode_id.clone(),
+                                    thinking_option_id: thinking_option_id.clone(),
+                                    system_prompt: system_prompt.clone(),
+                                    provider_options: crate::provider::merge_provider_options(
+                                        feature_values.as_ref(),
+                                        provider_options.as_ref(),
+                                    ),
+                                    mcp_servers: mcp_servers.clone(),
+                                    title: title
+                                        .clone()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .or_else(|| schedule.name.clone())
+                                        .or_else(|| Some(format!("schedule {}", schedule.id))),
+                                    ..Default::default()
+                                },
+                                &schedule.id,
+                            )
                             .await?;
+                        created_agent_id = Some(record.id.clone());
                         core.run_agent(&record.id, &schedule.prompt).await?;
                         Ok(record.id)
                     }
@@ -17459,7 +17677,11 @@ impl AgentsCore {
                 let merge_weak = core.downgrade();
                 let settled = match &outcome {
                     Ok(agent_id) => (ScheduleRunStatus::Succeeded, Some(agent_id.clone()), None),
-                    Err(e) => (ScheduleRunStatus::Failed, None, Some(e.to_string())),
+                    Err(e) => (
+                        ScheduleRunStatus::Failed,
+                        created_agent_id.clone(),
+                        Some(e.to_string()),
+                    ),
                 };
                 let outcome = tokio::task::spawn_blocking(move || {
                     let _lock = match Self::acquire_schedule_file_lock(&dir, &schedule_id) {

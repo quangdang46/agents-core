@@ -177,5 +177,13 @@ mod tests {
         assert!(!has_open_agent_tab_label_map(&labels));
         labels.insert("paseo.open-agent-tab.c1".to_string(), "true".to_string());
         assert!(has_open_agent_tab_label_map(&labels));
+        assert_eq!(get_schedule_id_from_label_map(&labels), None);
+        labels.insert(
+            LEGACY_SCHEDULE_ID_LABEL.to_string(),
+            " sched-1 ".to_string(),
+        );
+        assert_eq!(get_schedule_id_from_label_map(&labels), Some("sched-1"));
+        labels.insert(SCHEDULE_ID_LABEL.to_string(), "sched-2".to_string());
+        assert_eq!(get_schedule_id_from_label_map(&labels), Some("sched-2"));
     }
 }
