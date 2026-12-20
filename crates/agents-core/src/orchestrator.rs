@@ -7664,17 +7664,20 @@ impl AgentsCore {
         ) {
             return;
         }
-        if self.queue_freeze_error(id).await.is_some() {
-            return;
-        }
-        let persist_lock = self.queue_persist_lock(id).await;
-        let _persist_guard = persist_lock.lock().await;
-        let id_owned = id.to_string();
-        if let Some(Err(e)) = self
-            .sqlite_blocking(move |sqlite| sqlite.delete_queue_recipient(&id_owned))
-            .await
+        #[cfg(feature = "sqlite")]
         {
-            eprintln!("warning: queue recipient delete for agent {id} failed: {e}");
+            if self.queue_freeze_error(id).await.is_some() {
+                return;
+            }
+            let persist_lock = self.queue_persist_lock(id).await;
+            let _persist_guard = persist_lock.lock().await;
+            let id_owned = id.to_string();
+            if let Some(Err(e)) = self
+                .sqlite_blocking(move |sqlite| sqlite.delete_queue_recipient(&id_owned))
+                .await
+            {
+                eprintln!("warning: queue recipient delete for agent {id} failed: {e}");
+            }
         }
     }
 
