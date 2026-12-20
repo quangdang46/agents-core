@@ -58,6 +58,9 @@ pub struct GiteaClient {
     cwd_runner: TeaCwdRunner,
     /// See `GitHubClient::default_runners`.
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 /// Path-injection guard: repo is embedded in API paths, so it
@@ -155,6 +158,7 @@ impl GiteaClient {
             runner: crate::forge::default_cli_runner("tea", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("tea", &[]),
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -183,12 +187,13 @@ impl GiteaClient {
             runner,
             cwd_runner,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {
         let stdout = (self.runner)(args)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {
@@ -310,6 +315,16 @@ impl GiteaClient {
             ])?;
             let combined: Combined =
                 serde_json::from_value(value).map_err(crate::AgentsError::from)?;
+            // Loop 59 L6: never trust the server's page
+            // size — a page larger than the requested
+            // limit=50 is refused instead of feeding an
+            // unbounded checks vector.
+            if combined.statuses.len() > 50 {
+                return Err(crate::AgentsError::Other(format!(
+                    "gitea commit statuses page exceeds requested page size 50 (got {})",
+                    combined.statuses.len()
+                )));
+            }
             let got = combined.statuses.len() as u64;
             for st in combined.statuses {
                 // Kernel contract: warning -> failure (unlike
@@ -360,6 +375,14 @@ impl GiteaClient {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        // Loop 59 L6: same page-size distrust as the
+        // statuses walk.
+        if runs.len() > 50 {
+            return Err(crate::AgentsError::Other(format!(
+                "gitea actions runs page exceeds requested page size 50 (got {})",
+                runs.len()
+            )));
+        }
         Ok(runs
             .into_iter()
             .filter(|run| run.get("head_sha").and_then(|v| v.as_str()) == Some(sha))

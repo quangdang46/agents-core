@@ -211,6 +211,31 @@ impl Drop for ParseGuard {
     }
 }
 
+/// Why a budgeted parse did not produce a value.
+#[derive(Debug)]
+pub enum BudgetedParseError {
+    /// The estimated expansion did not fit the budget;
+    /// nothing was parsed.
+    Refused,
+    /// The bytes are not valid JSON.
+    Invalid(serde_json::Error),
+}
+
+/// Parse `raw` under `budget`: charge the estimated
+/// expansion first and refuse before parsing when it does
+/// not fit. The guard covers the parse; the returned tree
+/// is the caller's to convert promptly (forge callers
+/// deserialize into typed structs and drop the tree).
+pub fn parse_json_budgeted(
+    budget: &Arc<ParseBudget>,
+    raw: &str,
+) -> Result<serde_json::Value, BudgetedParseError> {
+    let _guard = budget
+        .try_acquire_json(raw.as_bytes())
+        .ok_or(BudgetedParseError::Refused)?;
+    serde_json::from_str(raw).map_err(BudgetedParseError::Invalid)
+}
+
 /// The one process-wide parse account shared by the daemon
 /// inbound path, host-link readers, plugin stdout readers,
 /// provider stdio readers (JSON-RPC, Pi, Claude, one-shot),

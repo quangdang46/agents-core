@@ -447,6 +447,23 @@ fn forge_label(forge_id: &str) -> &str {
 /// allowed values are the caller's to state; the rejected value
 /// is never echoed (it is caller-controlled and, before this
 /// cap, frame-sized).
+/// Parse one forge CLI JSON body under the shared parse
+/// budget (loop 59 M4): a number-dense body from a
+/// compromised or misbehaving forge CLI is refused as
+/// `resource_limit` before parsing instead of expanding
+/// into an unbounded `Value` tree per concurrent call.
+pub(crate) fn parse_forge_json(
+    budget: &std::sync::Arc<crate::parse_budget::ParseBudget>,
+    stdout: &str,
+) -> crate::Result<serde_json::Value> {
+    crate::parse_budget::parse_json_budgeted(budget, stdout).map_err(|e| match e {
+        crate::parse_budget::BudgetedParseError::Refused => crate::AgentsError::ResourceLimit(
+            "forge response exceeds the shared JSON parse budget".to_string(),
+        ),
+        crate::parse_budget::BudgetedParseError::Invalid(e) => crate::AgentsError::from(e),
+    })
+}
+
 pub fn validate_forge_enum_field(field: &str, value: &str) -> Result<(), String> {
     if value.len() > MAX_FORGE_ENUM_BYTES || value.chars().any(|c| c.is_control()) {
         return Err(format!(

@@ -76,6 +76,9 @@ pub struct GitLabClient {
     cwd_runner: GlabCwdRunner,
     /// See `GitHubClient::default_runners`.
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 impl Default for GitLabClient {
@@ -90,6 +93,7 @@ impl GitLabClient {
             runner: crate::forge::default_cli_runner("glab", &[]),
             cwd_runner: crate::forge::default_cli_cwd_runner("glab", &[]),
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -118,12 +122,13 @@ impl GitLabClient {
             runner,
             cwd_runner,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
     fn run_json(&self, args: &[String]) -> crate::Result<Value> {
         let stdout = (self.runner)(args)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     fn run_text(&self, args: &[String]) -> crate::Result<String> {

@@ -349,6 +349,9 @@ pub struct GitHubClient {
     /// runners only get a pre-invocation check
     /// (`forge::cancellable_runner`).
     default_runners: bool,
+    /// Shared parse-expansion budget charged in
+    /// `run_json` (loop 59 M4).
+    parse_budget: std::sync::Arc<crate::parse_budget::ParseBudget>,
 }
 
 impl Default for GitHubClient {
@@ -369,6 +372,7 @@ impl GitHubClient {
             strip_cwd_runner: Some(crate::forge::default_cli_cwd_runner("gh", &[])),
             pinned_host: None,
             default_runners: true,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -393,6 +397,7 @@ impl GitHubClient {
             strip_cwd_runner: self.strip_cwd_runner.map(|r| pin_cwd(r, host.to_string())),
             pinned_host: Some(pinned_host),
             default_runners: self.default_runners,
+            parse_budget: self.parse_budget,
         }
     }
 
@@ -459,6 +464,7 @@ impl GitHubClient {
             strip_cwd_runner: None,
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
     }
 
@@ -485,7 +491,7 @@ impl GitHubClient {
     fn run_json(&self, args: &[&str]) -> crate::Result<Value> {
         let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let stdout = (self.active_runner())(&owned)?;
-        serde_json::from_str(&stdout).map_err(crate::AgentsError::from)
+        crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
 
     /// True when `gh` is already authenticated to exactly this host.
@@ -1353,6 +1359,7 @@ mod tests {
                 strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
                 pinned_host: None,
                 default_runners: false,
+                parse_budget: crate::parse_budget::shared_parse_budget(),
             }
         };
 
@@ -1419,6 +1426,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         };
         // Probe: github.com preserves, self-hosted/GHES strips.
         assert!(client.probe_host("github.com"));
@@ -1431,6 +1439,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
         .pinned("ghe.corp.example");
         ghe.repository("me/fork").unwrap();
@@ -1441,6 +1450,7 @@ mod tests {
             strip_cwd_runner: Some(labeled_cwd("strip-cwd")),
             pinned_host: None,
             default_runners: false,
+            parse_budget: crate::parse_budget::shared_parse_budget(),
         }
         .pinned("github.com");
         cloud.repository("me/fork").unwrap();
