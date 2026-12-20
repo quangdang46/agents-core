@@ -230,6 +230,13 @@ impl SqliteStore {
         &self.timeline
     }
 
+    /// Shared count of commits landed on the timeline
+    /// connection since open (see
+    /// [`SqliteTimelineBackend::commit_counter`]).
+    pub fn timeline_commit_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.timeline.commit_counter()
+    }
+
     /// The kernel queue store (full API).
     pub fn queue_store(&self) -> &SqliteAgentMessageQueueStore {
         &self.queue

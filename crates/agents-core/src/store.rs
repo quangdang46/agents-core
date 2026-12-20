@@ -487,6 +487,14 @@ impl SqliteTimeline {
         &self.store
     }
 
+    /// Shared count of commits landed on the timeline
+    /// connection since open; tests reset it around an
+    /// operation to pin that operation's transaction count
+    /// on the real connection.
+    pub fn commit_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.store.timeline_commit_counter()
+    }
+
     /// Append one raw entry, returning the stored source row with its
     /// assigned source sequence. Creates the timeline scope on first
     /// append, like the JSONL store creates its file.

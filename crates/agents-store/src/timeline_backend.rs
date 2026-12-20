@@ -11,6 +11,8 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use agents_timeline::timeline_projection::{
     coalesce_timeline_retirements, fold_timeline_row, fold_timeline_row_owned,
@@ -292,24 +294,45 @@ pub struct SqliteTimelineBackend {
     /// this guard a second `begin_staged_replace` would drop
     /// the first handle's staging table out from under it.
     staging_active: std::cell::Cell<bool>,
+    /// Commits landed on this connection (commit hook).
+    /// Diagnostics/test instrumentation: batching work is
+    /// only real if N appends stop costing N transactions,
+    /// and this counter is how tests prove it on the real
+    /// connection instead of counting calls.
+    commits: Arc<AtomicUsize>,
+}
+
+/// Register the commit counter on a fresh connection.
+fn install_commit_counter(conn: &mut Connection) -> Result<Arc<AtomicUsize>> {
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counter = commits.clone();
+    conn.commit_hook(Some(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        false
+    }))?;
+    Ok(commits)
 }
 
 impl SqliteTimelineBackend {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
+        let commits = install_commit_counter(&mut conn)?;
         Self::setup(&conn)?;
         Ok(Self {
             conn,
             staging_active: std::cell::Cell::new(false),
+            commits,
         })
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
+        let commits = install_commit_counter(&mut conn)?;
         Self::setup(&conn)?;
         Ok(Self {
             conn,
             staging_active: std::cell::Cell::new(false),
+            commits,
         })
     }
 
@@ -318,7 +341,7 @@ impl SqliteTimelineBackend {
     /// caller checks existence; a missing file or a schema this
     /// reader cannot read is an error, never a migration trigger.
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
@@ -337,21 +360,36 @@ impl SqliteTimelineBackend {
                 min_reader.unwrap()
             )));
         }
+        let commits = install_commit_counter(&mut conn)?;
         Ok(Self {
             conn,
             staging_active: std::cell::Cell::new(false),
+            commits,
         })
     }
 
-    pub fn from_connection(conn: Connection) -> Self {
+    pub fn from_connection(mut conn: Connection) -> Self {
+        // Best effort: a caller-supplied connection that
+        // refuses the hook still works, its counter just
+        // stays at zero.
+        let commits =
+            install_commit_counter(&mut conn).unwrap_or_else(|_| Arc::new(AtomicUsize::new(0)));
         Self {
             conn,
             staging_active: std::cell::Cell::new(false),
+            commits,
         }
     }
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Shared count of commits landed on this connection
+    /// since open. Tests snapshot/reset it around an
+    /// operation to pin its transaction count.
+    pub fn commit_counter(&self) -> Arc<AtomicUsize> {
+        self.commits.clone()
     }
 
     fn setup(conn: &Connection) -> Result<()> {

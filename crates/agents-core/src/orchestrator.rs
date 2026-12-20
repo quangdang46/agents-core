@@ -31295,3 +31295,115 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod stream_output_batch_tests {
+    use super::*;
+
+    fn timeline_event(message_id: &str, text: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Timeline {
+            item: TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: message_id.into(),
+                    text: text.into(),
+                },
+            ),
+            provider: "mock".into(),
+            turn_id: Some("t1".into()),
+            timestamp: None,
+            turn_metrics: None,
+        }
+    }
+
+    async fn started_core() -> (AgentsCore, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        (core, home)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process(
+        core: &AgentsCore,
+        outputs: Vec<AgentStreamEvent>,
+        final_text: &mut String,
+        final_message_id: &mut Option<String>,
+        usage: &mut Option<crate::provider::AgentUsage>,
+        failed: &mut Option<String>,
+        failed_code: &mut Option<String>,
+        canceled: &mut bool,
+    ) {
+        core.process_stream_outputs(
+            "agent-1",
+            1,
+            outputs,
+            final_text,
+            final_message_id,
+            usage,
+            failed,
+            failed_code,
+            canceled,
+        )
+        .await;
+    }
+
+    /// Six consecutive Timeline outputs from one coalescer
+    /// flush must land in ONE SQLite transaction, not six:
+    /// the commit counter is the backend's commit hook on
+    /// the real connection, reset after a warmup append
+    /// creates the scope.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stream_timeline_outputs_commit_once_per_batch() {
+        let (core, _home) = started_core().await;
+        let commits = core
+            .sqlite_blocking(|sqlite| sqlite.commit_counter())
+            .await
+            .expect("sqlite store open after start");
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        let mut failed = None;
+        let mut failed_code = None;
+        let mut canceled = false;
+        process(
+            &core,
+            vec![timeline_event("warm", "warm")],
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        commits.store(0, Ordering::SeqCst);
+        let outputs: Vec<AgentStreamEvent> = (0..6)
+            .map(|i| timeline_event(&format!("m{i}"), &format!("chunk {i}")))
+            .collect();
+        process(
+            &core,
+            outputs,
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "6 consecutive timeline outputs must commit once, not once per item"
+        );
+        let items = core
+            .sqlite_blocking(|sqlite| sqlite.load_items("agent-1"))
+            .await
+            .expect("sqlite store open")
+            .unwrap();
+        assert_eq!(items.len(), 7, "warmup row plus the 6 batched rows");
+        core.stop().await.unwrap();
+    }
+}
