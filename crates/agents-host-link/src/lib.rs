@@ -2907,6 +2907,123 @@ mod tests {
         assert!(links.links.lock().unwrap().is_empty());
     }
 
+    /// A registry mutation queued on the `hosts.json` flock
+    /// holds the registry instance mutex for up to 10s. The
+    /// publish recheck must not hold the links lock across
+    /// that wait: `invalidate` (revocation) needs only the
+    /// links lock and must land promptly while an unrelated
+    /// insert is still waiting on the registry.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn insert_does_not_block_invalidate_behind_registry_flock_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HostRegistry::new(home.path()));
+        let target = |url: &str| HostTarget {
+            kind: "direct".into(),
+            url: url.into(),
+            credential: None,
+            auth_kind: None,
+            extra: Default::default(),
+        };
+        let view_a = registry
+            .add(
+                "producer",
+                "dest-a",
+                None,
+                target("ws://127.0.0.1:9"),
+                false,
+            )
+            .unwrap();
+        let view_b = registry
+            .add(
+                "producer",
+                "dest-b",
+                None,
+                target("ws://127.0.0.1:9"),
+                false,
+            )
+            .unwrap();
+        let links = Arc::new(HostLinkManager::new(
+            registry.clone(),
+            "self-server".to_string(),
+        ));
+        // B is already published; invalidate(B) is the
+        // unrelated links-lock-only operation.
+        assert!(links.insert_link_if_current(&view_b.registration_id, &test_link(), 0));
+        // Hold the hosts flock externally so the mutation
+        // below queues on it, holding the registry mutex.
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&home.path().join("hosts.json")),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mutation = {
+            let registry = registry.clone();
+            let id = view_a.registration_id.clone();
+            std::thread::spawn(move || {
+                registry.update(&id, Some(Some("renamed".into())), None, false)
+            })
+        };
+        // A probe `get_internal` only blocks on the registry
+        // mutex (the load is one capped read), so a probe
+        // that does not return proves the mutation holds it.
+        let mut queued = false;
+        for _ in 0..40 {
+            let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+            let registry = registry.clone();
+            let id = view_a.registration_id.clone();
+            std::thread::spawn(move || {
+                let _ = registry.get_internal(&id);
+                let _ = probe_tx.send(());
+            });
+            if probe_rx.recv_timeout(Duration::from_millis(100)).is_err() {
+                queued = true;
+                break;
+            }
+        }
+        assert!(queued, "mutation never queued on the hosts flock");
+        // Publish A on its own thread: it reaches the recheck
+        // and waits on the registry.
+        let (insert_tx, insert_rx) = std::sync::mpsc::channel();
+        {
+            let links = links.clone();
+            let id = view_a.registration_id.clone();
+            let link = test_link();
+            std::thread::spawn(move || {
+                let published = links.insert_link_if_current(&id, &link, 0);
+                let _ = insert_tx.send(published);
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The unrelated op must complete promptly, not after
+        // the flock window. Spawned so the timeout can fire
+        // even while the task's poll blocks on the lock.
+        let mut invalidating = {
+            let links = links.clone();
+            let id = view_b.registration_id.clone();
+            tokio::spawn(async move { links.invalidate(&id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), &mut invalidating)
+            .await
+            .expect("invalidate stalled behind insert's registry wait")
+            .unwrap();
+        assert!(!links
+            .links
+            .lock()
+            .unwrap()
+            .contains_key(&view_b.registration_id));
+        // Release the flock: the label-only mutation commits
+        // and the insert publishes A.
+        drop(external);
+        mutation.join().unwrap().unwrap();
+        assert!(insert_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(links
+            .links
+            .lock()
+            .unwrap()
+            .contains_key(&view_a.registration_id));
+    }
+
     #[tokio::test]
     async fn concurrent_pending_inserts_racing_close_never_leak_or_hang() {
         let link = test_link();

@@ -202,6 +202,7 @@ name = "agents-host-link"
 version = "0.1.0"
 dependencies = [
  "agents-core",
+ "agents-fs",
  "agents-host",
  "futures-util",
  "rustls",
