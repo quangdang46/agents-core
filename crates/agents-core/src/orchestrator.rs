@@ -31034,6 +31034,104 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
+    /// A pure workspace read must not queue behind a mutation
+    /// that holds the workspace locks while waiting for the
+    /// cross-process registry flock: the last committed
+    /// in-memory state can be served while the writer is
+    /// still waiting to commit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspace_reads_do_not_queue_behind_mutation_waiting_on_flock() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let workspace = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        core.set_workspace_title(&workspace.workspace_id, Some("Seed"))
+            .await
+            .unwrap();
+
+        let mut external = Some(
+            agents_fs::file_lock::FileLock::acquire(
+                &home.path().join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+        );
+        let mutation = {
+            let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+            tokio::spawn(async move { core.set_workspace_title(&wid, Some("New")).await })
+        };
+        // The mutation holds the workspace locks while it waits
+        // for the externally held flock.
+        let mut queued = false;
+        for _ in 0..400 {
+            if core.inner.workspaces.try_lock().is_err() && !mutation.is_finished() {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(queued, "mutation never queued on the workspace flock");
+
+        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
+        let reader = {
+            let (core, wid) = (core.clone(), workspace.workspace_id.clone());
+            tokio::spawn(async move {
+                let listed = core.list_workspaces(true).await;
+                let got = core
+                    .workspace_read(move |workspaces| {
+                        workspaces
+                            .get_workspace(&wid)
+                            .map(|workspace| workspace.title.clone())
+                    })
+                    .await;
+                let _ = result_tx.send(format!(
+                    "{}|{:?}|{:?}",
+                    listed.len(),
+                    listed.first().and_then(|workspace| workspace.title.clone()),
+                    got
+                ));
+            })
+        };
+        let started = std::time::Instant::now();
+        let prompt =
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut result_rx).await;
+        let elapsed = started.elapsed();
+        let timed_out = prompt.is_err();
+        let summary = match prompt {
+            Ok(summary) => summary.unwrap(),
+            Err(_) => {
+                drop(external.take());
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut result_rx)
+                    .await
+                    .expect("reads never completed after flock release")
+                    .unwrap()
+            }
+        };
+        if !timed_out {
+            drop(external.take());
+        }
+        mutation.await.unwrap().unwrap();
+        reader.await.unwrap();
+        assert!(
+            !timed_out,
+            "workspace reads queued behind the flock-waiting mutation for {elapsed:?}; \
+             completed with {summary:?} after release"
+        );
+        assert_eq!(summary, "1|Some(\"Seed\")|Some(Some(\"Seed\"))");
+        assert_eq!(
+            core.list_workspaces(true).await[0].title.as_deref(),
+            Some("New"),
+            "queued mutation did not commit after the reads"
+        );
+        core.stop().await.unwrap();
+    }
+
     /// Registry mutators run their flock wait + file IO on
     /// the blocking pool: on a current-thread runtime an
     /// unrelated timer still ticks while an external holder
