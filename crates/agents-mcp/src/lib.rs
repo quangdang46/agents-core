@@ -1526,6 +1526,21 @@ fn agent_logs_params(args: &Value) -> Result<Value, ToolCallError> {
     if let Some(cursor) = cursor {
         params["cursor"] = cursor;
     }
+    // Projected child fetch parity (loop 59 unit 7): the
+    // local executor passes it to the scoped core fetch, the
+    // routed path to daemon `agent.logs` (the host-link
+    // hello advertises the capability).
+    match args.get("subagentId") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(id)) if !id.is_empty() && id.len() <= 256 => {
+            params["subagentId"] = json!(id);
+        }
+        Some(_) => {
+            return Err(ToolCallError(
+                "'subagentId' must be a non-empty string of at most 256 bytes".to_string(),
+            ))
+        }
+    }
     Ok(params)
 }
 
@@ -1536,6 +1551,7 @@ fn agent_logs_params(args: &Value) -> Result<Value, ToolCallError> {
 /// keys such as `requestId` never leak).
 const AGENT_LOGS_KEYS: &[&str] = &[
     "agentId",
+    "subagentId",
     "items",
     "rows",
     "retirements",
@@ -3207,10 +3223,21 @@ impl ToolExecutor for CoreToolExecutor {
                     ));
                 }
                 let mut options = agent_logs_params(&args)?;
+                let subagent_id = options
+                    .get("subagentId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if let Some(options) = options.as_object_mut() {
                     options.remove("agentId");
+                    options.remove("subagentId");
                 }
-                let page = self.core.fetch_timeline_wire(&agent_id, options).await;
+                let mut page = self
+                    .core
+                    .fetch_timeline_wire_scoped(&agent_id, subagent_id.as_deref(), options)
+                    .await;
+                if let Some(subagent_id) = &subagent_id {
+                    page["subagentId"] = json!(subagent_id);
+                }
                 Ok(agent_logs_result(&agent_id, &page))
             }
             "create_agent" => {
@@ -4032,6 +4059,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                         "retirementCount": { "type": ["integer", "null"], "minimum": 0 }
                     }, "required": ["seq"], "additionalProperties": false },
                     "wholeTurns": { "type": "boolean", "description": "Extend the page to whole-turn boundaries (daemon agent.logs parity)" },
+                    "subagentId": { "type": "string", "description": "Provider subagent whose projected child timeline to read instead of the root (daemon agent.logs parity); omission reads the root timeline" },
                     "serverId": { "type": "string", "description": "Connected host owning the agent (from list_hosts); omission selects this daemon" }
                 }),
                 &["agentId"],
@@ -9069,6 +9097,9 @@ mod tests {
                     "serverId",
                     "staleCursor",
                     "startSeq",
+                    // Additive with the projected child fetch
+                    // (loop 59 unit 7); null on root pages.
+                    "subagentId",
                     "window",
                 ],
             ),

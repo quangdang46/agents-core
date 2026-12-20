@@ -840,6 +840,40 @@ pub struct SendMessageReceipt {
 /// true; held/duplicate/fallback outcomes override the text
 /// at their return sites instead of describing a dispatch
 /// that did not happen.
+/// Convert one provider sidechain item (the `kind`-tagged
+/// shape providers emit on `ProviderSubagent` timeline
+/// events) into a core timeline item for the child scope.
+/// Unknown kinds and malformed items return `None` (the
+/// event stays live-only).
+fn sidechain_item_to_timeline(item: &serde_json::Value) -> Option<TimelineItem> {
+    let kind = item.get("kind").and_then(serde_json::Value::as_str)?;
+    let str_field = |name: &str| {
+        item.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let timeline_kind = match kind {
+        "assistant_message" => TimelineKind::AssistantMessage {
+            message_id: str_field("messageId")?,
+            text: str_field("text")?,
+        },
+        "tool_call" => TimelineKind::ToolCall {
+            call_id: str_field("callId")?,
+            name: str_field("name")?,
+            input: item.get("input").cloned(),
+            status: str_field("status"),
+            error: str_field("error"),
+        },
+        "tool_result" => TimelineKind::ToolResult {
+            call_id: str_field("callId")?,
+            output: item.get("output").cloned(),
+            status: str_field("status"),
+        },
+        _ => return None,
+    };
+    Some(TimelineItem::new(None, timeline_kind))
+}
+
 fn admission_guidance(behavior: ActiveTurnBehavior, running: bool, can_steer: bool) -> String {
     agents_agent_model::agent_message_guidance::describe_agent_message(&serde_json::json!({
         "activeTurnBehavior": behavior.as_str(),
@@ -9801,6 +9835,74 @@ impl AgentsCore {
         }
     }
 
+    /// Persist one provider subagent event into its child
+    /// scope (loop 59 unit 7): `descriptor` events store the
+    /// child descriptor; `timeline` events append the
+    /// sidechain item. Unknown kinds and unconvertible items
+    /// stay live-only. Persistence is best-effort like root
+    /// appends: a failed child write logs and never fails
+    /// the turn.
+    async fn persist_provider_subagent_event(&self, agent_id: &str, event: &serde_json::Value) {
+        #[cfg(feature = "sqlite")]
+        {
+            let kind = event.get("kind").and_then(serde_json::Value::as_str);
+            match kind {
+                Some("descriptor") => {
+                    let Some(descriptor) = event.get("descriptor").cloned() else {
+                        return;
+                    };
+                    let Some(subagent_id) = descriptor
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                        .map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let agent_owned = agent_id.to_string();
+                    let result = self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.set_child_descriptor(&agent_owned, &subagent_id, descriptor)
+                        })
+                        .await;
+                    if let Some(Err(e)) = result {
+                        eprintln!(
+                            "warning: subagent descriptor persist for agent {agent_id} failed: {e}"
+                        );
+                    }
+                }
+                Some("timeline") => {
+                    let Some(subagent_id) = event
+                        .get("subagentId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 256)
+                        .map(str::to_string)
+                    else {
+                        return;
+                    };
+                    let Some(item) = event.get("item").and_then(sidechain_item_to_timeline) else {
+                        return;
+                    };
+                    let item = crate::timeline::limit_timeline_item(item);
+                    let agent_owned = agent_id.to_string();
+                    let result = self
+                        .sqlite_blocking(move |sqlite| {
+                            sqlite.append_child_item(&agent_owned, &subagent_id, &item)
+                        })
+                        .await;
+                    if let Some(Err(e)) = result {
+                        eprintln!(
+                            "warning: subagent timeline append for agent {agent_id} failed: {e}"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = (agent_id, event);
+    }
+
     async fn handle_stream_event(
         &self,
         agent_id: &str,
@@ -9888,6 +9990,11 @@ impl AgentsCore {
                 let _ = self.set_attention(agent_id, attention).await;
             }
             AgentStreamEvent::ProviderSubagent { event, .. } => {
+                // Persist before publishing (loop 59 unit 7):
+                // descriptors and sidechain timeline items land
+                // in the child scope so projected fetches can
+                // serve them after the live stream is gone.
+                self.persist_provider_subagent_event(agent_id, event).await;
                 self.inner.bus.publish(CoreEvent::ProviderSubagent {
                     agent_id: agent_id.to_string(),
                     event: event.clone(),
@@ -10803,18 +10910,58 @@ impl AgentsCore {
         agent_id: &str,
         options: serde_json::Value,
     ) -> serde_json::Value {
-        self.fetch_timeline_wire_scoped(agent_id, None, options).await
+        self.fetch_timeline_wire_scoped(agent_id, None, options)
+            .await
     }
 
     /// Scoped wire fetch (loop 59 unit 7): `subagent_id`
-    /// selects the child scope's projected page.
+    /// selects the child scope's projected page. A missing
+    /// child scope (or the JSONL fallback, which has no
+    /// child scopes) reads as an empty page in the same
+    /// shape, never the root page.
     pub async fn fetch_timeline_wire_scoped(
         &self,
         agent_id: &str,
         subagent_id: Option<&str>,
         options: serde_json::Value,
     ) -> serde_json::Value {
-        let _ = subagent_id;
+        if let Some(subagent_id) = subagent_id {
+            #[cfg(feature = "sqlite")]
+            {
+                let (agent_owned, subagent_owned, options_owned) = (
+                    agent_id.to_string(),
+                    subagent_id.to_string(),
+                    options.clone(),
+                );
+                if let Some(Ok(Some(page))) = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.fetch_wire_scoped(&agent_owned, Some(&subagent_owned), options_owned)
+                    })
+                    .await
+                {
+                    return page;
+                }
+            }
+            let direction = options
+                .get("direction")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("tail")
+                .to_string();
+            return serde_json::json!({
+                "direction": direction,
+                "reset": false,
+                "staleCursor": false,
+                "gap": false,
+                "window": { "minSeq": null, "maxSeq": null, "nextSeq": 1 },
+                "hasOlder": false,
+                "hasNewer": false,
+                "startSeq": null,
+                "endSeq": null,
+                "rows": [],
+                "items": [],
+                "retirements": [],
+            });
+        }
         #[cfg(feature = "sqlite")]
         {
             let (agent_owned, options_owned) = (agent_id.to_string(), options.clone());

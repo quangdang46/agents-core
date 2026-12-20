@@ -153,7 +153,7 @@ struct fields and `Default` values from `protocol.rs`):
 | `selectiveAgentTimeline` | `true` |
 | `providerCatalog` | `true` |
 | `wholeTurnTimeline` | `true` |
-| `projectedSubagentTimeline` | `false` |
+| `projectedSubagentTimeline` | `true` |
 | `canonicalSubmittedPrompts` | `true` |
 | `cliAgentRouting` | `true` |
 <!-- server-features:end -->

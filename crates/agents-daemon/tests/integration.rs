@@ -3912,7 +3912,7 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
         start_daemon_in_home_mock(&home, MockClient::new().with_run_gate(gate.clone())).await;
     let mut old = Client::connect(&url).await;
     let info = hello_local(&mut old, &home).await;
-    assert_eq!(info["features"]["projectedSubagentTimeline"], false);
+    assert_eq!(info["features"]["projectedSubagentTimeline"], true);
     assert_eq!(info["features"]["canonicalSubmittedPrompts"], true);
     let agent_id = create_mock_agent(&mut old, &home).await;
     old.send(json!({
@@ -4041,8 +4041,7 @@ async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
 #[tokio::test]
 async fn agent_logs_subagent_id_capability_gated_child_page() {
     let home = tempfile::tempdir().expect("temp home");
-    let (url, shutdown, serve, core) =
-        start_daemon_in_home_mock(&home, MockClient::new()).await;
+    let (url, shutdown, serve, core) = start_daemon_in_home_mock(&home, MockClient::new()).await;
     let mut capable = Client::connect(&url).await;
     capable
         .send(json!({
@@ -4055,8 +4054,7 @@ async fn agent_logs_subagent_id_capability_gated_child_page() {
     let greeted = capable.next().await;
     assert_eq!(greeted["message"]["payload"]["status"], "server_info");
     assert_eq!(
-        greeted["message"]["payload"]["features"]["projectedSubagentTimeline"],
-        true,
+        greeted["message"]["payload"]["features"]["projectedSubagentTimeline"], true,
         "feature must advertise once the contract holds: {greeted}"
     );
     let agent_id = create_mock_agent(&mut capable, &home).await;
@@ -4165,10 +4163,7 @@ async fn agent_logs_subagent_id_capability_gated_child_page() {
         }
     };
     assert_eq!(refused["type"], "rpc_error", "{refused}");
-    assert_eq!(
-        refused["error"]["code"], "capability_required",
-        "{refused}"
-    );
+    assert_eq!(refused["error"]["code"], "capability_required", "{refused}");
 
     // Root fetch unchanged for both sessions.
     old.send(json!({
@@ -5221,9 +5216,9 @@ async fn user_rows(core: &AgentsCore, agent_id: &str) -> Vec<(String, String)> {
         .await
         .iter()
         .filter_map(|row| match &row.kind {
-            agents_core::TimelineKind::UserMessage { message_id, text, .. } => {
-                Some((message_id.clone(), text.clone()))
-            }
+            agents_core::TimelineKind::UserMessage {
+                message_id, text, ..
+            } => Some((message_id.clone(), text.clone())),
             _ => None,
         })
         .collect()
@@ -5708,12 +5703,17 @@ async fn agent_prompt_receipt_running_turn_behaviors() {
     // settle (canceled by the interrupt) and the queue drain.
     gate.release();
 
-    // Each dispatched/queued prompt lands exactly once under its
-    // messageId; the steered prompt records no user row.
-    let rows = wait_user_rows(&core, &agent_id, 3).await;
+    // Each admitted prompt lands exactly once under its
+    // messageId, the steered one included
+    // (canonicalSubmittedPrompts, loop 59 unit 6).
+    let rows = wait_user_rows(&core, &agent_id, 4).await;
     let mut ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
     ids.sort_unstable();
-    assert_eq!(ids, vec!["interrupt-1", "queue-1", "slow-1"], "{rows:?}");
+    assert_eq!(
+        ids,
+        vec!["interrupt-1", "queue-1", "slow-1", "steer-1"],
+        "{rows:?}"
+    );
 
     client.close().await;
     let _ = shutdown.send(());

@@ -371,12 +371,18 @@ Child transcripts use the same projected-page reconciliation as the main convers
 retains rendered items and sequence cursors, never a second cache of source events. Pagination
 uses the projected display anchor; live updates advance the source cursor without moving tools.
 
-> **Target contract — not advertised.** This daemon does not set
-> `features.projectedSubagentTimeline`: child history uses the same
-> `agent.logs` fetch and stream as any agent, with no
-> `projected_subagent_timeline` hello-capability gate and no distinct
-> projected child fetch. The paragraph below is the contract a daemon
-> must meet before advertising the flag.
+> **Advertised.** This daemon sets
+> `features.projectedSubagentTimeline`: sidechain timeline items
+> and child descriptors persist into child scopes, and
+> `agent.logs` accepts `subagentId` to serve the projected child
+> page. The gate below holds: a session without the
+> `projected_subagent_timeline` hello capability receives a
+> `capability_required` refusal for child fetches and no
+> sidechain timeline stream events, while descriptors (child
+> names/status) still stream. Root fetches are unchanged; a
+> child scope that does not exist reads as an empty page, and
+> the JSONL degraded fallback (which has no child scopes)
+> answers child fetches with empty pages too.
 >
 > Clients advertising `projected_subagent_timeline` receive child streams and projected fetches.
 > Updated clients require `features.projectedSubagentTimeline` for child history; older hosts show

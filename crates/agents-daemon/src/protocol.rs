@@ -337,10 +337,10 @@ pub struct ServerFeatures {
     /// `hasOlder`/`hasNewer`, …; docs/timeline-sync.md).
     #[serde(default)]
     pub whole_turn_timeline: bool,
-    /// Target contract only (docs/timeline-sync.md): child history
-    /// is not gated on a `projected_subagent_timeline` hello
-    /// capability and no distinct projected child fetch exists, so
-    /// this stays `false` until that guarantee holds.
+    /// Child history is gated on the `projected_subagent_timeline`
+    /// hello capability, sidechain items persist into child
+    /// scopes, and `agent.logs` serves projected child pages
+    /// (docs/timeline-sync.md, loop 59 unit 7).
     #[serde(default)]
     pub projected_subagent_timeline: bool,
     /// Every accepted prompt carrying a client message id
@@ -406,7 +406,7 @@ impl Default for ServerFeatures {
             selective_agent_timeline: true,
             provider_catalog: true,
             whole_turn_timeline: true,
-            projected_subagent_timeline: false,
+            projected_subagent_timeline: true,
             canonical_submitted_prompts: true,
             cli_agent_routing: true,
         }
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(payload["features"]["dottedRpc"], true);
         // Target-contract flags are not advertised: their
         // guarantees do not hold yet (docs/timeline-sync.md).
-        assert_eq!(payload["features"]["projectedSubagentTimeline"], false);
+        assert_eq!(payload["features"]["projectedSubagentTimeline"], true);
         assert_eq!(payload["features"]["canonicalSubmittedPrompts"], true);
         // Direct sessions omit sourceId (routed-only field).
         assert!(payload.get("sourceId").is_none());
