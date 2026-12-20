@@ -418,8 +418,14 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 128;
 /// provider process/connection plus its event channel;
 /// turns past the cap queue for a permit instead of
 /// failing, and a queued turn aborted before admission
-/// never starts. Chosen default (no Paseo/docs anchor
-/// found); flagged for owner review.
+/// never starts. A turn whose provider synchronously
+/// waits on a descendant turn holds its permit while
+/// waiting, so a full gate of such parents could starve
+/// descendants until the idle deadline aborts the
+/// parents — the cap (64) sits well above the spawn
+/// depth (16) to keep that theoretical. Chosen default
+/// (no Paseo/docs anchor found); flagged for owner
+/// review.
 pub const MAX_CONCURRENT_TURNS: usize = 64;
 
 /// Max timeline events one turn may append in total
@@ -9181,7 +9187,12 @@ impl AgentsCore {
         // separately from the channel close: breaking on channel close
         // alone would discard the run's final text.
         let mut run_outcome: Option<Result<AgentRunResult>> = None;
-        let mut budget_aborted = false;
+        // Core-initiated turn abort (queued-event budget,
+        // cumulative total budget, or idle deadline):
+        // (wire code, message). All three stop the
+        // provider task, evict its session, and fail the
+        // turn with the same shape.
+        let mut turn_abort: Option<(&'static str, String)> = None;
         // Cumulative per-turn accounting (loop 59 M2):
         // every received event counts toward the turn's
         // total budget, and each one is provider
@@ -9189,9 +9200,17 @@ impl AgentsCore {
         let mut turn_events: usize = 0;
         let mut turn_bytes: usize = 0;
         let mut last_activity = tokio::time::Instant::now();
+        let idle_deadline = std::time::Duration::from_millis(turn_limits.idle_deadline_ms);
         loop {
             if sink.overflowed() {
-                budget_aborted = true;
+                turn_abort = Some((
+                    "turn_event_budget_exceeded",
+                    format!(
+                        "turn event budget exceeded ({} queued events / {} queued bytes); provider turn aborted",
+                        crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
+                        crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
+                    ),
+                ));
                 break;
             }
             // Timer host for the coalescer trailing window: sleep until
@@ -9207,6 +9226,24 @@ impl AgentsCore {
                             turn_events = turn_events.saturating_add(1);
                             turn_bytes = turn_bytes.saturating_add(event_bytes);
                             last_activity = tokio::time::Instant::now();
+                            // Cumulative total budget (loop
+                            // 59 M2): the crossing event is
+                            // not recorded; the queued
+                            // remainder is discarded with
+                            // the abort below.
+                            if turn_events > turn_limits.max_turn_events
+                                || turn_bytes > turn_limits.max_turn_bytes
+                            {
+                                turn_abort = Some((
+                                    "turn_total_budget_exceeded",
+                                    format!(
+                                        "turn total budget exceeded ({} events / {} bytes appended); provider turn aborted",
+                                        turn_limits.max_turn_events,
+                                        turn_limits.max_turn_bytes,
+                                    ),
+                                ));
+                                break;
+                            }
                             let outputs = coalescer.handle(id, event);
                             self.process_stream_outputs(
                                 id,
@@ -9247,6 +9284,28 @@ impl AgentsCore {
                     )
                     .await;
                 }
+                // Idle deadline (loop 59 M2): no provider
+                // output for the whole window aborts the
+                // turn as stalled — unless the turn is
+                // parked on a client permission/question
+                // answer, which re-arms the window.
+                _ = tokio::time::sleep_until(last_activity + idle_deadline), if turn_limits.idle_deadline_ms > 0 => {
+                    if self
+                        .turn_waits_on_permission(id, turn_generation, &session)
+                        .await
+                    {
+                        last_activity = tokio::time::Instant::now();
+                    } else {
+                        turn_abort = Some((
+                            "turn_idle_deadline_exceeded",
+                            format!(
+                                "turn idle deadline exceeded (no provider output for {}s); provider turn aborted",
+                                idle_deadline.as_secs(),
+                            ),
+                        ));
+                        break;
+                    }
+                }
                 done = &mut run_handle => {
                     run_outcome = Some(match done {
                         Ok(r) => r,
@@ -9258,22 +9317,21 @@ impl AgentsCore {
                 }
             }
         }
-        if budget_aborted {
-            // Stop the provider task: its event stream is already
-            // truncated by the sink, so letting it run to a
-            // "successful" completion would settle the turn on
-            // partial data. The session is evicted and closed
-            // below — aborting the run future drops whatever
-            // transport receiver it held, so the session cannot
-            // be reused; the next turn resumes/creates fresh.
+        if let Some((_, abort_message)) = &turn_abort {
+            // Stop the provider task: on a budget abort
+            // its event stream is already truncated, and
+            // on an idle abort it is wedged — letting it
+            // run to a "successful" completion would
+            // settle the turn on partial data. The
+            // session is evicted and closed below —
+            // aborting the run future drops whatever
+            // transport receiver it held, so the session
+            // cannot be reused; the next turn
+            // resumes/creates fresh.
             turn_guard.mark_session_unusable();
             run_handle.abort();
             let _ = (&mut run_handle).await;
-            run_outcome = Some(Err(AgentsError::Other(format!(
-                "turn event budget exceeded ({} queued events / {} queued bytes); provider turn aborted",
-                crate::provider::TURN_EVENT_CHANNEL_CAPACITY,
-                crate::provider::TURN_EVENT_QUEUED_BYTES_BUDGET,
-            ))));
+            run_outcome = Some(Err(AgentsError::Other(abort_message.clone())));
         }
         // Drain events the provider emitted just before returning, then
         // flush the coalescer: no buffered chunk outlives the turn, and
@@ -9281,7 +9339,7 @@ impl AgentsCore {
         // On a budget abort the queued remainder is discarded
         // instead of recorded: it is exactly the flood the budget
         // refused to keep buffering.
-        if !budget_aborted {
+        if turn_abort.is_none() {
             while let Ok(event) = rx.try_recv() {
                 let outputs = coalescer.handle(id, event);
                 self.process_stream_outputs(
@@ -9324,8 +9382,7 @@ impl AgentsCore {
         // before the settle writes so a queued turn can
         // start while this one persists its outcome.
         drop(turn_permit);
-        let _ = (turn_events, turn_bytes, last_activity, &turn_limits);
-        if !budget_aborted && sink.overflowed() {
+        if turn_abort.is_none() && sink.overflowed() {
             // The provider finished, but the sink refused events
             // on the way: the recorded stream is truncated, so
             // the turn fails with the budget error rather than
@@ -9354,6 +9411,9 @@ impl AgentsCore {
             }
             Some(Err(e)) if failed.is_none() => {
                 failed = Some(e.to_string());
+                if let Some((code, _)) = &turn_abort {
+                    failed_code = Some((*code).into());
+                }
             }
             Some(Err(_)) => {}
             None => {}
@@ -9367,22 +9427,20 @@ impl AgentsCore {
             failed.clone(),
             failed_code.clone(),
         );
-        if budget_aborted {
+        if let Some((abort_code, abort_message)) = &turn_abort {
             // Surface the failure on the bus (the provider's own
             // terminal event may be among the refused events),
             // then evict + close the session so the next turn
             // starts from a fresh/resumed session. The core and
             // daemon stay up; only this turn fails.
-            let error = failed
-                .clone()
-                .unwrap_or_else(|| "turn event budget exceeded".into());
+            let error = failed.clone().unwrap_or_else(|| abort_message.clone());
             self.process_stream_outputs(
                 id,
                 turn_generation,
                 vec![AgentStreamEvent::TurnFailed {
                     provider: session.provider().to_string(),
                     error,
-                    code: Some("turn_event_budget_exceeded".into()),
+                    code: Some((*abort_code).into()),
                     turn_id: None,
                 }],
                 &mut final_text,
@@ -9951,15 +10009,72 @@ impl AgentsCore {
     }
 
     /// Admit one provider turn through the turn gate
-    /// (loop 59 M1). `None` means the turn was
-    /// interrupted while queued and must not start.
-    async fn acquire_turn_permit(&self, _id: &str, _turn_generation: u64) -> Option<TurnPermit> {
+    /// (loop 59 M1): at most `max_concurrent_turns`
+    /// provider runs at once across all agents; turns
+    /// past the cap queue here instead of failing.
+    /// `None` means the turn was interrupted (or its
+    /// agent left `running`) while queued and must not
+    /// start its provider. The interrupt check polls
+    /// the state machine on a short cadence because
+    /// `interrupt_agent` signals through the machine +
+    /// session, neither of which wakes gate waiters.
+    async fn acquire_turn_permit(&self, id: &str, turn_generation: u64) -> Option<TurnPermit> {
         let gate = self.inner.turn_gate.clone();
-        {
-            let mut in_flight = gate.in_flight.lock().unwrap();
-            *in_flight += 1;
+        loop {
+            let cap = self.turn_limits().max_concurrent_turns.max(1);
+            let admitted = {
+                let mut in_flight = gate.in_flight.lock().unwrap();
+                if *in_flight < cap {
+                    *in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if admitted {
+                return Some(TurnPermit { gate });
+            }
+            {
+                let machines = self.inner.machines.lock().await;
+                let still_running = machines
+                    .get(id)
+                    .map(|m| {
+                        m.run_generation == turn_generation && m.status == AgentStatus::Running
+                    })
+                    .unwrap_or(false);
+                if !still_running {
+                    return None;
+                }
+            }
+            tokio::select! {
+                _ = gate.notify.notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
         }
-        Some(TurnPermit { gate })
+    }
+
+    /// True while this turn has an unanswered
+    /// permission/question request (loop 59 M2 idle
+    /// exemption): the core's pending map is the
+    /// record, the session's own list covers a request
+    /// the provider raised before its event landed.
+    async fn turn_waits_on_permission(
+        &self,
+        id: &str,
+        turn_generation: u64,
+        session: &Arc<dyn AgentSession>,
+    ) -> bool {
+        {
+            let pending = self.inner.pending_permissions.lock().await;
+            if pending
+                .get(id)
+                .map(|list| list.iter().any(|p| p.turn_generation == turn_generation))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        !session.get_pending_permissions().is_empty()
     }
 
     /// Mirror row count without cloning the rows: the
@@ -29105,7 +29220,7 @@ mod turn_event_budget_tests {
         }
     }
 
-    async fn wait_until<F: Fn() -> bool>(what: &str, mut cond: F) {
+    async fn wait_until<F: Fn() -> bool>(what: &str, cond: F) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !cond() {
             assert!(
