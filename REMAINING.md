@@ -1,13 +1,54 @@
 # Remaining work
 
-Resumed 2026-12-19; loop 57 stacked on main `1d98909`
-(9 units incl. docs, see Current state). Loop 56 is merged
-to main (`1d98909`, PR #730-#738).
+Resumed 2026-12-20; loop 58 merged to main `8e15f15`
+(9 units + docs, PR #749-#758, see Current state).
+Loop 57 merged at PR #748 (`38d9b5d`).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 58 (2026-12-20, merged to main `8e15f15` through
+  PR #749-#758, 9 units + docs): resource bounds and lock
+  fairness — turn settle counts timeline rows in O(1)
+  instead of deep-cloning the run result; streaming
+  timeline appends batch per coalescer flush (256-row
+  chunks, one SQLite commit per chunk, per-item fallback);
+  projection mirrors share a 256MiB process-global budget
+  (largest-first eviction, 1-row floor, enforced after
+  appends/folds and rewind rebuilds); MCP
+  finish-subscriptions file IO and host server-id
+  resolution move off async workers (spawn_blocking,
+  OnceCell cache, async list_hosts); host-link insert
+  snapshots the registry off-lock and revalidates
+  epoch/generation/fingerprint at publish instead of
+  holding the links lock across the flock wait; host
+  registry reads serve a stamp-certified lock-free fast
+  path (corrupt still errors, missing still empty) and
+  no-op identity pins skip the flock; workspace reads
+  serve a published snapshot and secondary-core reload
+  skips contended passes instead of queueing reads;
+  JSONL migration backlog closed (streaming since
+  `6541dbe`) with batch-flush atomicity, duplicate
+  collapse, and 100MiB line-cap tests pinned, timeline
+  seed creates stream through staged replace (seed rows
+  canonicalize like migration, corrupt seed seqs fail
+  closed), dead `prompt_rows` removed; smoke harness
+  waits for daemon exit before removing its home. Tests
+  1979 passed / 0 failed / 2 ignored measured workspace
+  head (loop 57 baseline 1943); fmt and clippy clean on
+  every loop-58 branch. Real-agent E2E per unit through
+  the daemon/MCP with OpenRouter free models via the
+  Codex provider (units 1-7b; unit 8's continuation turn
+  used the mock provider after the free-tier daily quota
+  exhausted); E2E found and fixed two defects beyond the
+  plan (cold-link connects failing under registry flock
+  contention, secondary reload queueing workspace reads).
+  Backlog remaining: receipt retention TTL (owner);
+  connection-fairness thresholds (owner); schedule
+  per-id lock (loop-58 stretch, not taken); schedule/
+  config sync-IO re-check; owner/design/external list
+  otherwise unchanged.
 - Loop 57 (2026-12-19, stacked on main `1d98909`, 9 units
   incl. docs): bcrypt verify cost capped, stored password
   hash and top-level extra fields bounded; `plugin.restart`
@@ -977,19 +1018,18 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Loop 57 is stacked on main `1d98909` (loop 56 baseline
-   1903 tests; loop 57 stack head 1943 measured; real
-   4-provider dogfood NOT claimed — provider key absent,
-   0/4 honest auth failures, OpenCode unauthenticated
-   missing-env hint observed; parent re-runs the real
-   gate with a key before shipping). Backlog: timeline
-   batch append; projection global budget; run-result
-   clone; receipt retention TTL (owner);
-   connection-fairness thresholds (owner).
+   Loop 58 is merged to main `8e15f15` (loop 57 baseline
+   1943 tests; loop 58 head 1979 measured; real-agent E2E
+   per unit via OpenRouter free models, unit 8 mock after
+   free-tier quota exhaustion). Backlog: receipt
+   retention TTL (owner); connection-fairness thresholds
+   (owner); schedule per-id lock; schedule/config
+   sync-IO re-check.
 2. Loop-44 audit backlog, if still real on re-check:
-   registry/workspace/schedule/config/host sync IO
-   (flock + read + fsync) inline under global locks on
-   async workers.
+   schedule/config sync IO (flock + read + fsync) inline
+   under global locks on async workers (registry,
+   workspace, MCP, and host-link points closed in
+   loop 58).
    Timeline wholeTurns has no per-turn cap by documented
    contract (docs/timeline-sync.md); do not cap it
    without an owner decision.
