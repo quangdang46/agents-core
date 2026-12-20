@@ -558,6 +558,44 @@ impl TimelineProjection {
         self.mirror_bytes.saturating_add(self.trimmed_bytes)
     }
 
+    /// Whether global-budget eviction can still release
+    /// bytes from this mirror: more than the one-row floor
+    /// is live, or a trimmed prefix awaits compaction.
+    pub(crate) fn can_evict_for_budget(&self) -> bool {
+        self.rows().len() > 1 || self.head > 0
+    }
+
+    /// Evict oldest live rows until retained bytes fit
+    /// `target`, always keeping the newest row (the
+    /// one-row floor: a single row is content-bounded, and
+    /// assistant continuation folds into the last row).
+    /// Compaction is forced, unlike the amortized per-agent
+    /// trim: global eviction must actually release the
+    /// bytes it accounts, not move them into the trimmed
+    /// prefix. Returns the retained bytes freed. Durable
+    /// rows are untouched; this only shrinks the mirror.
+    pub(crate) fn trim_to_bytes(&mut self, target: usize) -> usize {
+        let before = self.retained_bytes();
+        let mut drop = 0;
+        let mut dropped_bytes = 0usize;
+        while self.rows().len() - drop > 1 && self.mirror_bytes > target {
+            let bytes = approx_item_bytes(&self.rows[self.head + drop]);
+            dropped_bytes = dropped_bytes.saturating_add(bytes);
+            self.mirror_bytes = self.mirror_bytes.saturating_sub(bytes);
+            drop += 1;
+        }
+        if drop > 0 {
+            self.head += drop;
+            self.trimmed_bytes = self.trimmed_bytes.saturating_add(dropped_bytes);
+        }
+        if self.head > 0 {
+            self.rows.drain(..self.head);
+            self.head = 0;
+            self.trimmed_bytes = 0;
+        }
+        before.saturating_sub(self.retained_bytes())
+    }
+
     /// Append an item, assigning the next sequence. Assistant chunks that
     /// continue the previous assistant message are folded into it (text
     /// concatenated, sequence kept); tool-call updates for an existing
