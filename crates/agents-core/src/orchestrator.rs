@@ -21014,6 +21014,130 @@ mod schedule_safety_tests {
         assert_ne!(resumed.status, ScheduleStatus::Paused);
     }
 
+    /// A schedule mutation waiting on its own id's flock must
+    /// not queue mutations of other ids behind it: the flock
+    /// is per-id, so the in-process serialization must be
+    /// too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_mutation_on_other_id_does_not_queue_behind_flock_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let a = core
+            .create_schedule(
+                "a".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let b = core
+            .create_schedule(
+                "b".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let pause_a = {
+            let (core, id) = (core.clone(), a.id.clone());
+            tokio::spawn(async move { core.pause_schedule(&id).await })
+        };
+        // Wait until the A mutation is queued on the flock.
+        for _ in 0..200 {
+            if core.inner.schedules_io.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pause_a.is_finished(), "A mutation should wait on the flock");
+        let paused_b = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.pause_schedule(&b.id),
+        )
+        .await
+        .expect("B mutation queued behind A's flock wait")
+        .unwrap();
+        assert_eq!(paused_b.status, ScheduleStatus::Paused);
+        assert!(!pause_a.is_finished(), "A must still be waiting");
+        drop(external);
+        let paused_a = tokio::time::timeout(std::time::Duration::from_secs(5), pause_a)
+            .await
+            .expect("A mutation did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused_a.status, ScheduleStatus::Paused);
+    }
+
+    /// A schedule load (tick/start/reload) must not queue
+    /// behind one id's flock wait either: it reads files
+    /// without the per-id flocks, so an external create is
+    /// picked up while another id's mutation is wedged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_load_does_not_queue_behind_flock_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let a = core
+            .create_schedule(
+                "a".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let pause_a = {
+            let (core, id) = (core.clone(), a.id.clone());
+            tokio::spawn(async move { core.pause_schedule(&id).await })
+        };
+        for _ in 0..200 {
+            if core.inner.schedules_io.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!pause_a.is_finished(), "A mutation should wait on the flock");
+        // External create lands on disk while A is wedged.
+        let c = Schedule::new(
+            "c".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            target(),
+        )
+        .unwrap();
+        core.persist_schedule(&c).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), core.load_schedules())
+            .await
+            .expect("load queued behind A's flock wait")
+            .unwrap();
+        assert!(
+            core.get_schedule(&c.id).await.is_some(),
+            "load must pick up the external create"
+        );
+        assert_eq!(
+            core.get_schedule(&a.id).await.unwrap().status,
+            ScheduleStatus::Active,
+            "A's wedged mutation has not landed yet"
+        );
+        drop(external);
+        pause_a.await.unwrap().unwrap();
+        assert_eq!(
+            core.get_schedule(&a.id).await.unwrap().status,
+            ScheduleStatus::Paused
+        );
+    }
+
     /// The load scan (every tick/start/reload) runs on the
     /// blocking pool: a timer on a current-thread runtime
     /// fires while thousands of schedule files are still
