@@ -680,6 +680,13 @@ pub const FORK_JOURNAL_NAMESPACE: &str = "agent.fork";
 /// whole history nor pays a lock/transaction/sync per row.
 const FORK_COPY_CHUNK_ROWS: usize = 256;
 
+/// Timeline items per streamed batch append: consecutive
+/// Timeline outputs from one coalescer flush append in
+/// chunks of this size, one durable transaction per chunk
+/// instead of one per item. Matches the fork-copy chunk so
+/// both batch paths bound a transaction the same way.
+const STREAM_TIMELINE_BATCH: usize = 256;
+
 /// Fork-copy source cursor. The backend is chosen by the
 /// first chunk (SQLite when a store is open in this process,
 /// else the JSONL fallback) and pinned for the whole copy:
@@ -8845,6 +8852,13 @@ impl AgentsCore {
     /// Record/publish coalescer outputs in order, tracking terminal
     /// outcomes from the flushed stream (a turn-terminal event only
     /// surfaces after the chunks buffered before it).
+    ///
+    /// Consecutive Timeline outputs append as one batch (one
+    /// durable transaction per chunk of
+    /// [`STREAM_TIMELINE_BATCH`]) instead of one transaction
+    /// per item; a non-Timeline output flushes the pending
+    /// batch first, so durable order, publish order, and
+    /// terminal tracking match the per-item path exactly.
     #[allow(clippy::too_many_arguments)]
     async fn process_stream_outputs(
         &self,
@@ -8858,7 +8872,18 @@ impl AgentsCore {
         failed_code: &mut Option<String>,
         canceled: &mut bool,
     ) {
+        let mut pending: Vec<AgentStreamEvent> = Vec::new();
         for event in &outputs {
+            if matches!(event, AgentStreamEvent::Timeline { .. }) {
+                pending.push(event.clone());
+                if pending.len() >= STREAM_TIMELINE_BATCH {
+                    self.flush_timeline_batch(agent_id, &mut pending, final_text, final_message_id)
+                        .await;
+                }
+                continue;
+            }
+            self.flush_timeline_batch(agent_id, &mut pending, final_text, final_message_id)
+                .await;
             self.handle_stream_event(
                 agent_id,
                 turn_generation,
@@ -8878,6 +8903,82 @@ impl AgentsCore {
                 *canceled = true;
             }
         }
+        self.flush_timeline_batch(agent_id, &mut pending, final_text, final_message_id)
+            .await;
+    }
+
+    /// Append one pending run of Timeline outputs as a
+    /// batch, then apply each event's final-text note and
+    /// live publish in stream order. Publishing after the
+    /// batch lands keeps the per-item guarantee that a
+    /// published row is already durable.
+    async fn flush_timeline_batch(
+        &self,
+        agent_id: &str,
+        pending: &mut Vec<AgentStreamEvent>,
+        final_text: &mut String,
+        final_message_id: &mut Option<String>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let events = std::mem::take(pending);
+        let items: Vec<TimelineItem> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        self.append_timeline_items(agent_id, items).await;
+        for event in &events {
+            if let AgentStreamEvent::Timeline { item, .. } = event {
+                Self::note_final_text(item, final_text, final_message_id);
+            }
+            self.publish_agent_stream_event(agent_id, event);
+        }
+    }
+
+    /// Track the turn's final assistant text from one
+    /// Timeline item. Coalesced flushes of one message
+    /// arrive as a leading chunk plus collapsed remainders:
+    /// append same-message continuations so `final_text` is
+    /// the whole message, not just its leading edge. A
+    /// later distinct message does not replace the first;
+    /// the provider run result still wins when it carries
+    /// final text.
+    fn note_final_text(
+        item: &TimelineItem,
+        final_text: &mut String,
+        final_message_id: &mut Option<String>,
+    ) {
+        if let TimelineKind::AssistantMessage { message_id, text } = &item.kind {
+            if final_message_id.as_deref() == Some(message_id.as_str()) {
+                crate::provider::push_bounded_final_text(final_text, text);
+            } else if final_text.is_empty() {
+                *final_text = crate::provider::bounded_final_text(text.clone());
+                *final_message_id = Some(message_id.clone());
+            }
+        }
+    }
+
+    /// Publish the live copy of one stream event. The live
+    /// copy carries the same bounded item as the stored row
+    /// (docs/timeline-sync.md): an unbounded stream event
+    /// would pin the event ring and the daemon outbound
+    /// budget.
+    fn publish_agent_stream_event(&self, agent_id: &str, event: &AgentStreamEvent) {
+        let mut event = event.clone();
+        if let AgentStreamEvent::Timeline { item, .. } = &mut event {
+            *item = crate::timeline::limit_timeline_item(item.clone());
+        }
+        if let AgentStreamEvent::PermissionRequested { request, .. } = &mut event {
+            crate::provider::bound_permission_request(request);
+        }
+        self.inner.bus.publish(CoreEvent::AgentStream {
+            agent_id: agent_id.to_string(),
+            event,
+        });
     }
 
     /// Drain core-side pending permissions that can no longer
@@ -8955,20 +9056,7 @@ impl AgentsCore {
                 // the raw event item carries seq 0, the stored row
                 // carries the assigned sequence.
                 self.append_timeline_item(agent_id, item.clone()).await;
-                if let TimelineKind::AssistantMessage { message_id, text } = &item.kind {
-                    // Coalesced flushes of one message arrive as a leading
-                    // chunk plus collapsed remainders: append same-message
-                    // continuations so `final_text` is the whole message,
-                    // not just its leading edge. A later distinct message
-                    // does not replace the first, as before; the provider
-                    // run result still wins when it carries final text.
-                    if final_message_id.as_deref() == Some(message_id.as_str()) {
-                        crate::provider::push_bounded_final_text(final_text, text);
-                    } else if final_text.is_empty() {
-                        *final_text = crate::provider::bounded_final_text(text.clone());
-                        *final_message_id = Some(message_id.clone());
-                    }
-                }
+                Self::note_final_text(item, final_text, final_message_id);
             }
             AgentStreamEvent::TurnCompleted {
                 usage: u, metrics, ..
@@ -9051,20 +9139,7 @@ impl AgentsCore {
             }
             _ => {}
         }
-        // Live copy carries the same bounded item as the stored
-        // row (docs/timeline-sync.md): an unbounded stream event
-        // would pin the event ring and the daemon outbound budget.
-        let mut event = event.clone();
-        if let AgentStreamEvent::Timeline { item, .. } = &mut event {
-            *item = crate::timeline::limit_timeline_item(item.clone());
-        }
-        if let AgentStreamEvent::PermissionRequested { request, .. } = &mut event {
-            crate::provider::bound_permission_request(request);
-        }
-        self.inner.bus.publish(CoreEvent::AgentStream {
-            agent_id: agent_id.to_string(),
-            event,
-        });
+        self.publish_agent_stream_event(agent_id, event);
     }
 
     /// Finish notice to the parent, dispatched in a spawned
@@ -9387,6 +9462,38 @@ impl AgentsCore {
             .await
         {
             eprintln!("warning: timeline append for agent {agent_id} failed: {e}");
+        }
+    }
+
+    /// Append one run of streamed Timeline items as a
+    /// batch (one durable transaction on SQLite, one batch
+    /// write on the JSONL fallback), folding the mirror
+    /// with the assigned source seqs exactly as per-item
+    /// appends would. The batch transaction is atomic, so
+    /// a failed batch committed nothing: fall back to
+    /// per-item appends, preserving the per-item path's
+    /// behavior and error semantics (each row lands or
+    /// logs on its own).
+    async fn append_timeline_items(&self, agent_id: &str, items: Vec<TimelineItem>) {
+        if items.len() <= 1 {
+            if let Some(item) = items.into_iter().next() {
+                self.append_timeline_item(agent_id, item).await;
+            }
+            return;
+        }
+        match self
+            .append_timeline_items_inner(agent_id, items.clone())
+            .await
+        {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: timeline batch append for agent {agent_id} failed ({e}); falling back to per-item appends"
+                );
+                for item in items {
+                    self.append_timeline_item(agent_id, item).await;
+                }
+            }
         }
     }
 
@@ -31292,6 +31399,241 @@ mod queue_track_tests {
             .expect("list did not finish after lock release")
             .unwrap();
         assert!(agents.iter().any(|s| s.record.id == f.agent_id));
+        core.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stream_output_batch_tests {
+    use super::*;
+
+    fn timeline_event(message_id: &str, text: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Timeline {
+            item: TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: message_id.into(),
+                    text: text.into(),
+                },
+            ),
+            provider: "mock".into(),
+            turn_id: Some("t1".into()),
+            timestamp: None,
+            turn_metrics: None,
+        }
+    }
+
+    async fn started_core() -> (AgentsCore, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        (core, home)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process(
+        core: &AgentsCore,
+        outputs: Vec<AgentStreamEvent>,
+        final_text: &mut String,
+        final_message_id: &mut Option<String>,
+        usage: &mut Option<crate::provider::AgentUsage>,
+        failed: &mut Option<String>,
+        failed_code: &mut Option<String>,
+        canceled: &mut bool,
+    ) {
+        core.process_stream_outputs(
+            "agent-1",
+            1,
+            outputs,
+            final_text,
+            final_message_id,
+            usage,
+            failed,
+            failed_code,
+            canceled,
+        )
+        .await;
+    }
+
+    /// Six consecutive Timeline outputs from one coalescer
+    /// flush must land in ONE SQLite transaction, not six:
+    /// the commit counter is the backend's commit hook on
+    /// the real connection, reset after a warmup append
+    /// creates the scope.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stream_timeline_outputs_commit_once_per_batch() {
+        let (core, _home) = started_core().await;
+        let commits = core
+            .sqlite_blocking(|sqlite| sqlite.commit_counter())
+            .await
+            .expect("sqlite store open after start");
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        let mut failed = None;
+        let mut failed_code = None;
+        let mut canceled = false;
+        process(
+            &core,
+            vec![timeline_event("warm", "warm")],
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        commits.store(0, Ordering::SeqCst);
+        let outputs: Vec<AgentStreamEvent> = (0..6)
+            .map(|i| timeline_event(&format!("m{i}"), &format!("chunk {i}")))
+            .collect();
+        process(
+            &core,
+            outputs,
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "6 consecutive timeline outputs must commit once, not once per item"
+        );
+        let items = core
+            .sqlite_blocking(|sqlite| sqlite.load_items("agent-1"))
+            .await
+            .expect("sqlite store open")
+            .unwrap();
+        assert_eq!(items.len(), 7, "warmup row plus the 6 batched rows");
+        // Past the chunk size the run splits into one
+        // transaction per chunk: 300 items = 256 + 44.
+        commits.store(0, Ordering::SeqCst);
+        let outputs: Vec<AgentStreamEvent> = (0..300)
+            .map(|i| timeline_event(&format!("bulk-{i}"), &format!("bulk {i}")))
+            .collect();
+        process(
+            &core,
+            outputs,
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            2,
+            "300 consecutive timeline outputs must commit once per 256-item chunk"
+        );
+        core.stop().await.unwrap();
+    }
+
+    /// Batching must not reorder anything observable:
+    /// interleaved Timeline / non-Timeline outputs keep
+    /// timeline row order, publish order, final-text
+    /// continuation, usage, and terminal tracking.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn stream_batching_preserves_interleaved_order() {
+        let (core, _home) = started_core().await;
+        let mut events = core.subscribe();
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        let mut failed = None;
+        let mut failed_code = None;
+        let mut canceled = false;
+        let outputs = vec![
+            timeline_event("m1", "one "),
+            AgentStreamEvent::UsageUpdated {
+                provider: "mock".into(),
+                usage: crate::provider::AgentUsage {
+                    input_tokens: Some(11),
+                    ..Default::default()
+                },
+                turn_id: Some("t1".into()),
+            },
+            timeline_event("m1", "two"),
+            timeline_event("m2", "second message"),
+            AgentStreamEvent::TurnFailed {
+                provider: "mock".into(),
+                error: "boom".into(),
+                code: Some("E_BOOM".into()),
+                turn_id: Some("t1".into()),
+            },
+        ];
+        process(
+            &core,
+            outputs,
+            &mut final_text,
+            &mut final_message_id,
+            &mut usage,
+            &mut failed,
+            &mut failed_code,
+            &mut canceled,
+        )
+        .await;
+        // Same-message continuations still join into the
+        // final text; the later distinct message does not
+        // replace it.
+        assert_eq!(final_text, "one two");
+        assert_eq!(final_message_id.as_deref(), Some("m1"));
+        assert_eq!(usage.expect("usage applied").input_tokens, Some(11));
+        assert_eq!(failed.as_deref(), Some("boom"));
+        assert_eq!(failed_code.as_deref(), Some("E_BOOM"));
+        assert!(!canceled);
+        // Durable rows keep stream order: m1's chunks fold
+        // into one projected row ahead of m2.
+        let items = core
+            .sqlite_blocking(|sqlite| sqlite.load_items("agent-1"))
+            .await
+            .expect("sqlite store open")
+            .unwrap();
+        let texts: Vec<String> = items
+            .iter()
+            .map(|item| match &item.kind {
+                TimelineKind::AssistantMessage { text, .. } => text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["one two".to_string(), "second message".to_string()]
+        );
+        // Live publishes keep stream order across the
+        // batch flush boundary.
+        let mut published = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let CoreEvent::AgentStream { event, .. } = event {
+                published.push(match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.kind {
+                        TimelineKind::AssistantMessage { text, .. } => format!("timeline:{text}"),
+                        _ => "timeline:other".to_string(),
+                    },
+                    AgentStreamEvent::UsageUpdated { .. } => "usage".to_string(),
+                    AgentStreamEvent::TurnFailed { .. } => "failed".to_string(),
+                    _ => "other".to_string(),
+                });
+            }
+        }
+        assert_eq!(
+            published,
+            vec![
+                "timeline:one ".to_string(),
+                "usage".to_string(),
+                "timeline:two".to_string(),
+                "timeline:second message".to_string(),
+                "failed".to_string(),
+            ]
+        );
         core.stop().await.unwrap();
     }
 }
