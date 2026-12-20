@@ -6,7 +6,32 @@ set -eu
 cd "$(dirname "$0")/.."
 HOME_DIR="$(mktemp -d)"
 PORT="${AGENTS_SMOKE_PORT:-16767}"
-trap 'kill ${DAEMON_PID:-} ${SUB_PID:-} 2>/dev/null || true; rm -rf "$HOME_DIR"' EXIT
+# Stop the daemon and wait for it to exit before removing
+# the scratch home: the daemon's final WAL checkpoint runs
+# during shutdown, and deleting the home first makes it
+# fail with "unable to open database file", which looks
+# like a product failure in smoke output. SIGTERM first,
+# SIGKILL only if the daemon ignores it for ~10s.
+cleanup() {
+  if [ -n "${SUB_PID:-}" ]; then
+    kill "$SUB_PID" 2>/dev/null || true
+  fi
+  if [ -n "${DAEMON_PID:-}" ]; then
+    kill "$DAEMON_PID" 2>/dev/null || true
+    i=0
+    while kill -0 "$DAEMON_PID" 2>/dev/null; do
+      i=$((i + 1))
+      if [ "$i" -ge 50 ]; then
+        kill -9 "$DAEMON_PID" 2>/dev/null || true
+        break
+      fi
+      sleep 0.2
+    done
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  rm -rf "$HOME_DIR"
+}
+trap cleanup EXIT
 "${CARGO:-cargo}" build -q -p agents-cli -p agents-mcp -p agents-daemon
 BIN=target/debug/agents
 mkdir -p "$HOME_DIR/plugins"
