@@ -200,6 +200,15 @@ pub struct CoreToolExecutor {
     /// from the injection argv, not from model-supplied args.
     caller_agent_id: Option<String>,
     host_links: std::sync::OnceLock<Arc<agents_host_link::HostLinkManager>>,
+    /// This home's server identity, resolved once per process.
+    /// The id is write-once per home (peers pin against it), so
+    /// repeat resolutions serve from here instead of re-taking
+    /// the `server-id` flock on every routed call. Only a
+    /// successful resolution is cached: a corrupt/unreadable
+    /// identity file errors per call until fixed, and a home
+    /// re-init that rotates the file is picked up on process
+    /// restart, matching the stable-identity contract.
+    self_server_id_cache: tokio::sync::OnceCell<String>,
     /// Finish-observer admission (see [`FinishObserverState`]):
     /// live ids spawn once, excess stored intent queues FIFO
     /// instead of spawning past the cap. Entries leave when the
@@ -496,6 +505,7 @@ impl CoreToolExecutor {
             core,
             caller_agent_id: None,
             host_links: std::sync::OnceLock::new(),
+            self_server_id_cache: tokio::sync::OnceCell::new(),
             finish_observers: Arc::new(std::sync::Mutex::new(FinishObserverState::default())),
             finish_resume_last: std::sync::Mutex::new(None),
             finish_poll_interval: std::time::Duration::from_secs(2),
@@ -612,6 +622,11 @@ impl CoreToolExecutor {
     /// as observers finish — the excess stays in the store,
     /// never dropped and never spawned unboundedly.
     async fn resume_finish_subscriptions(&self) {
+        // Warm the server-id cache off-worker: observer spawn
+        // reaches host_links() synchronously, and a cold sync
+        // identity load there would stall this worker on the
+        // flock. Errors surface again at spawn, as before.
+        let _ = self.self_server_id().await;
         // Saturated: every live slot is taken and the excess is
         // already queued (or could not spawn anyway), so
         // re-loading and re-parsing an over-cap store on every
@@ -716,21 +731,50 @@ impl CoreToolExecutor {
         Ok((id, created))
     }
 
-    /// Resolve this home's server identity. RED seam (loop 58
-    /// unit 5): async signature, but still the sync flock+read
-    /// inline on the async worker, re-read on every call —
-    /// the stall/cache tests pin the behavior the fix changes.
+    /// Resolve this home's server identity, cached after the
+    /// first successful resolution (see `self_server_id_cache`).
+    /// The first resolution runs the sync flock+read (up to a
+    /// 5s flock wait) on the blocking pool so it cannot stall
+    /// an async worker; concurrent first callers share one
+    /// resolution. Errors are not cached.
     async fn self_server_id(&self) -> Result<String, ToolCallError> {
-        agents_core::load_or_create_server_id(self.core.home()).map_err(ToolCallError::from)
+        self.self_server_id_cache
+            .get_or_try_init(|| async {
+                let home = self.core.home().clone();
+                tokio::task::spawn_blocking(move || agents_core::load_or_create_server_id(&home))
+                    .await
+                    .map_err(|e| {
+                        ToolCallError::from(agents_core::AgentsError::Other(format!(
+                            "server-id resolution task failed: {e}"
+                        )))
+                    })?
+                    .map_err(ToolCallError::from)
+            })
+            .await
+            .cloned()
     }
 
     fn host_links(&self) -> Result<Arc<agents_host_link::HostLinkManager>, ToolCallError> {
         if let Some(links) = self.host_links.get() {
             return Ok(links.clone());
         }
+        // Sync callers (finish-observer spawn) reach here with
+        // the cache already warmed by the async resolution on
+        // the routed/resume paths; the cold branch only runs
+        // outside a runtime or before any async resolution,
+        // where the one-time sync load matches prior behavior.
+        let self_id = match self.self_server_id_cache.get() {
+            Some(id) => id.clone(),
+            None => {
+                let id = agents_core::load_or_create_server_id(self.core.home())
+                    .map_err(ToolCallError::from)?;
+                let _ = self.self_server_id_cache.set(id.clone());
+                id
+            }
+        };
         let manager = Arc::new(agents_host_link::HostLinkManager::new(
             Arc::new(agents_core::HostRegistry::new(self.core.home())),
-            agents_core::load_or_create_server_id(self.core.home()).map_err(ToolCallError::from)?,
+            self_id,
         ));
         let _ = self.host_links.set(manager);
         Ok(self.host_links.get().unwrap().clone())
@@ -3722,8 +3766,8 @@ impl ToolExecutor for CoreToolExecutor {
                 Ok(json!({ "agentId": agent_id, "requestId": request_id, "followUp": follow_up }))
             }
             "list_hosts" => {
-                let registry = agents_core::HostRegistry::new(self.core.home());
-                let hosts = registry.list().map_err(ToolCallError::from)?;
+                let registry = Arc::new(agents_core::HostRegistry::new(self.core.home()));
+                let hosts = registry.list_async().await.map_err(ToolCallError::from)?;
                 let self_id = self.self_server_id().await?;
                 Ok(json!({
                     "self": { "serverId": self_id },
