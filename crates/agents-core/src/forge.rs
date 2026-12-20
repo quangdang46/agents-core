@@ -455,7 +455,7 @@ fn forge_label(forge_id: &str) -> &str {
 pub(crate) fn parse_forge_json(
     budget: &std::sync::Arc<crate::parse_budget::ParseBudget>,
     stdout: &str,
-) -> crate::Result<serde_json::Value> {
+) -> crate::Result<(serde_json::Value, crate::parse_budget::ParseGuard)> {
     crate::parse_budget::parse_json_budgeted(budget, stdout).map_err(|e| match e {
         crate::parse_budget::BudgetedParseError::Refused => crate::AgentsError::ResourceLimit(
             "forge response exceeds the shared JSON parse budget".to_string(),

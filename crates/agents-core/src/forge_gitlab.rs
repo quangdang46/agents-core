@@ -126,7 +126,7 @@ impl GitLabClient {
         }
     }
 
-    fn run_json(&self, args: &[String]) -> crate::Result<Value> {
+    fn run_json(&self, args: &[String]) -> crate::Result<(Value, crate::parse_budget::ParseGuard)> {
         let stdout = (self.runner)(args)?;
         crate::forge::parse_forge_json(&self.parse_budget, &stdout)
     }
@@ -163,7 +163,7 @@ impl GitLabClient {
                 _ => format!("%{b:02X}"),
             })
             .collect();
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "api".into(),
             "--hostname".into(),
             host.into(),
@@ -183,7 +183,7 @@ impl GitLabClient {
     }
 
     pub fn merge_request(&self, repo: &str, iid: u64) -> crate::Result<GitLabMergeRequest> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "mr".into(),
             "view".into(),
             iid.to_string(),
@@ -264,12 +264,12 @@ impl GitLabClient {
                 ))
             }
         }
-        let value = self.run_json(&args)?;
+        let (value, _parse_guard) = self.run_json(&args)?;
         serde_json::from_value(value).map_err(crate::AgentsError::from)
     }
 
     pub fn issue(&self, repo: &str, iid: u64) -> crate::Result<GitLabIssue> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue".into(),
             "view".into(),
             iid.to_string(),

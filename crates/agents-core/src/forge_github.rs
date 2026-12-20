@@ -488,7 +488,7 @@ impl GitHubClient {
         }
     }
 
-    fn run_json(&self, args: &[&str]) -> crate::Result<Value> {
+    fn run_json(&self, args: &[&str]) -> crate::Result<(Value, crate::parse_budget::ParseGuard)> {
         let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let stdout = (self.active_runner())(&owned)?;
         crate::forge::parse_forge_json(&self.parse_budget, &stdout)
@@ -509,7 +509,7 @@ impl GitHubClient {
     }
 
     pub fn repository(&self, repo: &str) -> crate::Result<GitHubRepository> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "repo",
             "view",
             repo,
@@ -520,7 +520,7 @@ impl GitHubClient {
     }
 
     pub fn pull_request(&self, repo: &str, number: u64) -> crate::Result<GitHubPullRequest> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "view",
             &number.to_string(),
@@ -547,7 +547,7 @@ impl GitHubClient {
                 "invalid pull request state (open|closed|merged|all)".to_string(),
             ));
         }
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "list",
             "--repo",
@@ -563,7 +563,7 @@ impl GitHubClient {
     }
 
     pub fn issue(&self, repo: &str, number: u64) -> crate::Result<GitHubIssue> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue",
             "view",
             &number.to_string(),
@@ -588,7 +588,7 @@ impl GitHubClient {
                 "invalid issue state (open|closed|all)".to_string(),
             ));
         }
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "issue",
             "list",
             "--repo",
@@ -604,7 +604,7 @@ impl GitHubClient {
     }
 
     pub fn pull_request_checks(&self, repo: &str, number: u64) -> crate::Result<Vec<GitHubCheck>> {
-        let value = self.run_json(&[
+        let (value, _parse_guard) = self.run_json(&[
             "pr",
             "checks",
             &number.to_string(),
@@ -718,7 +718,7 @@ impl GitHubClient {
             format!("query={query}"),
         ];
         let stdout = (self.active_runner())(&args)?;
-        let payload: Value = serde_json::from_str(&stdout).map_err(crate::AgentsError::from)?;
+        let (payload, _parse_guard) = crate::forge::parse_forge_json(&self.parse_budget, &stdout)?;
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let rate = data.get("rateLimit").cloned().unwrap_or(Value::Null);
         budget.record(
