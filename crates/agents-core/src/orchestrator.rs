@@ -2329,7 +2329,8 @@ impl Drop for ScheduleRunningGuard {
 
 /// Outcome of one schedule file operation run on the
 /// blocking pool (flock + reload + persist/remove); the
-/// caller applies the map update under `schedules_io`.
+/// caller applies the map update under the id's per-id
+/// lock and the load gate's read side.
 enum ScheduleBlockingOutcome {
     /// Run recorded and persisted; fire it.
     Claimed(Schedule, String, ScheduleRunningGuard),
@@ -2342,9 +2343,9 @@ enum ScheduleBlockingOutcome {
     Skip,
 }
 
-/// State guarded by `schedules_io` (the lock itself serializes
-/// schedule file IO; this rides along so tick bookkeeping
-/// needs no second lock and cannot race a load).
+/// Load bookkeeping guarded by `schedules_state`: tick
+/// fingerprint/prune state only, held for instant
+/// reads/writes and never across IO.
 #[derive(Default)]
 struct ScheduleIoState {
     /// Stat-only fingerprint of the schedules directory as it
@@ -2369,7 +2370,7 @@ struct ScheduleIoState {
 
 impl ScheduleIoState {
     /// Reserve a claims prune if the hourly budget allows it.
-    /// Reserving under `schedules_io` keeps concurrent ticks
+    /// Reserving under `schedules_state` keeps concurrent ticks
     /// from both scanning; a failed scan still counts, since
     /// pruning is best-effort housekeeping on week-old files.
     fn take_claims_prune(&mut self, now: std::time::Instant) -> bool {
@@ -2934,12 +2935,26 @@ struct Inner {
     external_refresh: Mutex<Option<u64>>,
     observations: Mutex<HashMap<String, crate::file_observer::WorkspaceObservation>>,
     schedules: Mutex<HashMap<String, Schedule>>,
-    /// Serializes schedule file IO in this process (load /
-    /// mutate / delete / tick record + completion) so a reload
-    /// cannot replace the map with a pre-mutation snapshot.
-    /// Cross-process, each schedule file additionally takes its
-    /// sibling flock across reload -> mutate -> rename.
-    schedules_io: Mutex<ScheduleIoState>,
+    /// Per-schedule-id in-process locks (`WeakEntryMap` like
+    /// `op_locks`): a schedule operation holds its id's lock
+    /// across the blocking flock wait + file op + map update,
+    /// so same-id operations serialize in order while other
+    /// ids proceed independently. Cross-process, each
+    /// schedule file additionally takes its sibling flock
+    /// across reload -> mutate -> rename.
+    schedule_locks: Mutex<WeakEntryMap<Mutex<()>>>,
+    /// Load/write gate for the schedules map: writers hold
+    /// the read side only for their map insert/remove (never
+    /// across file IO), and a load holds the write side
+    /// across its fingerprint recheck + map swap, so a swap
+    /// cannot drop a writer entry whose persist the load's
+    /// parse predated (see `load_schedules_inner`).
+    schedules_load_gate: RwLock<()>,
+    /// Load bookkeeping (disk fingerprint, claims-prune
+    /// reservation). Held only for instant state reads/writes,
+    /// never across IO; serialization lives in
+    /// `schedule_locks` + `schedules_load_gate`.
+    schedules_state: Mutex<ScheduleIoState>,
     /// Schedule ids with a run currently executing in this
     /// process: a due tick skips instead of overlapping runs of
     /// the same schedule (a 1ms cadence must not spawn an agent
@@ -3350,7 +3365,9 @@ impl AgentsCore {
                 external_refresh: Mutex::new(None),
                 observations: Mutex::new(HashMap::new()),
                 schedules: Mutex::new(HashMap::new()),
-                schedules_io: Mutex::new(ScheduleIoState::default()),
+                schedule_locks: Mutex::new(WeakEntryMap::new()),
+                schedules_load_gate: RwLock::new(()),
+                schedules_state: Mutex::new(ScheduleIoState::default()),
                 schedule_running: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 providers: RwLock::new(ProviderRegistry::new()),
                 retired_clients: Mutex::new(Vec::new()),
@@ -4206,6 +4223,33 @@ impl AgentsCore {
         Self::weak_entry(&self.inner.op_locks, id, || Arc::new(Mutex::new(()))).await
     }
 
+    /// The per-schedule operation lock (see
+    /// `Inner::schedule_locks`): held across one id's flock
+    /// wait + file op + map update so same-id operations
+    /// serialize while other ids proceed independently.
+    async fn schedule_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        Self::weak_entry(&self.inner.schedule_locks, id, || Arc::new(Mutex::new(()))).await
+    }
+
+    /// Apply one schedule map insert under the load gate's
+    /// read side: a load's swap (write side) cannot land
+    /// between a writer's persist and its insert.
+    async fn insert_schedule(&self, schedule: Schedule) {
+        let _gate = self.inner.schedules_load_gate.read().await;
+        self.inner
+            .schedules
+            .lock()
+            .await
+            .insert(schedule.id.clone(), schedule);
+    }
+
+    /// Apply one schedule map removal under the load gate's
+    /// read side (see [`Self::insert_schedule`]).
+    async fn remove_schedule(&self, id: &str) {
+        let _gate = self.inner.schedules_load_gate.read().await;
+        self.inner.schedules.lock().await.remove(id);
+    }
+
     /// The per-agent timeline lock (see `Inner::timeline_locks`).
     async fn timeline_lock(&self, id: &str) -> Arc<Mutex<()>> {
         Self::weak_entry(&self.inner.timeline_locks, id, || Arc::new(Mutex::new(()))).await
@@ -5036,8 +5080,7 @@ impl AgentsCore {
         if !matches!(self.start_mode(), Some(StartMode::Primary)) {
             return;
         }
-        let mut io = self.inner.schedules_io.lock().await;
-        let _ = self.load_schedules_locked(&mut io, false).await;
+        let _ = self.load_schedules_inner(false).await;
     }
 
     /// Stop the core: close all live sessions, keep durable
@@ -15938,17 +15981,14 @@ impl AgentsCore {
     /// re-reads and re-parses, and re-arms the tick fingerprint
     /// from the state it parsed.
     async fn load_schedules(&self) -> Result<()> {
-        let mut io = self.inner.schedules_io.lock().await;
-        self.load_schedules_locked(&mut io, true).await
+        self.load_schedules_inner(true).await
     }
 
-    /// [`Self::load_schedules`] with `schedules_io` already
-    /// held. The stat fingerprint + directory scan + read/parse
-    /// of every schedule file run on the blocking pool (this
-    /// runs on every 15s tick, plus start/reload, and must not
-    /// pin an async worker); `schedules_io` stays held across
-    /// the await so no in-process writer can interleave, and
-    /// the map swap is the only part under the map lock.
+    /// Reload the schedules map from disk. The stat
+    /// fingerprint + directory scan + read/parse of every
+    /// schedule file run on the blocking pool (this runs on
+    /// every 15s tick, plus start/reload, and must not pin an
+    /// async worker).
     ///
     /// Unless `force`, a fingerprint matching the last
     /// successful load skips the read/parse entirely: the map
@@ -15960,34 +16000,87 @@ impl AgentsCore {
     /// re-read then instead of being marked seen; a failed
     /// load clears it so the next tick retries the parse
     /// instead of skipping on a stale match.
-    async fn load_schedules_locked(&self, io: &mut ScheduleIoState, force: bool) -> Result<()> {
+    ///
+    /// The swap is gated, not globally serialized with
+    /// writers: the parse runs outside the load gate, then
+    /// under the gate's write side the fingerprint is
+    /// re-sampled — unchanged means no schedule file changed
+    /// during the parse, so the parsed map is exact and swaps
+    /// in; changed means a writer persisted mid-parse, so the
+    /// directory is re-parsed under the gate (writers' map
+    /// updates wait on the read side for that bounded
+    /// re-parse; their flock waits never do). A writer whose
+    /// persist lands after the final fingerprint sample
+    /// inserts after the swap, so no committed entry is
+    /// dropped. Retries are bounded; under continuous write
+    /// churn the latest parse swaps in with the fingerprint
+    /// cleared, and the next load re-parses.
+    async fn load_schedules_inner(&self, force: bool) -> Result<()> {
         let dir = self.schedules_path();
-        let expected = if force { None } else { io.loaded_fingerprint };
-        let loaded = tokio::task::spawn_blocking(move || {
-            let fingerprint = schedules_disk_fingerprint(&dir);
+        let expected = if force {
+            None
+        } else {
+            self.inner.schedules_state.lock().await.loaded_fingerprint
+        };
+        let parse_dir = dir.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            let fingerprint = schedules_disk_fingerprint(&parse_dir);
             if expected == Some(fingerprint) {
                 return Ok(None);
             }
-            Self::load_schedules_from_dir(&dir).map(|map| Some((fingerprint, map)))
+            Self::load_schedules_from_dir(&parse_dir).map(|map| Some((fingerprint, map)))
         })
         .await
         .map_err(|e| AgentsError::Other(format!("schedule load task failed: {e}")));
-        match loaded {
-            Ok(Ok(Some((fingerprint, map)))) => {
-                *self.inner.schedules.lock().await = map;
-                io.loaded_fingerprint = Some(fingerprint);
-                Ok(())
-            }
-            Ok(Ok(None)) => Ok(()),
+        let mut parsed = match parsed {
+            Ok(Ok(Some(parsed))) => parsed,
+            Ok(Ok(None)) => return Ok(()),
             Ok(Err(e)) => {
-                io.loaded_fingerprint = None;
-                Err(e)
+                self.inner.schedules_state.lock().await.loaded_fingerprint = None;
+                return Err(e);
             }
             Err(e) => {
-                io.loaded_fingerprint = None;
-                Err(e)
+                self.inner.schedules_state.lock().await.loaded_fingerprint = None;
+                return Err(e);
+            }
+        };
+        let _gate = self.inner.schedules_load_gate.write().await;
+        for _ in 0..3 {
+            let check_dir = dir.clone();
+            let want = parsed.0;
+            let check = tokio::task::spawn_blocking(move || {
+                let fingerprint = schedules_disk_fingerprint(&check_dir);
+                if fingerprint == want {
+                    return Ok(None);
+                }
+                Self::load_schedules_from_dir(&check_dir).map(|map| Some((fingerprint, map)))
+            })
+            .await
+            .map_err(|e| AgentsError::Other(format!("schedule load task failed: {e}")));
+            match check {
+                Ok(Ok(None)) => {
+                    *self.inner.schedules.lock().await = parsed.1;
+                    self.inner.schedules_state.lock().await.loaded_fingerprint = Some(parsed.0);
+                    return Ok(());
+                }
+                Ok(Ok(Some(newer))) => parsed = newer,
+                Ok(Err(e)) => {
+                    self.inner.schedules_state.lock().await.loaded_fingerprint = None;
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.inner.schedules_state.lock().await.loaded_fingerprint = None;
+                    return Err(e);
+                }
             }
         }
+        // Write churn outlasted the retry bound: swap the
+        // latest parse and clear the fingerprint so the next
+        // load re-parses; writers blocked on the gate insert
+        // after this swap, so their entries land on top.
+        *self.inner.schedules.lock().await = parsed.1;
+        self.inner.schedules_state.lock().await.loaded_fingerprint = None;
+        Ok(())
     }
 
     /// Synchronous scan of the schedules directory into a
@@ -16142,7 +16235,7 @@ impl AgentsCore {
     /// claimed inside the schedule flock, immediately before
     /// the persist (see [`CommitGuard`]): a session evicted or
     /// attenuated, or a handler aborted, while this create
-    /// queued on `schedules_io`/the flock (up to 10s) commits
+    /// queued on the per-id lock/the flock (up to 10s) commits
     /// nothing instead of persisting a schedule that then
     /// fires under revoked `automation.manage` authority.
     pub async fn create_schedule_detailed_gated(
@@ -16182,7 +16275,16 @@ impl AgentsCore {
         } = &target
         {
             let normalized_cwd = normalize_cwd(cwd);
-            if !std::path::Path::new(&normalized_cwd).is_dir() {
+            // The existence probe is sync IO; run it on the
+            // blocking pool instead of pinning this worker.
+            let probe_cwd = normalized_cwd.clone();
+            let is_dir =
+                tokio::task::spawn_blocking(move || std::path::Path::new(&probe_cwd).is_dir())
+                    .await
+                    .map_err(|e| {
+                        AgentsError::Other(format!("schedule cwd probe task failed: {e}"))
+                    })?;
+            if !is_dir {
                 return Err(AgentsError::InvalidConfig(format!(
                     "cwd '{normalized_cwd}' does not exist or is not a directory"
                 )));
@@ -16240,66 +16342,95 @@ impl AgentsCore {
     }
 
     /// Persist a settled new schedule and insert it into the
-    /// map. `schedules_io` serializes in-process writers for
-    /// the whole operation, but the map lock is only held for
-    /// the taken-id snapshot and the final insert: holding it
-    /// across the cross-process flock wait (up to 10s behind a
-    /// wedged external holder) blocked list/get for no reason.
-    /// The id pick, flock, duplicate re-check, and persist run
-    /// on the blocking pool; the snapshot cannot go stale
-    /// in-process because every map writer holds
-    /// `schedules_io`, and an external creator racing the same
-    /// id is caught by the file re-check under the flock.
+    /// map. The picked id's per-id lock serializes this
+    /// create against same-id operations for the whole
+    /// flock -> persist -> insert sequence, but the map lock
+    /// is only held for the taken-id snapshot and the final
+    /// insert: holding it across the cross-process flock
+    /// wait (up to 10s behind a wedged external holder)
+    /// blocked list/get for no reason. The id pick, flock,
+    /// duplicate re-check, and persist run on the blocking
+    /// pool; a candidate another in-process create claimed
+    /// while this one waited for the per-id lock retries
+    /// with a fresh id instead of failing the create.
     async fn create_schedule_record(
         &self,
         mut schedule: Schedule,
         guard: Option<CommitGuard>,
     ) -> Result<Schedule> {
-        let _io = self.inner.schedules_io.lock().await;
-        let taken: HashSet<String> = self.inner.schedules.lock().await.keys().cloned().collect();
         let dir = self.schedules_path();
-        let schedule = tokio::task::spawn_blocking(move || {
-            // 8-hex ids collide by birthday; retry instead of
-            // failing the create, and check the in-memory map
-            // too (a file deleted externally must not let
-            // insert silently overwrite a live schedule).
-            let first = schedule.id.clone();
-            let mut first = Some(first);
-            let picked = crate::ids::fresh_schedule_id(
-                |id| taken.contains(id) || dir.join(format!("{id}.json")).exists(),
-                || first.take().unwrap_or_else(crate::ids::new_schedule_id),
-            );
-            let Some(id) = picked else {
-                return Err(AgentsError::Other(
-                    "could not allocate a unique schedule id".to_string(),
-                ));
-            };
-            schedule.id = id;
-            let _lock = Self::acquire_schedule_file_lock(&dir, &schedule.id)?;
-            // Commit point: claim gate + epoch inside the
-            // flock, before the duplicate check/persist, so
-            // an eviction/abort that landed during the flock
-            // wait refuses here and nothing is written (the
-            // map insert after this closure is part of the
-            // caller's detached unit once claimed).
-            claim_guard(guard.as_ref())?;
-            if taken.contains(&schedule.id) || dir.join(format!("{}.json", schedule.id)).exists() {
-                return Err(AgentsError::Other(format!(
-                    "schedule '{}' already exists",
-                    schedule.id
-                )));
-            }
-            Self::persist_schedule_at(&dir, &schedule)?;
-            Ok(schedule)
-        })
-        .await
-        .map_err(|e| AgentsError::Other(format!("schedule create task failed: {e}")))??;
-        self.inner
-            .schedules
-            .lock()
+        let mut first = Some(schedule.id.clone());
+        for _ in 0..16 {
+            let taken: HashSet<String> =
+                self.inner.schedules.lock().await.keys().cloned().collect();
+            // Pick a candidate id on the blocking pool: the
+            // file-exists probes are sync IO. 8-hex ids
+            // collide by birthday; retry instead of failing
+            // the create, and check the in-memory map too (a
+            // file deleted externally must not let insert
+            // silently overwrite a live schedule).
+            let pick_dir = dir.clone();
+            let pick_taken = taken.clone();
+            let mut pick_first = first.take();
+            let candidate = tokio::task::spawn_blocking(move || {
+                crate::ids::fresh_schedule_id(
+                    |id| pick_taken.contains(id) || pick_dir.join(format!("{id}.json")).exists(),
+                    || {
+                        pick_first
+                            .take()
+                            .unwrap_or_else(crate::ids::new_schedule_id)
+                    },
+                )
+            })
             .await
-            .insert(schedule.id.clone(), schedule.clone());
-        Ok(schedule)
+            .map_err(|e| AgentsError::Other(format!("schedule create task failed: {e}")))?;
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            let lock = self.schedule_lock(&candidate).await;
+            let _held = lock.lock().await;
+            // A same-id operation may have landed while this
+            // create waited for the per-id lock; recheck the
+            // map before touching disk.
+            if self.inner.schedules.lock().await.contains_key(&candidate) {
+                continue;
+            }
+            schedule.id = candidate;
+            let persist_dir = dir.clone();
+            let persist_schedule = schedule.clone();
+            let persist_guard = guard.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lock = Self::acquire_schedule_file_lock(&persist_dir, &persist_schedule.id)?;
+                // Commit point: claim gate + epoch inside the
+                // flock, before the duplicate check/persist, so
+                // an eviction/abort that landed during the
+                // flock wait refuses here and nothing is
+                // written (the map insert after this closure
+                // is part of the caller's detached unit once
+                // claimed). A duplicate file the flock holder
+                // wrote during the wait is rejected, never
+                // overwritten.
+                claim_guard(persist_guard.as_ref())?;
+                if persist_dir
+                    .join(format!("{}.json", persist_schedule.id))
+                    .exists()
+                {
+                    return Err(AgentsError::Other(format!(
+                        "schedule '{}' already exists",
+                        persist_schedule.id
+                    )));
+                }
+                Self::persist_schedule_at(&persist_dir, &persist_schedule)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| AgentsError::Other(format!("schedule create task failed: {e}")))??;
+            self.insert_schedule(schedule.clone()).await;
+            return Ok(schedule);
+        }
+        Err(AgentsError::Other(
+            "could not allocate a unique schedule id".to_string(),
+        ))
     }
 
     /// All schedules in deterministic order: creation time,
@@ -16334,16 +16465,19 @@ impl AgentsCore {
     {
         self.require_writable("mutate_schedule")?;
         validate_schedule_id(id)?;
-        // Serialize against this process's tick/load and, via
-        // the file flock, against other processes: the mutation
-        // applies to the freshest on-disk record, so a CLI pause
-        // cannot be overwritten by the daemon persisting its
-        // stale in-memory copy (and vice versa). The flock wait
-        // + read + persist (atomic write, fsync) run on the
-        // blocking pool with `schedules_io` held across the
-        // await, so ordering is unchanged and no async worker
-        // is pinned.
-        let _io = self.inner.schedules_io.lock().await;
+        // Serialize against this process's operations on the
+        // same id (per-id lock) and, via the file flock,
+        // against other processes: the mutation applies to
+        // the freshest on-disk record, so a CLI pause cannot
+        // be overwritten by the daemon persisting its stale
+        // in-memory copy (and vice versa). The flock wait +
+        // read + persist (atomic write, fsync) run on the
+        // blocking pool with the per-id lock held across the
+        // await and the map update, so same-id ordering is
+        // unchanged, other ids proceed independently, and no
+        // async worker is pinned.
+        let lock = self.schedule_lock(id).await;
+        let _held = lock.lock().await;
         let dir = self.schedules_path();
         let id_owned = id.to_string();
         let stored = tokio::task::spawn_blocking(move || -> Result<Option<Schedule>> {
@@ -16369,15 +16503,11 @@ impl AgentsCore {
         .map_err(|e| AgentsError::Other(format!("schedule mutate task failed: {e}")))??;
         match stored {
             Some(stored) => {
-                self.inner
-                    .schedules
-                    .lock()
-                    .await
-                    .insert(id.to_string(), stored.clone());
+                self.insert_schedule(stored.clone()).await;
                 Ok(stored)
             }
             None => {
-                self.inner.schedules.lock().await.remove(id);
+                self.remove_schedule(id).await;
                 Err(AgentsError::ScheduleNotFound(id.to_string()))
             }
         }
@@ -16477,9 +16607,10 @@ impl AgentsCore {
         self.require_writable("delete_schedule")?;
         validate_schedule_id(id)?;
         // Flock wait + durable remove on the blocking pool,
-        // `schedules_io` held across the await (see
-        // `mutate_schedule`).
-        let _io = self.inner.schedules_io.lock().await;
+        // the per-id lock held across the await and the map
+        // removal (see `mutate_schedule`).
+        let lock = self.schedule_lock(id).await;
+        let _held = lock.lock().await;
         let dir = self.schedules_path();
         let id_owned = id.to_string();
         let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
@@ -16498,7 +16629,7 @@ impl AgentsCore {
         })
         .await
         .map_err(|e| AgentsError::Other(format!("schedule delete task failed: {e}")))??;
-        self.inner.schedules.lock().await.remove(id);
+        self.remove_schedule(id).await;
         if removed {
             Ok(())
         } else {
@@ -16527,9 +16658,10 @@ impl AgentsCore {
             .collect();
         for id in ids {
             // Flock wait + reload + persist on the blocking
-            // pool, `schedules_io` held across the await (see
-            // `mutate_schedule`); the map insert stays here.
-            let _io = self.inner.schedules_io.lock().await;
+            // pool, the per-id lock held across the await and
+            // the map insert (see `mutate_schedule`).
+            let lock = self.schedule_lock(&id).await;
+            let _held = lock.lock().await;
             let dir = self.schedules_path();
             let repaired = tokio::task::spawn_blocking(move || {
                 let Ok(_lock) = Self::acquire_schedule_file_lock(&dir, &id) else {
@@ -16571,11 +16703,7 @@ impl AgentsCore {
             .ok()
             .flatten();
             if let Some(stored) = repaired {
-                self.inner
-                    .schedules
-                    .lock()
-                    .await
-                    .insert(stored.id.clone(), stored);
+                self.insert_schedule(stored).await;
             }
         }
     }
@@ -16642,13 +16770,24 @@ impl AgentsCore {
         // run claims at most hourly instead of scanning the
         // claims directory on every tick.
         let prune_claims = {
-            let mut io = self.inner.schedules_io.lock().await;
-            let _ = self.load_schedules_locked(&mut io, false).await;
-            io.take_claims_prune(std::time::Instant::now())
+            let _ = self.load_schedules_inner(false).await;
+            self.inner
+                .schedules_state
+                .lock()
+                .await
+                .take_claims_prune(std::time::Instant::now())
         };
         if prune_claims {
             self.prune_schedule_claims(now).await;
         }
+        // Spawn every due claim before awaiting any: claims
+        // serialize per schedule id, so one id's flock wait
+        // must not delay another id's claim/fire. Permits are
+        // still taken in due order before spawning (no permit
+        // = leave due for the next tick), and the tick awaits
+        // every spawned claim, so claim visibility on return
+        // is unchanged.
+        let mut claims = Vec::new();
         for due in self.due_schedules(now).await {
             if self
                 .inner
@@ -16685,11 +16824,13 @@ impl AgentsCore {
             // awaits it, so claim ordering/visibility is as
             // before.
             let core = self.clone();
-            let _ = tokio::spawn(async move {
+            claims.push(tokio::spawn(async move {
                 core.claim_and_fire_schedule(due, now, generation, permit)
                     .await;
-            })
-            .await;
+            }));
+        }
+        for claim in claims {
+            let _ = claim.await;
         }
     }
 
@@ -16712,13 +16853,15 @@ impl AgentsCore {
         // merges into the fresh copy instead of persisting
         // the stale loaded one over that edit. The whole
         // claim (flock wait, reload, claim file, persist)
-        // runs on the blocking pool with `schedules_io`
-        // held across the await, so ordering against
-        // in-process writers is unchanged and no async
-        // worker is pinned; the permit above is still taken
-        // before any claim is recorded.
+        // runs on the blocking pool with the per-id lock
+        // held across the await and the map update, so
+        // ordering against same-id writers is unchanged,
+        // other ids' claims proceed independently, and no
+        // async worker is pinned; the permit above is still
+        // taken before any claim is recorded.
         let claimed = {
-            let _io = self.inner.schedules_io.lock().await;
+            let lock = self.schedule_lock(&due.id).await;
+            let _held = lock.lock().await;
             let dir = self.schedules_path();
             let due_id = due.id.clone();
             let running = self.inner.schedule_running.clone();
@@ -16863,23 +17006,15 @@ impl AgentsCore {
             .unwrap_or(ScheduleBlockingOutcome::Skip);
             match outcome {
                 ScheduleBlockingOutcome::Claimed(stored, run_id, running_guard) => {
-                    self.inner
-                        .schedules
-                        .lock()
-                        .await
-                        .insert(stored.id.clone(), stored.clone());
+                    self.insert_schedule(stored.clone()).await;
                     Some((stored, run_id, running_guard))
                 }
                 ScheduleBlockingOutcome::Refresh(fresh) => {
-                    self.inner
-                        .schedules
-                        .lock()
-                        .await
-                        .insert(fresh.id.clone(), fresh);
+                    self.insert_schedule(fresh).await;
                     None
                 }
                 ScheduleBlockingOutcome::Remove => {
-                    self.inner.schedules.lock().await.remove(&due.id);
+                    self.remove_schedule(&due.id).await;
                     None
                 }
                 ScheduleBlockingOutcome::Skip => None,
@@ -16971,10 +17106,11 @@ impl AgentsCore {
             // executed survive, and a schedule deleted
             // mid-run is not resurrected by this persist.
             // Flock wait + reload + persist run on the
-            // blocking pool with `schedules_io` held across
-            // the await; the map update stays here.
+            // blocking pool with the per-id lock held across
+            // the await and the map update.
             {
-                let _io = core.inner.schedules_io.lock().await;
+                let lock = core.schedule_lock(&schedule.id).await;
+                let _held = lock.lock().await;
                 let dir = core.schedules_path();
                 let schedule_id = schedule.id.clone();
                 // Weak + generation for the merge persist's
@@ -17055,14 +17191,10 @@ impl AgentsCore {
                 .unwrap_or(ScheduleBlockingOutcome::Skip);
                 match outcome {
                     ScheduleBlockingOutcome::Refresh(stored) => {
-                        core.inner
-                            .schedules
-                            .lock()
-                            .await
-                            .insert(stored.id.clone(), stored);
+                        core.insert_schedule(stored).await;
                     }
                     ScheduleBlockingOutcome::Remove => {
-                        core.inner.schedules.lock().await.remove(&schedule.id);
+                        core.remove_schedule(&schedule.id).await;
                     }
                     _ => {}
                 }
@@ -20801,11 +20933,12 @@ mod schedule_safety_tests {
         let create_core = core.clone();
         let create =
             tokio::spawn(async move { create_core.create_schedule_record(candidate, None).await });
-        // Wait until the create holds `schedules_io` (it is in
-        // the pick/flock phase), then give the blocking closure
-        // a moment to reach the flock wait.
+        // Wait until the create holds the candidate's per-id
+        // lock (it is in the pick/flock phase), then give the
+        // blocking closure a moment to reach the flock wait.
+        let candidate_lock = core.schedule_lock("candid01").await;
         for _ in 0..200 {
-            if core.inner.schedules_io.try_lock().is_err() {
+            if candidate_lock.try_lock().is_err() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -20869,11 +21002,13 @@ mod schedule_safety_tests {
             )
             .unwrap()
         };
-        // Wait until the spawned mutation holds `schedules_io`
-        // and has had a moment to reach the flock wait.
-        async fn wait_queued(core: &AgentsCore) {
+        // Wait until the spawned mutation holds the id's
+        // per-id lock and has had a moment to reach the
+        // flock wait.
+        async fn wait_queued(core: &AgentsCore, id: &str) {
+            let lock = core.schedule_lock(id).await;
             for _ in 0..200 {
-                if core.inner.schedules_io.try_lock().is_err() {
+                if lock.try_lock().is_err() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -20899,7 +21034,7 @@ mod schedule_safety_tests {
                 .create_schedule_record(candidate, create_guard)
                 .await
         });
-        wait_queued(&core).await;
+        wait_queued(&core, "gated001").await;
         epoch.fetch_add(1, Ordering::SeqCst); // eviction
         drop(external);
         let err = create.await.unwrap().unwrap_err();
@@ -20930,7 +21065,7 @@ mod schedule_safety_tests {
                 .pause_schedule_gated(&pause_id, pause_guard)
                 .await
         });
-        wait_queued(&core).await;
+        wait_queued(&core, &schedule.id).await;
         gate.cancel_if_pending(); // handler abort
         drop(external);
         let err = pause.await.unwrap().unwrap_err();
@@ -20964,7 +21099,7 @@ mod schedule_safety_tests {
                 )
                 .await
         });
-        wait_queued(&core).await;
+        wait_queued(&core, &schedule.id).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         drop(external);
         let err = update.await.unwrap().unwrap_err();
@@ -20992,7 +21127,7 @@ mod schedule_safety_tests {
                 .delete_schedule_gated(&delete_id, delete_guard)
                 .await
         });
-        wait_queued(&core).await;
+        wait_queued(&core, &schedule.id).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         drop(external);
         let err = delete.await.unwrap().unwrap_err();
@@ -21012,6 +21147,280 @@ mod schedule_safety_tests {
             .await
             .unwrap();
         assert_ne!(resumed.status, ScheduleStatus::Paused);
+    }
+
+    /// A schedule mutation waiting on its own id's flock must
+    /// not queue mutations of other ids behind it: the flock
+    /// is per-id, so the in-process serialization must be
+    /// too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_mutation_on_other_id_does_not_queue_behind_flock_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let a = core
+            .create_schedule(
+                "a".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let b = core
+            .create_schedule(
+                "b".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let pause_a = {
+            let (core, id) = (core.clone(), a.id.clone());
+            tokio::spawn(async move { core.pause_schedule(&id).await })
+        };
+        // Wait until the A mutation is queued on the flock.
+        let a_lock = core.schedule_lock(&a.id).await;
+        for _ in 0..200 {
+            if a_lock.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !pause_a.is_finished(),
+            "A mutation should wait on the flock"
+        );
+        let paused_b = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.pause_schedule(&b.id),
+        )
+        .await
+        .expect("B mutation queued behind A's flock wait")
+        .unwrap();
+        assert_eq!(paused_b.status, ScheduleStatus::Paused);
+        assert!(!pause_a.is_finished(), "A must still be waiting");
+        drop(external);
+        let paused_a = tokio::time::timeout(std::time::Duration::from_secs(5), pause_a)
+            .await
+            .expect("A mutation did not finish after flock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused_a.status, ScheduleStatus::Paused);
+    }
+
+    /// A schedule load (tick/start/reload) must not queue
+    /// behind one id's flock wait either: it reads files
+    /// without the per-id flocks, so an external create is
+    /// picked up while another id's mutation is wedged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_load_does_not_queue_behind_flock_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let a = core
+            .create_schedule(
+                "a".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let pause_a = {
+            let (core, id) = (core.clone(), a.id.clone());
+            tokio::spawn(async move { core.pause_schedule(&id).await })
+        };
+        let a_lock = core.schedule_lock(&a.id).await;
+        for _ in 0..200 {
+            if a_lock.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !pause_a.is_finished(),
+            "A mutation should wait on the flock"
+        );
+        // External create lands on disk while A is wedged.
+        let c = Schedule::new(
+            "c".into(),
+            ScheduleCadence::Every { every_ms: 60_000 },
+            target(),
+        )
+        .unwrap();
+        core.persist_schedule(&c).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), core.load_schedules())
+            .await
+            .expect("load queued behind A's flock wait")
+            .unwrap();
+        assert!(
+            core.get_schedule(&c.id).await.is_some(),
+            "load must pick up the external create"
+        );
+        assert_eq!(
+            core.get_schedule(&a.id).await.unwrap().status,
+            ScheduleStatus::Active,
+            "A's wedged mutation has not landed yet"
+        );
+        drop(external);
+        pause_a.await.unwrap().unwrap();
+        assert_eq!(
+            core.get_schedule(&a.id).await.unwrap().status,
+            ScheduleStatus::Paused
+        );
+    }
+
+    /// Same-id operations still serialize in spawn order
+    /// under the per-id lock: two updates queued behind an
+    /// external flock holder apply first-then-second, so the
+    /// final record is the second update, never a stale
+    /// overwrite by the first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_same_id_mutations_apply_in_spawn_order() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let a = core
+            .create_schedule(
+                "original".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let update = |core: AgentsCore, id: String, prompt: &'static str| {
+            tokio::spawn(async move {
+                core.update_schedule(
+                    &id,
+                    ScheduleUpdate {
+                        prompt: Some(prompt.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let first = update(core.clone(), a.id.clone(), "first");
+        // Let the first update take the per-id lock and reach
+        // the flock wait before spawning the second, so spawn
+        // order is the lock order.
+        let a_lock = core.schedule_lock(&a.id).await;
+        for _ in 0..200 {
+            if a_lock.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let second = update(core.clone(), a.id.clone(), "second");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!first.is_finished() && !second.is_finished());
+        drop(external);
+        first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(second.prompt, "second");
+        assert_eq!(
+            core.read_schedule_file(&a.id).unwrap().unwrap().prompt,
+            "second",
+            "second update must land last on disk"
+        );
+        assert_eq!(core.get_schedule(&a.id).await.unwrap().prompt, "second");
+    }
+
+    /// The ticker's claim for a due schedule proceeds while
+    /// another id's mutation is wedged on its flock: the
+    /// wedged id's claim waits on its per-id lock, the other
+    /// id fires.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn schedule_tick_claims_other_id_while_one_is_flock_blocked() {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        let a = core
+            .create_schedule(
+                "a".into(),
+                ScheduleCadence::Every { every_ms: 60_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let b = core
+            .create_schedule(
+                "b".into(),
+                ScheduleCadence::Every { every_ms: 1_000 },
+                target(),
+            )
+            .await
+            .unwrap();
+        let external = agents_fs::file_lock::FileLock::acquire(
+            &agents_fs::file_lock::lock_path_for(&core.schedule_file(&a.id)),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let pause_a = {
+            let (core, id) = (core.clone(), a.id.clone());
+            tokio::spawn(async move { core.pause_schedule(&id).await })
+        };
+        let a_lock = core.schedule_lock(&a.id).await;
+        for _ in 0..200 {
+            if a_lock.try_lock().is_err() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !pause_a.is_finished(),
+            "A mutation should wait on the flock"
+        );
+        // Tick two seconds past B's creation: B is due, A is
+        // not (60s cadence) but its mutation holds A's lock.
+        let tick = {
+            let core = core.clone();
+            tokio::spawn(async move {
+                core.tick_schedules(Utc::now() + chrono::Duration::seconds(2))
+                    .await
+            })
+        };
+        // B's claim must land while A is still wedged.
+        let mut b_claimed = false;
+        for _ in 0..400 {
+            if core
+                .get_schedule(&b.id)
+                .await
+                .is_some_and(|s| !s.runs.is_empty())
+            {
+                b_claimed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(b_claimed, "B was not claimed while A was flock-blocked");
+        assert!(!pause_a.is_finished(), "A must still be waiting");
+        drop(external);
+        tokio::time::timeout(std::time::Duration::from_secs(10), tick)
+            .await
+            .expect("tick did not finish after flock release")
+            .unwrap();
+        pause_a.await.unwrap().unwrap();
+        core.stop().await.unwrap();
     }
 
     /// The load scan (every tick/start/reload) runs on the
@@ -21541,7 +21950,7 @@ mod schedule_safety_tests {
         if let Some(past) =
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3601))
         {
-            core.inner.schedules_io.lock().await.last_claims_prune = Some(past);
+            core.inner.schedules_state.lock().await.last_claims_prune = Some(past);
             core.tick_schedules(Utc::now()).await;
             assert!(!ancient.exists(), "hourly prune runs on a later tick");
         }
@@ -25502,7 +25911,7 @@ mod start_mode_tests {
         assert!(core.inner.observations.lock().await.is_empty());
 
         for resume_with_start in [false, true] {
-            let schedules_io = core.inner.schedules_io.lock().await;
+            let schedules_gate = core.inner.schedules_load_gate.write().await;
             let starting = {
                 let core = core.clone();
                 tokio::spawn(async move { core.start().await })
@@ -25522,7 +25931,7 @@ mod start_mode_tests {
             assert_eq!(core.inner.observations.lock().await.len(), 1);
             starting.abort();
             assert!(starting.await.unwrap_err().is_cancelled());
-            drop(schedules_io);
+            drop(schedules_gate);
             // Abandoned, not started and not stopped.
             assert_eq!(core.lifecycle_phase(), CoreLifecycle::Starting);
             assert!(!core.is_started());
