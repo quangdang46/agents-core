@@ -2923,9 +2923,22 @@ struct Inner {
     /// the claim.
     #[cfg(test)]
     fail_next_steer_receipt_transition: AtomicBool,
-    /// Serializes idempotent creation in this process so
-    /// concurrent retries share one operation (docs/hub.md).
-    creation_lock: Mutex<()>,
+    /// Per-(namespace, key) creation locks (`WeakEntryMap`
+    /// like `op_locks`): serializes idempotent creation in
+    /// this process so concurrent retries of one key share
+    /// one operation (docs/hub.md), while different keys —
+    /// and the same key string in another namespace —
+    /// proceed concurrently. Same-key serialization is the
+    /// only invariant the lock carries: the receipt claim
+    /// itself is atomic in the store, and every downstream
+    /// commit point has its own serialization (per-id
+    /// registry shards, the workspace registry mutex, git's
+    /// own worktree locks), so no global ordering is lost
+    /// by sharding it. The two `workspace.create` paths
+    /// share a namespace and therefore a lock per key,
+    /// matching their shared receipt space: an interrupted
+    /// creation is finished by one retry at a time.
+    creation_locks: Mutex<WeakEntryMap<Mutex<()>>>,
     /// Test seam: when installed, the first idempotent
     /// creation to pass its receipt claim parks until the
     /// gate releases (see `CreationTestGate`).
@@ -3408,7 +3421,7 @@ impl AgentsCore {
                 receipt_claims: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 #[cfg(test)]
                 fail_next_steer_receipt_transition: AtomicBool::new(false),
-                creation_lock: Mutex::new(()),
+                creation_locks: Mutex::new(WeakEntryMap::new()),
                 #[cfg(test)]
                 creation_test_gate: std::sync::Mutex::new(None),
                 op_locks: Mutex::new(WeakEntryMap::new()),
@@ -4301,6 +4314,17 @@ impl AgentsCore {
     /// serialize while other ids proceed independently.
     async fn schedule_lock(&self, id: &str) -> Arc<Mutex<()>> {
         Self::weak_entry(&self.inner.schedule_locks, id, || Arc::new(Mutex::new(()))).await
+    }
+
+    /// The per-(namespace, key) creation lock (see
+    /// `Inner::creation_locks`): held across one key's
+    /// claim + create + receipt completion so same-key
+    /// retries serialize while other keys proceed. The map
+    /// id length-prefixes the namespace, so no key bytes
+    /// can alias another namespace's entry.
+    async fn creation_lock(&self, namespace: &str, key: &str) -> Arc<Mutex<()>> {
+        let id = format!("{}|{namespace}|{key}", namespace.len());
+        Self::weak_entry(&self.inner.creation_locks, &id, || Arc::new(Mutex::new(()))).await
     }
 
     #[cfg(test)]
@@ -5893,7 +5917,10 @@ impl AgentsCore {
         // Validate before claiming so a rejected creation leaves
         // no receipt and the key stays retryable.
         self.validate_create_options(&config).await?;
-        let _guard = self.inner.creation_lock.lock().await;
+        let creation_lock = self
+            .creation_lock(AGENT_CREATE_RECEIPT_NAMESPACE, key)
+            .await;
+        let _guard = creation_lock.lock().await;
         // Every create field feeds the hash: reusing the key
         // with any argument changed (system prompt, thinking
         // option, MCP servers, internal, notify-on-finish
@@ -14510,7 +14537,10 @@ impl AgentsCore {
     ) -> Result<(Workspace, bool)> {
         self.require_writable("create_workspace")?;
         check_guard(guard.as_ref())?;
-        let _guard = self.inner.creation_lock.lock().await;
+        let creation_lock = self
+            .creation_lock(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+            .await;
+        let _guard = creation_lock.lock().await;
         let kind_name = format!("{kind:?}");
         // Canonical sorted metadata: HashMap iteration order
         // must not turn the same payload into a conflict.
@@ -15181,7 +15211,10 @@ impl AgentsCore {
         // Validate before claiming so a rejected creation
         // leaves no receipt and the key stays retryable.
         Self::validate_native_worktree(slug, ref_name, action)?;
-        let _guard = self.inner.creation_lock.lock().await;
+        let creation_lock = self
+            .creation_lock(WORKSPACE_CREATE_RECEIPT_NAMESPACE, key)
+            .await;
+        let _guard = creation_lock.lock().await;
         let cwd_owned = crate::workspace::canonical_workspace_path(cwd);
         let cwd = cwd_owned.as_str();
         let hash = creation_request_hash(&[
@@ -31373,6 +31406,50 @@ mod queue_track_tests {
         let (workspace, duplicate) = workspace.unwrap();
         assert!(!duplicate);
         assert_eq!(workspace.project_id, project.project_id);
+        core.stop().await.unwrap();
+    }
+
+    /// Loop 59 H4: concurrent same-key creations still
+    /// share one operation under per-key locks — exactly
+    /// one creator, every retry observes the same assigned
+    /// id as a duplicate, and exactly one record lands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_same_key_creations_share_one_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let core = started_fake_core(home.path()).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let config = AgentSessionConfig {
+            provider: "mock".into(),
+            cwd,
+            ..Default::default()
+        };
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let core = core.clone();
+            let config = config.clone();
+            handles.push(tokio::spawn(async move {
+                core.create_agent_idempotent(config, "burst-key").await
+            }));
+        }
+        let mut creators = 0;
+        let mut ids = Vec::new();
+        for handle in handles {
+            let (record, duplicate) = handle.await.unwrap().unwrap();
+            if !duplicate {
+                creators += 1;
+            }
+            ids.push(record.id);
+        }
+        assert_eq!(creators, 1, "exactly one creation wins the key");
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "all retries share the assigned id: {ids:?}"
+        );
+        assert_eq!(
+            core.list_snapshots(true, true).len(),
+            1,
+            "exactly one agent record"
+        );
         core.stop().await.unwrap();
     }
 
