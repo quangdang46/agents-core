@@ -989,8 +989,7 @@ in the owner section below, not here. Remaining:
 2. Loop-44 audit backlog, if still real on re-check:
    registry/workspace/schedule/config/host sync IO
    (flock + read + fsync) inline under global locks on
-   async workers; JSONL-to-SQLite migration retains every
-   parsed row in RAM (stream into the store instead).
+   async workers.
    Timeline wholeTurns has no per-turn cap by documented
    contract (docs/timeline-sync.md); do not cap it
    without an owner decision.
