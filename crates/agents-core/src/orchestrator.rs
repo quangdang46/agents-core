@@ -2668,6 +2668,20 @@ struct WorkspaceSnapshotSlot {
     generation: u64,
 }
 
+/// Publish the registry's current committed state as the
+/// snapshot pure reads serve from. Called inside the
+/// blocking closure of every workspace operation, before
+/// the operation completes.
+fn publish_workspace_snapshot(
+    slot: &std::sync::RwLock<WorkspaceSnapshotSlot>,
+    registry: &WorkspaceRegistry,
+) {
+    let snapshot = Arc::new(registry.snapshot());
+    let mut slot = slot.write().expect("workspace snapshot lock poisoned");
+    slot.snapshot = snapshot;
+    slot.generation += 1;
+}
+
 struct Inner {
     config: CoreConfig,
     /// Single writer for `config.json`; its launch snapshot is
@@ -3412,16 +3426,42 @@ impl AgentsCore {
             // operation left behind (committed mutation, load,
             // refresh merge, or a rolled-back failure), and a
             // dropped future cannot skip the publish.
-            let snapshot = Arc::new(registry.snapshot());
-            let mut slot = snapshot_slot
-                .write()
-                .expect("workspace snapshot lock poisoned");
-            slot.snapshot = snapshot;
-            slot.generation += 1;
+            publish_workspace_snapshot(&snapshot_slot, &registry);
             result
         })
         .await
         .expect("workspace blocking task panicked");
+        drop(guard);
+        result
+    }
+
+    /// Non-queueing workspace reload for secondary cores:
+    /// reloads the read-only disk state and republishes the
+    /// snapshot, but only when no workspace operation is in
+    /// flight. When a mutation holds the workspace guard
+    /// (e.g. waiting on the registry flock), the reload is
+    /// skipped for this pass — reads keep serving the last
+    /// published snapshot, the in-flight operation publishes
+    /// its own result when it lands, and the next reload
+    /// picks up the committed disk state. Reload is a
+    /// freshness refresh, never a correctness gate, so
+    /// skipping under contention cannot lose a write: the
+    /// writer's own publish and the next uncontended reload
+    /// both converge on the disk state.
+    async fn workspace_reload_read_only(&self) -> Result<()> {
+        let Ok(guard) = self.inner.workspaces.try_lock() else {
+            return Ok(());
+        };
+        let registry = guard.clone();
+        let snapshot_slot = self.inner.workspace_snapshot.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut registry = registry.lock().expect("workspace registry lock poisoned");
+            let result = registry.load_read_only();
+            publish_workspace_snapshot(&snapshot_slot, &registry);
+            result
+        })
+        .await
+        .expect("workspace reload task panicked");
         drop(guard);
         result
     }
@@ -4768,8 +4808,7 @@ impl AgentsCore {
         }
         self.registry_blocking(|registry| registry.load_from_disk_without_migration())
             .await?;
-        self.workspace_blocking(|workspaces| workspaces.load_read_only())
-            .await?;
+        self.workspace_reload_read_only().await?;
         self.load_schedules().await?;
         // Seed machines for agents that appeared since load;
         // existing machines may hold a live turn in this process
@@ -31222,8 +31261,7 @@ mod queue_track_tests {
 
         let started = std::time::Instant::now();
         let reloaded =
-            tokio::time::timeout(std::time::Duration::from_millis(500), core.reload_state())
-                .await;
+            tokio::time::timeout(std::time::Duration::from_millis(500), core.reload_state()).await;
         let elapsed = started.elapsed();
         let timed_out = reloaded.is_err();
         if timed_out {
