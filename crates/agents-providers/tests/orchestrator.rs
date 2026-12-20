@@ -334,11 +334,11 @@ async fn run_writes_timeline_to_sqlite_not_jsonl() {
         .unwrap();
 
     let result = core.run_agent(&agent.id, "Say hello").await.unwrap();
-    // The run result's mirror carries the SQLite-assigned sequences.
-    assert_eq!(
-        result.timeline.iter().map(|r| r.seq).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
+    // The run result counts the mirror rows (user message +
+    // folded mock reply); the rows themselves, with their
+    // SQLite-assigned sequences, are verified via the store
+    // reads below.
+    assert_eq!(result.timeline_count, 2);
 
     // The durable write went to agents-core.db; no JSONL file was created.
     let db = home.join("agents-core.db");

@@ -1142,7 +1142,13 @@ pub struct AgentRunResult {
     pub session_id: String,
     pub final_text: String,
     pub usage: Option<AgentUsage>,
-    pub timeline: Vec<crate::timeline::TimelineItem>,
+    /// Number of rows in the agent's timeline mirror at
+    /// settle time. Providers return `0` (they do not own
+    /// the mirror); the core fills the real count when the
+    /// turn settles. This is the mirror length, not the
+    /// durable timeline total: the mirror is capped, so
+    /// the two diverge on long histories.
+    pub timeline_count: usize,
     pub canceled: bool,
     /// Set when the turn settled in error (provider `TurnFailed`
     /// or a provider run error folded into the settled result).

@@ -2676,6 +2676,11 @@ struct Inner {
     #[cfg(feature = "sqlite")]
     sqlite_timeline: Mutex<Option<Arc<std::sync::Mutex<crate::store::SqliteTimeline>>>>,
     projections: Mutex<HashMap<String, TimelineProjection>>,
+    /// Test-only count of mirror rows deep-cloned by
+    /// `timeline_snapshot`, so settle-path tests can pin
+    /// "count, don't clone" without timing assertions.
+    #[cfg(test)]
+    snapshot_cloned_rows: std::sync::atomic::AtomicUsize,
     /// Per-agent timeline-append lock: serializes one agent's
     /// durable append + mirror fold (seq assignment, JSONL
     /// seed scan, write+sync) without holding the global
@@ -3218,6 +3223,8 @@ impl AgentsCore {
                 #[cfg(feature = "sqlite")]
                 sqlite_timeline: Mutex::new(None),
                 projections: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                snapshot_cloned_rows: std::sync::atomic::AtomicUsize::new(0),
                 timeline_locks: Mutex::new(WeakEntryMap::new()),
                 machines: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
@@ -8812,7 +8819,11 @@ impl AgentsCore {
         }
         // Finish notification to the parent (at-least-once wakeup, see
         // docs/agent-lifecycle.md): the parent hears `finished`/`error`.
-        let timeline = self.timeline_snapshot(id).await;
+        // Count, don't clone: the run result carries the
+        // mirror length, and its only production reader
+        // reports that length. Deep-cloning the mirror
+        // here cost up to 4096 rows per turn for a number.
+        let timeline_count = self.timeline_mirror_len(id).await;
         self.notify_parent_finished(id, success, generation);
         turn_guard.disarm();
 
@@ -8820,7 +8831,7 @@ impl AgentsCore {
             session_id: session.id().unwrap_or_default(),
             final_text,
             usage,
-            timeline,
+            timeline_count,
             canceled,
             code: if failed.is_some() {
                 Some(failed_code.unwrap_or_else(|| "turn_failed".into()))
@@ -9177,12 +9188,28 @@ impl AgentsCore {
         });
     }
 
-    async fn timeline_snapshot(&self, agent_id: &str) -> Vec<TimelineItem> {
+    /// Mirror row count without cloning the rows: the
+    /// settle path reports this as the run result's
+    /// `timeline_count`.
+    async fn timeline_mirror_len(&self, agent_id: &str) -> usize {
         let projections = self.inner.projections.lock().await;
         projections
             .get(agent_id)
+            .map(|p| p.rows().len())
+            .unwrap_or(0)
+    }
+
+    async fn timeline_snapshot(&self, agent_id: &str) -> Vec<TimelineItem> {
+        let projections = self.inner.projections.lock().await;
+        let rows = projections
+            .get(agent_id)
             .map(|p| p.rows().to_vec())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(test)]
+        self.inner
+            .snapshot_cloned_rows
+            .fetch_add(rows.len(), std::sync::atomic::Ordering::SeqCst);
+        rows
     }
 
     /// JSONL-fallback rows: the durable on-disk rows merged with
@@ -17335,7 +17362,7 @@ mod idle_collection_tests {
                 session_id: "fake".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -19222,6 +19249,71 @@ mod idle_collection_tests {
         assert_eq!(other[0].seq, 1);
         assert_eq!(core.inner.timelines.max_seq("other-agent").unwrap(), 1);
         core.stop().await.unwrap();
+    }
+
+    /// Seed `rows` distinct tool-call rows (distinct call ids
+    /// fold into distinct mirror rows), run one turn (the turn
+    /// itself appends exactly the user-message row), and
+    /// return (result, rows cloned by `timeline_snapshot`
+    /// during the turn).
+    async fn run_turn_after_seeding_rows(seed_rows: usize) -> (AgentRunResult, usize) {
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::new())).await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for i in 0..seed_rows {
+            core.append_timeline_item(
+                &record.id,
+                TimelineItem::new(
+                    Some("seed".into()),
+                    TimelineKind::ToolCall {
+                        call_id: format!("seed-call-{i}"),
+                        name: "shell".into(),
+                        input: None,
+                        status: Some("completed".into()),
+                        error: None,
+                    },
+                ),
+            )
+            .await;
+        }
+        core.inner
+            .snapshot_cloned_rows
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let result = core.run_agent(&record.id, "hi").await.unwrap();
+        let cloned = core
+            .inner
+            .snapshot_cloned_rows
+            .load(std::sync::atomic::Ordering::SeqCst);
+        core.stop().await.unwrap();
+        (result, cloned)
+    }
+
+    #[tokio::test]
+    async fn run_result_counts_mirror_without_cloning_it() {
+        // 3 seeded rows + the turn's user-message row = 4.
+        // Settle must count the mirror, not deep-clone it:
+        // the only production reader of the run result's
+        // timeline reads its length.
+        let (result, cloned) = run_turn_after_seeding_rows(3).await;
+        assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
+        assert_eq!(result.timeline_count, 4);
+    }
+
+    #[tokio::test]
+    async fn run_result_counts_large_mirror_without_cloning_it() {
+        // 299 seeded rows + the turn's user-message row = 300.
+        let (result, cloned) = run_turn_after_seeding_rows(299).await;
+        assert_eq!(cloned, 0, "settle deep-cloned {cloned} mirror rows");
+        assert_eq!(result.timeline_count, 300);
     }
 
     #[tokio::test]
@@ -21540,7 +21632,7 @@ mod start_mode_tests {
                 session_id: "counting".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -24741,7 +24833,7 @@ mod start_mode_tests {
                 session_id: "gated".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -25644,7 +25736,7 @@ mod provider_options_tests {
                 session_id: "strict-session".into(),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -27075,7 +27167,7 @@ mod turn_event_budget_tests {
                 session_id: format!("flood-{}", self.index),
                 final_text: "ok".into(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,
@@ -27327,7 +27419,7 @@ mod pending_permission_settle_tests {
                 session_id: "unanswered".into(),
                 final_text: String::new(),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled,
                 error,
                 code: None,
@@ -27939,7 +28031,7 @@ mod queue_track_tests {
                 session_id: "queue-fake".into(),
                 final_text: format!("done: {prompt}"),
                 usage: None,
-                timeline: vec![],
+                timeline_count: 0,
                 canceled: false,
                 error: None,
                 code: None,

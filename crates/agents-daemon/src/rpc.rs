@@ -6683,7 +6683,7 @@ async fn dispatch_admitted_inner(
                             "error": result.error,
                             "code": result.code,
                             "usage": result.usage,
-                            "timelineCount": result.timeline.len(),
+                            "timelineCount": result.timeline_count,
                         }),
                     ),
                 ),
