@@ -947,4 +947,57 @@ mod tests {
         std::fs::write(store_path(home.path()), "{nope").unwrap();
         assert!(load(home.path()).is_err());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn subscription_op_does_not_stall_async_runtime_under_lock_contention() {
+        // A contended cross-process flock (another MCP process
+        // or the daemon observer holding the store lock) must
+        // not stall the async runtime: the subscription op
+        // waits off-worker while sibling tasks keep running.
+        // One worker thread makes the stall observable: if the
+        // op blocks the worker in the flock poll, the sibling
+        // cannot run until the op returns.
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        // Hold the store flock from a plain thread: a separate
+        // open file description contends exactly like another
+        // process, and only the flock is held (not the
+        // in-process mutex), matching cross-process contention.
+        let lock_path = agents_fs::file_lock::lock_path_for(&store_path(&home_path));
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _lock = agents_fs::file_lock::FileLock::acquire(&lock_path, Duration::from_secs(5))
+                .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        held_rx.recv().unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let op_order = order.clone();
+        let op_home = home_path.clone();
+        let op = tokio::spawn(async move {
+            // The production call pattern: a subscription op
+            // driven from an async handler.
+            let result = register(&op_home, "parent", "child", "dest");
+            op_order.lock().unwrap().push("op");
+            result
+        });
+        let sibling_order = order.clone();
+        let sibling = tokio::spawn(async move {
+            sibling_order.lock().unwrap().push("sibling");
+        });
+
+        // The sibling must finish promptly, while the op is
+        // still waiting for the flock (released at ~600ms).
+        tokio::time::timeout(Duration::from_millis(300), sibling)
+            .await
+            .expect("sibling task stalled behind the subscription op")
+            .unwrap();
+        let result = op.await.unwrap();
+        holder.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(order.lock().unwrap().as_slice(), ["sibling", "op"]);
+        assert_eq!(load(&home_path).unwrap().len(), 1);
+    }
 }
