@@ -196,12 +196,6 @@ impl ProviderRegistry {
         self.register(client);
     }
 
-    /// Set/replace display metadata for a registered (or
-    /// about-to-be-registered) provider id.
-    pub fn set_metadata(&mut self, provider: &str, metadata: ProviderMetadata) {
-        self.metadata.insert(provider.to_string(), metadata);
-    }
-
     pub fn metadata(&self, provider: &str) -> Option<&ProviderMetadata> {
         self.metadata.get(provider)
     }
@@ -18545,12 +18539,6 @@ impl AgentsCore {
     pub fn save_daemon_config(&self, config: &DaemonConfig) -> Result<()> {
         self.require_writable("save_daemon_config")?;
         self.inner.config_store.save_typed(config)
-    }
-
-    /// [`Self::save_daemon_config`] on the blocking pool.
-    pub async fn save_daemon_config_async(&self, config: DaemonConfig) -> Result<()> {
-        self.require_writable("save_daemon_config")?;
-        self.inner.config_store.save_typed_async(config).await
     }
 
     /// Redacted config read view (`daemon.config.get`):

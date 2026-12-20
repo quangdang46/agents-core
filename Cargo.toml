@@ -64,6 +64,7 @@ agents-fs = { path = "crates/agents-fs" }
 agents-tools = { path = "crates/agents-tools" }
 agents-forge = { path = "crates/agents-forge" }
 agents-schedule = { path = "crates/agents-schedule" }
+agents-provider-model = { path = "crates/agents-provider-model" }
 agents-config = { path = "crates/agents-config" }
 agents-text = { path = "crates/agents-text" }
 agents-activity = { path = "crates/agents-activity" }

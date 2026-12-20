@@ -1,6 +1,8 @@
 //! Pure snapshot payload normalization
 //! (`packages/client/src/compat/normalize-provider-models.ts`).
-//! COMPAT(model-normalize): daemon normalizes at source — shim covers older daemons.
+//! COMPAT(model-normalize): added in v0.1 (Rust port), remove
+//! after 2027-06-01. The daemon normalizes at source; the shim
+//! covers older daemons until then.
 //! `normalizeAgentModelDefinition`: fill `defaultThinkingOptionId` from the default
 //! thinking option when absent. JS identity (`next !== model`) is not observable
 //! across JSON, so `changed` means normalized JSON differs from input JSON.

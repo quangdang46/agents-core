@@ -4109,7 +4109,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "name": { "type": ["string", "null"], "description": "Display name; null clears" },
                     "prompt": { "type": "string" },
                     "cron": { "type": "string" },
-                    "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                    "everyMs": { "type": "integer", "minimum": 1000, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
                     "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                     "maxRuns": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295u64, "description": "Run cap; null clears" },
                     "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
@@ -4299,7 +4299,7 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "prompt": { "type": "string" },
                     "name": { "type": "string" },
                     "cron": { "type": "string", "description": "Five-field cron (xor everyMs)" },
-                    "everyMs": { "type": "integer", "minimum": 1, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
+                    "everyMs": { "type": "integer", "minimum": 1000, "maximum": 31622400000i64, "description": "Rolling interval cadence in milliseconds (xor cron)" },
                     "maxRuns": { "type": "integer", "minimum": 0, "maximum": 4294967295u64 },
                     "agentId": { "type": "string" },
                     "provider": { "type": "string" },
@@ -8504,7 +8504,7 @@ mod tests {
         .is_ok());
         assert_eq!(
             tool_input_schema("schedule_create")["properties"]["everyMs"]["minimum"],
-            1
+            1000
         );
         assert_eq!(
             tool_input_schema("schedule_create")["properties"]["maxRuns"]["minimum"],

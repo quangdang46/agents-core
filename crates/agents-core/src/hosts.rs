@@ -1054,18 +1054,6 @@ impl HostRegistry {
             .await
     }
 
-    /// [`Self::update`] on the blocking pool.
-    pub async fn update_async(
-        self: &Arc<Self>,
-        registration_id: String,
-        label: Option<Option<String>>,
-        enabled: Option<bool>,
-        replace_identity: bool,
-    ) -> crate::Result<HostView> {
-        self.update_gated_async(registration_id, label, enabled, replace_identity, None)
-            .await
-    }
-
     /// [`Self::update_gated`] on the blocking pool.
     pub async fn update_gated_async(
         self: &Arc<Self>,
@@ -1094,19 +1082,6 @@ impl HostRegistry {
     ) -> crate::Result<bool> {
         self.run_blocking(move |registry| registry.remove_gated(&registration_id, guard))
             .await
-    }
-
-    /// [`Self::pin_server_id`] on the blocking pool.
-    pub async fn pin_server_id_async(
-        self: &Arc<Self>,
-        registration_id: String,
-        server_id: String,
-        replace: bool,
-    ) -> crate::Result<HostView> {
-        self.run_blocking(move |registry| {
-            registry.pin_server_id(&registration_id, &server_id, replace)
-        })
-        .await
     }
 
     /// [`Self::pin_server_id_if_target`] on the blocking pool.

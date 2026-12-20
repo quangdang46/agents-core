@@ -3,8 +3,10 @@
 //!
 //! The modern branch (`controls`/`providerOptions` present) copies
 //! controls (select choices deep-copied one level, like TS spread) and
-//! options; the legacy branch maps settings to controls/options. The
-//! COMPAT(plugin-provider-settings) shim is preserved as-is.
+//! options; the legacy branch maps settings to controls/options.
+//! COMPAT(plugin-provider-settings): added in v0.1 (Rust port),
+//! remove after 2027-06-01. The legacy settings branch is
+//! preserved as-is until then.
 
 use serde_json::{json, Map, Value};
 

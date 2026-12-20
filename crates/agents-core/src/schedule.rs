@@ -21,6 +21,14 @@ use std::collections::HashMap;
 /// the `as i64` cast / date addition in `next_after`.
 pub const MAX_EVERY_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 
+/// Smallest accepted rolling interval: 1s. Sub-second values
+/// are never meaningful — the daemon ticks every 15s and
+/// coalesces missed intervals — they only manufacture a
+/// permanently-due schedule that re-arms every tick.
+/// Admission-only: a below-floor value already on disk still
+/// loads and fires (`next_after` never validated).
+pub const MIN_EVERY_MS: u64 = 1_000;
+
 /// Largest accepted schedule prompt. The schedule record is a
 /// state file read back capped at
 /// [`crate::MAX_STATE_FILE_BYTES`]; a prompt near/over that
@@ -900,9 +908,9 @@ impl ScheduleCadence {
                 }
             }
             ScheduleCadence::Every { every_ms } => {
-                if *every_ms == 0 || *every_ms > MAX_EVERY_MS {
+                if *every_ms < MIN_EVERY_MS || *every_ms > MAX_EVERY_MS {
                     return Err(AgentsError::InvalidConfig(format!(
-                        "everyMs must be between 1 and {MAX_EVERY_MS}"
+                        "everyMs must be between {MIN_EVERY_MS} and {MAX_EVERY_MS}"
                     )));
                 }
                 Ok(())
@@ -1886,7 +1894,7 @@ mod tests {
     #[test]
     fn every_ms_bound_and_checked_next_after() {
         let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
-        assert!(every(1).validate().is_ok());
+        assert!(every(MIN_EVERY_MS).validate().is_ok());
         assert!(every(MAX_EVERY_MS).validate().is_ok());
         assert!(every(0).validate().is_err());
         assert!(every(MAX_EVERY_MS + 1).validate().is_err());

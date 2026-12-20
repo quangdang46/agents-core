@@ -66,7 +66,7 @@ fn comment_block(lines: &[&str], idx: usize) -> String {
     }
     lines[start..=end]
         .iter()
-        .map(|l| l.trim_start().trim_start_matches('/').trim())
+        .map(|l| l.trim_start().trim_start_matches(['/', '!', ' ']).trim())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -153,15 +153,12 @@ fn pub_definition_name(line: &str) -> Option<String> {
     let rest = t.strip_prefix("pub ")?;
     let rest = rest.strip_prefix("async ").unwrap_or(rest);
     let rest = rest.strip_prefix("unsafe ").unwrap_or(rest);
-    for kw in ["fn ", "struct ", "enum ", "trait ", "const ", "static ", "type ", "union "] {
+    for kw in [
+        "fn ", "struct ", "enum ", "trait ", "const ", "static ", "type ", "union ",
+    ] {
         if let Some(after) = rest.strip_prefix(kw) {
-            let name: String = after
-                .chars()
-                .take_while(|c| is_word_char(*c))
-                .collect();
-            if !name.is_empty()
-                && name.chars().next().is_some_and(|c| !c.is_ascii_digit())
-            {
+            let name: String = after.chars().take_while(|c| is_word_char(*c)).collect();
+            if !name.is_empty() && name.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
                 return Some(name);
             }
         }
@@ -193,8 +190,7 @@ fn agents_core_has_no_definition_only_pubs() {
         };
         for (idx, line) in text.lines().enumerate() {
             if let Some(name) = pub_definition_name(line) {
-                if counts.get(&name).copied().unwrap_or(0) <= 1 && !allow.contains(name.as_str())
-                {
+                if counts.get(&name).copied().unwrap_or(0) <= 1 && !allow.contains(name.as_str()) {
                     dead.push(format!(
                         "{}:{} pub {name} is definition-only",
                         file.strip_prefix(&root).unwrap_or(&file).display(),

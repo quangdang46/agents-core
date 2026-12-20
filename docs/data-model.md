@@ -675,7 +675,7 @@ catches up.
 ### Nested: ScheduleCadence (discriminated union on `type`)
 
 - `{ type: "cron", expression: string, timezone?: string }` — canonical cadence for new writes; absent `timezone` means UTC; non-UTC timezones are rejected until tz-aware compute exists
-- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window. The daemon ticks every 15s, so the effective fire floor is ~15s regardless of a smaller `everyMs`; missed intervals coalesce into one run, they do not burst.
+- `{ type: "every", everyMs: number }` — legacy rolling interval, still readable and executable during the compatibility window. Admission enforces `1000 ≤ everyMs ≤ 31622400000` (1s–366d); a below-floor value already on disk still loads and fires. The daemon ticks every 15s, so the effective fire floor is ~15s regardless of a smaller `everyMs`; missed intervals coalesce into one run, they do not burst.
 
 ### Nested: ScheduleTarget (discriminated union on `type`)
 

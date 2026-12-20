@@ -1,5 +1,8 @@
-//! Port of `packages/protocol/src/option-controls.ts` (COMPAT(featureValues) both directions) and
+//! Port of `packages/protocol/src/option-controls.ts` and
 //! `packages/server/src/server/agent/option-controls.ts` compat helpers (appended below).
+//! COMPAT(featureValues): added in v0.1 (Rust port), remove
+//! after 2027-06-01. The legacy `featureValues` spelling is
+//! accepted and emitted in both directions until then.
 //!
 //! Shapes (from agent-types):
 //! - AgentOptionControl toggle: {type:"toggle",key,label,description?,tooltip?,icon?,defaultValue?}
