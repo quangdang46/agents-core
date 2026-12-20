@@ -2417,6 +2417,34 @@ mod tests {
         assert_eq!(merged["cleared"], Value::Null, "null replaces (unset)");
         assert_eq!(merge_provider_options(None, None), None);
         assert_eq!(merge_provider_options(Some(&HashMap::new()), None), None);
+        // Characterization pins for the kernel delegation:
+        // three-level deep merge, scalar replaces object,
+        // object replaces scalar, empty over keeps base.
+        let deep_base: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "l1": { "l2": { "keep": 1, "swap": { "old": true } }, "scalar": 5 }
+        }))
+        .unwrap();
+        let deep_over: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "l1": { "l2": { "swap": "flat", "added": 2 }, "scalar": { "now": "object" } }
+        }))
+        .unwrap();
+        let deep = merge_provider_options(Some(&deep_base), Some(&deep_over)).unwrap();
+        assert_eq!(
+            deep["l1"],
+            serde_json::json!({
+                "l2": { "keep": 1, "swap": "flat", "added": 2 },
+                "scalar": { "now": "object" }
+            })
+        );
+        assert_eq!(
+            merge_provider_options(Some(&deep_base), Some(&HashMap::new())),
+            Some(deep_base.clone())
+        );
+        assert_eq!(
+            merge_provider_options(None, Some(&HashMap::new())),
+            None,
+            "empty result is None"
+        );
         // Unknown-key error names the first unknown key in sorted order.
         let unknown: HashMap<String, Value> =
             serde_json::from_value(serde_json::json!({ "zeta": 1, "alpha": 2 })).unwrap();

@@ -1869,6 +1869,21 @@ mod tests {
     }
 
     #[test]
+    fn every_ms_floor_rejected_below_minimum() {
+        let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
+        // Sub-second rolling intervals are pathological: the
+        // daemon ticks every 15s and coalesces, so they only
+        // manufacture a permanently-due schedule.
+        assert!(every(1).validate().is_err());
+        assert!(every(999).validate().is_err());
+        assert!(every(1_000).validate().is_ok());
+        // A below-floor value already on disk still loads and
+        // computes a next fire (admission-only floor).
+        let from = Utc.with_ymd_and_hms(2026, 12, 11, 9, 0, 0).unwrap();
+        assert!(every(500).next_after(from).is_some());
+    }
+
+    #[test]
     fn every_ms_bound_and_checked_next_after() {
         let every = |every_ms: u64| ScheduleCadence::Every { every_ms };
         assert!(every(1).validate().is_ok());
