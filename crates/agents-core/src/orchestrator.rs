@@ -31165,6 +31165,96 @@ mod queue_track_tests {
         core.stop().await.unwrap();
     }
 
+    /// Secondary cores (the MCP server's mode) reload state
+    /// before every tool call. The workspace step of that
+    /// reload must not queue behind a workspace mutation
+    /// waiting on the registry flock: reads serve the last
+    /// published snapshot while the writer waits, and the
+    /// next reload after the commit picks the new state up.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn secondary_reload_does_not_queue_behind_flock_waiting_workspace_mutation() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let workspace_id = {
+            let primary = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+            primary.start().await.unwrap();
+            let project = primary.create_project(&cwd).await.unwrap();
+            let workspace = primary
+                .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+                .await
+                .unwrap();
+            primary
+                .set_workspace_title(&workspace.workspace_id, Some("Seed"))
+                .await
+                .unwrap();
+            primary.stop().await.unwrap();
+            workspace.workspace_id
+        };
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start_with_mode(StartMode::Secondary).await.unwrap();
+        core.reload_state().await.unwrap();
+        assert_eq!(
+            core.list_workspaces(true).await[0].title.as_deref(),
+            Some("Seed")
+        );
+
+        let mut external = Some(
+            agents_fs::file_lock::FileLock::acquire(
+                &home.path().join("projects").join("registry.lock"),
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+        );
+        let mutation = {
+            let (core, wid) = (core.clone(), workspace_id.clone());
+            tokio::spawn(async move { core.set_workspace_title(&wid, Some("New")).await })
+        };
+        let mut queued = false;
+        for _ in 0..400 {
+            if core.inner.workspaces.try_lock().is_err() && !mutation.is_finished() {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(queued, "mutation never queued on the workspace flock");
+
+        let started = std::time::Instant::now();
+        let reloaded =
+            tokio::time::timeout(std::time::Duration::from_millis(500), core.reload_state())
+                .await;
+        let elapsed = started.elapsed();
+        let timed_out = reloaded.is_err();
+        if timed_out {
+            drop(external.take());
+            tokio::time::timeout(std::time::Duration::from_secs(5), core.reload_state())
+                .await
+                .expect("reload never completed after flock release")
+                .unwrap();
+        } else {
+            reloaded.unwrap().unwrap();
+            assert_eq!(
+                core.list_workspaces(true).await[0].title.as_deref(),
+                Some("Seed"),
+                "reads during the flock window must serve the pre-mutation state"
+            );
+            drop(external.take());
+        }
+        mutation.await.unwrap().unwrap();
+        assert!(
+            !timed_out,
+            "secondary reload queued behind the flock-waiting mutation for {elapsed:?}"
+        );
+        core.reload_state().await.unwrap();
+        assert_eq!(
+            core.list_workspaces(true).await[0].title.as_deref(),
+            Some("New"),
+            "reload after the commit must see the new state"
+        );
+        core.stop().await.unwrap();
+    }
+
     /// Publishing swaps the whole snapshot: a reader holding
     /// the pre-commit snapshot keeps the fully-old state
     /// after the writer commits, the generation advances
