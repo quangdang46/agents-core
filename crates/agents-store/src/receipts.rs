@@ -23,6 +23,19 @@ use std::path::Path;
 /// Schema module name stamped in `schema_versions`.
 pub const RECEIPTS_MODULE: &str = "agent_request_receipts";
 
+/// Retention for `completed` receipts in the swept namespaces
+/// (prompt / agent.create / workspace.create): a completed
+/// receipt older than this is deleted by the primary-startup
+/// sweep and its key becomes reusable. `admitted` and
+/// `dispatching` receipts are never swept, and neither is the
+/// `agent.fork` journal (crash-recovery state, not a client
+/// idempotency key).
+pub const RECEIPT_COMPLETED_TTL_DAYS: i64 = 30;
+
+/// Rows deleted per sweep batch; the startup sweep repeats
+/// until a batch comes back short.
+pub const RECEIPT_SWEEP_BATCH: usize = 1000;
+
 /// Receipt journal schema v1.
 pub const RECEIPTS_SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS agent_request_receipts (
@@ -36,6 +49,13 @@ CREATE TABLE IF NOT EXISTS agent_request_receipts (
   result_json TEXT,
   PRIMARY KEY (namespace, scope_id, key)
 );
+";
+
+/// Receipt journal schema v2: index for the completed-receipt
+/// retention sweep (`state = 'completed' AND updated_at < ?`).
+pub const RECEIPTS_SCHEMA_V2: &str = "
+CREATE INDEX IF NOT EXISTS agent_request_receipts_state_updated
+  ON agent_request_receipts (state, updated_at);
 ";
 
 /// Lifecycle state of one receipt row.
@@ -185,6 +205,17 @@ impl ReceiptStore {
             tx.execute_batch(RECEIPTS_SCHEMA_V1)?;
             tx.execute(
                 "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 1, 1) \
+                 ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
+                 min_reader_version = excluded.min_reader_version",
+                params![RECEIPTS_MODULE],
+            )?;
+        }
+        if version < 2 {
+            // v2 only adds the sweep index; a v1 reader can
+            // still read every row, so min_reader stays 1.
+            tx.execute_batch(RECEIPTS_SCHEMA_V2)?;
+            tx.execute(
+                "INSERT INTO schema_versions (module, version, min_reader_version) VALUES (?1, 2, 1) \
                  ON CONFLICT (module) DO UPDATE SET version = excluded.version, \
                  min_reader_version = excluded.min_reader_version",
                 params![RECEIPTS_MODULE],
@@ -450,14 +481,59 @@ impl ReceiptStore {
     /// For agent deletion: prompt receipts are scoped to the
     /// agent id, and the id is never reused, so its rows are
     /// residue once the agent is gone. Other scopes (daemon-wide
-    /// creation keys) are untouched. No retention policy lives
-    /// here: this only runs for a scope the caller owns.
+    /// creation keys) are untouched. Retention of completed
+    /// receipts is [`Self::sweep_completed_batch`]'s job; this
+    /// only runs for a scope the caller owns.
     pub fn delete_scope(&self, namespace: &str, scope_id: &str) -> Result<usize, StoreError> {
         let changed = self.conn.execute(
             "DELETE FROM agent_request_receipts \
              WHERE namespace = ?1 AND scope_id = ?2",
             params![namespace, scope_id],
         )?;
+        Ok(changed)
+    }
+
+    /// Delete up to `batch` `completed` receipts in `namespaces`
+    /// whose `updated_at` is strictly before `cutoff` (RFC 3339;
+    /// the stored timestamps share that format, so the text
+    /// comparison is chronological), oldest first. Returns the
+    /// rows deleted; a short batch means the sweep is done.
+    /// Only `completed` rows are eligible — an `admitted` or
+    /// `dispatching` receipt is in-flight state however old it
+    /// is, and namespaces the caller does not list (the fork
+    /// journal) are never touched.
+    pub fn sweep_completed_batch(
+        &self,
+        namespaces: &[&str],
+        cutoff: &str,
+        batch: usize,
+    ) -> Result<usize, StoreError> {
+        if namespaces.is_empty() || batch == 0 {
+            return Ok(0);
+        }
+        let placeholders = (0..namespaces.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Delete by rowid through an oldest-first subquery so
+        // the batch bound holds however many rows are eligible;
+        // the (state, updated_at) index serves the scan.
+        let sql = format!(
+            "DELETE FROM agent_request_receipts \
+             WHERE rowid IN ( \
+               SELECT rowid FROM agent_request_receipts \
+               WHERE state = 'completed' AND updated_at < ?1 \
+                 AND namespace IN ({placeholders}) \
+               ORDER BY updated_at, namespace, scope_id, key \
+               LIMIT ?2 \
+             )"
+        );
+        let batch_i64 = i64::try_from(batch).unwrap_or(i64::MAX);
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&cutoff, &batch_i64];
+        for namespace in namespaces {
+            values.push(namespace);
+        }
+        let changed = self.conn.execute(&sql, values.as_slice())?;
         Ok(changed)
     }
 }
@@ -891,6 +967,154 @@ mod tests {
                 .states_for("agent.prompt", std::slice::from_ref(&keys[3]))
                 .unwrap(),
             vec![Some(states[0])]
+        );
+    }
+
+    const OLD: &str = "2026-11-01T00:00:00.000Z";
+    const CUTOFF: &str = "2026-12-13T00:00:00.000Z";
+    const SWEPT: [&str; 3] = ["agent.prompt", "agent.create", "workspace.create"];
+
+    fn seed_completed(store: &ReceiptStore, namespace: &str, scope: &str, key: &str, at: &str) {
+        store
+            .claim_in_state(
+                namespace,
+                scope,
+                key,
+                "hash",
+                Some("{}"),
+                at,
+                ReceiptState::Completed,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn sweep_deletes_only_completed_past_ttl_in_swept_namespaces() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        // Eligible: completed, past cutoff, swept namespaces.
+        seed_completed(&store, "agent.prompt", "agt-1", "old-prompt", OLD);
+        seed_completed(&store, "agent.create", "daemon", "old-create", OLD);
+        seed_completed(&store, "workspace.create", "daemon", "old-ws", OLD);
+        // Retained: completed but younger than the cutoff.
+        seed_completed(&store, "agent.prompt", "agt-1", "young", NOW);
+        // Retained: in-flight states however old.
+        store
+            .claim_in_state(
+                "agent.prompt",
+                "agt-1",
+                "old-admitted",
+                "hash",
+                None,
+                OLD,
+                ReceiptState::Admitted,
+            )
+            .unwrap();
+        store
+            .claim_in_state(
+                "agent.prompt",
+                "agt-1",
+                "old-dispatching",
+                "hash",
+                None,
+                OLD,
+                ReceiptState::Dispatching,
+            )
+            .unwrap();
+        // Retained: the fork journal is not a swept namespace.
+        seed_completed(&store, "agent.fork", "agt-1", "old-fork", OLD);
+
+        let deleted = store
+            .sweep_completed_batch(&SWEPT, CUTOFF, RECEIPT_SWEEP_BATCH)
+            .unwrap();
+        assert_eq!(deleted, 3);
+        for (namespace, scope, key) in [
+            ("agent.prompt", "agt-1", "old-prompt"),
+            ("agent.create", "daemon", "old-create"),
+            ("workspace.create", "daemon", "old-ws"),
+        ] {
+            assert!(
+                store.get(namespace, scope, key).unwrap().is_none(),
+                "{namespace}/{key} should be swept"
+            );
+        }
+        for (namespace, scope, key) in [
+            ("agent.prompt", "agt-1", "young"),
+            ("agent.prompt", "agt-1", "old-admitted"),
+            ("agent.prompt", "agt-1", "old-dispatching"),
+            ("agent.fork", "agt-1", "old-fork"),
+        ] {
+            assert!(
+                store.get(namespace, scope, key).unwrap().is_some(),
+                "{namespace}/{key} must be retained"
+            );
+        }
+        // A swept key is reusable: claiming it again owns dispatch.
+        assert!(matches!(
+            store
+                .claim("agent.create", "daemon", "old-create", "hash", None, NOW)
+                .unwrap(),
+            ReceiptClaim::Claimed(_)
+        ));
+        // A retained completed key still answers as the existing row.
+        assert!(matches!(
+            store
+                .claim("agent.prompt", "agt-1", "young", "hash", None, NOW)
+                .unwrap(),
+            ReceiptClaim::Existing(_)
+        ));
+        // Sweeping again is a no-op.
+        assert_eq!(
+            store
+                .sweep_completed_batch(&SWEPT, CUTOFF, RECEIPT_SWEEP_BATCH)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn sweep_batch_bound_deletes_oldest_first_and_continues() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            seed_completed(
+                &store,
+                "agent.prompt",
+                "agt-1",
+                &format!("m{i}"),
+                &format!("2026-11-0{}T00:00:00.000Z", i + 1),
+            );
+        }
+        // Batch of 2: two oldest go, the rest stay for the
+        // next batch.
+        assert_eq!(store.sweep_completed_batch(&SWEPT, CUTOFF, 2).unwrap(), 2);
+        assert!(store.get("agent.prompt", "agt-1", "m0").unwrap().is_none());
+        assert!(store.get("agent.prompt", "agt-1", "m1").unwrap().is_none());
+        assert!(store.get("agent.prompt", "agt-1", "m2").unwrap().is_some());
+        assert_eq!(store.sweep_completed_batch(&SWEPT, CUTOFF, 2).unwrap(), 2);
+        assert_eq!(store.sweep_completed_batch(&SWEPT, CUTOFF, 2).unwrap(), 1);
+        assert_eq!(store.sweep_completed_batch(&SWEPT, CUTOFF, 2).unwrap(), 0);
+        // An empty namespace list sweeps nothing.
+        seed_completed(&store, "agent.prompt", "agt-1", "m9", OLD);
+        assert_eq!(store.sweep_completed_batch(&[], CUTOFF, 2).unwrap(), 0);
+        assert!(store.get("agent.prompt", "agt-1", "m9").unwrap().is_some());
+    }
+
+    #[test]
+    fn receipts_schema_has_state_updated_at_index() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        let index_sql: Option<String> = store
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_master \
+                 WHERE type = 'index' AND tbl_name = 'agent_request_receipts' \
+                   AND sql LIKE '%state%updated_at%'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            index_sql.is_some(),
+            "sweep needs a (state, updated_at) index, found none"
         );
     }
 }

@@ -314,7 +314,13 @@ joined into a multi-message batch or steered into a running turn records no row 
 Receipts are not deleted when an agent is archived, and a queued prompt withdrawn
 before dispatch keeps its `admitted` receipt, so its id stays spent. Deleting an agent
 deletes its own prompt receipts (the id is never reused); daemon-wide creation receipts
-stay, so a creation key does not become reusable. The queue itself is durable: every queue mutation mirrors the recipient's queue into
+stay. Completed receipts are retained for 30 days: at primary startup, `completed`
+receipts in the `agent.prompt`, `agent.create`, and `workspace.create` namespaces whose
+`updated_at` is older than 30 days are swept (in batches), after which the key becomes
+reusable — a retry with the same id and request executes again instead of answering
+`duplicate`, and a creation key may be claimed by a fresh create. `admitted` and
+`dispatching` receipts are never swept, however old, and neither are `agent.fork`
+journal rows. The queue itself is durable: every queue mutation mirrors the recipient's queue into
 `agent_message_queue_items`, and startup restores it (held queues stay held) and drains
 non-held queues. Restore streams one recipient at a time from a light recipient list: a
 corrupt queue row or receipt freezes only that agent's queue (persisted rows preserved,

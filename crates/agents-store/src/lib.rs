@@ -37,7 +37,10 @@ pub mod timeline_backend;
 pub use error::StoreError;
 pub use migrate::{migrate_jsonl_file, migrate_jsonl_timeline_dir, MigrationReport};
 pub use queue::MessageQueueStore;
-pub use receipts::{ReceiptClaim, ReceiptRecord, ReceiptState, ReceiptStore, ReceiptTransition};
+pub use receipts::{
+    ReceiptClaim, ReceiptRecord, ReceiptState, ReceiptStore, ReceiptTransition,
+    RECEIPT_COMPLETED_TTL_DAYS, RECEIPT_SWEEP_BATCH,
+};
 pub use store::{ClaimQueueError, SqliteStore};
 pub use timeline::TimelineStore;
 

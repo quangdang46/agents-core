@@ -128,7 +128,8 @@ CREATE TABLE agent_message_queue_items (
 );
 ";
 
-/// Receipt journal module (`agent_request_receipts`), schema v1:
+/// Receipt journal module (`agent_request_receipts`), schema v1
+/// (v2 adds the retention-sweep index; see `receipts::RECEIPTS_SCHEMA_V2`):
 /// idempotency receipts keyed by `(namespace, scope_id, key)`.
 /// Rust-only (the TS daemon has no such table); rows hold the
 /// request hash and the stored result, never the prompt.
@@ -139,7 +140,7 @@ pub const RECEIPTS_SCHEMA_V1: &str = crate::receipts::RECEIPTS_SCHEMA_V1;
 /// TS daemon writes; `agent_request_receipts` is Rust-only.
 pub const SCHEMA_VERSIONS: &[(&str, i64, i64)] = &[
     ("agent_message_queues", 1, 1),
-    ("agent_request_receipts", 1, 1),
+    ("agent_request_receipts", 2, 1),
     ("timeline", 2, 2),
 ];
 
@@ -275,7 +276,7 @@ mod tests {
             store.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
-                ("agent_request_receipts".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 2, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );

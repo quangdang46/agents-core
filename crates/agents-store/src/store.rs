@@ -312,7 +312,7 @@ impl SqliteStore {
 
     /// `(module, version, min_reader_version)` rows in `schema_versions`,
     /// ordered by module. Expected: `[("agent_message_queues", 1, 1),
-    /// ("agent_request_receipts", 1, 1), ("timeline", 2, 2)]` (see
+    /// ("agent_request_receipts", 2, 1), ("timeline", 2, 2)]` (see
     /// [`crate::schema::SCHEMA_VERSIONS`]).
     pub fn schema_versions(&self) -> Result<Vec<(String, i64, i64)>, StoreError> {
         let mut stmt = self.timeline.connection().prepare(
@@ -592,7 +592,7 @@ mod tests {
             store.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
-                ("agent_request_receipts".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 2, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );
@@ -603,7 +603,7 @@ mod tests {
             reopened.schema_versions().unwrap(),
             vec![
                 ("agent_message_queues".to_string(), 1, 1),
-                ("agent_request_receipts".to_string(), 1, 1),
+                ("agent_request_receipts".to_string(), 2, 1),
                 ("timeline".to_string(), 2, 2),
             ]
         );

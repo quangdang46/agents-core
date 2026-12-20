@@ -716,6 +716,17 @@ pub const WORKSPACE_CREATE_RECEIPT_NAMESPACE: &str = "workspace.create";
 /// and nothing can find.
 pub const FORK_JOURNAL_NAMESPACE: &str = "agent.fork";
 
+/// Receipt namespaces covered by the completed-receipt
+/// retention sweep (see `sweep_expired_receipts`): the three
+/// client idempotency-key namespaces. The fork journal is
+/// deliberately absent — its rows are crash-recovery state,
+/// not client keys.
+pub const RECEIPT_SWEEP_NAMESPACES: [&str; 3] = [
+    PROMPT_RECEIPT_NAMESPACE,
+    AGENT_CREATE_RECEIPT_NAMESPACE,
+    WORKSPACE_CREATE_RECEIPT_NAMESPACE,
+];
+
 /// Rows per fork-copy chunk: the source history pages by
 /// cursor and each chunk appends in one transaction (SQLite)
 /// or one batch write (JSONL), so a fork neither loads the
@@ -4793,6 +4804,14 @@ impl AgentsCore {
         } else {
             Vec::new()
         };
+        // Completed-receipt retention (primary only, after
+        // queue restore so restore still sees every receipt
+        // state it reconciles against): completed receipts in
+        // the client idempotency namespaces older than the TTL
+        // are swept, making their keys reusable.
+        if mode.is_primary() {
+            self.sweep_expired_receipts().await;
+        }
         // Repair stale running records (primary only): a crash
         // between saving intent and dispatching leaves them
         // `running` with no live runtime. Secondary/read-only
@@ -13115,6 +13134,63 @@ impl AgentsCore {
     /// the same one the rewind journal accepts; the registry
     /// refresh below at least keeps a fork that already
     /// inserted its record from reading as unpublished.
+    /// Completed-receipt retention sweep, run once per primary
+    /// start: delete `completed` receipts in
+    /// [`RECEIPT_SWEEP_NAMESPACES`] whose `updated_at` is older
+    /// than the TTL, in bounded batches, so the receipt journal
+    /// cannot grow without bound (one row per client
+    /// idempotency key, forever). A swept key becomes reusable
+    /// — a retry after the TTL executes again instead of
+    /// answering `duplicate` (docs/agent-lifecycle.md).
+    /// `admitted`/`dispatching` receipts and the fork journal
+    /// are never swept. Best-effort: a store error warns and
+    /// the next start retries.
+    async fn sweep_expired_receipts(&self) {
+        #[cfg(feature = "sqlite")]
+        {
+            let cutoff = (Utc::now()
+                - chrono::Duration::days(agents_store::RECEIPT_COMPLETED_TTL_DAYS))
+            .to_rfc3339();
+            let mut swept = 0usize;
+            loop {
+                let cutoff = cutoff.clone();
+                let Some(batch) = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.sweep_completed_receipts(
+                            &RECEIPT_SWEEP_NAMESPACES,
+                            &cutoff,
+                            agents_store::RECEIPT_SWEEP_BATCH,
+                        )
+                    })
+                    .await
+                else {
+                    return;
+                };
+                match batch {
+                    Ok(deleted) => {
+                        swept += deleted;
+                        if deleted < agents_store::RECEIPT_SWEEP_BATCH {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: completed-receipt retention sweep failed: {e}; \
+                             retried on next start"
+                        );
+                        return;
+                    }
+                }
+            }
+            if swept > 0 {
+                eprintln!(
+                    "receipt retention: swept {swept} completed receipts older than {} days",
+                    agents_store::RECEIPT_COMPLETED_TTL_DAYS
+                );
+            }
+        }
+    }
+
     async fn reconcile_fork_journals(&self) {
         #[cfg(feature = "sqlite")]
         {
@@ -23364,6 +23440,137 @@ mod start_mode_tests {
         assert_eq!(persisted_queue_len(home.path(), &archived_agent), 0);
         assert_eq!(persisted_queue_len(home.path(), "unknown-agent"), 0);
         core.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn primary_start_sweeps_expired_completed_receipts() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        let agent_id = core
+            .create_agent(mock_config(home.path()))
+            .await
+            .unwrap()
+            .id;
+        core.stop().await.unwrap();
+
+        // Seed receipts as a previous process left them: one
+        // completed past the TTL, one completed fresh, one
+        // admitted past the TTL, one fork journal row.
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let timeline = crate::store::SqliteTimeline::from_store(ensured.store);
+            let old = (Utc::now() - chrono::Duration::days(31)).to_rfc3339();
+            let fresh = Utc::now().to_rfc3339();
+            for (namespace, scope, key, at, state) in [
+                (
+                    PROMPT_RECEIPT_NAMESPACE,
+                    agent_id.as_str(),
+                    "m-old",
+                    old.as_str(),
+                    agents_store::ReceiptState::Completed,
+                ),
+                (
+                    AGENT_CREATE_RECEIPT_NAMESPACE,
+                    "daemon",
+                    "k-old",
+                    old.as_str(),
+                    agents_store::ReceiptState::Completed,
+                ),
+                (
+                    PROMPT_RECEIPT_NAMESPACE,
+                    agent_id.as_str(),
+                    "m-fresh",
+                    fresh.as_str(),
+                    agents_store::ReceiptState::Completed,
+                ),
+                (
+                    PROMPT_RECEIPT_NAMESPACE,
+                    agent_id.as_str(),
+                    "m-admitted",
+                    old.as_str(),
+                    agents_store::ReceiptState::Admitted,
+                ),
+                // No fork-journal row here: primary startup
+                // reconciliation legitimately consumes it.
+                // Fork-namespace exclusion from the sweep is
+                // pinned at the store level
+                // (sweep_deletes_only_completed_past_ttl_in_swept_namespaces).
+            ] {
+                timeline
+                    .claim_receipt_in_state(namespace, scope, key, "hash", None, at, state)
+                    .unwrap();
+            }
+        }
+
+        // A secondary start must not sweep: the daemon owns
+        // retention.
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Secondary).await.unwrap();
+        core.stop().await.unwrap();
+        {
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            assert!(
+                ensured
+                    .store
+                    .receipts()
+                    .get(PROMPT_RECEIPT_NAMESPACE, &agent_id, "m-old")
+                    .unwrap()
+                    .is_some(),
+                "secondary start swept receipts"
+            );
+        }
+
+        // Primary start sweeps the expired completed receipts
+        // in the client namespaces only.
+        let (core, _sessions, _turns) = counting_core(home.path()).await;
+        core.start_with_mode(StartMode::Primary).await.unwrap();
+        core.stop().await.unwrap();
+        let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+        let receipts = ensured.store.receipts();
+        assert!(
+            receipts
+                .get(PROMPT_RECEIPT_NAMESPACE, &agent_id, "m-old")
+                .unwrap()
+                .is_none(),
+            "expired completed prompt receipt swept"
+        );
+        assert!(
+            receipts
+                .get(AGENT_CREATE_RECEIPT_NAMESPACE, "daemon", "k-old")
+                .unwrap()
+                .is_none(),
+            "expired completed creation receipt swept"
+        );
+        assert!(
+            receipts
+                .get(PROMPT_RECEIPT_NAMESPACE, &agent_id, "m-fresh")
+                .unwrap()
+                .is_some(),
+            "fresh completed receipt retained"
+        );
+        assert!(
+            receipts
+                .get(PROMPT_RECEIPT_NAMESPACE, &agent_id, "m-admitted")
+                .unwrap()
+                .is_some(),
+            "admitted receipt never swept"
+        );
+        // The swept creation key is reusable.
+        assert!(matches!(
+            receipts
+                .claim(
+                    AGENT_CREATE_RECEIPT_NAMESPACE,
+                    "daemon",
+                    "k-old",
+                    "hash",
+                    None,
+                    &Utc::now().to_rfc3339(),
+                )
+                .unwrap(),
+            agents_store::ReceiptClaim::Claimed(_)
+        ));
     }
 
     #[cfg(feature = "sqlite")]
