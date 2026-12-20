@@ -13800,6 +13800,28 @@ mod bounds_tests {
         }
     }
 
+    /// Poll `pred` until it holds, with a generous deadline:
+    /// condition waits on observable signals replace fixed
+    /// sleeps in abort-timing tests, whose fixed windows
+    /// (600ms to reach a flock queue, 4s for a bcrypt commit)
+    /// flaked under load and could pass vacuously when the
+    /// unit under test had not reached the state being
+    /// asserted about.
+    async fn wait_until<F, Fut>(mut pred: F, what: &str)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if pred().await {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     async fn wait_for_slots(ctx: &RpcContext, available: usize, inbound_used: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -14126,7 +14148,16 @@ mod bounds_tests {
         let fake_password = ["fake", "password", "one"].join("-");
         let body = json!({ "password": fake_password });
 
-        // Queued on the flock, then aborted: no rotation, no eviction.
+        // Queued on the flock, then aborted: no rotation, no
+        // eviction. Wait until the detached unit is inside
+        // the gated store call (it cannot claim before the
+        // flock is released), abort, then wait until it has
+        // actually attempted the claim before asserting —
+        // fixed sleeps here aborted before the bcrypt-bound
+        // unit even spawned and could assert before the
+        // claim attempt, passing vacuously.
+        let entries_before = ctx.auth.gated_store_entries();
+        let claims_before = ctx.auth.gate_claim_attempts();
         let held = hold_auth_store_flock(&ctx);
         let handler = {
             let (ctx, caller, body) = (ctx.clone(), caller.clone(), body.clone());
@@ -14135,11 +14166,19 @@ mod bounds_tests {
                 handle_password_set(&ctx, &caller, &out, Some("r-pw"), &body).await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        wait_until(
+            || async { ctx.auth.gated_store_entries() > entries_before },
+            "detached password commit never entered the gated store call",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until(
+            || async { ctx.auth.gate_claim_attempts() > claims_before },
+            "detached password commit never attempted the gate claim",
+        )
+        .await;
         assert!(
             !ctx.auth.password_configured(),
             "aborted queued password.set rotated the password"
@@ -14157,27 +14196,19 @@ mod bounds_tests {
                 handle_password_set(&ctx, &caller, &out, Some("r-pw2"), &body).await
             })
         };
-        for _ in 0..200 {
-            if ctx.auth.password_configured() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(ctx.auth.password_configured(), "password committed");
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until(
+            || async { ctx.auth.password_configured() },
+            "password never committed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(victim_guard);
-        for _ in 0..200 {
-            if !victim.lock().await.authenticated {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            !victim.lock().await.authenticated,
-            "post-claim abort lost the eviction"
-        );
+        wait_until(
+            || async { !victim.lock().await.authenticated },
+            "post-claim abort lost the eviction",
+        )
+        .await;
         assert!(
             !ctx.registry.lock().await.contains_key(&victim_id),
             "evicted victim still registered"
@@ -14242,7 +14273,13 @@ mod bounds_tests {
         )
         .await;
 
-        // Queued on the flock, then aborted: no revoke, no eviction.
+        // Queued on the flock, then aborted: no revoke, no
+        // eviction. Condition waits as in the password-set
+        // test: abort only once the unit is inside the
+        // gated call, assert only once it attempted the
+        // claim.
+        let entries_before = ctx.auth.gated_store_entries();
+        let claims_before = ctx.auth.gate_claim_attempts();
         let held = hold_auth_store_flock(&ctx);
         let handler = {
             let (ctx, caller) = (ctx.clone(), caller.clone());
@@ -14252,11 +14289,19 @@ mod bounds_tests {
                 handle_credential_revoke(&ctx, &caller, &out, Some("r-cred"), &body).await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until(
+            || async { ctx.auth.gated_store_entries() > entries_before },
+            "detached revoke commit never entered the gated store call",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until(
+            || async { ctx.auth.gate_claim_attempts() > claims_before },
+            "detached revoke commit never attempted the gate claim",
+        )
+        .await;
         assert!(
             ctx.auth.authenticate_credential(&cred_victim.token).is_ok(),
             "aborted queued credential revoke committed"
@@ -14274,36 +14319,23 @@ mod bounds_tests {
                 handle_credential_revoke(&ctx, &caller, &out, Some("r-cred2"), &body).await
             })
         };
-        for _ in 0..200 {
-            if ctx
-                .auth
-                .authenticate_credential(&cred_victim.token)
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            ctx.auth
-                .authenticate_credential(&cred_victim.token)
-                .is_err(),
-            "credential committed"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until(
+            || async {
+                ctx.auth
+                    .authenticate_credential(&cred_victim.token)
+                    .is_err()
+            },
+            "credential revoke never committed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(victim_guard);
-        for _ in 0..200 {
-            if !cred_victim_session.lock().await.authenticated {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            !cred_victim_session.lock().await.authenticated,
-            "post-claim abort lost the credential eviction"
-        );
+        wait_until(
+            || async { !cred_victim_session.lock().await.authenticated },
+            "post-claim abort lost the credential eviction",
+        )
+        .await;
         assert!(!ctx.registry.lock().await.contains_key(&cred_victim_id));
 
         // Post-claim abort, principal: same detached eviction.
@@ -14316,36 +14348,23 @@ mod bounds_tests {
                 handle_principal_revoke(&ctx, &caller, &out, Some("r-principal"), &body).await
             })
         };
-        for _ in 0..200 {
-            if ctx
-                .auth
-                .authenticate_credential(&principal_victim.token)
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            ctx.auth
-                .authenticate_credential(&principal_victim.token)
-                .is_err(),
-            "principal committed"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_until(
+            || async {
+                ctx.auth
+                    .authenticate_credential(&principal_victim.token)
+                    .is_err()
+            },
+            "principal revoke never committed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(victim_guard);
-        for _ in 0..200 {
-            if !principal_victim_session.lock().await.authenticated {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            !principal_victim_session.lock().await.authenticated,
-            "post-claim abort lost the principal eviction"
-        );
+        wait_until(
+            || async { !principal_victim_session.lock().await.authenticated },
+            "post-claim abort lost the principal eviction",
+        )
+        .await;
         assert!(!ctx.registry.lock().await.contains_key(&principal_victim_id));
         let _ = ctx.core.stop().await;
     }

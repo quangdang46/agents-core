@@ -28487,7 +28487,13 @@ mod turn_event_budget_tests {
             .unwrap();
 
         // The flooding turn fails with the budget error instead
-        // of hanging or buffering 80 MiB in the daemon.
+        // of hanging or buffering 80 MiB in the daemon. The
+        // whole flood+abort must also stay far inside the
+        // timeout: at production limits this took ~15s
+        // isolated (1.35x margin to the 20s timeout) and
+        // flaked under load, so the test runs the same code
+        // path at test scale and pins a 3s bound.
+        let flood_started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             core.run_agent(&record.id, "flood"),
@@ -28495,6 +28501,11 @@ mod turn_event_budget_tests {
         .await
         .expect("budget abort must end the turn")
         .unwrap();
+        assert!(
+            flood_started.elapsed() < std::time::Duration::from_secs(3),
+            "budget abort took {:?}; the flood must run at test scale",
+            flood_started.elapsed()
+        );
         assert_ne!(result.final_text, "ok");
         let snapshot = core.snapshot(&record.id).unwrap();
         assert_eq!(snapshot.record.last_status, AgentStatus::Error);

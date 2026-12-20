@@ -1428,6 +1428,18 @@ pub struct AuthManager {
     /// Refresh parses performed, for cache-behaviour tests.
     #[cfg(test)]
     password_facts_parses: AtomicU64,
+    /// `with_store_gated` entries, for abort-timing tests:
+    /// lets a test wait until a detached commit unit is
+    /// inside the gated call (queued on the flock) instead
+    /// of sleeping a fixed guess.
+    #[cfg(test)]
+    gated_store_entries: AtomicU64,
+    /// `CommitGate::claim` attempts inside the gated
+    /// closure, for abort-timing tests: lets a test wait
+    /// until the unit has actually tried to claim before
+    /// asserting nothing committed.
+    #[cfg(test)]
+    gate_claim_attempts: AtomicU64,
     /// Password verification limiter. Separate from pairing:
     /// pairing-code guessing must not lock out password login
     /// (or vice versa), and a success on one surface must not
@@ -1457,6 +1469,10 @@ impl AuthManager {
             password_facts_refresh: Mutex::new(()),
             #[cfg(test)]
             password_facts_parses: AtomicU64::new(0),
+            #[cfg(test)]
+            gated_store_entries: AtomicU64::new(0),
+            #[cfg(test)]
+            gate_claim_attempts: AtomicU64::new(0),
             password_limiter: AttemptLimiter::new(),
             pairing_limiter: AttemptLimiter::new(),
             password_hash_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES)),
@@ -1628,6 +1644,19 @@ impl AuthManager {
         &self.home
     }
 
+    /// Test-only counters for abort-timing tests (see the
+    /// field docs): gated-call entries and gate claim
+    /// attempts so far.
+    #[cfg(test)]
+    pub(crate) fn gated_store_entries(&self) -> u64 {
+        self.gated_store_entries.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_claim_attempts(&self) -> u64 {
+        self.gate_claim_attempts.load(Ordering::SeqCst)
+    }
+
     pub fn store_path(&self) -> PathBuf {
         self.home.join("daemon-auth.json")
     }
@@ -1709,6 +1738,8 @@ impl AuthManager {
         gate: Option<&Arc<CommitGate>>,
         f: impl FnOnce(&mut AuthStore) -> AuthResult<(T, bool)>,
     ) -> AuthResult<T> {
+        #[cfg(test)]
+        self.gated_store_entries.fetch_add(1, Ordering::SeqCst);
         let _guard = self.store_lock.lock().expect("store lock");
         let result = agents_fs::file_lock::update_json_atomic(
             &self.store_path(),
@@ -1723,6 +1754,8 @@ impl AuthManager {
                 check_store_unique_ids(store, &self.store_path())?;
                 check_store_caps(store, &self.store_path())?;
                 if let Some(gate) = gate {
+                    #[cfg(test)]
+                    self.gate_claim_attempts.fetch_add(1, Ordering::SeqCst);
                     if !gate.claim() {
                         return Err(AuthError::AuthorityChanged);
                     }
