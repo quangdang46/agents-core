@@ -329,6 +329,69 @@ pub fn remove(home: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Async entry points for the store operations above. Every
+/// operation takes the cross-process flock (a blocking poll
+/// with a 10s wait), reads up to the 4MiB state cap, and
+/// fsyncs on save — none of that may run on an async worker,
+/// where a contended flock or a slow fsync stalls the
+/// runtime for seconds. Each wrapper runs the unchanged
+/// sync implementation on the blocking pool, preserving the
+/// lock timeout, the read cap, the fsync behavior, and the
+/// error strings exactly.
+async fn run_blocking<T, F>(what: &str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("finish-subscriptions {what} task failed: {e}"))?
+}
+
+/// [`load`] on the blocking pool.
+pub async fn load_async(home: PathBuf) -> Result<Vec<FinishSubscription>, String> {
+    run_blocking("load", move || load(&home)).await
+}
+
+/// [`register`] on the blocking pool.
+pub async fn register_async(
+    home: PathBuf,
+    caller_agent_id: String,
+    child_agent_id: String,
+    server_id: String,
+) -> Result<FinishSubscription, String> {
+    run_blocking("register", move || {
+        register(&home, &caller_agent_id, &child_agent_id, &server_id)
+    })
+    .await
+}
+
+/// [`register_pending`] on the blocking pool.
+pub async fn register_pending_async(
+    home: PathBuf,
+    caller_agent_id: String,
+    child_agent_id: String,
+    server_id: String,
+) -> Result<(FinishSubscription, bool), String> {
+    run_blocking("register", move || {
+        register_pending(&home, &caller_agent_id, &child_agent_id, &server_id)
+    })
+    .await
+}
+
+/// [`mark_accepted`] on the blocking pool.
+pub async fn mark_accepted_async(
+    home: PathBuf,
+    id: String,
+) -> Result<Option<FinishSubscription>, String> {
+    run_blocking("mark-accepted", move || mark_accepted(&home, &id)).await
+}
+
+/// [`remove`] on the blocking pool.
+pub async fn remove_async(home: PathBuf, id: String) -> Result<(), String> {
+    run_blocking("remove", move || remove(&home, &id)).await
+}
+
 /// What one observation poll concluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
@@ -441,14 +504,17 @@ async fn dispatch(
 /// Fresh accepted flag for `id` from the store: `None` when the
 /// intent is gone (consumed by another observer), the stored
 /// flag when present, and the local copy when the store cannot
-/// be read (the stable messageId still claims dispatch).
-fn stored_accepted(home: &Path, subscription: &FinishSubscription) -> Option<bool> {
-    match load(home) {
+/// be read (the stable messageId still claims dispatch). The
+/// store read runs on the blocking pool ([`load_async`]).
+async fn stored_accepted_async(home: PathBuf, subscription: &FinishSubscription) -> Option<bool> {
+    let id = subscription.id.clone();
+    let local_accepted = subscription.accepted;
+    match load_async(home).await {
         Ok(subscriptions) => subscriptions
             .iter()
-            .find(|s| s.id == subscription.id)
+            .find(|s| s.id == id)
             .map(|s| s.accepted),
-        Err(_) => Some(subscription.accepted),
+        Err(_) => Some(local_accepted),
     }
 }
 
@@ -542,12 +608,15 @@ pub async fn observe_until_settled(
         // A captured outcome retries dispatch only; observation does
         // not re-run and cannot change the reported outcome.
         if let Some(outcome) = &captured {
-            if stored_accepted(core.home(), &subscription).is_none() {
+            if stored_accepted_async(core.home().to_path_buf(), &subscription)
+                .await
+                .is_none()
+            {
                 return;
             }
             match dispatch(&core, &subscription, outcome).await {
                 Ok(()) => {
-                    let _ = remove(core.home(), &subscription.id);
+                    let _ = remove_async(core.home().to_path_buf(), subscription.id.clone()).await;
                     return;
                 }
                 Err(_) => {
@@ -641,7 +710,7 @@ pub async fn observe_until_settled(
             }
         }
         if let Some(outcome) = terminal {
-            match stored_accepted(core.home(), &subscription) {
+            match stored_accepted_async(core.home().to_path_buf(), &subscription).await {
                 // Another observer consumed the intent.
                 None => return,
                 Some(accepted) => subscription.accepted = accepted,
@@ -946,5 +1015,112 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(store_path(home.path()), "{nope").unwrap();
         assert!(load(home.path()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn subscription_op_does_not_stall_async_runtime_under_lock_contention() {
+        // A contended cross-process flock (another MCP process
+        // or the daemon observer holding the store lock) must
+        // not stall the async runtime: the subscription op
+        // waits off-worker while sibling tasks keep running.
+        // One worker thread makes the stall observable: if the
+        // op blocks the worker in the flock poll, the sibling
+        // cannot run until the op returns.
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        // Hold the store flock from a plain thread: a separate
+        // open file description contends exactly like another
+        // process, and only the flock is held (not the
+        // in-process mutex), matching cross-process contention.
+        let lock_path = agents_fs::file_lock::lock_path_for(&store_path(&home_path));
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _lock = agents_fs::file_lock::FileLock::acquire(&lock_path, Duration::from_secs(5))
+                .unwrap();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        held_rx.recv().unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let op_order = order.clone();
+        let op_home = home_path.clone();
+        let op = tokio::spawn(async move {
+            // The production call pattern: a subscription op
+            // driven from an async handler through the async
+            // entry point.
+            let result = register_async(
+                op_home,
+                "parent".to_string(),
+                "child".to_string(),
+                "dest".to_string(),
+            )
+            .await;
+            op_order.lock().unwrap().push("op");
+            result
+        });
+        let sibling_order = order.clone();
+        let sibling = tokio::spawn(async move {
+            sibling_order.lock().unwrap().push("sibling");
+        });
+
+        // The sibling must finish promptly, while the op is
+        // still waiting for the flock (released at ~600ms).
+        tokio::time::timeout(Duration::from_millis(300), sibling)
+            .await
+            .expect("sibling task stalled behind the subscription op")
+            .unwrap();
+        let result = op.await.unwrap();
+        holder.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(order.lock().unwrap().as_slice(), ["sibling", "op"]);
+        assert_eq!(load(&home_path).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn async_ops_round_trip_through_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_path_buf();
+        let (pending, created) =
+            register_pending_async(path.clone(), "parent".into(), "child".into(), "dest".into())
+                .await
+                .unwrap();
+        assert!(created);
+        assert!(!pending.accepted);
+        let loaded = load_async(path.clone()).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, pending.id);
+        let accepted = mark_accepted_async(path.clone(), pending.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(accepted.accepted);
+        assert!(load_async(path.clone()).await.unwrap()[0].accepted);
+        remove_async(path.clone(), pending.id.clone())
+            .await
+            .unwrap();
+        assert!(load_async(path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn async_ops_surface_store_errors_without_resetting() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().to_path_buf();
+        // Corrupt store: every async op errors, nothing resets.
+        std::fs::write(store_path(&path), "{nope").unwrap();
+        assert!(load_async(path.clone()).await.is_err());
+        assert!(
+            register_async(path.clone(), "p".into(), "c".into(), "d".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(store_path(&path)).unwrap(), "{nope");
+        // Oversized store: the capped read refuses.
+        std::fs::write(
+            store_path(&path),
+            vec![b'x'; agents_core::MAX_STATE_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(load_async(path).await.is_err());
     }
 }
