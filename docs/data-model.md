@@ -260,14 +260,21 @@ file per agent under `rewind-intents/`; see [agent-lifecycle.md](agent-lifecycle
 
 ### Agent request receipts
 
-`agent_request_receipts` (schema module `agent_request_receipts` v1, Rust-only) journals
+`agent_request_receipts` (schema module `agent_request_receipts` v2, Rust-only) journals
 idempotency receipts keyed by `(namespace, scope_id, key)`: request hash, state
 (`admitted` | `dispatching` | `completed`), timestamps, and the stored result JSON. It never
-stores prompt text. Only prompt receipts (`agent.prompt` namespace, scope the agent id, key the
-client `messageId`), agent creation (`agent.create`, scope `daemon`, key the
-`idempotencyKey`, result the assigned agent id), and workspace creation
-(`workspace.create`, same scope/key, assigned workspace id) are written; see
-[agent-lifecycle.md](agent-lifecycle.md) and [hub.md](hub.md).
+stores prompt text. Client idempotency receipts are written for prompts (`agent.prompt`
+namespace, scope the agent id, key the client `messageId`), agent creation (`agent.create`,
+scope `daemon`, key the `idempotencyKey`, result the assigned agent id), and workspace
+creation (`workspace.create`, same scope/key, assigned workspace id). A fourth namespace,
+`agent.fork`, is not a client key: it journals fork timeline copies (scope the forked
+agent's id, key the source agent id), claimed before the copy starts and deleted after the
+forked record is inserted, so a crash mid-copy leaves a journal entry naming the orphan
+timeline scope for primary startup reconciliation. Completed client receipts are swept
+after 30 days at primary startup (schema v2 adds the `(state, updated_at)` index for the
+sweep; admitted/dispatching rows and `agent.fork` journal rows are never swept) — the
+retention contract lives in [agent-lifecycle.md](agent-lifecycle.md); see also
+[hub.md](hub.md).
 
 ---
 

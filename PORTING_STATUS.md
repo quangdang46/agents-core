@@ -6,6 +6,95 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 59 (2026-12-20/21, merged to main `a9e3d55`
+  through PR #760-#774, 15 PRs + docs): fairness/bounds
+  completion plus protocol timeline, folding in the
+  unit-0 audit (4 HIGH / 12 MEDIUM / 7 LOW; all HIGH
+  and MEDIUM closed, LOW L1/L2/L3/L6 closed, L7 assessed
+  inherent, L4/L5 recorded as residuals below) — schedule mutations take per-id
+  locks with a separate load gate, CLI config and skills
+  import run off async workers and skills status serves
+  a published snapshot under flock contention; the agent
+  registry is sharded per id (reads serve committed
+  clones, merge scans run detached under per-id version
+  guards, external refresh never queues) and idempotent
+  creates lock per (namespace, key) instead of one
+  global creation lock; creation is capped (10,000
+  agents, 1,024 schedules, schedule agents stamped and
+  pruned to the newest 50 per schedule, admission
+  atomic at the boundary); durable timeline history is
+  budgeted per agent (256MiB active history dropping
+  oldest whole-turn segments, retired payloads purged
+  past the newest 8 retirements, retirement records and
+  keys kept); completed idempotency receipts sweep after
+  30 days at primary startup (admitted/dispatching and
+  the `agent.fork` journal never swept, keys reusable
+  after TTL) and connection fairness is per physical
+  connection (16 long RPCs shared across channels, 8MiB
+  outbound floor per physical, 128MiB parse cap per
+  physical, 32 pre-auth connections per IP); provider
+  turns run under a 64-wide core gate with per-turn
+  budgets (65,536 events / 256MiB) and a 10-minute idle
+  deadline exempting permission waits; `wholeTurns`
+  pages keep the never-split contract under a 64MiB
+  wire-estimated safety ceiling measured in SQL; forge
+  JSON parses charge the shared parse budget and Gitea
+  pages are size-checked, SQLite reads run on per-backend
+  WAL read connections instead of one global mutex, auth
+  reads serve a fingerprint-validated snapshot, MCP
+  live-config refresh publishes off-lock, expired
+  finish-poll slots sweep, retired provider clients
+  prune on idle-collect/archive, queue recipient rows
+  delete with their agent, the store reclaims its
+  freelist incrementally, and inotify tombstones drop
+  at zero; timing flakes de-flaked deterministically
+  (condition waits and test seams replace fixed sleeps,
+  mutation-proved against a false-pass in the
+  password-set abort test); protocol timeline completed
+  — steered and batch-joined prompts record canonical
+  user rows under their client message ids
+  (`canonicalSubmittedPrompts`), `agent.logs` serves
+  projected subagent pages behind a capability gate with
+  sidechain persistence (`projectedSubagentTimeline`),
+  and file observation gained the git-dir canary plus
+  the 30s-doubling setup-timeout ladder (1h cap);
+  hardening — `everyMs` floor 1000ms at admission
+  (persisted below-floor schedules still load and fire),
+  `merge_provider_options` converged into the kernel,
+  16 dead pubs removed, COMPAT `remove after` drift
+  guarded by source-scan tests. Tests 2060 passed /
+  0 failed / 2 ignored measured workspace head (loop 58
+  baseline 1979); fmt and clippy clean on every loop-59
+  branch. Real-agent E2E per unit through the daemon/MCP
+  with OpenRouter free models via the Codex provider
+  (10-key pool, rotated on free-tier 429); E2E found and
+  fixed defects beyond the plan (wholeTurns ceiling
+  measured durable bytes while wire pages ran ~2x,
+  everyMs floor initially skipped legacy schedules at
+  load, one `sqlite`-cfg break from the recipient
+  cleanup). Owner-approved defaults shipped: receipt
+  TTL 30d completed-only, fairness per physical
+  connection, agent cap 10,000 + keep 50/schedule,
+  history budget 256MiB/agent, wholeTurns ceiling
+  64MiB/page. Numbers chosen in-loop and flagged for
+  owner review (not owner-approved): child cap 128 +
+  spawn depth 16, retired-payload retention 8, turn
+  gate/budgets/idle deadline above, file-observation
+  setup deadline 30s, everyMs floor 1000ms, COMPAT
+  remove-after 2027-06-01. Open scope questions for the
+  owner: cap the JSONL degraded fallback's wholeTurns
+  page; prune retired clients on the `delete_agent_gated`
+  path too; kernel-crate definition-only pubs (~44)
+  outside the dead-pub drift scope; F1 residual —
+  `workspace_agent_abort_queued` pre-claim phases still
+  sleep 200/300ms and need a per-gate claim signal in
+  core. Audit residuals still open: L4 (CLI daemon
+  client's ignored-frame loop is deadline-only, no
+  count/byte budget) and L5 (latent full-materialization
+  helpers — `load_items`, `list_all`/`load_queues`,
+  `last_assistant_message` — still uncapped; cap or
+  delete before a production caller lands). Backlog
+  remaining: stretch/owner/external list below.
 - Loop 58 (2026-12-20, merged to main `8e15f15` through
   PR #749-#758, 9 units + docs): resource bounds and lock
   fairness — turn settle counts timeline rows in O(1)
@@ -1547,28 +1636,42 @@ this file keeps only facts that are still load-bearing.
   no vulnerabilities, chrono unmaintained warning only).
   Remaining from that audit (not invented): exit-code/
   error-code taxonomy across CLI/daemon/MCP (owner compat
-  decision). Remaining: Muse live streaming (installer 403
+  decision) — closed since: CLI exit codes are a
+  drift-tested matrix (docs/cli.md), daemon error codes
+  are indexed and drift-tested (docs/rpc-index.md), MCP
+  error codes are documented (docs/mcp.md). Remaining:
+  Muse live streaming (installer 403
   + Meta login blocker, above).
 - **#3 connected hosts / relay** — relay/hub hosting, origin
   defaults, enrollment wire, relationship-store schema and
   binary routed frames are unsettled design decisions
   (owner/design).
-- **#4 kernel split / converge** — split is complete; converge
-  and cleanup continue one unit at a time, plus the owner
-  decisions below.
+- **#4 kernel split / converge** — split is complete; the
+  last kernel duplicate (`merge_provider_options`)
+  converged into `agents-provider-model` in loop 59
+  unit 9, `agents-core`'s 16 zero-caller pubs were
+  removed, and source-scan drift tests now guard COMPAT
+  `remove after` markers and agents-core dead pubs.
+  Remaining: kernel-crate definition-only pubs (~44,
+  TS-ported contract surface) outside the drift scope,
+  plus the owner decisions below.
 
 ## Remaining gaps and blockers
 
-- Loop 57 is stacked on main `1d98909` (above); backlog:
-  timeline batch append, projection global budget,
-  run-result clone, receipt retention TTL (owner), and
-  connection-fairness thresholds (owner). Owner/design
-  list below is unchanged in loop 57. Real 4-provider
-  dogfood NOT claimed for loop 57 (provider key absent)
-  — 0/4 honest auth failures; the OpenCode
-  unauthenticated missing-env hint was observed, and
-  parent re-runs the real gate with a key before
-  shipping.
+- Loop 59 is merged to main `a9e3d55` (above); the loop-58
+  backlog (timeline batch append, projection global
+  budget, run-result clone — loop 58; receipt retention
+  TTL and connection-fairness thresholds — loop 59 owner
+  defaults) is closed. Remaining: the stretch items
+  (forge `glab`/`tea` explicit-host pinning for facts/PR
+  ops, Gitea `actions_runs` wire, `wss://` private-CA/
+  SPKI, `log.file` sink + rotation, grandfathered queue
+  row pagination), the unit-0 audit residuals L4/L5, the
+  owner-review numbers and open
+  scope questions in the Loop 59 state bullet, and the
+  owner/design list below. Real-agent E2E per unit via
+  OpenRouter free models; no 4-provider dogfood claim
+  beyond the Codex-provider path used.
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
@@ -1591,17 +1694,30 @@ this file keeps only facts that are still load-bearing.
   decision. (`core.fsmonitor`/`hooksPath`/`pager`/ext transport
   are already neutralized, and inherited `GIT_*` env is
   stripped.)
-- File observation deferred: macOS/Windows native inventory,
-  git-dir canary (canary path must round-trip the git-metadata
-  classifier; unknown paths are ignored today), setup-timeout
-  ladder, 250k inventory cap. Health metrics landed loop 9
-  (`ObservationHealth` counters, no path lists).
-- Policy values not settled: timeline retention,
-  agent/workspace count caps, plugin clone disk cap.
+- File observation deferred: macOS/Windows native
+  inventory and the 250k-entry inventory cap. The
+  git-dir canary and setup-timeout ladder landed in
+  loop 59 unit 8 (canary round-trips each git directory
+  before a watcher is trusted; 30s setup deadline,
+  30s-doubling ladder capped at 1h). Health metrics
+  landed loop 9 (`ObservationHealth` counters, no path
+  lists) and gained setup-timeout/canary counters in
+  loop 59.
+- Policy values settled in loops 58-59: timeline
+  retention (256MiB/agent active history), agent cap
+  10,000, schedule cap 1,024, mirror RAM budget 256MiB
+  process-global, queue cap 100/32MiB (chosen numbers
+  awaiting owner review are listed in the Loop 59 state
+  bullet). Still unsettled: workspace count caps,
+  plugin clone disk cap.
 - Owner decisions: Discord link for templates; whether the
-  `agents-protocol` fmt exclusion is permanent; dead public
-  wrappers / zero-caller public inventory in `agents-core`;
-  clippy CI gating; release channel (source-only today).
+  `agents-protocol` fmt exclusion is permanent;
+  kernel-crate definition-only pubs (~44) outside the
+  agents-core dead-pub drift scope (agents-core's own
+  zero-caller pubs were removed in loop 59 unit 9);
+  clippy CI gating (advisory `continue-on-error` today,
+  workspace clippy-clean); release channel (source-only
+  today).
 
 ## Repository history and license
 
