@@ -1210,7 +1210,7 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// agent metadata/detach/acknowledge/mode/model, workspace
 /// title/pin/metadata/labels, agent timeline-rewind/fork,
 /// plugin reload resolve + registration replace, plugin
-/// restart stop + respawn)
+/// restart stop + respawn, plugin stop)
 /// run behind a [`CommitGate`]:
 /// aborting the handler while the unit is still queued
 /// cancels it before anything commits, and aborting after
@@ -1229,10 +1229,12 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// recheck before the provider cut/fork and before
 /// retire/publish, plugin reload claims before stopping
 /// the old generation and rechecks before registering,
-/// spawning, and after initialize, and plugin restart
+/// spawning, and after initialize, plugin restart
 /// claims after its lifecycle queue before stopping the
 /// old generation and rechecks before spawning and after
-/// initialize (see `agents_core::CommitGuard`).
+/// initialize, and plugin stop claims after its lifecycle
+/// queue before clearing exposures or stopping terminally
+/// (see `agents_core::CommitGuard`).
 ///
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
@@ -11491,9 +11493,18 @@ async fn dispatch_admitted_inner(
             }
         }
         "plugin.stop.request" => {
-            if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
+            // Epoch snapshot captured atomically with the
+            // daemon.manage grant check, like
+            // `plugin.restart`: the stop queues on the
+            // plugin's lifecycle lock, so eviction/attenuation
+            // landing in that window must refuse the stop
+            // instead of stopping the plugin under revoked
+            // authority.
+            let Some(epoch) =
+                capture_epoch_snapshot(session, out, request_id, &[PERM_DAEMON_MANAGE]).await
+            else {
                 return;
-            }
+            };
             let Some(plugin_id) = req_str(body, "pluginId") else {
                 err(
                     out,
@@ -11503,8 +11514,21 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            match ctx.plugins.stop(&plugin_id).await {
-                Ok(info) => send(
+            // Detached gated unit: aborting this handler
+            // before the stop claims (still queued on the
+            // lifecycle lock) cancels it with the generation
+            // untouched; aborting after the claim lets the
+            // terminal stop finish instead of stranding the
+            // plugin terminal yet still running with a live
+            // child (the shutdown stores `terminal` before
+            // awaiting the `inner` lock).
+            let stop_ctx = ctx.clone();
+            let outcome = run_detached_gated(epoch, move |guard| async move {
+                stop_ctx.plugins.stop_gated(&plugin_id, Some(guard)).await
+            })
+            .await;
+            match outcome {
+                Ok(Ok(info)) => send(
                     out,
                     rpc_response(
                         "plugin.stop",
@@ -11512,7 +11536,13 @@ async fn dispatch_admitted_inner(
                         json!({ "plugin": serde_json::to_value(info).unwrap_or_default() }),
                     ),
                 ),
-                Err(e) => plugin_rpc_error(out, request_id, "plugin_error", &e),
+                Ok(Err(e)) => plugin_rpc_error(out, request_id, "plugin_error", &e),
+                Err(join_error) => err(
+                    out,
+                    request_id,
+                    "plugin_error",
+                    &format!("plugin.stop task failed: {join_error}"),
+                ),
             }
         }
         "plugin.restart.request" => {
