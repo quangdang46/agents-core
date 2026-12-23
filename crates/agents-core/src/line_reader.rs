@@ -30,6 +30,13 @@ pub enum BoundedLine {
     Eof,
 }
 
+/// Not cancel-safe: bytes consumed toward a partial line live
+/// in this future, so dropping it mid-line (a `timeout(..)`
+/// wrapper, a losing `select!` branch that recreates the read)
+/// loses that prefix and the next read starts mid-line.
+/// Callers polling against a tick/deadline must pin one future
+/// per line and re-poll that same future (see the OpenCode
+/// listening-announcement scan).
 pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     cap: usize,

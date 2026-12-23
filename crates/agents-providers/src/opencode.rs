@@ -1272,26 +1272,41 @@ pub async fn spawn_server_with_env_and_declared(
         // hanging past the deadline.
         let mut scanned = 0usize;
         let port = loop {
-            check_serve_alive(&mut guard)?;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(provider_err(
-                    "OpenCode server did not report its listening address",
-                ));
-            }
-            let wait = remaining.min(Duration::from_millis(250));
-            match timeout(
-                wait,
-                agents_core::line_reader::read_line_bounded(
-                    &mut reader,
-                    MAX_LISTENING_LINE_BYTES,
-                ),
-            )
-            .await
-            {
-                // Poll liveness/deadline, then keep reading.
-                Err(_elapsed) => continue,
-                Ok(Ok(agents_core::line_reader::BoundedLine::Line(line))) => {
+            // Pin one read future per line and `select!` it
+            // against the 250ms liveness/deadline tick.
+            // `read_line_bounded` is not cancel-safe: it consumes
+            // partial bytes into a buffer inside the future, so
+            // wrapping it in `timeout(wait, ..)` dropped that
+            // prefix whenever serve flushed the announcement in
+            // pieces pausing >250ms mid-line, and the remainder
+            // never parsed as the listening address. The pinned
+            // future survives tick wins; only the sleep is
+            // dropped. `biased` polls the read first so a line
+            // ready at the deadline is taken, not raced away.
+            let mut read_line = Box::pin(agents_core::line_reader::read_line_bounded(
+                &mut reader,
+                MAX_LISTENING_LINE_BYTES,
+            ));
+            let result = loop {
+                check_serve_alive(&mut guard)?;
+                let remaining =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(provider_err(
+                        "OpenCode server did not report its listening address",
+                    ));
+                }
+                let wait = remaining.min(Duration::from_millis(250));
+                tokio::select! {
+                    biased;
+                    result = &mut read_line => break result,
+                    // Poll liveness/deadline, then keep reading
+                    // the same pinned future.
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            };
+            match result {
+                Ok(agents_core::line_reader::BoundedLine::Line(line)) => {
                     scanned += line.len() + 1;
                     if scanned > MAX_PRE_LISTENING_BYTES {
                         return Err(provider_err(
@@ -1302,12 +1317,12 @@ pub async fn spawn_server_with_env_and_declared(
                         break port;
                     }
                 }
-                Ok(Ok(agents_core::line_reader::BoundedLine::TooLong)) => {
+                Ok(agents_core::line_reader::BoundedLine::TooLong) => {
                     return Err(provider_err(
                         "OpenCode server stdout line exceeds size cap before its listening address",
                     ));
                 }
-                Ok(Ok(agents_core::line_reader::BoundedLine::Eof)) => {
+                Ok(agents_core::line_reader::BoundedLine::Eof) => {
                     // Stdout closed before the address: usually
                     // the child just exited; give its status a
                     // bounded moment to land so the error names
@@ -1324,7 +1339,7 @@ pub async fn spawn_server_with_env_and_declared(
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     // Invalid UTF-8 line, consumed: count it
                     // against the scan bound and keep looking.
                     scanned += MAX_LISTENING_LINE_BYTES;
@@ -1334,7 +1349,7 @@ pub async fn spawn_server_with_env_and_declared(
                         ));
                     }
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     return Err(provider_err(format!(
                         "reading OpenCode server stdout: {e}"
                     )));
@@ -5136,6 +5151,58 @@ mod tests {
         ] {
             assert_eq!(parse_listening_port(line), None, "{line}");
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_survives_split_listening_announcement() {
+        // Serve flushes its announcement in pieces with pauses
+        // longer than the 250ms liveness tick between them. The
+        // partial line must survive those ticks: dropping the
+        // consumed prefix leaves a remainder that never parses
+        // as the listening address and startup times out.
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(
+            dir.path(),
+            "opencode",
+            r#"#!/usr/bin/env python3
+import sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if not self.headers.get("Authorization"):
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b'{"healthy":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", 0), H)
+port = str(server.server_address[1])
+sys.stdout.write("opencode server listen")
+sys.stdout.flush()
+time.sleep(0.6)
+sys.stdout.write(f"ing on http://127.0.0.1:{port[:2]}")
+sys.stdout.flush()
+time.sleep(0.6)
+sys.stdout.write(f"{port[2:]}\n")
+sys.stdout.flush()
+server.serve_forever()
+"#,
+        );
+        let (http, mut child, _tail, _missing) =
+            timeout(Duration::from_secs(15), spawn_server(&script, "/tmp"))
+                .await
+                .expect("spawn bounded")
+                .unwrap();
+        assert_ne!(http.port, 0);
+        assert!(http.password.is_some());
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     #[tokio::test]
