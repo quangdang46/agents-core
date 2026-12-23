@@ -72,6 +72,26 @@ use std::time::Duration;
 /// Sentinel replacing secret values in the read view.
 pub const REDACTED: &str = crate::redact::REDACTED;
 
+/// Serialized cap for one config patch and for the document
+/// a patch produces: the state-file cap the stored
+/// `config.json` is read and written under. A patch past it
+/// can never land (the result would exceed the file cap),
+/// so it is refused before normalize/validate/flock work
+/// instead of after cloning and merging it under the flock.
+pub const MAX_CONFIG_PATCH_BYTES: usize = crate::MAX_STATE_FILE_BYTES as usize;
+
+/// Refuse `value` when its serialized form exceeds
+/// [`MAX_CONFIG_PATCH_BYTES`] (counted with the capped
+/// writer, never allocated to measure).
+fn check_config_bytes(value: &Value, what: &str) -> Result<()> {
+    if crate::serialized_len_capped(value, MAX_CONFIG_PATCH_BYTES) > MAX_CONFIG_PATCH_BYTES {
+        return Err(AgentsError::InvalidConfig(format!(
+            "config {what} exceeds {MAX_CONFIG_PATCH_BYTES} byte limit"
+        )));
+    }
+    Ok(())
+}
+
 /// Redacted read view of the persisted config.
 #[derive(Debug, Clone)]
 pub struct ConfigView {
@@ -251,6 +271,11 @@ impl DaemonConfigStore {
         patch: &Value,
         guard: Option<CommitGuard>,
     ) -> Result<ConfigPatchResult> {
+        // Early cap, before normalize (which clones the
+        // patch), validation, and the flock wait: a patch
+        // past the state-file cap can never produce a
+        // storable document.
+        check_config_bytes(patch, "patch")?;
         let patch = normalize_patch(patch)?;
         validate_patch(&patch)?;
         // As in `save_typed`: the home leaf is ensured 0700
@@ -288,6 +313,12 @@ impl DaemonConfigStore {
                     next.remove("plugins_enabled");
                 }
                 let next_value = Value::Object(next);
+                // Early result cap, before the typed parse
+                // clone and the read-view/diff walks: a small
+                // patch on a near-cap stored document must not
+                // pay those copies just to be refused by the
+                // write cap after them.
+                check_config_bytes(&next_value, "patch result")?;
                 // The result must still parse as the typed
                 // config. This also refuses unrelated patches
                 // while a hand-edited known field is malformed:
@@ -1915,6 +1946,53 @@ mod tests {
         let stored = stored(home.path());
         assert_eq!(stored["daemon"]["appendSystemPrompt"], "one");
         assert_eq!(stored["agents"]["idleRuntimeCleanup"], false);
+    }
+
+    #[test]
+    fn patch_and_result_serialized_caps_checked_early() {
+        // Huge patch: refused on size before normalize (the
+        // relay key below is also a normalize error) and
+        // before the flock (no lock or config file created).
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), None);
+        let huge = json!({
+            "relay": { "bogus": "x".repeat(MAX_CONFIG_PATCH_BYTES) }
+        });
+        let err = store.apply_patch(&huge).unwrap_err();
+        assert!(err.to_string().contains("config patch exceeds"), "{err}");
+        assert!(!home.path().join("config.json").exists());
+        assert!(!home.path().join("config.json.lock").exists());
+
+        // Valid near-cap patch passes and lands.
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let prompt = "x".repeat(MAX_CONFIG_PATCH_BYTES - 4096);
+        store
+            .apply_patch(&json!({ "daemon": { "appendSystemPrompt": prompt } }))
+            .unwrap();
+        let before = std::fs::read(home.path().join("config.json")).unwrap();
+        assert_eq!(
+            stored(home.path())["daemon"]["appendSystemPrompt"]
+                .as_str()
+                .unwrap()
+                .len(),
+            MAX_CONFIG_PATCH_BYTES - 4096
+        );
+
+        // A small patch whose result crosses the cap is
+        // refused on the result, file byte-for-byte unchanged.
+        let err = store
+            .apply_patch(&json!({ "daemon": { "futureKnob": "y".repeat(8192) } }))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("config patch result exceeds"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("config.json")).unwrap(),
+            before,
+            "over-cap result wrote config"
+        );
     }
 
     #[test]

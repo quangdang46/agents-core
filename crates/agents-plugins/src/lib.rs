@@ -110,17 +110,88 @@ fn check_serialized_cap(
     Ok(())
 }
 
-/// Redact then truncate one retained log line (see
-/// `PluginProcess::log`).
+const MAX_PLUGIN_ERROR_BYTES: usize = 2048;
+/// Overlap past a retention cap that is still redacted
+/// before truncation. Redacting the whole input first (the
+/// old shape) allocated several copies of a stdio line that
+/// may be 100 MiB to retain 2 KiB / 64 KiB. The overlap lets
+/// the redactor see a secret that starts before the cap and
+/// crosses it — including the minimum token lengths its
+/// `Bearer`/`sk-`/known-prefix shapes require — so the
+/// retained prefix carries `[redacted]`, never a secret
+/// prefix cut at the boundary.
+const REDACT_PREFIX_OVERLAP_BYTES: usize = 4096;
+
+/// Redact only the first `cap + overlap` bytes of `text`.
+/// Returns the redacted prefix and whether input past the
+/// prefix was dropped.
+fn redact_prefix_capped(text: &str, cap: usize) -> (String, bool) {
+    let limit = cap.saturating_add(REDACT_PREFIX_OVERLAP_BYTES);
+    if text.len() <= limit {
+        return (agents_core::redact::redact_free_text(text), false);
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (
+        redact_dangling_url_authority(agents_core::redact::redact_free_text(&text[..cut])),
+        true,
+    )
+}
+
+/// A URL authority that runs to the end of the redacted
+/// prefix was cut before its terminator: userinfo redaction
+/// keys on the `@`, which may sit past the prefix behind an
+/// arbitrarily long password, so the retained prefix could
+/// still hold that password's start. Replace a dangling
+/// authority wholesale; a terminated one was already
+/// handled by the redactor.
+fn redact_dangling_url_authority(mut text: String) -> String {
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("://") {
+        let authority_start = search_from + rel + 3;
+        if authority_start >= text.len() {
+            break;
+        }
+        match text[authority_start..].find(['/', '?', '#', ' ', '\t', '"', '\'']) {
+            Some(end) => search_from = authority_start + end,
+            None => {
+                text.truncate(authority_start);
+                text.push_str("[redacted]");
+                break;
+            }
+        }
+    }
+    text
+}
+
+/// Truncate `line` to `cap` bytes (char-boundary safe) with
+/// the truncation marker. `input_truncated` marks a line
+/// whose redacted prefix already fits only because input
+/// past the prefix was dropped.
+fn truncate_capped(mut line: String, cap: usize, input_truncated: bool) -> String {
+    if line.len() > cap {
+        let mut cut = cap;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push_str("... [truncated]");
+    } else if input_truncated {
+        line.push_str("... [truncated]");
+    }
+    line
+}
+
 /// Bound one plugin-supplied error message before it is
 /// retained (`last_error`) or returned to a caller: a stdio
 /// line may be 100 MiB, and `plugin.list`/`usage` are
-/// daemon.read surfaces. Redact first (a secret split by
-/// the cap cannot leak its prefix), strip controls, cap.
+/// daemon.read surfaces. Prefix-redact (cap + overlap),
+/// strip controls, then truncate to the cap.
 fn bounded_plugin_error(message: &str) -> String {
-    const MAX_PLUGIN_ERROR_BYTES: usize = 2048;
-    let redacted = agents_core::redact::redact_free_text(message);
-    let mut out: String = redacted
+    let (redacted, input_truncated) = redact_prefix_capped(message, MAX_PLUGIN_ERROR_BYTES);
+    let out: String = redacted
         .chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
@@ -130,33 +201,14 @@ fn bounded_plugin_error(message: &str) -> String {
             }
         })
         .collect();
-    if out.len() > MAX_PLUGIN_ERROR_BYTES {
-        let mut cut = MAX_PLUGIN_ERROR_BYTES;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push_str("... [truncated]");
-    }
-    out
+    truncate_capped(out, MAX_PLUGIN_ERROR_BYTES, input_truncated)
 }
 
 fn sanitize_log_line(line: &str) -> String {
-    truncate_log_line(agents_core::redact::redact_free_text(line))
+    let (redacted, input_truncated) = redact_prefix_capped(line, MAX_LOG_LINE_BYTES);
+    truncate_capped(redacted, MAX_LOG_LINE_BYTES, input_truncated)
 }
 
-fn truncate_log_line(mut line: String) -> String {
-    if line.len() <= MAX_LOG_LINE_BYTES {
-        return line;
-    }
-    let mut cut = MAX_LOG_LINE_BYTES;
-    while !line.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    line.truncate(cut);
-    line.push_str("... [truncated]");
-    line
-}
 /// Serialize `params` for a log line, stopping at `cap`
 /// bytes. Formatting first and truncating after (the old
 /// shape) allocated a second copy of a `plugin.log` params
@@ -10746,13 +10798,66 @@ for line in sys.stdin:
 
     #[test]
     fn log_lines_are_byte_capped() {
-        let line = truncate_log_line("x".repeat(1024 * 1024));
+        let line = truncate_capped("x".repeat(1024 * 1024), MAX_LOG_LINE_BYTES, false);
         assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
         assert!(line.ends_with("[truncated]"));
         // Multibyte boundary: truncation must not split a char.
-        let line = truncate_log_line("\u{1f600}".repeat(40_000));
+        let line = truncate_capped("\u{1f600}".repeat(40_000), MAX_LOG_LINE_BYTES, false);
         assert!(line.len() <= MAX_LOG_LINE_BYTES + 32);
-        assert_eq!(truncate_log_line("short".into()), "short");
+        assert_eq!(
+            truncate_capped("short".into(), MAX_LOG_LINE_BYTES, false),
+            "short"
+        );
+    }
+
+    #[test]
+    fn prefix_redaction_secret_cut_at_boundary_does_not_leak() {
+        // Assembled fake marker only; no secret-shaped literal.
+        let fake = concat!("PLA", "NTED");
+        let secret = format!("{fake}-{}", "x".repeat(32 * 1024));
+        // Each secret starts before the 2 KiB error cap and
+        // runs far past cap + overlap: the retained prefix
+        // must carry the redaction, never the secret prefix.
+        for message in [
+            format!("{} api_key={secret} tail", "p".repeat(2000)),
+            format!("{} Bearer {secret}", "p".repeat(2000)),
+            format!("{} sk-{fake}{}", "p".repeat(2035), "a".repeat(32 * 1024)),
+            // URL userinfo: the `@` sits past the overlap
+            // behind the long password, so only the dangling
+            // authority guard keeps its prefix out.
+            format!(
+                "{} https://user:{secret}@example.invalid/",
+                "p".repeat(1900)
+            ),
+            format!("{} https://{secret}@example.invalid/", "p".repeat(1900)),
+        ] {
+            let out = bounded_plugin_error(&message);
+            assert!(!out.contains(fake), "secret leaked: {out}");
+            assert!(out.len() <= MAX_PLUGIN_ERROR_BYTES + 32, "{}", out.len());
+            assert!(out.ends_with("[truncated]"), "{out}");
+        }
+        assert_eq!(bounded_plugin_error("plain error"), "plain error");
+        let huge = bounded_plugin_error(&"p".repeat(1024 * 1024));
+        assert!(huge.len() <= MAX_PLUGIN_ERROR_BYTES + 32, "{}", huge.len());
+        assert!(huge.ends_with("[truncated]"), "{huge}");
+
+        // Same bound on the log-line sink at its 64 KiB cap.
+        for line in [
+            format!(
+                "{} api_key={secret} tail",
+                "p".repeat(MAX_LOG_LINE_BYTES - 100)
+            ),
+            format!(
+                "{} https://user:{secret}@example.invalid/",
+                "p".repeat(MAX_LOG_LINE_BYTES - 200)
+            ),
+        ] {
+            let out = sanitize_log_line(&line);
+            assert!(!out.contains(fake), "secret leaked: {out}");
+            assert!(out.len() <= MAX_LOG_LINE_BYTES + 32, "{}", out.len());
+            assert!(out.ends_with("[truncated]"), "{out}");
+        }
+        assert_eq!(sanitize_log_line("plain line"), "plain line");
     }
 
     #[test]

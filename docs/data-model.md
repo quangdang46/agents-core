@@ -314,7 +314,9 @@ the likely key; a far-unknown key inside a known section and an unknown top-leve
 pass through raw and stay preserved in the file and the read view. Their classification
 differs, as stated below.
 Known fields are validated before writing, and a malformed patch (or one whose result no
-longer parses) leaves the file byte-for-byte unchanged. `daemon.auth` is not
+longer parses) leaves the file byte-for-byte unchanged. A patch — and the document it
+produces — is capped at 4 MiB serialized, the `config.json` state-file cap; an over-cap
+patch is refused before it is normalized or queued on the file lock. `daemon.auth` is not
 patchable — password changes go through `daemon.auth.password.set` — and writing the
 `[redacted]` sentinel back into any redacted secret field is refused, so a get-modify-update
 round trip cannot overwrite a secret; omit unchanged env entries instead.
