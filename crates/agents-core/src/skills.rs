@@ -589,6 +589,32 @@ fn assert_managed_paths_stay_inside(root: &Path, rels: &[String]) -> crate::Resu
 }
 
 fn sync_directory_files(src_dir: &Path, dst_dir: &Path) -> crate::Result<u64> {
+    // Refuse a symlinked or non-directory destination before
+    // reading its manifest or writing/pruning anything: the
+    // per-file guard below only checks paths *under* `dst_dir`,
+    // so a link at `dst_dir` itself would redirect the whole
+    // sync (copies, stale-file prune, manifest) into whatever
+    // directory it points at. Only the final component is
+    // checked — a symlinked install root (the parent) is the
+    // user's chosen location and stays allowed. A missing
+    // `dst_dir` is created by the copy/manifest writes below.
+    match std::fs::symlink_metadata(dst_dir) {
+        Ok(info) if info.is_dir() => {}
+        Ok(info) if info.file_type().is_symlink() => {
+            return Err(msg_err(format!(
+                "Cannot sync through symbolic link: {}",
+                dst_dir.display()
+            )));
+        }
+        Ok(_) => {
+            return Err(msg_err(format!(
+                "Cannot sync skill into non-directory: {}",
+                dst_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("stat skill dir", e)),
+    }
     let files = list_files_recursive(src_dir)?;
     let src_hashes: BTreeMap<String, String> = files
         .iter()
@@ -1409,6 +1435,106 @@ mod tests {
         .unwrap();
         assert_eq!(r.processed_skills, 0);
         assert_eq!(errors, vec!["alpha".to_string()]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_symlinked_skill_dir_without_touching_target() {
+        // A link at the skill directory itself must refuse the
+        // sync before any copy, stale-file prune, or manifest
+        // write lands in the link target.
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v1");
+        write(&src.join("alpha/new.md"), "new");
+        let victim = dir.path().join("victim");
+        write(&victim.join("SKILL.md"), "victim");
+        write(&victim.join("stale.md"), "stale");
+        // A manifest naming stale.md with its real hash: a sync
+        // that followed the link would prune it.
+        let manifest = render_managed_files_manifest(&ManagedFilesManifest {
+            version: 1,
+            files: BTreeMap::from([(
+                "stale.md".to_string(),
+                hash_file(&victim.join("stale.md")).unwrap(),
+            )]),
+        });
+        write(&victim.join(MANAGED_FILES_MANIFEST), &manifest);
+        std::fs::create_dir_all(&install).unwrap();
+        std::os::unix::fs::symlink(&victim, install.join("alpha")).unwrap();
+        let err = sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(install.join("alpha").is_symlink(), "link itself kept");
+        assert_eq!(
+            std::fs::read_to_string(victim.join("SKILL.md")).unwrap(),
+            "victim",
+            "no copy through the link"
+        );
+        assert!(
+            victim.join("stale.md").exists(),
+            "no prune through the link"
+        );
+        assert!(!victim.join("new.md").exists(), "no new file in target");
+        assert_eq!(
+            std::fs::read_to_string(victim.join(MANAGED_FILES_MANIFEST)).unwrap(),
+            manifest,
+            "manifest not rewritten through the link"
+        );
+        // A dangling link is refused too, and its target is
+        // not created.
+        write(&src.join("beta/SKILL.md"), "b1");
+        let gone = dir.path().join("gone");
+        std::os::unix::fs::symlink(&gone, install.join("beta")).unwrap();
+        let err = sync_skills(&opts(&src, &install, &codex, &["beta"]), None).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(install.join("beta").is_symlink());
+        assert!(!gone.exists(), "dangling target not created");
+    }
+    #[test]
+    fn sync_refuses_non_directory_skill_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v1");
+        write(&install.join("alpha"), "mine");
+        let err = sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap_err();
+        assert!(err.to_string().contains("non-directory"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(install.join("alpha")).unwrap(),
+            "mine",
+            "pre-existing file untouched"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sync_allows_symlinked_install_root() {
+        // Only the skill directory itself is refused as a link;
+        // a symlinked install root (parent) is the user's chosen
+        // location and syncs normally.
+        let dir = tempfile::tempdir().unwrap();
+        let (src, codex) = (dir.path().join("src"), dir.path().join("codex"));
+        write(&src.join("alpha/SKILL.md"), "v1");
+        let real_root = dir.path().join("real-root");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let install = dir.path().join("install");
+        std::os::unix::fs::symlink(&real_root, &install).unwrap();
+        let r = sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        assert_eq!(r.processed_skills, 1);
+        assert_eq!(
+            std::fs::read_to_string(real_root.join("alpha/SKILL.md")).unwrap(),
+            "v1"
+        );
+        assert!(!real_root.join("alpha").is_symlink());
+        assert!(real_root
+            .join("alpha")
+            .join(MANAGED_FILES_MANIFEST)
+            .exists());
     }
     #[test]
     fn remove_skill_all_targets_and_missing_ok() {
