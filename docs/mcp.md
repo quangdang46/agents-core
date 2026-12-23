@@ -148,12 +148,22 @@ until the turn settles); past either bound the create answers
 `resource_limit` and creates no agent. Routed creates are admitted
 by the destination daemon under its long-RPC caps instead.
 Responses queue to the writer under a 64 MiB byte budget:
-each line charges its length before enqueue and the charge
-releases only after the write settles, so a slow client
-backpressures dispatch instead of pinning queued responses
-whose tasks already ended. A single response over the
-64 MiB cap is replaced by a small `-32603` `resource_limit:`
-error (null id) rather than queued or truncated. Responses
+each request's lines charge their total length before
+enqueue and the charge releases only after the last write
+settles, so a slow client backpressures dispatch instead
+of pinning queued responses whose tasks already ended.
+A response over 64 KiB only try-charges: if the remaining
+budget cannot cover it at once, it is dropped and replaced
+by a small `-32603` `resource_limit:` error (null id)
+instead of being held in memory waiting for budget — with
+32 requests in flight, waiting senders could otherwise pin
+far more than the queue budget itself. Small responses and
+the replacement error still wait to charge, so dispatch
+backpressure is unchanged for them; a `list_changed`
+notification ahead of a shed response is still delivered
+first. A single response over the 64 MiB cap is replaced
+by the same small error rather than queued or truncated.
+Responses
 are written in 64 KiB
 chunks under a 30 s no-progress deadline per chunk; a client
 that stops reading stdout trips it, in-flight tasks are
