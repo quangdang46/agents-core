@@ -198,11 +198,12 @@ const MANIFEST_ENV_OVERRIDE_KEYS: &[&str] = &[
 ];
 
 /// Manifest `env` keys that redirect code loading, an interpreter,
-/// a shell, or TLS trust for the plugin process or anything it
-/// spawns. Loader prefixes (`LD_`, `DYLD_`) and the `GIT_` prefix
-/// are matched separately; interpreter keys are exact so benign
-/// runtime flags (`PYTHONUNBUFFERED`, `NODE_ENV`, `RUST_LOG`)
-/// stay allowed.
+/// a shell, TLS trust, network egress, a credential agent, a
+/// helper program, or a tool's config for the plugin process or
+/// anything it spawns. Loader prefixes (`LD_`, `DYLD_`), the
+/// `GIT_` prefix, and `LUA_INIT_*` are matched separately;
+/// interpreter keys are exact so benign runtime flags
+/// (`PYTHONUNBUFFERED`, `NODE_ENV`, `RUST_LOG`) stay allowed.
 const MANIFEST_ENV_INJECTION_KEYS: &[&str] = &[
     // Shell startup / word-splitting / xtrace.
     "ENV",
@@ -242,6 +243,8 @@ const MANIFEST_ENV_INJECTION_KEYS: &[&str] = &[
     "PHP_INI_SCAN_DIR",
     "LUA_PATH",
     "LUA_CPATH",
+    // `LUA_INIT_*` (versioned, e.g. `LUA_INIT_5_4`) is a prefix
+    // match in `manifest_env_denial`.
     "LUA_INIT",
     // Java / Go / Rust toolchains.
     "JAVA_TOOL_OPTIONS",
@@ -264,7 +267,32 @@ const MANIFEST_ENV_INJECTION_KEYS: &[&str] = &[
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
     "OPENSSL_MODULES",
+    // Engine/module loading and iconv converter modules execute
+    // native code on TLS / charset conversion in subprocesses.
+    "OPENSSL_ENGINES",
+    "GCONV_PATH",
     "CURL_HOME",
+    // Proxy egress redirection (lowercase spellings are covered
+    // by the case-insensitive match). `NO_PROXY` alone only
+    // widens a bypass list, but it belongs to the same knob.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    // Credential-agent socket and tool config/home redirection:
+    // a plugin must not point subprocesses at an attacker-chosen
+    // SSH agent, container daemon, cluster, keyring, or AWS
+    // config (which can carry credential-process commands).
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "KUBECONFIG",
+    "GNUPGHOME",
+    "AWS_CONFIG_FILE",
+    // Helper programs other tools execute on the plugin's behalf.
+    "BROWSER",
+    "EDITOR",
+    "LESSOPEN",
     // Forge CLIs a plugin may spawn (their tokens are secret
     // keys below; these redirect the CLI itself).
     "GH_HOST",
@@ -348,8 +376,11 @@ fn manifest_env_denial(upper: &str) -> Option<&'static str> {
     if upper.starts_with("GIT_") {
         return Some("can redirect git");
     }
-    if MANIFEST_ENV_INJECTION_KEYS.contains(&upper) {
-        return Some("can redirect an interpreter, a shell, or TLS trust");
+    if MANIFEST_ENV_INJECTION_KEYS.contains(&upper) || upper.starts_with("LUA_INIT_") {
+        return Some(
+            "can redirect an interpreter, a shell, TLS trust, a proxy, \
+             a credential agent, a helper program, or a tool config",
+        );
     }
     if manifest_env_key_is_secret(upper) {
         return Some("looks secret-bearing");
@@ -1386,6 +1417,11 @@ mod tests {
             "LC_ALL",
             "lower_case_mode",
             "_LEADING_UNDERSCORE",
+            // Near misses of the exact/prefix denylist below.
+            "LUA_INITX",
+            "EDITORIAL_MODE",
+            "BROWSER_MODE",
+            "MY_PROXY_MODE",
         ] {
             assert!(
                 manifest_with_env(&[(key, "x")]).is_ok(),
@@ -1505,7 +1541,28 @@ mod tests {
             "GOFLAGS",
             "RUSTFLAGS",
             "LUA_INIT",
+            "LUA_INIT_5_4",
+            "lua_init_5_4",
             "PHPRC",
+            // Proxy egress, credential agent, tool config/home,
+            // helper programs, native module loading.
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "FTP_PROXY",
+            "NO_PROXY",
+            "no_proxy",
+            "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+            "KUBECONFIG",
+            "GNUPGHOME",
+            "AWS_CONFIG_FILE",
+            "BROWSER",
+            "EDITOR",
+            "LESSOPEN",
+            "OPENSSL_ENGINES",
+            "GCONV_PATH",
         ] {
             assert!(
                 manifest_with_env(&[(key, "x")]).is_err(),

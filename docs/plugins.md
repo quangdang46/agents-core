@@ -117,8 +117,15 @@ local `.git/config` sets a redirect or execute-on-fetch/checkout key
 `filter.*.clean`/`smudge`/`process`, `merge.*.driver`,
 `diff.*.textconv`/`command`, `include.path`, and kin) is refused
 before any fetch or checkout runs it; your global git config is not
-inspected. Git error output in start failures is credential-redacted
-and length-bounded. Registry sources are not implemented; unknown
+inspected. The same refusal covers fetch-shape and partial-clone
+keys — `remote.*.mirror`/`prune`/`tagOpt`,
+`submodule.*.fetchRecurseSubmodules`, `extensions.partialClone`,
+`remote.*.promisor`/`partialCloneFilter`, and the http/https
+transport keys (`proxySSL*`, `sslCRLFile`, `pinnedPubkey`, bare and
+per-URL) — and a `remote.*.fetch` refspec other than the canonical
+one a plain clone writes (`+refs/heads/*:refs/remotes/<name>/*`),
+which is the one value an existing checkout may keep. Git error
+output in start failures is credential-redacted and length-bounded. Registry sources are not implemented; unknown
 `source` values are rejected at startup with a log line.
 
 Scaffold and validate without the daemon (neither needs
@@ -209,9 +216,16 @@ duplicate `env` keys differing only by case are rejected.
     plus `XDG_*`;
   - loader, interpreter, shell, and TLS-trust redirection:
     `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`,
-    `SSL_CERT_FILE`, and similar (benign flags such as
+    `LUA_INIT`/`LUA_INIT_*`, `SSL_CERT_FILE`, `OPENSSL_ENGINES`,
+    `GCONV_PATH`, and similar (benign flags such as
     `PYTHONUNBUFFERED`, `NODE_ENV`, and `RUST_LOG` pass);
-  - `GIT_*` and forge-CLI redirection (`GH_HOST`, `GH_CONFIG_DIR`).
+  - `GIT_*` and forge-CLI redirection (`GH_HOST`, `GH_CONFIG_DIR`);
+  - proxy egress (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+    `FTP_PROXY`, `NO_PROXY`), credential-agent and tool
+    config/home redirection (`SSH_AUTH_SOCK`, `DOCKER_HOST`,
+    `KUBECONFIG`, `GNUPGHOME`, `AWS_CONFIG_FILE`), and helper
+    programs other tools execute (`BROWSER`, `EDITOR`,
+    `LESSOPEN`).
   The child environment is built from scratch (`env_clear`), not
   inherited: only `PATH` (sanitized to absolute entries), `HOME`,
   `LANG`, `LC_ALL`, `TMPDIR`, and `USER` pass through from the
