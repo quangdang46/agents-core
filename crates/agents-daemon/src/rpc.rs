@@ -5838,7 +5838,12 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
 
 /// RPCs dispatched on a spawned task instead of inline on the
 /// connection reader: forge/plugin calls, provider catalog and
-/// usage reports, host forwarding, git status, the mutations
+/// usage reports, host forwarding, git status, the
+/// external-state-refreshing list reads (`agent.list`,
+/// `workspace.list`, `workspace.labels.list`: each merges
+/// secondary-process records on the blocking pool, and
+/// `workspace.list` additionally derives `forgeWeb` per
+/// workspace), the mutations
 /// that can block on provider/process/filesystem work
 /// (agent/workspace creation, archive/delete teardown, skills
 /// convergence, daemon config patch + provider reload), and
@@ -5861,6 +5866,17 @@ fn is_long_rpc(msg_type: &str) -> bool {
             msg_type,
             "provider.list.request"
                 | "usage.list_reports.request"
+                // Refreshing list reads (see fn docs): spawned
+                // under the caps + abort registration, so a
+                // slow merge / forgeWeb derivation cannot
+                // head-of-line block ping or sibling channels,
+                // and a list burst cannot queue unbounded on
+                // the blocking pool. Concurrent refreshes
+                // single-flight in the core, so the burst
+                // shares one fingerprint + merge.
+                | "agent.list.request"
+                | "workspace.list.request"
+                | "workspace.labels.list.request"
                 | "host.call.request"
                 | "host.probe.request"
                 | "workspace.git.status.request"
@@ -6043,7 +6059,11 @@ async fn dispatch_admitted(
     // block ping/reads/other channels on this connection. Responses
     // may be out of order; requestId correlates. Cap in-flight.
     // Ordering caveat (docs/rpc-index.md): a pipelined dependent
-    // call is not ordered behind a spawned one — agent.create ->
+    // call is not ordered behind a spawned one — a list read
+    // pipelined behind/before a mutation or another list is
+    // not ordered against it (await the list response when a
+    // following call must reflect exactly that snapshot),
+    // agent.create ->
     // agent.run, workspace.create -> agent.create, archive/delete
     // -> list, daemon.config.update -> config.get/provider.list,
     // agent.skills.* mutations -> get_status, and the flock-bound
@@ -13079,7 +13099,6 @@ mod bounds_tests {
             assert!(is_long_rpc(msg), "{msg} must spawn");
         }
         for msg in [
-            "agent.list.request",
             "schedule.list.request",
             "daemon.auth.principal.list.request",
             "agent.subscribe.request",
@@ -14199,6 +14218,100 @@ mod bounds_tests {
 
         evict_session_state(&session).await;
         wait_for_slots(&ctx, 2, 0).await;
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_list_does_not_block_ping() {
+        // `workspace.list` refreshes external state and
+        // derives `forgeWeb` per workspace (a git spawn plus
+        // an `ssh -G` alias resolution each here): as a long
+        // RPC it runs spawned under the caps, so a ping
+        // pipelined behind it answers first instead of
+        // head-of-line blocking on the connection reader.
+        let home = tempfile::tempdir().unwrap();
+        let ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        // Plant 16 workspaces a secondary process created,
+        // each a minimal git dir whose origin is a distinct
+        // SSH alias (distinct so alias caching cannot
+        // collapse the derivations into one spawn).
+        let mut records = Vec::new();
+        for i in 0..16 {
+            let ws = home.path().join(format!("ws-{i}"));
+            let git_dir = ws.join(".git");
+            std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+            std::fs::create_dir_all(git_dir.join("refs")).unwrap();
+            std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                git_dir.join("config"),
+                format!("[remote \"origin\"]\n\turl = git@list-ping-alias-{i}:me/repo.git\n"),
+            )
+            .unwrap();
+            records.push(json!({
+                "workspaceId": format!("ws-list-{i}"),
+                "projectId": "prj-list",
+                "cwd": ws.to_string_lossy(),
+                "kind": "directory",
+                "displayName": format!("ws-{i}"),
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+            }));
+        }
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join("workspaces.json"),
+            serde_json::to_string(&records).unwrap(),
+        )
+        .unwrap();
+
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [
+                PERM_WORKSPACE_READ.to_string(),
+                PERM_DAEMON_READ.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+        let mut channel = Out::channel(1 << 20);
+        dispatch_admitted(
+            &ctx,
+            &session,
+            &channel.out,
+            "workspace.list.request",
+            Some("r-list"),
+            &json!({}),
+        )
+        .await;
+        // The list holds one long-RPC slot while in flight.
+        assert_eq!(ctx.global_long_rpc_slots.available_permits(), 63);
+        dispatch_admitted(&ctx, &session, &channel.out, "ping", None, &json!({})).await;
+
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(30), channel.rx.recv())
+                .await
+                .expect("list and pong arrive")
+                .expect("outbound channel open");
+            if let Outbound::Text(text) = frame {
+                frames.push(serde_json::from_str::<Value>(&text).unwrap());
+            }
+        }
+        assert_eq!(
+            frames[0]["type"], "pong",
+            "ping blocked behind list: {frames:?}"
+        );
+        assert_eq!(frames[1]["type"], "workspace.list.response", "{frames:?}");
+        assert_eq!(frames[1]["requestId"], "r-list");
+        assert_eq!(
+            frames[1]["payload"]["workspaces"].as_array().map(Vec::len),
+            Some(16),
+            "{frames:?}"
+        );
+        // Slot released once the list settles.
+        wait_for_slots(&ctx, 64, 0).await;
         let _ = ctx.core.stop().await;
     }
 
@@ -16191,6 +16304,12 @@ mod hostlink_daemon_tests {
             "plugin.reload.request",
             "provider.list.request",
             "usage.list_reports.request",
+            // Refreshing list reads: external-state merge
+            // (plus per-workspace forgeWeb on workspace.list)
+            // must not head-of-line block the reader.
+            "agent.list.request",
+            "workspace.list.request",
+            "workspace.labels.list.request",
             "host.call.request",
             "host.probe.request",
             "workspace.git.status.request",
@@ -16250,10 +16369,8 @@ mod hostlink_daemon_tests {
         }
         for msg_type in [
             "ping",
-            "agent.list.request",
             "agent.subscribe.request",
             "daemon.config.get.request",
-            "workspace.list.request",
             "workspace.recovery.inspect.request",
             // Admission-acknowledged: dispatch is the core's
             // spawned drain, admission itself is bounded work.
@@ -16263,7 +16380,6 @@ mod hostlink_daemon_tests {
             "agent.queue.withdraw.request",
             "schedule.list.request",
             "host.list.request",
-            "workspace.labels.list.request",
         ] {
             assert!(!is_long_rpc(msg_type), "{msg_type} stays inline");
         }
