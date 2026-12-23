@@ -671,6 +671,65 @@ pub struct MspSession {
     backfill_timeout: Duration,
 }
 
+/// Retained-byte budget shared by backfill `pending` and
+/// collected page events (the transport channel's 64 MiB).
+const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Charge one collected page event against the backfill
+/// retained budget. Retained, not serialized: a dense event
+/// (`[0,0,…]`, two serialized bytes per element) pins a full
+/// `Value` slot per element, so serialized charging let a
+/// page far under the 64 MiB budget retain many times it.
+/// The walk caps at the remaining budget, so refusing costs
+/// a bounded prefix walk. `None` = over budget.
+fn charge_backfill_event(retained_bytes: usize, event: &Value) -> Option<usize> {
+    let remaining = MAX_BACKFILL_BYTES.checked_sub(retained_bytes)?;
+    let charge = agents_core::retained_len_capped(event, remaining);
+    (charge <= remaining).then_some(retained_bytes + charge)
+}
+
+/// Charge one incoming message buffered into backfill
+/// `pending` against the same retained budget, method, params,
+/// and (for requests) the retained id included — the same
+/// dense-`Value` undercount as [`charge_backfill_event`]
+/// applied to a params tree moved out of the byte-bounded
+/// transport channel (which released its transport charge;
+/// only the shared parse guard travelled with it, at 8x this
+/// budget). Components charge sequentially against the
+/// remaining budget so an over-budget component stops the
+/// walk. `None` = over budget.
+fn charge_backfill_incoming(retained_bytes: usize, msg: &JsonRpcIncoming) -> Option<usize> {
+    let remaining = MAX_BACKFILL_BYTES.checked_sub(retained_bytes)?;
+    // Sequential per-component charging against what is
+    // left: each walk caps at the remaining budget.
+    fn charge_value(left: &mut usize, value: &Value) -> bool {
+        let charge = agents_core::retained_len_capped(value, *left);
+        if charge > *left {
+            return false;
+        }
+        *left -= charge;
+        true
+    }
+    let mut left = remaining;
+    let method = match msg {
+        JsonRpcIncoming::Notification { method, .. } | JsonRpcIncoming::Request { method, .. } => {
+            method
+        }
+    };
+    let method_charge = agents_core::retained_len_capped(method, left);
+    if method_charge > left {
+        return None;
+    }
+    left -= method_charge;
+    let fits = match msg {
+        JsonRpcIncoming::Notification { params, .. } => charge_value(&mut left, params),
+        JsonRpcIncoming::Request { id, params, .. } => {
+            charge_value(&mut left, params) && charge_value(&mut left, id)
+        }
+    };
+    fits.then_some(MAX_BACKFILL_BYTES - left)
+}
+
 impl MspSession {
     fn timeline_event(&self, turn_id: &str, kind: agents_core::TimelineKind) -> AgentStreamEvent {
         crate::common::timeline_event("muse", turn_id, kind)
@@ -699,17 +758,19 @@ impl MspSession {
         // be 100 MiB, and moving a message from the
         // byte-bounded transport channel into `pending`
         // released its transport charge. Retained pending +
-        // collected bytes share the transport's 64 MiB
-        // budget; overflow is a provider error.
-        const MAX_BACKFILL_BYTES: usize = 64 * 1024 * 1024;
-        fn incoming_bytes(msg: &JsonRpcIncoming) -> usize {
-            let (method, params) = match msg {
-                JsonRpcIncoming::Notification { method, params, .. } => (method, params),
-                JsonRpcIncoming::Request { method, params, .. } => (method, params),
-            };
-            method.len() + agents_core::serialized_len_capped(params, MAX_BACKFILL_BYTES)
+        // collected events share the transport's 64 MiB
+        // budget, charged per retained node
+        // (`charge_backfill_incoming` / `charge_backfill_event`),
+        // not per serialized byte; overflow is a provider
+        // error. Pending carried in from an earlier backfill
+        // charges against the same budget before any page is
+        // requested.
+        let mut retained_bytes: usize = 0;
+        for msg in pending.iter() {
+            retained_bytes = charge_backfill_incoming(retained_bytes, msg).ok_or_else(|| {
+                AgentsError::provider("muse", "incoming flood during view backfill")
+            })?;
         }
-        let mut retained_bytes: usize = pending.iter().map(incoming_bytes).sum();
         let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
         let mut collected = Vec::new();
         for _ in 0..MAX_BACKFILL_PAGES {
@@ -730,7 +791,7 @@ impl MspSession {
                 }),
                 self.backfill_timeout,
             ));
-            let page = loop {
+            let mut page = loop {
                 if self.cancelled.load(Ordering::SeqCst) {
                     // Dropping page_fut removes its pending
                     // waiter; a late page response then
@@ -757,16 +818,14 @@ impl MspSession {
                     },
                     msg = timeout(Duration::from_millis(RECV_TICK_MS), incoming.recv()) => match msg {
                         Ok(Some(msg)) => {
-                            retained_bytes =
-                                retained_bytes.saturating_add(incoming_bytes(&msg));
-                            if pending.len() >= MAX_PENDING_INCOMING
-                                || retained_bytes > MAX_BACKFILL_BYTES
-                            {
+                            let charged = charge_backfill_incoming(retained_bytes, &msg);
+                            if pending.len() >= MAX_PENDING_INCOMING || charged.is_none() {
                                 return Err(AgentsError::provider(
                                     "muse",
                                     "incoming flood during view backfill",
                                 ));
                             }
+                            retained_bytes = charged.unwrap();
                             pending.push_back(msg);
                         }
                         Ok(None) => {
@@ -782,18 +841,19 @@ impl MspSession {
                     },
                 }
             };
-            if let Some(events) = page.get("events").and_then(|v| v.as_array()) {
-                for event in events {
-                    retained_bytes = retained_bytes.saturating_add(
-                        agents_core::serialized_len_capped(event, MAX_BACKFILL_BYTES),
-                    );
-                    if retained_bytes > MAX_BACKFILL_BYTES {
-                        return Err(AgentsError::provider(
-                            "muse",
-                            "view backfill byte cap exceeded",
-                        ));
-                    }
-                    collected.push(event.clone());
+            if let Some(events) = page.get_mut("events").and_then(|v| v.as_array_mut()) {
+                for event in events.iter_mut() {
+                    // Charge before taking: an over-budget
+                    // event refuses with the page dropped
+                    // whole, never half-collected. Taking by
+                    // value (no clone) keeps the page tree and
+                    // the collected tree from pinning the same
+                    // event twice while the page is alive.
+                    retained_bytes =
+                        charge_backfill_event(retained_bytes, event).ok_or_else(|| {
+                            AgentsError::provider("muse", "view backfill byte cap exceeded")
+                        })?;
+                    collected.push(std::mem::take(event));
                 }
                 if collected.len() > MAX_BACKFILL_EVENTS {
                     return Err(AgentsError::provider(
@@ -1482,6 +1542,53 @@ mod tests {
     }
 
     #[test]
+    fn backfill_charges_dense_values_by_retained_not_serialized() {
+        // 10k zeros: ~20 KiB serialized, ~640 KiB retained.
+        // With 100 KiB of budget left both a collected event
+        // and a pending incoming carrying it must refuse —
+        // serialized charging admitted both.
+        let dense = Value::Array(vec![Value::from(0); 10_000]);
+        assert!(
+            agents_core::serialized_len_capped(&dense, usize::MAX) < 100 * 1024,
+            "serialized fits the remaining budget"
+        );
+        let retained = MAX_BACKFILL_BYTES - 100 * 1024;
+        assert_eq!(charge_backfill_event(retained, &dense), None);
+        let guard = agents_core::parse_budget::ParseBudget::new(1024)
+            .try_acquire(1)
+            .unwrap();
+        let incoming = JsonRpcIncoming::Notification {
+            method: "session/tokenUsage".into(),
+            params: dense.clone(),
+            guard,
+        };
+        assert_eq!(charge_backfill_incoming(retained, &incoming), None);
+        // A request's retained id charges too: dense id,
+        // trivial params, same remaining budget.
+        let guard = agents_core::parse_budget::ParseBudget::new(1024)
+            .try_acquire(1)
+            .unwrap();
+        let incoming = JsonRpcIncoming::Request {
+            id: dense,
+            method: "approval/request".into(),
+            params: json!({}),
+            guard,
+        };
+        assert_eq!(charge_backfill_incoming(retained, &incoming), None);
+        // String-heavy payloads charge near content size and
+        // still fit the same remaining budget.
+        let text = json!({ "text": "x".repeat(50 * 1024) });
+        let charged = charge_backfill_event(retained, &text).expect("text event fits");
+        assert!(charged > retained + 50 * 1024, "{charged}");
+        assert!(charged <= MAX_BACKFILL_BYTES, "{charged}");
+        // Already over budget refuses without walking.
+        assert_eq!(
+            charge_backfill_event(MAX_BACKFILL_BYTES + 1, &json!(0)),
+            None
+        );
+    }
+
+    #[test]
     fn session_start_params_shape() {
         let params = session_start_params("/work", Some("m1"));
         assert_eq!(params["workspaceRoot"], "/work");
@@ -1974,6 +2081,42 @@ done
         assert!(!canceled && failed, "canceled={canceled} failed={failed}");
         assert!(session.is_dead(), "timed-out backfill must mark dead");
         assert!(session.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn backfill_dense_page_event_refuses_by_retained_charge() {
+        // One page event of 1.1M zeros: ~2.2 MiB serialized
+        // (far under the 64 MiB backfill budget) but ~70 MiB
+        // retained. Serialized charging collected it; the
+        // retained charge refuses the backfill.
+        let mock_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}]*' | sed 's/"id"://')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"disposition\":\"started\",\"turnId\":\"turn-1\"}}"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"view/gap","params":{"sessionId":"ses_1","after":"cur-1"}}'
+      ;;
+    *'"method":"view/page"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}]*' | sed 's/"id"://')
+      awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"events\":[[0", id; for (i = 1; i < 1100000; i++) printf ",0"; printf "]],\"nextCursor\":null}}\n" }'
+      ;;
+  esac
+done
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(dir.path(), "mock-muse.sh", mock_script);
+        let session = msp_manual_session(&script, crate::SETUP_RPC_TIMEOUT).await;
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let err = tokio::time::timeout(Duration::from_secs(15), session.run("hi", &tx))
+            .await
+            .expect("dense backfill must settle bounded")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("view backfill byte cap exceeded"),
+            "{err}"
+        );
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
