@@ -4480,6 +4480,8 @@ struct StdioBounds {
     parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
     writer_deadline: std::time::Duration,
     catalog_poll_interval: std::time::Duration,
+    writer_queue_bytes: usize,
+    max_response_bytes: usize,
 }
 
 impl StdioBounds {
@@ -4490,6 +4492,8 @@ impl StdioBounds {
             parse_budget: agents_core::parse_budget::shared_parse_budget(),
             writer_deadline: STDIO_WRITER_PROGRESS_DEADLINE,
             catalog_poll_interval: CATALOG_POLL_INTERVAL,
+            writer_queue_bytes: MAX_STDIO_WRITER_QUEUE_BYTES,
+            max_response_bytes: MAX_STDIO_RESPONSE_BYTES,
         }
     }
 }
@@ -4533,6 +4537,81 @@ const MAX_STDIO_IN_FLIGHT_BYTE_UNITS: u32 = 128;
 /// it. On expiry the writer signals close and in-flight
 /// tasks are aborted instead of settling into a dead pipe.
 const STDIO_WRITER_PROGRESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Byte budget for lines queued to (or being written by) the
+/// stdio writer, matching the daemon's 64 MiB per-connection
+/// outbound budget. The writer channel's count bound alone
+/// (64) let 64 unbounded response strings pin memory behind a
+/// slow client while their tasks had already ended and
+/// released the in-flight/request-byte permits at enqueue, so
+/// new requests kept dispatching into the same queue. Each
+/// line now charges its length against this budget before
+/// enqueue and the charge travels with the line, released
+/// only after the write settles (or the queued line is
+/// dropped unwritten on close). A sender that cannot charge
+/// waits holding its in-flight permits, so dispatch
+/// backpressures instead of the queue growing.
+const MAX_STDIO_WRITER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest single response/notification line accepted into
+/// the writer queue: one maximum response fits the queue
+/// budget alone, and anything larger is replaced by a small
+/// `resource_limit` error (null id — the line is opaque at
+/// the writer, and recovering the id would mean re-parsing
+/// the oversize line being refused, the same trade as the
+/// pre-parse budget refusal) instead of being queued or
+/// truncated into invalid JSON.
+const MAX_STDIO_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One line queued to the stdio writer with its byte-budget
+/// charge. The writer drops the charge only after the write
+/// settles; dropping the queued line unwritten (writer
+/// closed) releases it too.
+struct QueuedWriterLine {
+    line: String,
+    _charge: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Charge `line.len()` against the writer byte budget, then
+/// enqueue it for the writer. An over-cap line is replaced
+/// by the small `resource_limit` error above before charging.
+/// Returns `false` when the writer is gone. Cancel-safe: if
+/// the caller abandons the future (close signal), no line is
+/// queued and any charge already acquired drops with it.
+async fn enqueue_writer_line(
+    tx: &tokio::sync::mpsc::Sender<QueuedWriterLine>,
+    budget: &Arc<tokio::sync::Semaphore>,
+    writer_queue_bytes: usize,
+    max_response_bytes: usize,
+    line: String,
+) -> bool {
+    // A line larger than the whole queue budget could never
+    // charge, so the effective cap never exceeds it.
+    let cap = max_response_bytes.min(writer_queue_bytes).max(1);
+    let line = if line.len() > cap {
+        error_response(
+            None,
+            -32603,
+            &format!(
+                "resource_limit: response exceeds the {cap} byte stdio response cap; narrow the request"
+            ),
+        )
+    } else {
+        line
+    };
+    // The replacement error is a small constant; if a test
+    // injects a queue budget below even that, charge the
+    // whole budget rather than waiting for permits that can
+    // never exist.
+    let charge = line.len().clamp(1, writer_queue_bytes.max(1)) as u32;
+    let Ok(charge) = budget.clone().acquire_many_owned(charge).await else {
+        return false;
+    };
+    tx.send(QueuedWriterLine {
+        line,
+        _charge: charge,
+    })
+    .await
+    .is_ok()
+}
 
 /// Write one response line in chunks, each bounded by the
 /// no-progress deadline (see
@@ -5018,7 +5097,16 @@ impl McpServer {
             parse_budget,
             writer_deadline,
             catalog_poll_interval,
+            writer_queue_bytes,
+            max_response_bytes,
         } = bounds;
+        let writer_queue_bytes = writer_queue_bytes.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        // Byte budget for the writer queue (see
+        // MAX_STDIO_WRITER_QUEUE_BYTES): senders charge each
+        // line's length before enqueue, the charge travels
+        // with the line, and the writer releases it only
+        // after the write settles.
+        let writer_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(writer_queue_bytes));
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
@@ -5033,7 +5121,7 @@ impl McpServer {
             watch: self.watch.clone(),
             catalog_refresh: self.catalog_refresh.clone(),
         });
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedWriterLine>(64);
         // Close signal: if the client closed stdout (EPIPE on
         // write) or stopped reading it (writer progress
         // deadline) the reader must stop too — otherwise serve
@@ -5043,11 +5131,18 @@ impl McpServer {
         // never exits.
         let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
         let writer = tokio::spawn(async move {
-            while let Some(response) = rx.recv().await {
-                if write_response_with_progress_deadline(&mut stdout, &response, writer_deadline)
-                    .await
-                    .is_err()
-                {
+            while let Some(queued) = rx.recv().await {
+                let result = write_response_with_progress_deadline(
+                    &mut stdout,
+                    &queued.line,
+                    writer_deadline,
+                )
+                .await;
+                // Release the line's byte charge only now the
+                // write has settled — not at enqueue, when the
+                // sending task ended.
+                drop(queued);
+                if result.is_err() {
                     let _ = close_tx.send(true);
                     break;
                 }
@@ -5070,6 +5165,7 @@ impl McpServer {
         let catalog_watcher = if server.executor.catalog_can_change() {
             let server = server.clone();
             let tx = tx.clone();
+            let writer_budget = writer_budget.clone();
             let mut close_rx = close_rx.clone();
             Some(tokio::spawn(async move {
                 let mut interval = tokio::time::interval(catalog_poll_interval);
@@ -5085,9 +5181,15 @@ impl McpServer {
                     if announce {
                         tokio::select! {
                             biased;
-                            _ = close_rx.changed() => break,
-                            result = tx.send(tools_list_changed_notification()) => {
-                                if result.is_err() {
+                            _ = close_rx.wait_for(|closed| *closed) => break,
+                            sent = enqueue_writer_line(
+                                &tx,
+                                &writer_budget,
+                                writer_queue_bytes,
+                                max_response_bytes,
+                                tools_list_changed_notification(),
+                            ) => {
+                                if !sent {
                                     break;
                                 }
                             }
@@ -5152,16 +5254,22 @@ impl McpServer {
                         result = agents_core::line_reader::discard_until_newline(&mut reader) => result?,
                     }
                     // Select on close: a stalled writer fills
-                    // the response channel, and this send must
-                    // not park the reader past the writer's
-                    // progress deadline.
+                    // the writer byte budget, and charging this
+                    // send must not park the reader past the
+                    // writer's progress deadline.
                     tokio::select! {
                         biased;
-                        _ = close_rx.changed() => {
+                        _ = close_rx.wait_for(|closed| *closed) => {
                             client_closed = true;
                             break;
                         }
-                        _ = tx.send(error_response(None, -32700, "line exceeds 100 MiB cap")) => {}
+                        _ = enqueue_writer_line(
+                            &tx,
+                            &writer_budget,
+                            writer_queue_bytes,
+                            max_response_bytes,
+                            error_response(None, -32700, "line exceeds 100 MiB cap"),
+                        ) => {}
                     }
                     continue;
                 }
@@ -5191,6 +5299,8 @@ impl McpServer {
             };
             let server = server.clone();
             let tx = tx.clone();
+            let writer_budget = writer_budget.clone();
+            let mut task_close_rx = close_rx.clone();
             let parse_budget = parse_budget.clone();
             tasks.spawn(async move {
                 let _permit = permit;
@@ -5199,8 +5309,30 @@ impl McpServer {
                     .handle_request_with_budget(&trimmed, &parse_budget)
                     .await;
                 for line in notifications.into_iter().chain(response) {
-                    if tx.send(line).await.is_err() {
-                        break;
+                    // Charge the line against the writer byte
+                    // budget before enqueue; the charge then
+                    // travels with the line and releases after
+                    // the write, so this task ending (and
+                    // releasing its in-flight permits) no
+                    // longer frees budget for unbounded queued
+                    // responses. Waiting to charge holds the
+                    // in-flight permits, backpressuring
+                    // dispatch; a dead writer closes instead
+                    // of parking the task on the budget.
+                    tokio::select! {
+                        biased;
+                        _ = task_close_rx.wait_for(|closed| *closed) => break,
+                        sent = enqueue_writer_line(
+                            &tx,
+                            &writer_budget,
+                            writer_queue_bytes,
+                            max_response_bytes,
+                            line,
+                        ) => {
+                            if !sent {
+                                break;
+                            }
+                        }
                     }
                 }
             });
@@ -5780,6 +5912,260 @@ mod tests {
             .expect("serve must exit bounded when the client stops reading")
             .unwrap();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn writer_line_charge_held_until_queued_line_dropped() {
+        // The charge is taken before enqueue and released
+        // only when the queued line drops (the writer drops
+        // it after the write settles): a second line of the
+        // same size cannot charge while the first is queued.
+        let budget = Arc::new(tokio::sync::Semaphore::new(100));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedWriterLine>(4);
+        assert!(
+            enqueue_writer_line(&tx, &budget, 100, 100, "x".repeat(100)).await,
+            "first line charges the whole budget"
+        );
+        assert_eq!(budget.available_permits(), 0);
+        let second = tokio::spawn({
+            let tx = tx.clone();
+            let budget = budget.clone();
+            async move { enqueue_writer_line(&tx, &budget, 100, 100, "y".repeat(100)).await }
+        });
+        let mut second = second;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
+            "second line charged while the first was still queued"
+        );
+        let queued = rx.recv().await.unwrap();
+        assert_eq!(
+            budget.available_permits(),
+            0,
+            "receiving the line must not release its charge"
+        );
+        drop(queued);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut second)
+                .await
+                .expect("second line must charge once the first drops")
+                .unwrap()
+        );
+        assert_eq!(
+            budget.available_permits(),
+            0,
+            "second line holds its charge"
+        );
+        drop(rx.recv().await.unwrap());
+        assert_eq!(budget.available_permits(), 100, "charge leaked");
+    }
+
+    #[tokio::test]
+    async fn stdio_writer_byte_budget_backpressures_dispatch_until_write() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        struct PadExecutor {
+            entered: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl ToolExecutor for PadExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "pad": "x".repeat(500) }))
+            }
+        }
+        // Writer gated shut until the test opens it: queued
+        // responses cannot drain, so the byte budget — not
+        // the channel count — must stop further dispatch.
+        struct GatedWriter {
+            open: Arc<AtomicBool>,
+            waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+            written: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl tokio::io::AsyncWrite for GatedWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if !self.open.load(Ordering::SeqCst) {
+                    *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                    return std::task::Poll::Pending;
+                }
+                self.written.lock().unwrap().extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let request = |id: usize| {
+            json!({
+                "jsonrpc": "2.0", "id": format!("req-{id:02}"), "method": "tools/call",
+                "params": { "name": "list_agents", "arguments": {} }
+            })
+            .to_string()
+        };
+        // Measure one response line, then size the queue
+        // budget to hold exactly two of them.
+        let probe = McpServer::new(Arc::new(PadExecutor {
+            entered: Arc::new(AtomicUsize::new(0)),
+        }));
+        let line_len = probe.handle_request(&request(0)).await.unwrap().len();
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let server = McpServer::new(Arc::new(PadExecutor {
+            entered: entered.clone(),
+        }));
+        let open = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(std::sync::Mutex::new(None));
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (gate_open, gate_waker, gate_written) = (open.clone(), waker.clone(), written.clone());
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    GatedWriter {
+                        open,
+                        waker,
+                        written,
+                    },
+                    StdioBounds {
+                        max_in_flight: 2,
+                        writer_queue_bytes: 2 * line_len,
+                        max_response_bytes: 4 * line_len,
+                        ..StdioBounds::production()
+                    },
+                )
+                .await
+        });
+        for id in 0..8 {
+            client_in
+                .write_all(format!("{}\n", request(id)).as_bytes())
+                .await
+                .unwrap();
+        }
+        // Two responses charge the whole queue budget (one
+        // being written, one queued) and their tasks end;
+        // the next two dispatch and block charging, holding
+        // both in-flight permits. Dispatch then stalls:
+        // before the byte charge, all eight enqueued into
+        // the count-64 channel and released their permits.
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            4,
+            "writer queue bytes did not backpressure dispatch"
+        );
+        // Open the gate: writes settle, charges release, the
+        // rest dispatch and answer.
+        gate_open.store(true, Ordering::SeqCst);
+        if let Some(waker) = gate_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        client_in.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must drain once the writer opens")
+            .unwrap()
+            .unwrap();
+        assert_eq!(entered.load(Ordering::SeqCst), 8);
+        let written = gate_written.lock().unwrap();
+        let mut ids: Vec<String> = String::from_utf8_lossy(&written)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let resp: Value = serde_json::from_str(line).unwrap();
+                assert!(resp.get("result").is_some(), "{resp}");
+                resp["id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids.len(), 8, "{ids:?}");
+        assert_eq!(ids[0], "req-00");
+        assert_eq!(ids[7], "req-07");
+    }
+
+    #[tokio::test]
+    async fn stdio_oversize_response_replaced_by_resource_limit_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct PadExecutor;
+        #[async_trait]
+        impl ToolExecutor for PadExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                Ok(json!({ "pad": "x".repeat(4096) }))
+            }
+        }
+        let server = McpServer::new(Arc::new(PadExecutor));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    StdioBounds {
+                        writer_queue_bytes: 8192,
+                        max_response_bytes: 1024,
+                        ..StdioBounds::production()
+                    },
+                )
+                .await
+        });
+        let mut responses = BufReader::new(client_out).lines();
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_agents\",\"arguments\":{}}}\n",
+            )
+            .await
+            .unwrap();
+        let line = responses.next_line().await.unwrap().unwrap();
+        assert!(
+            line.len() <= 1024,
+            "oversize line queued: {} bytes",
+            line.len()
+        );
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["error"]["code"], -32603, "{resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("resource_limit:")),
+            "{resp}"
+        );
+        assert!(resp["id"].is_null(), "{resp}");
+        // The queue is not poisoned: a normal response still
+        // charges, writes, and releases.
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let resp: Value =
+            serde_json::from_str(&responses.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp["id"], 2, "{resp}");
+        assert!(resp.get("result").is_some(), "{resp}");
+        client_in.shutdown().await.unwrap();
+        serve.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -122,7 +122,14 @@ plus a shared-parse-budget charge for the retained prompt, both held
 until the turn settles); past either bound the create answers
 `resource_limit` and creates no agent. Routed creates are admitted
 by the destination daemon under its long-RPC caps instead.
-Responses are written in 64 KiB
+Responses queue to the writer under a 64 MiB byte budget:
+each line charges its length before enqueue and the charge
+releases only after the write settles, so a slow client
+backpressures dispatch instead of pinning queued responses
+whose tasks already ended. A single response over the
+64 MiB cap is replaced by a small `-32603` `resource_limit:`
+error (null id) rather than queued or truncated. Responses
+are written in 64 KiB
 chunks under a 30 s no-progress deadline per chunk; a client
 that stops reading stdout trips it, in-flight tasks are
 aborted, and the server exits instead of hanging on the dead
