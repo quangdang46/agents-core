@@ -36052,9 +36052,9 @@ mod stream_output_batch_tests {
 mod mirror_global_budget_tests {
     use super::*;
 
-    /// One appended row: 1000 text bytes + 256 overhead in
-    /// the mirror's approximate accounting.
-    const ROW_BYTES: usize = 1256;
+    /// One appended row: 1000 text bytes + 618 overhead in
+    /// the mirror's retained-size accounting.
+    const ROW_BYTES: usize = 1618;
 
     async fn started_core_with_budget(budget: usize) -> (AgentsCore, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
@@ -36116,22 +36116,22 @@ mod mirror_global_budget_tests {
     }
 
     /// Per-agent caps alone let N agents retain N × 32 MiB.
-    /// With a 6000-byte global budget, three agents appending
-    /// four 1256-byte rows each (15072 bytes total) must
+    /// With a 7000-byte global budget, three agents appending
+    /// four 1618-byte rows each (19416 bytes total) must
     /// settle at or under the budget, evicting oldest rows
     /// from the largest mirror first (ties: smallest agent
     /// id) and always keeping each agent's newest rows.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn global_budget_bounds_total_retained_mirror_bytes() {
-        let (core, _home) = started_core_with_budget(6000).await;
+        let (core, _home) = started_core_with_budget(7000).await;
         append_rows(&core, "agent-a", 4).await;
         append_rows(&core, "agent-b", 4).await;
         append_rows(&core, "agent-c", 4).await;
         let total = total_retained(&core).await;
         assert!(
-            total <= 6000,
-            "retained mirror bytes {total} exceed the 6000-byte global budget"
+            total <= 7000,
+            "retained mirror bytes {total} exceed the 7000-byte global budget"
         );
         assert_eq!(total, 4 * ROW_BYTES, "four rows survive the budget");
         assert_eq!(kept_indices(&core, "agent-a").await, vec![3]);
@@ -36170,7 +36170,7 @@ mod mirror_global_budget_tests {
         let mut projections: HashMap<String, TimelineProjection> = HashMap::new();
         projections.insert("agent-a".into(), stored_projection("agent-a", 2));
         projections.insert("agent-z".into(), stored_projection("agent-z", 6));
-        enforce_global_mirror_budget(&mut projections, 9000);
+        enforce_global_mirror_budget(&mut projections, 11500);
         assert_eq!(kept_seqs(&projections["agent-a"]), vec![1, 2]);
         assert_eq!(kept_seqs(&projections["agent-z"]), vec![2, 3, 4, 5, 6]);
         // Tie at 4 rows each: agent-a (smallest id) trims.
@@ -36178,7 +36178,7 @@ mod mirror_global_budget_tests {
         projections.insert("agent-b".into(), stored_projection("agent-b", 4));
         projections.insert("agent-a".into(), stored_projection("agent-a", 4));
         projections.insert("agent-c".into(), stored_projection("agent-c", 2));
-        enforce_global_mirror_budget(&mut projections, 10000);
+        enforce_global_mirror_budget(&mut projections, 12000);
         assert_eq!(kept_seqs(&projections["agent-a"]), vec![4]);
         assert_eq!(kept_seqs(&projections["agent-b"]), vec![1, 2, 3, 4]);
         assert_eq!(kept_seqs(&projections["agent-c"]), vec![1, 2]);
@@ -36209,7 +36209,7 @@ mod mirror_global_budget_tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn evicted_agent_still_reads_durable_timeline_and_appends() {
-        let (core, _home) = started_core_with_budget(6000).await;
+        let (core, _home) = started_core_with_budget(7000).await;
         append_rows(&core, "agent-a", 4).await;
         append_rows(&core, "agent-b", 4).await;
         assert_eq!(kept_indices(&core, "agent-a").await, vec![2, 3]);
@@ -36240,7 +36240,7 @@ mod mirror_global_budget_tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn fold_growth_triggers_global_eviction() {
-        let (core, _home) = started_core_with_budget(3000).await;
+        let (core, _home) = started_core_with_budget(4500).await;
         append_rows(&core, "agent-a", 2).await;
         core.append_timeline_item(
             "agent-b",
@@ -36253,7 +36253,7 @@ mod mirror_global_budget_tests {
             ),
         )
         .await;
-        assert_eq!(total_retained(&core).await, 2 * ROW_BYTES + 356);
+        assert_eq!(total_retained(&core).await, 2 * ROW_BYTES + 718);
         core.append_timeline_item(
             "agent-b",
             TimelineItem::new(
@@ -36274,7 +36274,7 @@ mod mirror_global_budget_tests {
             TimelineKind::AssistantMessage { text, .. } => assert_eq!(text.len(), 2100),
             other => panic!("unexpected row kind {other:?}"),
         }
-        assert_eq!(total_retained(&core).await, ROW_BYTES + 2356);
+        assert_eq!(total_retained(&core).await, ROW_BYTES + 2718);
         core.stop().await.unwrap();
     }
 
@@ -36285,7 +36285,7 @@ mod mirror_global_budget_tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn global_budget_holds_on_jsonl_fallback() {
-        let (core, _home) = started_core_with_budget(6000).await;
+        let (core, _home) = started_core_with_budget(7000).await;
         *core.inner.sqlite_timeline.lock().await = None;
         append_rows(&core, "agent-a", 4).await;
         append_rows(&core, "agent-b", 4).await;

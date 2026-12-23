@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Notify};
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
-/// Queued-byte budget for the event ring, charged on serialized
-/// event size. 64 MiB is the scale the daemon outbound, turn-event,
+/// Queued-byte budget for the event ring, charged on retained
+/// event size (per node). 64 MiB is the scale the daemon outbound, turn-event,
 /// and provider-incoming budgets already use; the count cap alone
 /// let 1024 large stream/subagent/background-work payloads pin far
 /// more. A single event over the budget is retained alone (older
@@ -87,34 +87,53 @@ impl CoreEvent {
     }
 }
 
-/// Serialized-size charge for one event: the payload that
-/// dominates its memory.
+/// Retained-size charge for one event, per node (see
+/// `crate::provider::retained_len_capped`): serialized length
+/// undercounted a dense subagent/background-work `Value` by
+/// an order of magnitude, so the ring could pin far past its
+/// byte budget. Capped at the budget: a single event over it
+/// charges the `budget + 1` sentinel and is retained alone.
 fn event_bytes(event: &CoreEvent) -> usize {
+    // `CoreEvent` itself is not `Serialize`; charge the id
+    // plus the payload each variant retains. The match is
+    // exhaustive so a new payload variant cannot silently
+    // charge as a bare id.
+    use crate::provider::retained_len_capped;
     match event {
         CoreEvent::AgentStream { agent_id, event } => {
-            agent_id.len() + crate::provider::serialized_len_capped(event, 64 * 1024 * 1024)
+            retained_len_capped(agent_id, EVENT_CHANNEL_BYTES_BUDGET)
+                .saturating_add(crate::provider::stream_event_retained_len_capped(
+                    event,
+                    EVENT_CHANNEL_BYTES_BUDGET,
+                ))
+                .min(EVENT_CHANNEL_BYTES_BUDGET + 1)
         }
         CoreEvent::ProviderSubagent { agent_id, event } => {
-            agent_id.len() + crate::provider::value_serialized_len(event)
+            retained_len_capped(&(agent_id, event), EVENT_CHANNEL_BYTES_BUDGET)
         }
         CoreEvent::BackgroundWork { agent_id, items } => {
-            agent_id.len()
-                + items
-                    .as_ref()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .map(crate::provider::value_serialized_len)
-                            .sum::<usize>()
-                    })
-                    .unwrap_or(0)
+            retained_len_capped(&(agent_id, items), EVENT_CHANNEL_BYTES_BUDGET)
         }
         CoreEvent::WorkspaceGitStatus {
             workspace_id,
             status,
-        } => workspace_id.len() + crate::provider::serialized_len_capped(status, 64 * 1024 * 1024),
-        CoreEvent::Attention { agent_id, reason } => agent_id.len() + reason.len() + 64,
-        other => other.agent_id().map(str::len).unwrap_or(0) + 64,
+        } => retained_len_capped(&(workspace_id, status), EVENT_CHANNEL_BYTES_BUDGET),
+        CoreEvent::Attention { agent_id, reason } => {
+            retained_len_capped(&(agent_id, reason), EVENT_CHANNEL_BYTES_BUDGET)
+        }
+        CoreEvent::TimelineRetirement {
+            agent_id,
+            retire_from_seq,
+            seq,
+        } => retained_len_capped(
+            &(agent_id, retire_from_seq, seq),
+            EVENT_CHANNEL_BYTES_BUDGET,
+        ),
+        CoreEvent::AgentState { agent_id }
+        | CoreEvent::AgentRemoved { agent_id }
+        | CoreEvent::QueueChanged { agent_id } => {
+            retained_len_capped(agent_id, EVENT_CHANNEL_BYTES_BUDGET)
+        }
     }
 }
 
@@ -598,14 +617,14 @@ mod tests {
 
     #[tokio::test]
     async fn byte_budget_evicts_oldest_and_reports_lagged() {
-        // ~110 serialized bytes per event, 250-byte budget: the
+        // ~553 retained bytes per event, 1200-byte budget: the
         // third publish evicts the first.
-        let bus = EventBus::with_limits(1024, 250);
+        let bus = EventBus::with_limits(1024, 1200);
         let mut rx = bus.subscribe();
         bus.publish(big_stream("a", 100));
         bus.publish(big_stream("a", 100));
         bus.publish(big_stream("a", 100));
-        assert!(bus.queued_bytes() <= 250, "queued {}", bus.queued_bytes());
+        assert!(bus.queued_bytes() <= 1200, "queued {}", bus.queued_bytes());
         match rx.recv().await {
             Err(broadcast::error::RecvError::Lagged(1)) => {}
             other => panic!("expected Lagged(1), got {other:?}"),
@@ -617,6 +636,37 @@ mod tests {
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test]
+    async fn dense_value_event_charges_retained_not_serialized() {
+        // 10k zeros serialize to ~20 KiB but retain ~640 KiB
+        // of node slots: two such events cannot share a
+        // 700 KiB ring even though their serialized form fits
+        // many times over.
+        let dense = || CoreEvent::ProviderSubagent {
+            agent_id: "a".into(),
+            event: serde_json::Value::Array(vec![serde_json::Value::from(0); 10_000]),
+        };
+        assert!(event_bytes(&dense()) >= 10_000 * 64);
+        let bus = EventBus::with_limits(1024, 700 * 1024);
+        let mut rx = bus.subscribe();
+        bus.publish(dense());
+        bus.publish(dense());
+        assert!(
+            matches!(rx.recv().await, Err(broadcast::error::RecvError::Lagged(1))),
+            "first dense event evicted by retained charge"
+        );
+        assert!(rx.recv().await.is_ok());
+        // Background-work items charge the same way.
+        let work = CoreEvent::BackgroundWork {
+            agent_id: "a".into(),
+            items: Some(vec![serde_json::Value::Array(vec![
+                serde_json::Value::Null;
+                10_000
+            ])]),
+        };
+        assert!(event_bytes(&work) >= 10_000 * 64);
     }
 
     #[tokio::test]

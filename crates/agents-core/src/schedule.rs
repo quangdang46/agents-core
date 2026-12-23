@@ -99,12 +99,14 @@ fn bound_run_text(text: &mut Option<String>) {
 pub fn validate_schedule_admission(schedule: &Schedule) -> Result<()> {
     let headroom = MAX_SCHEDULE_RUNS_KEPT * (2 * MAX_SCHEDULE_RUN_TEXT_BYTES + 512);
     let limit = (crate::MAX_STATE_FILE_BYTES as usize).saturating_sub(headroom);
-    let size = serde_json::to_vec(schedule)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX);
+    // Capped counting measure: serialize-to-measure allocated
+    // a full copy of an over-limit record just to refuse it.
+    // Past the limit the exact size is not computed, so the
+    // error names the limit, not a fabricated exact size.
+    let size = crate::provider::serialized_len_capped(schedule, limit);
     if size > limit {
         return Err(AgentsError::InvalidConfig(format!(
-            "schedule record is {size} bytes serialized, over the {limit} byte admission limit (state-file cap minus run-history headroom)"
+            "schedule record is over the {limit} byte admission limit serialized (state-file cap minus run-history headroom)"
         )));
     }
     Ok(())
@@ -1035,7 +1037,11 @@ mod tests {
         // within the prompt cap) leaves no run-history headroom.
         let mut big = schedule_at_t0();
         big.prompt = "x".repeat(MAX_SCHEDULE_PROMPT_BYTES);
-        assert!(validate_schedule_admission(&big).is_err());
+        let err = validate_schedule_admission(&big).unwrap_err();
+        assert!(
+            err.to_string().contains("over the") && err.to_string().contains("admission limit"),
+            "{err}"
+        );
         assert!(validate_schedule_admission(&schedule_at_t0()).is_ok());
         // Cadence load validation shapes.
         assert!(ScheduleCadence::Every { every_ms: 0 }.validate().is_err());

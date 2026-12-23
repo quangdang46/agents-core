@@ -890,7 +890,8 @@ impl AgentStreamEvent {
 /// instead of buffering without bound.
 pub const TURN_EVENT_CHANNEL_CAPACITY: usize = 4096;
 /// Byte budget for queued (not yet drained) turn events, measured
-/// on the serialized event. Same 64 MiB scale as the daemon's
+/// on the retained event (per node, see `retained_len_capped`).
+/// Same 64 MiB scale as the daemon's
 /// outbound socket budget: one turn may not pin more than that in
 /// the core while its consumer is behind.
 pub const TURN_EVENT_QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
@@ -932,19 +933,19 @@ pub fn bound_permission_request(request: &mut AgentPermissionRequest) {
     if let Some(description) = &request.description {
         request.description = Some(bound_permission_field(description));
     }
+    // Capped counting measure: serialize-to-measure allocated
+    // a full copy of a payload that may be ~100 MiB just to
+    // learn it is over a 64 KiB bound.
     if let Some(input) = &request.input {
-        let size = serde_json::to_vec(input)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        if size > MAX_PERMISSION_PAYLOAD_BYTES {
+        if serialized_len_capped(input, MAX_PERMISSION_PAYLOAD_BYTES) > MAX_PERMISSION_PAYLOAD_BYTES
+        {
             request.input = None;
         }
     }
     if let Some(detail) = &request.detail {
-        let size = serde_json::to_vec(detail)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        if size > MAX_PERMISSION_PAYLOAD_BYTES {
+        if serialized_len_capped(detail, MAX_PERMISSION_PAYLOAD_BYTES)
+            > MAX_PERMISSION_PAYLOAD_BYTES
+        {
             request.detail = None;
         }
     }
@@ -1046,9 +1047,11 @@ impl AgentEventSink {
         if self.shared.overflowed.load(Ordering::SeqCst) && !bypass_budget {
             return Err(AgentEventSendError(Box::new(event)));
         }
-        // Serialized size is the accounting unit: it tracks the
-        // payload strings/values that dominate event memory.
-        let bytes = serialized_len_capped(&event, self.shared.budget_bytes);
+        // Retained size is the accounting unit, charged per
+        // node: serialized length undercounts a dense `Value`
+        // payload (two bytes per element on the wire, a full
+        // node slot retained) by an order of magnitude.
+        let bytes = stream_event_retained_len_capped(&event, self.shared.budget_bytes);
         let prev = self.shared.queued_bytes.fetch_add(bytes, Ordering::SeqCst);
         if !bypass_budget && prev.saturating_add(bytes) > self.shared.budget_bytes {
             self.shared.queued_bytes.fetch_sub(bytes, Ordering::SeqCst);
@@ -1919,39 +1922,347 @@ pub fn serialized_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usiz
     }
 }
 
-/// Structural serialized-length estimate for a JSON value
-/// (exact for structure, >= for escaped strings), no alloc.
-pub(crate) fn value_serialized_len(value: &serde_json::Value) -> usize {
-    use serde_json::Value;
-    match value {
-        Value::Null => 4,
-        Value::Bool(b) => {
-            if *b {
-                4
+/// Retained-size estimate for a value kept in memory, charged
+/// per node instead of per serialized byte: a dense `Value`
+/// (`[0,0,…]`, two serialized bytes per element) retains a
+/// 24–32 B slot per element plus container capacity slack, so
+/// charging serialized length let node-dense payloads pin many
+/// times their byte budget in the timeline mirror, the event
+/// ring, and the turn channel. The charges mirror
+/// `parse_budget`'s node/container costs so every retained
+/// account in the core prices a node the same way. A counting
+/// serializer walks the value without allocating; traversal
+/// aborts once `cap` is exceeded (returns the `cap + 1`
+/// sentinel), so pricing an over-budget payload costs a
+/// bounded prefix walk. Struct field names are `&'static str`
+/// and charge nothing; map keys are owned strings and charge
+/// like any other string node. Do not pass a type carrying
+/// `#[serde(flatten)]` (e.g. `TimelineItem`): serde buffers
+/// flattened fields into a cloned `Content` tree, which
+/// would allocate the payload this walk exists to avoid
+/// copying — charge such a type field by field instead
+/// (see `crate::timeline::approx_item_bytes_capped`).
+pub(crate) fn retained_len_capped<T: serde::Serialize>(value: &T, cap: usize) -> usize {
+    /// Per scalar/string node: the slot plus allocation slack.
+    const NODE_BYTES: usize = 64;
+    /// Per container (seq/map/struct/tuple) on top of children.
+    const CONTAINER_BYTES: usize = 128;
+
+    #[derive(Debug)]
+    struct OverCap;
+    impl std::fmt::Display for OverCap {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("retained length over cap")
+        }
+    }
+    impl std::error::Error for OverCap {}
+    impl serde::ser::Error for OverCap {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            OverCap
+        }
+    }
+
+    struct Counter {
+        count: usize,
+        cap: usize,
+    }
+    impl Counter {
+        fn charge(&mut self, bytes: usize) -> std::result::Result<(), OverCap> {
+            self.count = self.count.saturating_add(bytes);
+            if self.count > self.cap {
+                Err(OverCap)
             } else {
-                5
+                Ok(())
             }
         }
-        Value::Number(n) => n.to_string().len(),
-        Value::String(text) => {
-            2 + text.len()
-                + text
-                    .bytes()
-                    .filter(|b| matches!(b, b'"' | b'\\') || *b < 0x20)
-                    .count()
-                    * 5
+        fn node(&mut self) -> std::result::Result<(), OverCap> {
+            self.charge(NODE_BYTES)
         }
-        Value::Array(items) => {
-            2 + items.iter().map(value_serialized_len).sum::<usize>()
-                + items.len().saturating_sub(1)
+        fn container(&mut self) -> std::result::Result<(), OverCap> {
+            self.charge(CONTAINER_BYTES)
         }
-        Value::Object(map) => {
-            2 + map
-                .iter()
-                .map(|(k, v)| k.len() + 3 + value_serialized_len(v))
-                .sum::<usize>()
-                + map.len().saturating_sub(1)
+    }
+
+    struct Retained<'a>(&'a mut Counter);
+
+    macro_rules! scalar {
+        ($($method:ident : $ty:ty),* $(,)?) => {$(
+            fn $method(self, _: $ty) -> std::result::Result<(), OverCap> {
+                self.0.node()
+            }
+        )*};
+    }
+
+    impl<'a> serde::Serializer for Retained<'a> {
+        type Ok = ();
+        type Error = OverCap;
+        type SerializeSeq = Compound<'a>;
+        type SerializeTuple = Compound<'a>;
+        type SerializeTupleStruct = Compound<'a>;
+        type SerializeTupleVariant = Compound<'a>;
+        type SerializeMap = Compound<'a>;
+        type SerializeStruct = Compound<'a>;
+        type SerializeStructVariant = Compound<'a>;
+
+        scalar! {
+            serialize_bool: bool,
+            serialize_i8: i8, serialize_i16: i16,
+            serialize_i32: i32, serialize_i64: i64,
+            serialize_i128: i128,
+            serialize_u8: u8, serialize_u16: u16,
+            serialize_u32: u32, serialize_u64: u64,
+            serialize_u128: u128,
+            serialize_f32: f32, serialize_f64: f64,
+            serialize_char: char
         }
+
+        fn serialize_str(self, value: &str) -> std::result::Result<(), OverCap> {
+            self.0.charge(NODE_BYTES.saturating_add(value.len()))
+        }
+        fn serialize_bytes(self, value: &[u8]) -> std::result::Result<(), OverCap> {
+            self.0.charge(NODE_BYTES.saturating_add(value.len()))
+        }
+        fn serialize_none(self) -> std::result::Result<(), OverCap> {
+            self.0.node()
+        }
+        fn serialize_some<T: ?Sized + serde::Serialize>(
+            self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            // The `Option` slot is the inner value's slot.
+            value.serialize(Retained(self.0))
+        }
+        fn serialize_unit(self) -> std::result::Result<(), OverCap> {
+            self.0.node()
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> std::result::Result<(), OverCap> {
+            self.0.node()
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> std::result::Result<(), OverCap> {
+            self.0.node()
+        }
+        fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(self.0))
+        }
+        fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(self.0))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_tuple(self, _: usize) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_map(self, _: Option<usize>) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Compound<'a>, OverCap> {
+            self.0.container()?;
+            Ok(Compound(self.0))
+        }
+        fn is_human_readable(&self) -> bool {
+            true
+        }
+    }
+
+    struct Compound<'a>(&'a mut Counter);
+
+    impl serde::ser::SerializeSeq for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_element<T: ?Sized + serde::Serialize>(
+            &mut self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTuple for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_element<T: ?Sized + serde::Serialize>(
+            &mut self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTupleStruct for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeTupleVariant for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeMap for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_key<T: ?Sized + serde::Serialize>(
+            &mut self,
+            key: &T,
+        ) -> std::result::Result<(), OverCap> {
+            key.serialize(Retained(&mut *self.0))
+        }
+        fn serialize_value<T: ?Sized + serde::Serialize>(
+            &mut self,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeStruct for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            _: &'static str,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+    impl serde::ser::SerializeStructVariant for Compound<'_> {
+        type Ok = ();
+        type Error = OverCap;
+        fn serialize_field<T: ?Sized + serde::Serialize>(
+            &mut self,
+            _: &'static str,
+            value: &T,
+        ) -> std::result::Result<(), OverCap> {
+            value.serialize(Retained(&mut *self.0))
+        }
+        fn end(self) -> std::result::Result<(), OverCap> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter { count: 0, cap };
+    match value.serialize(Retained(&mut counter)) {
+        Ok(()) => counter.count,
+        Err(_) if counter.count > cap => cap.saturating_add(1),
+        Err(_) => usize::MAX / 2,
+    }
+}
+
+/// Retained charge for one stream event. The `Timeline`
+/// variant charges its item field by field
+/// ([`crate::timeline::approx_item_bytes_capped`]) because
+/// the item's flattened kind would clone through serde's
+/// flatten buffering; every other variant's fields contain
+/// no flatten and charge through the counting serializer.
+/// The match is exhaustive so a new variant cannot silently
+/// charge as a bare provider string.
+pub(crate) fn stream_event_retained_len_capped(event: &AgentStreamEvent, cap: usize) -> usize {
+    match event {
+        AgentStreamEvent::Timeline {
+            item,
+            provider,
+            turn_id,
+            timestamp,
+            turn_metrics,
+        } => {
+            let total = 128usize
+                .saturating_add(crate::timeline::approx_item_bytes_capped(item, cap))
+                .saturating_add(retained_len_capped(provider, cap))
+                .saturating_add(retained_len_capped(turn_id, cap))
+                .saturating_add(retained_len_capped(timestamp, cap))
+                .saturating_add(retained_len_capped(turn_metrics, cap));
+            total.min(cap.saturating_add(1))
+        }
+        AgentStreamEvent::ThreadStarted { .. }
+        | AgentStreamEvent::TurnStarted { .. }
+        | AgentStreamEvent::TurnCompleted { .. }
+        | AgentStreamEvent::TurnFailed { .. }
+        | AgentStreamEvent::TurnCanceled { .. }
+        | AgentStreamEvent::UsageUpdated { .. }
+        | AgentStreamEvent::SessionMetricsUpdated { .. }
+        | AgentStreamEvent::ModeChanged { .. }
+        | AgentStreamEvent::PermissionRequested { .. }
+        | AgentStreamEvent::PermissionResolved { .. }
+        | AgentStreamEvent::AttentionRequired { .. }
+        | AgentStreamEvent::ProviderSubagent { .. }
+        | AgentStreamEvent::BackgroundWork { .. } => retained_len_capped(event, cap),
     }
 }
 
@@ -2523,15 +2834,16 @@ mod tests {
 
     #[tokio::test]
     async fn event_sink_byte_budget_overflow_and_drain_releases() {
-        // Budget fits roughly two 1 KiB events, not three.
-        let (sink, _rx) = agent_event_channel_with_limits(16, 2600);
+        // Budget fits two 1 KiB-text events at retained size
+        // (~2.4 KiB each with per-node charges), not three.
+        let (sink, _rx) = agent_event_channel_with_limits(16, 5200);
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         assert!(sink.send(timeline_text("x".repeat(1024))).is_err());
         assert!(sink.overflowed());
 
         // Without overflow, draining releases budget for more.
-        let (sink, mut rx) = agent_event_channel_with_limits(16, 2600);
+        let (sink, mut rx) = agent_event_channel_with_limits(16, 5200);
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         assert!(rx.recv().await.is_some());
@@ -2539,9 +2851,101 @@ mod tests {
         assert!(!sink.overflowed());
     }
 
+    #[test]
+    fn retained_len_capped_charges_dense_value_per_node() {
+        // Number-dense: two serialized bytes per element, a
+        // full node slot retained per element.
+        let dense = Value::Array(vec![Value::from(0); 10_000]);
+        let serialized = serialized_len_capped(&dense, usize::MAX);
+        let retained = retained_len_capped(&dense, usize::MAX);
+        assert!(serialized < 21_000, "serialized {serialized}");
+        assert!(retained >= 10_000 * 64, "retained {retained}");
+        assert!(retained > serialized * 16, "{retained} vs {serialized}");
+        // Object-dense: keys are owned strings, charged too.
+        let object = Value::Object((0..1_000).map(|i| (format!("k{i}"), Value::Null)).collect());
+        assert!(retained_len_capped(&object, usize::MAX) >= 1_000 * 128);
+        // Empty containers still charge their container, so
+        // thousands of `[]` cannot pass as free.
+        let empties = Value::Array(vec![Value::Array(vec![]); 1_000]);
+        assert!(retained_len_capped(&empties, usize::MAX) >= 1_000 * 128);
+        // String-heavy charges track content, not node count.
+        let text = Value::String("x".repeat(10_000));
+        let retained = retained_len_capped(&text, usize::MAX);
+        assert!((10_000..10_200).contains(&retained), "retained {retained}");
+        // Over cap: the `cap + 1` sentinel, traversal aborted.
+        assert_eq!(retained_len_capped(&dense, 1_000), 1_001);
+        // Typed containers charge per element as well.
+        let metrics: Vec<AgentMetric> = (0..100)
+            .map(|_| AgentMetric {
+                label: "l".into(),
+                value: "v".into(),
+                tooltip: None,
+            })
+            .collect();
+        assert!(retained_len_capped(&metrics, usize::MAX) >= 100 * 256);
+    }
+
+    #[tokio::test]
+    async fn event_sink_dense_value_charges_retained_not_serialized() {
+        // Serialized this event is ~20 KiB and would fit a
+        // 64 KiB budget three times over; retained it is
+        // ~640 KiB of node slots and must overflow at once.
+        let dense = AgentStreamEvent::ProviderSubagent {
+            provider: "mock".into(),
+            event: Value::Array(vec![Value::from(0); 10_000]),
+        };
+        assert!(serialized_len_capped(&dense, usize::MAX) < 64 * 1024);
+        let (sink, _rx) = agent_event_channel_with_limits(16, 64 * 1024);
+        assert!(sink.send(dense).is_err());
+        assert!(sink.overflowed());
+    }
+
+    #[test]
+    fn bound_permission_request_drops_oversize_payloads() {
+        let mut request = AgentPermissionRequest {
+            id: "p1".into(),
+            provider: "mock".into(),
+            name: "bash".into(),
+            kind: "tool".into(),
+            title: None,
+            description: None,
+            input: Some(HashMap::from([(
+                "command".to_string(),
+                Value::String("x".repeat(MAX_PERMISSION_PAYLOAD_BYTES)),
+            )])),
+            detail: Some(ToolCallDetail {
+                kind: "bash".into(),
+                name: "bash".into(),
+                title: None,
+                input: Some(Value::String("y".repeat(MAX_PERMISSION_PAYLOAD_BYTES))),
+                output: None,
+                status: None,
+            }),
+        };
+        bound_permission_request(&mut request);
+        assert!(request.input.is_none(), "oversize input dropped");
+        assert!(request.detail.is_none(), "oversize detail dropped");
+        // Within the bound both payloads survive untouched.
+        request.input = Some(HashMap::from([(
+            "command".to_string(),
+            Value::String("ls".into()),
+        )]));
+        request.detail = Some(ToolCallDetail {
+            kind: "bash".into(),
+            name: "bash".into(),
+            title: None,
+            input: Some(Value::String("ls".into())),
+            output: None,
+            status: None,
+        });
+        bound_permission_request(&mut request);
+        assert!(request.input.is_some());
+        assert!(request.detail.is_some());
+    }
+
     #[tokio::test]
     async fn event_sink_terminal_bypasses_byte_budget() {
-        let (sink, mut rx) = agent_event_channel_with_limits(16, 2600);
+        let (sink, mut rx) = agent_event_channel_with_limits(16, 5200);
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         sink.send(timeline_text("x".repeat(1024))).unwrap();
         // A terminal event past the byte budget still lands: the
