@@ -222,7 +222,10 @@ system), in a bounded cache, so repeated list/status reads do not
 respawn `git remote get-url origin` per workspace; a config change
 (stat-visible, including a same-length edit with a restored mtime)
 misses the cache, and configs using `include`/`includeIf`, git
-environment overrides, and credential-bearing URLs are never cached.
+environment overrides, and credential-bearing URLs (userinfo,
+query/fragment, scp-like passwords) are never cached. A transient
+git failure is never negative-cached either; only a definitive
+"no `origin`" (or non-git directory) is.
 Non-git workspaces, a missing `origin`, and remotes outside the
 recognized transports (local paths,
 `file://`, `git://`) publish no `forgeWeb`. SSH aliases resolve
