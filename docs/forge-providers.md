@@ -62,9 +62,14 @@ missing/non-directory cwd is an error, never a fallback to the
 daemon's directory.
 
 Explicit `--host` / RPC `host`: only `github.com` is accepted and
-pinned (`gh` host-qualified `--repo`, `api --hostname`); every
+pinned (`gh` host-qualified `--repo`, `api --hostname`), with the
+pinned host normalized (trimmed, lowercased, trailing dots dropped)
+in the `gh` argv regardless of pin/cancellation order; every
 other explicit host fails closed on all operations and forges,
-because `glab`/`tea` pinning is not wired/proven yet. Omit it to
+because `glab`/`tea` pinning is not wired/proven yet. Omit it (or
+send `host: null`, as with the other optional forge RPC fields
+`state`/`method`/`title`/`body`/`comment`/`deleteBranch`/`squash`,
+where `null` means absent) to
 use the operator-configured CLI default, including self-hosted
 instances the operator already authenticated to. The github.com
 token env keys (`GH_TOKEN`/`GITHUB_TOKEN`) ride along only when

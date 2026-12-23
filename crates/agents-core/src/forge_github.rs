@@ -289,6 +289,12 @@ fn qualify_repo(value: &str, host: &str) -> String {
 }
 
 pub fn pin_gh_args(args: &[String], host: &str) -> Vec<String> {
+    // Normalize here, not only in `pinned`: the argv pin must
+    // be the same host `pinned_host` records (trimmed,
+    // lowercased, trailing dots dropped) no matter which
+    // order pin/cancellation were applied in or whether a
+    // caller pre-normalized.
+    let host = &crate::forge::normalize_host(host);
     let mut out: Vec<String> = Vec::with_capacity(args.len() + 2);
     let mut i = 0;
     while i < args.len() {
@@ -391,10 +397,12 @@ impl GitHubClient {
             Arc::new(move |args: &[String], cwd: &Path| runner(&pin_gh_args(args, &host), cwd))
         };
         GitHubClient {
-            runner: pin(self.runner, host.to_string()),
-            cwd_runner: pin_cwd(self.cwd_runner, host.to_string()),
-            strip_runner: self.strip_runner.map(|r| pin(r, host.to_string())),
-            strip_cwd_runner: self.strip_cwd_runner.map(|r| pin_cwd(r, host.to_string())),
+            runner: pin(self.runner, pinned_host.clone()),
+            cwd_runner: pin_cwd(self.cwd_runner, pinned_host.clone()),
+            strip_runner: self.strip_runner.map(|r| pin(r, pinned_host.clone())),
+            strip_cwd_runner: self
+                .strip_cwd_runner
+                .map(|r| pin_cwd(r, pinned_host.clone())),
             pinned_host: Some(pinned_host),
             default_runners: self.default_runners,
             parse_budget: self.parse_budget,
@@ -1331,6 +1339,23 @@ mod tests {
         let client = client.pinned("github.com");
         let _ = client.pull_request("o/r", 9).unwrap();
         assert!(calls.lock().unwrap()[0].contains(&"github.com/o/r".to_string()));
+        // An unnormalized pin is normalized in argv (trim,
+        // case, trailing dots, BOM), not passed raw to `gh`.
+        assert_eq!(
+            pin_gh_args(
+                &v(&["pr", "view", "9", "--repo", "o/r"]),
+                "\u{feff}  GitHub.COM..  "
+            ),
+            v(&["pr", "view", "9", "--repo", "github.com/o/r"])
+        );
+        assert_eq!(
+            pin_gh_args(&v(&["api", "graphql"]), "  GHE.Corp.Example. "),
+            v(&["api", "--hostname", "ghe.corp.example", "graphql"])
+        );
+        let (client, calls) = mock_client();
+        let client = client.pinned("  GitHub.COM. ");
+        let _ = client.pull_request("o/r", 9).unwrap();
+        assert!(calls.lock().unwrap()[0].contains(&"github.com/o/r".to_string()));
     }
 
     #[test]
@@ -1365,10 +1390,11 @@ mod tests {
 
         // Pin first, then cancellation: a self-hosted pin still
         // selects the stripped runner and host-qualifies argv.
+        // The pin is normalized in argv in either order.
         let calls: Calls = Arc::default();
         let token = crate::subprocess::CancelToken::new();
         let client = make_client(&calls)
-            .pinned("ghe.corp.example")
+            .pinned("  GHE.Corp.Example. ")
             .with_cancellation(token.clone());
         client.repository("me/fork").unwrap();
         {
@@ -1384,12 +1410,15 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 1);
 
         // Cancellation first, then pin: github.com still
-        // selects the token-preserving runner.
+        // selects the token-preserving runner, with the pin
+        // normalized exactly as in the pin-first order above
+        // (previously this order passed the raw host to `gh`
+        // while pin-first re-pinned the normalized host).
         let calls: Calls = Arc::default();
         let token = crate::subprocess::CancelToken::new();
         let client = make_client(&calls)
             .with_cancellation(token)
-            .pinned("github.com");
+            .pinned("\u{feff}GitHub.COM..");
         client.repository("me/fork").unwrap();
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
