@@ -4072,6 +4072,41 @@ async fn agent_logs_subagent_id_capability_gated_child_page() {
     .await;
     assert_eq!(ran["payload"]["status"], "dispatched", "{ran}");
 
+    // `dispatched` only means the turn was admitted; the root
+    // user row is appended by the turn task. Under CI load the
+    // logs fetches below can run before that append lands and
+    // the root page comes back without "root prompt" (the
+    // child rows, seeded synchronously below, are already
+    // there). Wait for the real settled state -- agent idle
+    // with the root prompt row in the timeline -- before
+    // seeding/fetching, instead of racing the turn task.
+    let settle_deadline = Instant::now() + TIMEOUT;
+    loop {
+        let idle = core
+            .snapshot(&agent_id)
+            .map(|s| s.record.last_status == agents_core::AgentStatus::Idle)
+            .unwrap_or(false);
+        let root_row = core
+            .fetch_timeline(&agent_id, 0, 200)
+            .await
+            .iter()
+            .any(|row| {
+                matches!(
+                    &row.kind,
+                    agents_core::TimelineKind::UserMessage { text, .. }
+                        if text == "root prompt"
+                )
+            });
+        if idle && root_row {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "root turn never settled with its user row"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // Seed the child scope directly in the store (the
     // provider sidechain write path is covered core-side).
     {
