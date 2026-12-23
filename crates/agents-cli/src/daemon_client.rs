@@ -31,6 +31,65 @@ fn daemon_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConf
 const MAX_UPDATE_FRAMES: usize = 10_000;
 const MAX_UPDATE_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Cumulative ignored-frame caps for one daemon call, across
+/// the hello and response waits: frames this one-shot client
+/// does not consume (wrong `requestId`, unknown type, pre-
+/// `server_info` noise, Binary/Ping/Pong) were skipped
+/// uncounted, so a flooding daemon could burn unbounded CPU
+/// and bandwidth until the response deadline — each text
+/// frame up to the 100 MiB message cap, parsed in full
+/// before being dropped. Text frames charge their parse
+/// bytes (the guard's expansion estimate, dense frames
+/// included); Binary/Ping/Pong charge payload length. The
+/// caps mirror the update accumulation caps: generous for
+/// legitimate interleaved noise, finite against a flood.
+/// Exceeding either is an error, never a silent skip — the
+/// response, if it ever comes, is behind a flood this client
+/// will not wade through.
+const MAX_IGNORED_FRAMES: usize = 10_000;
+const MAX_IGNORED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Running ignored-frame account for one daemon call (see
+/// [`MAX_IGNORED_FRAMES`]). Limits are fields so tests can
+/// drive the flood paths with small caps against a fake
+/// daemon instead of sending 10k frames / 64 MiB.
+struct IgnoredFrameBudget {
+    frames: usize,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+impl IgnoredFrameBudget {
+    fn new() -> Self {
+        Self::with_limits(MAX_IGNORED_FRAMES, MAX_IGNORED_BYTES)
+    }
+
+    fn with_limits(max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            frames: 0,
+            bytes: 0,
+            max_frames,
+            max_bytes,
+        }
+    }
+
+    /// Charge one ignored frame of `bytes` charged size.
+    /// Exactly at either cap is admitted; past it errors.
+    fn charge(&mut self, bytes: usize) -> Result<(), agents_core::AgentsError> {
+        self.frames = self.frames.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.frames > self.max_frames || self.bytes > self.max_bytes {
+            return Err(err(format!(
+                "daemon sent too many ignored frames ({} frames / {} bytes; \
+                 budget {} frames / {} bytes)",
+                self.frames, self.bytes, self.max_frames, self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Charge one `.update` payload against the retained
 /// accumulation budget. The walk caps at the remaining
 /// budget, so refusing costs a bounded prefix walk. `None`
@@ -236,6 +295,29 @@ pub async fn call_daemon_gated_with_updates(
     feature: &str,
     response_timeout_secs: u64,
 ) -> Result<(Value, Vec<Value>), agents_core::AgentsError> {
+    call_daemon_gated_with_updates_budgeted(
+        home,
+        url,
+        rpc,
+        params,
+        feature,
+        response_timeout_secs,
+        IgnoredFrameBudget::new(),
+    )
+    .await
+}
+
+/// [`call_daemon_gated_with_updates`] with an explicit
+/// ignored-frame budget (tests drive small caps).
+async fn call_daemon_gated_with_updates_budgeted(
+    home: &Path,
+    url: &str,
+    rpc: &str,
+    params: Value,
+    feature: &str,
+    response_timeout_secs: u64,
+    mut ignored: IgnoredFrameBudget,
+) -> Result<(Value, Vec<Value>), agents_core::AgentsError> {
     validate_loopback_ws_url(url)?;
     let token = read_local_credential(home)?;
     let (mut ws, _) = tokio::time::timeout(
@@ -273,8 +355,14 @@ pub async fn call_daemon_gated_with_updates(
         }
         // Guard held while the frame is inspected; it
         // releases when the frame drops at the loop turn.
-        let (frame, _parse_guard) =
-            next_frame(&mut ws, deadline, "daemon hello (server_info)", 10_000).await?;
+        let (frame, parse_guard) = next_frame(
+            &mut ws,
+            deadline,
+            "daemon hello (server_info)",
+            10_000,
+            &mut ignored,
+        )
+        .await?;
         if frame["type"] == "hello.rejected" {
             return Err(err(format!(
                 "daemon rejected the local credential (stale credential file?): {}",
@@ -287,6 +375,12 @@ pub async fn call_daemon_gated_with_updates(
             }
             break;
         }
+        // Neither rejection nor server_info: ignored noise.
+        // The 100-frame hello cap above bounds count; this
+        // charges its parse bytes cumulatively with the
+        // response wait, so 100 near-cap frames cannot burn
+        // unbounded parse work before server_info.
+        ignored.charge(parse_guard.charged_bytes())?;
     }
     let request_id = format!("cli-{}-{}", std::process::id(), rpc);
     let mut body = params;
@@ -306,7 +400,7 @@ pub async fn call_daemon_gated_with_updates(
         // Guard held while the frame is processed below
         // (update charged + retained, or terminal payload
         // taken out); it releases when the frame drops.
-        let (mut frame, _parse_guard) = next_frame(
+        let (mut frame, parse_guard) = next_frame(
             &mut ws,
             deadline,
             &format!(
@@ -314,6 +408,7 @@ pub async fn call_daemon_gated_with_updates(
                  outcome unknown — check state before retrying)"
             ),
             response_timeout_secs.saturating_mul(1000),
+            &mut ignored,
         )
         .await?;
         // Take, never clone: cloning the inner message and
@@ -328,6 +423,9 @@ pub async fn call_daemon_gated_with_updates(
             frame
         };
         if inner["requestId"] != json!(request_id) {
+            // Not this call's frame: ignored, charged at its
+            // parse bytes against the cumulative budget.
+            ignored.charge(parse_guard.charged_bytes())?;
             continue;
         }
         if inner["type"] == "rpc_error" {
@@ -362,12 +460,18 @@ pub async fn call_daemon_gated_with_updates(
             strip_request_id(&mut payload);
             return Ok((payload, updates));
         }
+        // This call's requestId but a type it does not
+        // consume: ignored, charged like a wrong-id frame.
+        ignored.charge(parse_guard.charged_bytes())?;
     }
 }
 
 /// Next text frame, parsed under the shared parse budget
 /// (see [`parse_daemon_frame`]); the guard travels with the
-/// frame to the caller.
+/// frame to the caller. Non-text frames are ignored here,
+/// so they charge the caller's cumulative ignored-frame
+/// budget at payload length before being skipped (Ping is
+/// still answered with Pong).
 async fn next_frame(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -375,6 +479,7 @@ async fn next_frame(
     deadline: tokio::time::Instant,
     operation: &str,
     waited_ms: u64,
+    ignored: &mut IgnoredFrameBudget,
 ) -> Result<(Value, ParseGuard), agents_core::AgentsError> {
     loop {
         let message = tokio::time::timeout_at(deadline, ws.next())
@@ -390,10 +495,16 @@ async fn next_frame(
                 );
             }
             Message::Ping(payload) => {
+                ignored.charge(payload.len())?;
                 let _ = ws.send(Message::Pong(payload)).await;
             }
             Message::Close(_) => return Err(err("daemon closed the connection")),
-            _ => {}
+            Message::Binary(payload) | Message::Pong(payload) => {
+                ignored.charge(payload.len())?;
+            }
+            Message::Frame(frame) => {
+                ignored.charge(frame.payload().len())?;
+            }
         }
     }
 }
@@ -586,5 +697,198 @@ mod tests {
         std::fs::write(home.join("local-credential"), "x".repeat(4096)).unwrap();
         assert_eq!(read_local_credential(&home).unwrap().len(), 4096);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ignored_frame_budget_boundaries() {
+        assert_eq!(MAX_IGNORED_FRAMES, 10_000);
+        assert_eq!(MAX_IGNORED_BYTES, 64 * 1024 * 1024);
+        // Exactly at either cap is admitted; one past errors.
+        let mut budget = IgnoredFrameBudget::with_limits(2, 100);
+        budget.charge(60).unwrap();
+        budget.charge(40).unwrap();
+        let err = budget.charge(0).unwrap_err();
+        assert!(err.to_string().contains("ignored frames"), "{err}");
+        let mut budget = IgnoredFrameBudget::with_limits(10, 100);
+        budget.charge(100).unwrap();
+        assert!(budget.charge(1).is_err());
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeScript {
+        /// Ignored noise in both waits, exactly at the frame
+        /// cap, then update + response.
+        UnderCap,
+        /// Wrong-requestId flood past the frame cap.
+        OverCount,
+        /// One Binary frame past the byte cap.
+        OverBytes,
+        /// Wrong-requestId dense text: raw under the byte
+        /// cap, parse charge over it.
+        OverTextBytes,
+        /// Ignored text before server_info past the byte cap.
+        HelloOverBytes,
+    }
+
+    /// Assembled fake daemon: real WebSocket, scripted frames,
+    /// the real client path with small ignored-frame caps.
+    async fn fake_daemon_call(
+        script: FakeScript,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> Result<(Value, Vec<Value>), agents_core::AgentsError> {
+        let home = std::env::temp_dir().join(format!(
+            "agents-cli-ignored-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("local-credential"), "token-123").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = ws.next().await; // client hello
+            let server_info = json!({
+                "type": "session",
+                "message": { "type": "status", "payload": {
+                    "status": "server_info",
+                    "features": { "thing_feature": true },
+                }},
+            })
+            .to_string();
+            match script {
+                FakeScript::HelloOverBytes => {
+                    let noise = json!({ "type": "noise", "pad": "x".repeat(2048) });
+                    let _ = ws.send(Message::Text(noise.to_string().into())).await;
+                    let _ = ws.send(Message::Text(server_info.into())).await;
+                    return;
+                }
+                FakeScript::UnderCap => {
+                    // Hello-wait noise: Binary + unknown text.
+                    let _ = ws.send(Message::Binary(vec![1, 2, 3].into())).await;
+                    let _ = ws
+                        .send(Message::Text(json!({ "type": "noise" }).to_string().into()))
+                        .await;
+                }
+                _ => {}
+            }
+            let _ = ws.send(Message::Text(server_info.into())).await;
+            // Client request (skip any Pong).
+            let request_id = loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        break frame["requestId"].as_str().unwrap().to_string();
+                    }
+                    Some(Ok(_)) => continue,
+                    _ => return,
+                }
+            };
+            let wrong_id = json!({
+                "type": "thing.list.response",
+                "requestId": "someone-else",
+                "payload": {},
+            })
+            .to_string();
+            match script {
+                FakeScript::UnderCap => {
+                    // Wrong id, unknown type for this id, Ping,
+                    // Binary: with the two hello-wait frames
+                    // that is exactly the test's frame cap.
+                    let _ = ws.send(Message::Text(wrong_id.into())).await;
+                    let unknown = json!({
+                        "type": "thing.list.mystery",
+                        "requestId": request_id,
+                    });
+                    let _ = ws.send(Message::Text(unknown.to_string().into())).await;
+                    let _ = ws.send(Message::Ping(vec![9].into())).await;
+                    let _ = ws.send(Message::Binary(vec![4, 5].into())).await;
+                    let update = json!({
+                        "type": "thing.list.update",
+                        "requestId": request_id,
+                        "payload": { "row": 1, "requestId": request_id },
+                    });
+                    let _ = ws.send(Message::Text(update.to_string().into())).await;
+                }
+                FakeScript::OverCount => {
+                    for _ in 0..3 {
+                        let _ = ws.send(Message::Text(wrong_id.clone().into())).await;
+                    }
+                }
+                FakeScript::OverBytes => {
+                    let _ = ws.send(Message::Binary(vec![0u8; 2048].into())).await;
+                }
+                FakeScript::OverTextBytes => {
+                    // ~2 KiB raw, ~64 KiB parse charge.
+                    let dense = format!(
+                        "{{\"type\":\"thing.list.response\",\"requestId\":\"other\",\"pad\":[0{}]}}",
+                        ",0".repeat(999)
+                    );
+                    let _ = ws.send(Message::Text(dense.into())).await;
+                }
+                FakeScript::HelloOverBytes => unreachable!(),
+            }
+            let response = json!({
+                "type": "thing.list.response",
+                "requestId": request_id,
+                "payload": { "ok": true, "requestId": request_id },
+            });
+            let _ = ws.send(Message::Text(response.to_string().into())).await;
+        });
+        let result = call_daemon_gated_with_updates_budgeted(
+            &home,
+            &url,
+            "thing.list",
+            json!({}),
+            "thing_feature",
+            10,
+            IgnoredFrameBudget::with_limits(max_frames, max_bytes),
+        )
+        .await;
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&home);
+        result
+    }
+
+    #[tokio::test]
+    async fn ignored_frames_under_cap_still_deliver_response() {
+        // Six ignored frames (2 hello-wait + wrong-id +
+        // unknown-type + Ping + Binary) at a cap of six.
+        let (payload, updates) = fake_daemon_call(FakeScript::UnderCap, 6, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(payload, json!({ "ok": true }));
+        assert_eq!(updates, vec![json!({ "row": 1 })]);
+    }
+
+    #[tokio::test]
+    async fn ignored_frame_floods_over_cap_error() {
+        // Count cap: third wrong-id frame at a cap of two.
+        let err = fake_daemon_call(FakeScript::OverCount, 2, 64 * 1024)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ignored frames"), "{err}");
+        // Byte cap via Binary payload.
+        let err = fake_daemon_call(FakeScript::OverBytes, 100, 1024)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ignored frames"), "{err}");
+        // Byte cap via text parse charge, raw under the cap.
+        let err = fake_daemon_call(FakeScript::OverTextBytes, 100, 8192)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ignored frames"), "{err}");
+        // Hello wait charges cumulatively too: noise before
+        // server_info past the byte cap errors, never reaches
+        // the request.
+        let err = fake_daemon_call(FakeScript::HelloOverBytes, 100, 1024)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ignored frames"), "{err}");
     }
 }

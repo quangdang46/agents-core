@@ -3894,6 +3894,83 @@ async fn routed_producer_qualification_avoids_source_key_collision() {
 }
 
 #[tokio::test]
+async fn channel_envelope_null_optionals_count_as_absent() {
+    // A client that serializes unset optionals as null (as
+    // hello.sessionPermissions and envelope close already
+    // accept) must not be refused: sessionPermissions:null is
+    // no attenuation, originServerId/originProducer both null
+    // is no origin assertion. One null beside a value is
+    // still half an assertion and refused.
+    let daemon = start_daemon().await;
+    let mut owner = Client::connect(&daemon.url).await;
+    hello_local(&mut owner, &daemon.home).await;
+
+    // All three nulls plus a message: admitted and dispatched
+    // under the physical grants, no sourceId.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "nulls-a",
+            "sessionPermissions": null,
+            "originServerId": null,
+            "originProducer": null,
+            "message": { "type": "server.info.request", "requestId": "n1" },
+        }))
+        .await;
+    let info_frame = owner.next().await;
+    assert_eq!(info_frame["channelId"], "nulls-a", "frame: {info_frame}");
+    assert!(
+        info_frame["message"]["payload"].is_object(),
+        "frame: {info_frame}"
+    );
+    assert!(
+        info_frame["message"]["payload"].get("sourceId").is_none(),
+        "frame: {info_frame}"
+    );
+
+    // Bare admission with nulls reports admitted, no sourceId.
+    owner
+        .send(json!({
+            "type": "session",
+            "channelId": "nulls-b",
+            "sessionPermissions": null,
+            "originServerId": null,
+            "originProducer": null,
+        }))
+        .await;
+    let admitted = owner.next().await;
+    assert_eq!(admitted["admitted"], true, "frame: {admitted}");
+    assert!(admitted.get("sourceId").is_none(), "frame: {admitted}");
+
+    // Half-null origin, either side: refused, never guessed.
+    for envelope in [
+        json!({
+            "type": "session",
+            "channelId": "nulls-c",
+            "originServerId": "srv",
+            "originProducer": null,
+        }),
+        json!({
+            "type": "session",
+            "channelId": "nulls-d",
+            "originServerId": null,
+            "originProducer": "agent:x",
+        }),
+    ] {
+        owner.send(envelope).await;
+        let refused = owner.next().await;
+        assert_eq!(
+            refused["error"]["code"], "invalid_channel",
+            "frame: {refused}"
+        );
+    }
+
+    owner.close().await;
+    let _ = daemon.shutdown.send(());
+    daemon.serve.await.expect("serve task");
+}
+
+#[tokio::test]
 async fn hello_capabilities_gate_background_visibility_and_agent_steer() {
     // Stored hello capabilities (docs/agent-lifecycle.md): without
     // `background_agents` an inclusive agent list still excludes

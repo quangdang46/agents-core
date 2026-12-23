@@ -144,7 +144,7 @@ Saving a host grants no reverse access.
 A producer that registers a host through a routed API is qualified on B as
 `route:<B principal>:<A serverId>:<A producer>`, with each component percent-encoded. This namespace belongs to the authenticated link
 principal. An ordinary direct B consumer does not become that producer by supplying a source key.
-The optional `server_info.sourceId` reports this producer identity separately from the authenticated admission principal; direct sessions omit it. The forwarding daemon asserts the origin in the channel envelope (`originServerId` + `originProducer`, both or neither, 128 bytes each); B qualifies it under the link principal at channel admission, a channel never silently changes producer, and `host.add` inside the channel registers under the qualified producer.
+The optional `server_info.sourceId` reports this producer identity separately from the authenticated admission principal; direct sessions omit it. The forwarding daemon asserts the origin in the channel envelope (`originServerId` + `originProducer`, both or neither, 128 bytes each; `null` counts as absent on either field, as it does for the envelope's `sessionPermissions`, so both null is no assertion and one null beside a value is refused); B qualifies it under the link principal at channel admission, a channel never silently changes producer, and `host.add` inside the channel registers under the qualified producer.
 Trusted server plugins retain the authority of their runtime; they are not sandboxed by this feature.
 
 ## Delegating agents
