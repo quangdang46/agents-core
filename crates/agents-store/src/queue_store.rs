@@ -492,6 +492,18 @@ impl SqliteAgentMessageQueueStore {
         Ok(())
     }
 
+    /// Every queued message, ordered by recipient then
+    /// `seq`.
+    ///
+    /// Deprecated: unbounded all-recipients materialization
+    /// with no production caller. Stream via
+    /// [`Self::list_recipients`] +
+    /// [`Self::list_by_recipient`] (one recipient at a
+    /// time) instead. Removal (or a cfg gate) is an owner
+    /// decision; the helper stays available, warning only.
+    #[deprecated(
+        note = "unbounded all-queues load with no production caller; stream list_recipients + list_by_recipient instead"
+    )]
     pub fn list_all(&self) -> Result<Vec<PersistedQueuedMessage>, QueueStoreError> {
         let conn = self.reader();
         let mut stmt = conn.prepare(&format!(

@@ -23,6 +23,16 @@ pub trait MessageQueueStore {
     ) -> Result<Vec<PersistedQueuedMessage>, StoreError>;
 
     /// Every queued message, ordered by recipient then `seq`.
+    ///
+    /// Deprecated: unbounded all-recipients materialization
+    /// with no production caller. Stream via
+    /// `list_recipients` + [`Self::list_by_recipient`] (one
+    /// recipient at a time) instead. Removal (or a cfg gate)
+    /// is an owner decision; the helper stays available,
+    /// warning only.
+    #[deprecated(
+        note = "unbounded all-queues load with no production caller; stream list_recipients + list_by_recipient instead"
+    )]
     fn list_all(&self) -> Result<Vec<PersistedQueuedMessage>, StoreError>;
 
     /// Admit a message: `Inserted`, `Duplicate` (same id + fingerprint),
@@ -80,6 +90,7 @@ impl MessageQueueStore for SqliteStore {
         Ok(self.queue_store().list_by_recipient(recipient_id)?)
     }
 
+    #[allow(deprecated)] // delegates to the deprecated concrete list_all
     fn list_all(&self) -> Result<Vec<PersistedQueuedMessage>, StoreError> {
         Ok(self.queue_store().list_all()?)
     }

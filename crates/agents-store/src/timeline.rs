@@ -119,6 +119,14 @@ pub trait TimelineStore {
     fn delete_timeline(&self, agent_id: &str) -> Result<(), StoreError>;
 
     /// The last assistant message text, if any.
+    ///
+    /// Deprecated: no production caller, and the backward
+    /// scan behind it is bounded only by the trailing
+    /// assistant/notification run (see the backend impl).
+    /// Page the tail with [`Self::read_rows_tail_page`]
+    /// instead. Removal (or a cfg gate) is an owner
+    /// decision; the helper stays available, warning only.
+    #[deprecated(note = "no production caller; page the tail with read_rows_tail_page instead")]
     fn last_assistant_message(&self, agent_id: &str) -> Result<Option<String>, StoreError>;
 
     /// The agent's subagent timeline scopes.
@@ -264,6 +272,7 @@ impl TimelineStore for SqliteStore {
             .delete(&TimelineScope::root(agent_id))?)
     }
 
+    #[allow(deprecated)] // delegates to the deprecated backend helper
     fn last_assistant_message(&self, agent_id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .timeline_backend()
@@ -276,6 +285,7 @@ impl TimelineStore for SqliteStore {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helper
 mod tests {
     use super::*;
     use serde_json::json;

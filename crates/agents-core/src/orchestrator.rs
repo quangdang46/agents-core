@@ -14966,6 +14966,7 @@ impl AgentsCore {
     /// ([`Self::fork_source_chunk`]) and rewind resolves its
     /// cut targeted (see [`Self::resolve_rewind_cut`]).
     #[cfg(test)]
+    #[allow(deprecated)] // test oracle over the deprecated whole-history load
     async fn fork_timeline_rows(&self, id: &str) -> Result<Vec<TimelineItem>> {
         #[cfg(feature = "sqlite")]
         {
@@ -24030,6 +24031,7 @@ mod schedule_safety_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helpers as oracles
 mod start_mode_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -31879,6 +31881,7 @@ mod pending_permission_settle_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helpers as oracles
 mod queue_track_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
@@ -36104,6 +36107,7 @@ mod queue_track_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helpers as oracles
 mod stream_output_batch_tests {
     use super::*;
 

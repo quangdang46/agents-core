@@ -626,6 +626,16 @@ impl SqliteTimeline {
 
     /// All active rows for the agent, oldest first. A timeline that was
     /// never created reads as empty, like a missing JSONL file.
+    ///
+    /// Deprecated: this materializes the whole history in one
+    /// unbounded `Vec` and has no production caller. Page with
+    /// [`Self::load_items_page_after`] or take a bounded tail
+    /// with [`Self::load_tail_items`] instead. Removal (or a
+    /// cfg gate) is an owner decision; the helper stays
+    /// available, warning only.
+    #[deprecated(
+        note = "unbounded whole-history load with no production caller; use load_items_page_after or load_tail_items"
+    )]
     pub fn load_items(&self, agent_id: &str) -> Result<Vec<TimelineItem>> {
         let rows = match self.store.read_rows(agent_id) {
             Ok(rows) => rows,
@@ -1094,6 +1104,17 @@ impl SqliteTimeline {
     /// the grouped read remains for callers that genuinely
     /// want every queue at once. Dispatching rows read as
     /// queued, as in [`Self::load_queue`].
+    ///
+    /// Deprecated: this materializes every recipient's queue
+    /// in one unbounded `Vec` and has no production caller.
+    /// Stream via [`Self::queue_recipients`] +
+    /// [`Self::load_queue`] (one recipient at a time)
+    /// instead. Removal (or a cfg gate) is an owner
+    /// decision; the helper stays available, warning only.
+    #[deprecated(
+        note = "unbounded all-queues load with no production caller; stream queue_recipients + load_queue instead"
+    )]
+    #[allow(deprecated)] // delegates to the deprecated list_all it wraps
     pub fn load_queues(&self) -> Result<Vec<(String, Vec<QueuedMessage>, bool)>> {
         let rows = self
             .store
@@ -1382,6 +1403,7 @@ impl SqliteTimeline {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helpers as oracles
 mod tests {
     use super::*;
     use crate::timeline::TimelineKind;
