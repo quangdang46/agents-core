@@ -16527,6 +16527,30 @@ mod hostlink_daemon_tests {
         }
     }
 
+    #[test]
+    fn forwardable_long_rpcs_match_host_link_deadline_exemption() {
+        // Drift guard between the two classifications of a
+        // forwarded call: this daemon spawns long RPCs under
+        // caps instead of answering inline, and host-link
+        // exempts exactly the forwardable long RPCs from its
+        // 30s call deadline. A forwardable RPC that becomes
+        // long here (or stops being long) without the
+        // exemption table following would either cut a
+        // healthy in-flight call at 30s (inviting a duplicate
+        // retry) or leave a prompt call unbounded.
+        for (rpc, _permission) in agents_host_link::FORWARDED_RPC_PERMISSIONS {
+            assert_eq!(
+                is_long_rpc(&format!("{rpc}.request")),
+                agents_host_link::NO_CALL_DEADLINE_RPCS.contains(rpc),
+                "{rpc}: long-RPC classification and host-link deadline exemption drifted"
+            );
+        }
+        // The one exempt non-forwardable entry stays aligned
+        // with the long set if it becomes forwardable.
+        assert!(is_long_rpc("workspace.labels.list.request"));
+        assert!(agents_host_link::NO_CALL_DEADLINE_RPCS.contains(&"workspace.labels.list"));
+    }
+
     #[tokio::test]
     async fn workspace_script_run_gates_on_workspace_write_only() {
         // workspace.script.run is arbitrary code execution:

@@ -4,8 +4,8 @@ Every `.request` method the daemon dispatch accepts, in one place:
 the permission gate checked in `crates/agents-daemon/src/rpc.rs`
 (any-of unless the row says otherwise), whether the method is
 forwardable to a connected host through `host.call.request`
-(the allowlist in `crates/agents-host-link/src/lib.rs`
-`forwarded_rpc_permission`; a `yes — needs <grant>` cell means
+(the allowlist table in `crates/agents-host-link/src/lib.rs`
+`FORWARDED_RPC_PERMISSIONS`; a `yes — needs <grant>` cell means
 **both** the caller session **and** the link principal must hold
 that canonical grant — the forwarded call runs under their
 intersection, and a grant only one side holds fails locally with

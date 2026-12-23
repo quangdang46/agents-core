@@ -231,17 +231,25 @@ script settles under its 120s destination bound, `provider.list`, whose
 catalog probes settle under the destination catalog-refresh timeout (120s by
 default), `agent.list` and `workspace.list`, which refresh external state on
 the destination (merging records a secondary process created, changed, or
-deleted, with `workspace.list` also deriving `forgeWeb` per workspace), and
+deleted, with `workspace.list` also deriving `forgeWeb` per workspace),
 `agent.create`, `agent.archive`, and `agent.delete`, which do
 provider/process/filesystem startup or teardown work and can queue behind an
-agent's operation lock — have
+agent's operation lock, the flock-bound schedule mutations
+(`schedule.create`, `schedule.update`, `schedule.pause`, `schedule.resume`,
+and `schedule.delete`; `schedule.list` stays a prompt read) and
+`agent.detach` / `agent.attention.acknowledge`, `agent.mode.set` and
+`agent.model.set`, which apply to the provider and persist the record, and
+`agent.skills.get_status`, `plugin.list`, and `plugin.logs`, which queue
+behind destination skills convergence / plugin process state — have
 no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome
 unknown. `workspace.labels.list` is exempt in the deadline table on the same
 external-state-refresh grounds, though it is not forwardable today, so the
 table stays aligned with the destination long-RPC set if it becomes
-forwardable.
+forwardable. That alignment is drift-tested: every forwardable RPC the
+destination classifies as long is exempt, and every other forwardable RPC
+keeps the 30s deadline.
 
 Text session envelopes carry a channel identifier. There is no binary routing: the daemon
 ignores a few binary frames (no terminal or file-transfer surface in this core) and closes

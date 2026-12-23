@@ -1,10 +1,11 @@
-//! Drift test for `docs/rpc-index.md` (std-only, no daemon boot).
+//! Drift test for `docs/rpc-index.md` (no daemon boot).
 //!
 //! The index table between the `rpc-index:begin` / `rpc-index:end`
 //! markers must list exactly the `.request` dispatch literals in
 //! `src/rpc.rs`, alphabetically, and its forwardable marks (with
-//! the canonical grant) must match the allowlist in
-//! `agents-host-link`'s `forwarded_rpc_permission`. The permission
+//! the canonical grant) must match the allowlist table in
+//! `agents-host-link` (`FORWARDED_RPC_PERMISSIONS`, which
+//! `forwarded_rpc_permission` derives from). The permission
 //! column is checked against the `require_any` / `require_all` /
 //! `capture_epoch_snapshot` / `capture_caller_snapshot` gate parsed from each dispatch arm
 //! (combined arms, auth helper arms, and the variable-`allowed`
@@ -104,46 +105,16 @@ fn dispatch_methods_exclude_suffix_fragments() {
     assert_eq!(dispatch_methods_from(source), expected);
 }
 
-/// Forwardable method -> canonical grant, parsed from the
-/// `forwarded_rpc_permission` match in host-link: each arm is a
-/// `|`-list of bare names (no `.request` suffix) mapping to
-/// `Some("<permission>")`.
+/// Forwardable method -> canonical grant, from the host-link
+/// allowlist table (bare names, no `.request` suffix).
 fn forwardable_methods() -> BTreeMap<String, String> {
-    let source = read("crates/agents-host-link/src/lib.rs");
-    let start = source
-        .find("pub fn forwarded_rpc_permission")
-        .expect("forwarded_rpc_permission not found in host-link");
-    let body = &source[start..];
-    let end = body.find("\n}\n").expect("forwarded_rpc_permission body");
-    let body = &body[..end];
-
     let mut out = BTreeMap::new();
-    let parts: Vec<&str> = body.split("=>").collect();
-    for window in parts.windows(2) {
-        // The names for this arm sit after the previous arm's
-        // `Some("...")` (if any) in the left-hand chunk.
-        let left = match window[0].rfind("Some(\"") {
-            Some(pos) => {
-                let tail = &window[0][pos..];
-                let close = tail.find("\")").expect("Some(\"...\") close");
-                &tail[close + 2..]
-            }
-            None => window[0],
-        };
-        let right = window[1].trim_start().trim_start_matches('{').trim_start();
-        let Some(perm) = right
-            .strip_prefix("Some(\"")
-            .and_then(|rest| rest.split('"').next())
-        else {
-            continue; // the `_ => None` arm
-        };
-        for name in dotted_literals(left) {
-            let method = format!("{name}.request");
-            assert!(
-                out.insert(method.clone(), perm.to_string()).is_none(),
-                "duplicate forwardable entry for {method}"
-            );
-        }
+    for (name, permission) in agents_daemon::host_link::FORWARDED_RPC_PERMISSIONS {
+        let method = format!("{name}.request");
+        assert!(
+            out.insert(method.clone(), permission.to_string()).is_none(),
+            "duplicate forwardable entry for {method}"
+        );
     }
     out
 }
