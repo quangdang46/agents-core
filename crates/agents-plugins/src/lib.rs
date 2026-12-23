@@ -74,21 +74,44 @@ const MAX_LOG_LINES: usize = 200;
 /// byte-capped, this closes the stdout path.
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_LOG_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-/// Serialized caps for tool / provider-session payloads,
-/// mirroring the worktree request's 64 KiB bound at the
-/// scale these surfaces carry: arguments and session
-/// requests hold prompt-sized text (256 KiB), results hold
-/// settled output text (1 MiB, the core final-text bound).
-/// Without them a caller (or a plugin answering on the
-/// 100 MiB stdio line) could move attachment-sized values
-/// through surfaces every consumer treats as small settled
-/// objects. Inbound refusals are `-32602` before any
-/// lookup/respawn; oversize results are `-32000` and never
-/// reach the caller. Documented in docs/plugins.md.
+/// Serialized caps for plugin payloads, mirroring the
+/// worktree request's 64 KiB bound at the scale these
+/// surfaces carry: arguments and session requests hold
+/// prompt-sized text (256 KiB), results hold settled
+/// output text (1 MiB, the core final-text bound). The
+/// result cap covers every contribution surface — tool,
+/// hook, usage report, tunnel status/open/close,
+/// worktree create/remove/restore, provider
+/// status/catalog/session — measured on the settled
+/// object as handed to the caller, host stamps
+/// (`pluginId`/`sourceId`/`providerId`/`exposureId`/
+/// `sessionId`) included. Without it a caller (or a
+/// plugin answering on the 100 MiB stdio line) could
+/// move attachment-sized values through surfaces every
+/// consumer treats as small settled objects. Inbound
+/// refusals are `-32602` before any lookup/respawn;
+/// oversize results are `-32000` and never reach the
+/// caller. Documented in docs/plugins.md.
 pub const MAX_PLUGIN_TOOL_ARGUMENTS_BYTES: usize = 256 * 1024;
-pub const MAX_PLUGIN_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+pub const MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES: usize = 1024 * 1024;
+pub const MAX_PLUGIN_TOOL_RESULT_BYTES: usize = MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES;
 pub const MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES: usize = 256 * 1024;
-pub const MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES: usize = 1024 * 1024;
+pub const MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES: usize = MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES;
+/// Aggregate retained-size budget for one usage listing
+/// ([`PluginManager::list_usage_reports`]): the per-report
+/// 1 MiB cap alone let a listing retain one such report
+/// per declared source across every plugin. Successful
+/// reports are charged their retained-size estimate
+/// (`agents_core::retained_len_capped`, node-charged so a
+/// dense report cannot pin many times its serialized
+/// length) as each check completes, in completion order;
+/// a report that no longer fits becomes an error entry
+/// in its ordered slot and is dropped at once, so the
+/// listing never accumulates past the budget plus the
+/// bounded in-flight checks. Error/deadline entries are
+/// small and uncharged — one entry per source is the
+/// listing's shape.
+pub const MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Refuse `value` when its serialized form exceeds `cap`
 /// (counted with the capped writer, never allocated to
@@ -1563,10 +1586,17 @@ const MAX_CONCURRENT_USAGE_CHECKS: usize = 8;
 /// future's side effects (respawn, request write) do not
 /// start early. Polling in place — rather than spawning —
 /// keeps the futures free to borrow the manager.
+/// `on_complete(slot, value)` transforms each value in
+/// completion order before it is retained in its slot, so
+/// a caller with an aggregate retained budget (the usage
+/// listing) drops an over-budget value the moment it
+/// lands instead of accumulating every result first and
+/// trimming afterwards.
 async fn run_bounded_until<Fut, T>(
     futures: Vec<Fut>,
     concurrency: usize,
     deadline: tokio::time::Instant,
+    mut on_complete: impl FnMut(usize, T) -> T,
 ) -> Vec<Option<T>>
 where
     Fut: std::future::Future<Output = T>,
@@ -1595,7 +1625,7 @@ where
                 match active[index].1.as_mut().poll(cx) {
                     std::task::Poll::Ready(value) => {
                         let (slot, _) = active.remove(index);
-                        results[slot] = Some(value);
+                        results[slot] = Some(on_complete(slot, value));
                         progressed = true;
                     }
                     std::task::Poll::Pending => index += 1,
@@ -3367,6 +3397,13 @@ impl PluginManager {
             obj.insert("pluginId".to_string(), json!(plugin_id));
             obj.insert("sourceId".to_string(), json!(source_id));
         }
+        check_serialized_cap(
+            plugin_id,
+            &report,
+            MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+            -32000,
+            "usage report exceeds the 1 MiB serialized cap",
+        )?;
         Ok(report)
     }
 
@@ -3386,7 +3423,15 @@ impl PluginManager {
     /// ([`Self::usage_list_timeout`]): a source still
     /// unfinished at the deadline yields a deadline error
     /// entry in its ordered slot instead of extending the
-    /// listing by another per-request timeout.
+    /// listing by another per-request timeout. Each report
+    /// is capped at 1 MiB serialized
+    /// ([`MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES`]; an oversize
+    /// source is an error entry, the others still report)
+    /// and retained reports share one aggregate budget
+    /// ([`MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES`], charged in
+    /// completion order as checks land): a report that no
+    /// longer fits becomes an error entry in its slot
+    /// instead of growing the listing past the budget.
     pub async fn list_usage_reports(&self, caller_permissions: &HashSet<String>) -> Vec<Value> {
         self.list_usage_reports_gated(caller_permissions, None)
             .await
@@ -3441,6 +3486,9 @@ impl PluginManager {
         // Bounded concurrency, order preserved by slot. Each
         // future owns its ids; it is not polled (so it cannot
         // authorize, respawn, or write) until a slot frees.
+        // The bool marks a successful report (a report may
+        // itself carry an `error` key): only reports are
+        // charged against the aggregate retained budget.
         let checks: Vec<_> = targets
             .iter()
             .map(|(plugin_id, source_id)| {
@@ -3452,22 +3500,64 @@ impl PluginManager {
                         .check_usage_gated(&plugin_id, &source_id, caller_permissions, authority)
                         .await
                     {
-                        Ok(report) => report,
-                        Err(e) => json!({
-                            "pluginId": plugin_id,
-                            "sourceId": source_id,
-                            "error": e.to_string(),
-                        }),
+                        Ok(report) => (report, true),
+                        Err(e) => (
+                            json!({
+                                "pluginId": plugin_id,
+                                "sourceId": source_id,
+                                "error": e.to_string(),
+                            }),
+                            false,
+                        ),
                     }
                 }
             })
             .collect();
-        let results = run_bounded_until(checks, MAX_CONCURRENT_USAGE_CHECKS, deadline).await;
+        // Aggregate retained budget, charged in completion
+        // order as each check lands (see
+        // `MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES`): an
+        // over-budget report is replaced by its error entry
+        // and dropped before a queued check starts, so
+        // the listing accumulates at most the budget plus
+        // the bounded in-flight reports — never one 1 MiB
+        // report per source across every plugin.
+        let budget_targets = targets.clone();
+        let mut retained_bytes = 0usize;
+        let results = run_bounded_until(
+            checks,
+            MAX_CONCURRENT_USAGE_CHECKS,
+            deadline,
+            move |slot, (value, is_report)| {
+                if !is_report {
+                    return (value, false);
+                }
+                let remaining = MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES - retained_bytes;
+                let charged = agents_core::retained_len_capped(&value, remaining);
+                if charged > remaining {
+                    let (plugin_id, source_id) = &budget_targets[slot];
+                    return (
+                        json!({
+                            "pluginId": plugin_id,
+                            "sourceId": source_id,
+                            "error": format!(
+                                "plugin '{plugin_id}' RPC error -32000: usage report \
+                                 dropped: listing exceeds the 4 MiB aggregate \
+                                 retained cap"
+                            ),
+                        }),
+                        false,
+                    );
+                }
+                retained_bytes += charged;
+                (value, true)
+            },
+        )
+        .await;
         targets
             .into_iter()
             .zip(results)
             .map(|((plugin_id, source_id), result)| {
-                result.unwrap_or_else(|| {
+                result.map(|(value, _is_report)| value).unwrap_or_else(|| {
                     json!({
                         "pluginId": plugin_id,
                         "sourceId": source_id,
@@ -3645,6 +3735,18 @@ impl PluginManager {
                 obj.insert("exposureId".to_string(), json!(exposure_id));
             }
         }
+        // Status/open/close share this stamp, so the cap
+        // covers all three: an oversize open fails here and
+        // the reservation guard's detached close tears the
+        // exposure down; an oversize close still settles
+        // removal first (the plugin did close it).
+        check_serialized_cap(
+            plugin_id,
+            &result,
+            MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+            -32000,
+            "tunnel result exceeds the 1 MiB serialized cap",
+        )?;
         Ok(result)
     }
 
@@ -4075,14 +4177,29 @@ impl PluginManager {
                 })
             }
         };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+            obj.insert("providerId".to_string(), json!(provider_id));
+        }
+        // Status, catalog, and session share this call, so
+        // the cap covers all three (the session caller
+        // re-checks after stamping `sessionId`).
+        check_serialized_cap(
+            plugin_id,
+            &result,
+            MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+            -32000,
+            match method {
+                "plugin.provider.status" => {
+                    "provider status result exceeds the 1 MiB serialized cap"
+                }
+                "plugin.provider.catalog" => {
+                    "provider catalog result exceeds the 1 MiB serialized cap"
+                }
+                _ => "provider session result exceeds the 1 MiB serialized cap",
+            },
+        )?;
         if method == "plugin.provider.session.run" {
-            check_serialized_cap(
-                plugin_id,
-                &result,
-                MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES,
-                -32000,
-                "provider session result exceeds the 1 MiB serialized cap",
-            )?;
             for key in ["status", "text"] {
                 if let Some(value) = result.get(key) {
                     if !value.is_string() {
@@ -4111,10 +4228,6 @@ impl PluginManager {
                     }
                 }
             }
-        }
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("pluginId".to_string(), json!(plugin_id));
-            obj.insert("providerId".to_string(), json!(provider_id));
         }
         Ok(result)
     }
@@ -4269,6 +4382,15 @@ impl PluginManager {
         if let Some(obj) = result.as_object_mut() {
             obj.insert("sessionId".to_string(), json!(session_id));
         }
+        // Final object as handed to the caller, `sessionId`
+        // stamp included (`provider_call` checked before it).
+        check_serialized_cap(
+            plugin_id,
+            &result,
+            MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES,
+            -32000,
+            "provider session result exceeds the 1 MiB serialized cap",
+        )?;
         Ok(result)
     }
 
@@ -4409,6 +4531,20 @@ impl PluginManager {
                 })
             }
         };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("pluginId".to_string(), json!(plugin_id));
+        }
+        // Create/remove/restore share this call, so the cap
+        // covers all three, before any path is trusted: an
+        // oversize result never reaches the caller (or the
+        // daemon's workspace-record creation).
+        check_serialized_cap(
+            plugin_id,
+            &result,
+            MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+            -32000,
+            "worktree result exceeds the 1 MiB serialized cap",
+        )?;
         // Result path validation: create/restore must settle on
         // an absolute existing directory (the daemon creates a
         // workspace record at it); a relative or missing path
@@ -4433,9 +4569,6 @@ impl PluginManager {
                     });
                 }
             }
-        }
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("pluginId".to_string(), json!(plugin_id));
         }
         Ok(result)
     }
@@ -6601,7 +6734,17 @@ async fn emit_hook_to_plugins(
                 None,
                 None,
             )
-            .await;
+            .await
+            .and_then(|result| {
+                check_serialized_cap(
+                    &process.id,
+                    &result,
+                    MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+                    -32000,
+                    "hook result exceeds the 1 MiB serialized cap",
+                )?;
+                Ok(result)
+            });
             (process.id.clone(), result)
         });
     }
@@ -7333,9 +7476,15 @@ for line in sys.stdin:
                 sys.stdout.write("\n")
             sys.stderr.flush(); sys.stdout.flush()
         result = {"protocolVersion":1,"capabilities":["tools","hooks"],"tools":[{"name":"echo","description":"echo","requiredPermissions":["workspace.read"]},{"name":"hostcall","description":"call host","requiredPermissions":[]}],"hooks":["agent.state"]}
-        if mode in ("usage", "usage-crash-initfail", "usage-slow"):
+        if mode in ("usage", "usage-crash-initfail", "usage-slow", "usage-big"):
             result["capabilities"].append("usage")
             result["usageSources"] = [{"id":"quota","name":"Quota","requiredPermissions":["daemon.read"]}]
+        if mode == "usage-big-mixed":
+            result["capabilities"].append("usage")
+            result["usageSources"] = [{"id":sid,"name":sid,"requiredPermissions":["daemon.read"]} for sid in ("a-big","b-ok","c-ok")]
+        if mode == "usage-aggregate":
+            result["capabilities"].append("usage")
+            result["usageSources"] = [{"id":"s%d" % i,"name":"s%d" % i,"requiredPermissions":["daemon.read"]} for i in range(8)]
         if mode == "usage-slow-many":
             # Declared out of order on purpose: reports must
             # come back sorted by source id.
@@ -7440,9 +7589,15 @@ for line in sys.stdin:
             open("hook-started", "w").write("1")
             time.sleep(1)
             open("hook-done", "w").write("1")
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
+        if mode == "big-hook-result":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
     elif method == "plugin.tunnel.status":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
+        if mode == "tunnel-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.tunnel.open":
         with open("tunnel-opened", "a") as f:
             f.write(msg["params"]["exposureId"] + "\n")
@@ -7459,7 +7614,10 @@ for line in sys.stdin:
                 send({"jsonrpc":"2.0","id":msg["id"],"result":"not-an-object"})
                 continue
         t = msg["params"]["target"]
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
+        if mode == "tunnel-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","url":"https://"+t["id"]+".example.test","target":t,"exposure":msg["params"]["exposureId"]}})
     elif method == "plugin.tunnel.close":
         with open("tunnel-closed", "a") as f:
             f.write(msg["params"]["exposureId"] + "\n")
@@ -7468,17 +7626,29 @@ for line in sys.stdin:
             continue
         if mode == "tunnel-close-slow":
             time.sleep(0.5)
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
+        if mode == "tunnel-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"closed","exposure":msg["params"]["exposureId"]}})
     elif method in ("plugin.worktree.create","plugin.worktree.remove","plugin.worktree.restore"):
         if mode == "worktree-slow":
             time.sleep(0.6)
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":os.getcwd()}})
+        if mode == "worktree-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"worktreeRoot":os.getcwd(),"blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"op":method,"request":msg["params"]["request"],"worktreeRoot":os.getcwd()}})
     elif method == "plugin.provider.status":
         if mode == "provider-slow-session":
             time.sleep(0.6)
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
+        if mode == "provider-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"ready","provider":msg["params"]["providerId"]}})
     elif method == "plugin.provider.catalog":
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1","label":"Acme 1"}],"modes":[{"id":"default"}]}})
+        if mode == "provider-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1"}],"blob":"x"*(1024*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"models":[{"id":"acme-1","label":"Acme 1"}],"modes":[{"id":"default"}]}})
     elif method == "plugin.provider.session.run":
         if mode == "provider-slow-session":
             time.sleep(0.6)
@@ -7492,7 +7662,12 @@ for line in sys.stdin:
         if mode == "usage-crash-initfail" and not os.path.exists("usage-crashed"):
             open("usage-crashed", "w").write("1")
             os._exit(3)
-        send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
+        if mode == "usage-big" or msg["params"]["sourceId"] == "a-big":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"blob":"x"*(1024*1024)}})
+        elif mode == "usage-aggregate":
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"blob":"x"*(700*1024)}})
+        else:
+            send({"jsonrpc":"2.0","id":msg["id"],"result":{"source":msg["params"]["sourceId"],"usedPercent":42,"resetsAt":"2026-12-13T00:00:00Z"}})
     elif method == "plugin.ping":
         send({"jsonrpc":"2.0","id":msg["id"],"result":{"pong":True}})
 "#;
@@ -8287,6 +8462,7 @@ for line in sys.stdin:
             futures,
             MAX_CONCURRENT_USAGE_CHECKS,
             tokio::time::Instant::now() + Duration::from_secs(10),
+            |_slot, value| value,
         )
         .await;
         assert_eq!(
@@ -8318,6 +8494,7 @@ for line in sys.stdin:
             futures,
             2,
             tokio::time::Instant::now() + Duration::from_millis(150),
+            |_slot, value| value,
         )
         .await;
         assert_eq!(results, vec![Some(0), None, None, None, None]);
@@ -9737,6 +9914,208 @@ for line in sys.stdin:
             "{err}"
         );
         assert!(err.to_string().contains("provider session result"), "{err}");
+        manager.shutdown_all().await;
+    }
+
+    fn assert_result_cap_error(err: &PluginError, surface: &str) {
+        assert!(
+            matches!(err, PluginError::Rpc { code: -32000, .. }),
+            "{surface}: {err}"
+        );
+        assert!(
+            err.to_string().contains(surface) && err.to_string().contains("1 MiB serialized cap"),
+            "{surface}: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contribution_result_caps_per_surface() {
+        // Every contribution surface refuses a >1 MiB settled
+        // result with the same -32000 shape as tool/session
+        // results; the oversize value never reaches the caller.
+        let dir = write_plugin("usage-big", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .check_usage("test-plugin", "quota", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "usage report");
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("tunnel-big", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .tunnel_status("test-plugin", "edge", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "tunnel result");
+        // Oversize open: refused, and the reservation guard's
+        // detached close tears down the exposure the plugin
+        // opened instead of handing it out or leaking it.
+        let err = manager
+            .tunnel_open(
+                "test-plugin",
+                "edge",
+                tunnel_target(),
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "tunnel result");
+        assert!(manager.lock_exposures().is_empty());
+        let opened = std::fs::read_to_string(dir.path().join("tunnel-opened")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let closed =
+                std::fs::read_to_string(dir.path().join("tunnel-closed")).unwrap_or_default();
+            if closed == opened {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "oversize open never sent the detached close: opened={opened:?} closed={closed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Oversize close: refused, but the plugin did close
+        // it, so the exposure settles removed, not live.
+        manager.lock_exposures().insert(
+            "exp-big-close".to_string(),
+            TunnelExposure {
+                plugin_id: "test-plugin".to_string(),
+                provider_id: "edge".to_string(),
+                live: true,
+                closing: None,
+            },
+        );
+        let err = manager
+            .tunnel_close(
+                "test-plugin",
+                "edge",
+                "exp-big-close",
+                &perms(&["daemon.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "tunnel result");
+        assert!(manager.lock_exposures().is_empty());
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("provider-big", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .provider_status("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "provider status result");
+        let err = manager
+            .provider_catalog("test-plugin", "acme", &perms(&["daemon.read"]))
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "provider catalog result");
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("worktree-big", &["workspace.write"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let err = manager
+            .worktree_create(
+                "test-plugin",
+                json!({"cwd": "/repo", "action": "branch-off", "worktreeSlug": "feat-x"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "worktree result");
+        let err = manager
+            .worktree_remove(
+                "test-plugin",
+                json!({"worktreeRoot": "/repo"}),
+                &perms(&["workspace.write"]),
+            )
+            .await
+            .unwrap_err();
+        assert_result_cap_error(&err, "worktree result");
+        manager.shutdown_all().await;
+
+        let dir = write_plugin("big-hook-result", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let results = manager.emit_hook("agent.state", json!({"id": "a1"})).await;
+        assert_eq!(results.len(), 1);
+        assert_result_cap_error(results[0].1.as_ref().unwrap_err(), "hook result");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn usage_listing_oversize_source_is_error_entry_and_aggregate_is_bounded() {
+        // One oversize source becomes its error entry; the
+        // other sources still report, in slot order.
+        let dir = write_plugin("usage-big-mixed", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        let source_ids: Vec<&str> = reports
+            .iter()
+            .map(|r| r["sourceId"].as_str().unwrap())
+            .collect();
+        assert_eq!(source_ids, vec!["a-big", "b-ok", "c-ok"]);
+        let error = reports[0]["error"].as_str().expect("oversize error entry");
+        assert!(
+            error.contains("usage report") && error.contains("1 MiB serialized cap"),
+            "{error}"
+        );
+        assert!(reports[0].get("blob").is_none(), "{reports:?}");
+        assert!(
+            reports[1..]
+                .iter()
+                .all(|r| r["usedPercent"] == 42 && r.get("error").is_none()),
+            "{reports:?}"
+        );
+        manager.shutdown_all().await;
+
+        // Eight sources each under the per-report cap but
+        // together over the aggregate retained budget: some
+        // reports are retained, the rest become aggregate
+        // error entries, every slot stays in order, and the
+        // retained payload stays within the budget.
+        let dir = write_plugin("usage-aggregate", &["daemon.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        assert_eq!(reports.len(), 8);
+        let source_ids: Vec<&str> = reports
+            .iter()
+            .map(|r| r["sourceId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            source_ids,
+            vec!["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]
+        );
+        let retained: Vec<&Value> = reports.iter().filter(|r| r.get("blob").is_some()).collect();
+        let dropped: Vec<&Value> = reports
+            .iter()
+            .filter(|r| {
+                r["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("aggregate retained cap"))
+            })
+            .collect();
+        assert!(!retained.is_empty(), "no report retained");
+        assert!(!dropped.is_empty(), "aggregate cap never bound");
+        assert_eq!(retained.len() + dropped.len(), 8);
+        let retained_serialized: usize = retained
+            .iter()
+            .map(|r| agents_core::serialized_len_capped(r, MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES))
+            .sum();
+        assert!(
+            retained_serialized <= MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES,
+            "retained {retained_serialized} over aggregate cap"
+        );
         manager.shutdown_all().await;
     }
 
