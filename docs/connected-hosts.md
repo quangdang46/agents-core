@@ -227,13 +227,21 @@ into agent teardown and git worktree removal/recreation, `workspace.create`, whi
 a native or plugin-managed worktree, `workspace.git.status`, whose destination git
 subprocesses can outlive 30s on a large repository (the CLI allows it 60s routed, and
 600s for `workspace.create`), `workspace.script.run`, which answers when the
-script settles under its 120s destination bound, and `provider.list`, whose
+script settles under its 120s destination bound, `provider.list`, whose
 catalog probes settle under the destination catalog-refresh timeout (120s by
-default) — have
+default), `agent.list` and `workspace.list`, which refresh external state on
+the destination (merging records a secondary process created, changed, or
+deleted, with `workspace.list` also deriving `forgeWeb` per workspace), and
+`agent.create`, `agent.archive`, and `agent.delete`, which do
+provider/process/filesystem startup or teardown work and can queue behind an
+agent's operation lock — have
 no per-call deadline: a healthy long operation must not be misreported as a timeout. They are
 bounded by the link instead; the keepalive declares a link with no inbound frame (pongs
 count) inside the keepalive timeout dead, drops it, and fails in-flight calls with outcome
-unknown.
+unknown. `workspace.labels.list` is exempt in the deadline table on the same
+external-state-refresh grounds, though it is not forwardable today, so the
+table stays aligned with the destination long-RPC set if it becomes
+forwardable.
 
 Text session envelopes carry a channel identifier. There is no binary routing: the daemon
 ignores a few binary frames (no terminal or file-transfer surface in this core) and closes

@@ -74,6 +74,20 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// `provider.list` catalog probes run under the destination's
 /// catalog-refresh timeout (120s by default), so it is exempt
 /// for the same reason.
+/// The destination's other long RPCs are exempt too:
+/// `agent.list`, `workspace.list`, and
+/// `workspace.labels.list` refresh external state there
+/// (merging records a secondary process created, changed, or
+/// deleted, with `workspace.list` also deriving `forgeWeb`
+/// per workspace), and `agent.create`, `agent.archive`, and
+/// `agent.delete` do provider/process/filesystem startup or
+/// teardown work and can queue behind an agent's operation
+/// lock — all of which can run past 30s on a large or busy
+/// destination, where a timeout would invite a duplicate
+/// create/archive/delete retry. (`workspace.labels.list` is
+/// not forwardable today; the exemption keeps this table
+/// aligned with the destination long-RPC set if it becomes
+/// forwardable.)
 /// Those calls are bounded by the link instead: the keepalive
 /// reader declares the link dead after `keepalive_timeout`
 /// without an inbound frame (pongs count, so a live destination
@@ -94,7 +108,13 @@ fn call_timeout(rpc: &str, prompt_deadline: Duration) -> Option<Duration> {
         | "workspace.create"
         | "workspace.git.status"
         | "workspace.script.run"
-        | "provider.list" => None,
+        | "provider.list"
+        | "agent.list"
+        | "workspace.list"
+        | "workspace.labels.list"
+        | "agent.archive"
+        | "agent.delete"
+        | "agent.create" => None,
         _ => Some(prompt_deadline),
     }
 }
@@ -3517,15 +3537,26 @@ mod tests {
             // Catalog probes settle under the destination's
             // catalog-refresh timeout (120s default).
             "provider.list",
+            // Destination long RPCs: the list reads refresh
+            // external state (secondary-process record merge,
+            // forgeWeb derivation), and create/archive/delete
+            // do provider/process/filesystem startup or
+            // teardown and can queue on an operation lock.
+            // workspace.labels.list is not forwardable today;
+            // exempt so the table stays aligned if it becomes
+            // forwardable.
+            "agent.list",
+            "workspace.list",
+            "workspace.labels.list",
+            "agent.archive",
+            "agent.delete",
+            "agent.create",
         ] {
             assert_eq!(call_timeout(rpc, CALL_TIMEOUT), None, "{rpc}");
         }
         for rpc in [
-            "agent.list",
             "agent.prompt",
-            "agent.create",
             "agent.stop",
-            "workspace.list",
             "workspace.recovery.inspect",
             "server.info",
         ] {
@@ -4319,7 +4350,13 @@ pump(sock, sys.stdout.buffer)
             .map(|s| s.to_string())
             .collect();
         let err = links
-            .call(&registration_id, "agent.list", json!({}), &caller, "local")
+            .call(
+                &registration_id,
+                "agent.prompt",
+                json!({}),
+                &caller,
+                "local",
+            )
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "unexpected: {err}");
@@ -4328,10 +4365,22 @@ pump(sock, sys.stdout.buffer)
             .await
             .unwrap();
         assert_eq!(result["agents"], json!([]));
-        // Workspace create (worktree work, CLI allows 600s)
-        // and git status (CLI allows 60s) are likewise exempt
-        // from the 30s prompt deadline.
-        for rpc in ["workspace.create", "workspace.git.status"] {
+        // Workspace create (worktree work, CLI allows 600s),
+        // git status (CLI allows 60s), the external-state-
+        // refreshing list reads, and agent create/archive/
+        // delete (startup/teardown, operation-lock queueing)
+        // are likewise exempt from the 30s prompt deadline.
+        // (workspace.labels.list is exempt in `call_timeout`
+        // but not forwardable, so it cannot ride this call.)
+        for rpc in [
+            "workspace.create",
+            "workspace.git.status",
+            "agent.list",
+            "workspace.list",
+            "agent.create",
+            "agent.archive",
+            "agent.delete",
+        ] {
             let result = links
                 .call(&registration_id, rpc, json!({}), &caller, "local")
                 .await
