@@ -853,7 +853,10 @@ enum PluginCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Start configured plugins, list them with tools/hooks, stop them.
+    /// List configured plugins with tools/hooks. Routes through
+    /// the daemon when it holds the home (lists its running
+    /// plugins); otherwise starts them locally for the listing
+    /// and stops them on exit.
     #[command(visible_alias = "list")]
     Ls,
     /// Call one plugin tool with JSON arguments.
@@ -9132,6 +9135,8 @@ mod cli_taxonomy_tests {
             vec!["agents", "switch", "a", "mock", "--prompt", "hi"],
             vec!["agents", "fork", "a"],
             vec!["agents", "rewind", "a", "m"],
+            vec!["agents", "mode", "a", "plan"],
+            vec!["agents", "model", "a", "some-model"],
             vec![
                 "agents", "forge", "github", "pr", "view", "--repo", "o/r", "--number", "1",
             ],
@@ -10327,5 +10332,49 @@ mod cli_doc_tests {
         assert!(architecture.contains("`agent.unsubscribe.request`"));
         assert!(architecture.contains("`daemon.auth.pairing.redeem.request`"));
         assert!(!architecture.contains("Every RPC and outbound fan-out is permission-gated"));
+
+        // Loop 59 docs honesty: provider API keys do pass
+        // through the core (inherited known vars, configured
+        // `env` stored in config.json, `envPassThrough`), hub
+        // agent.create's field is `prompt` not `initialPrompt`,
+        // cli.md's child-spawning list includes mode/model, and
+        // daemon-client exits 130 on turn_canceled.
+        let security = include_str!("../../../SECURITY.md");
+        assert!(security.contains("Provider API keys still pass through the core"));
+        assert!(security.contains("stored as written in `<home>/config.json`"));
+        assert!(!security.contains("never stores or transmits provider API keys"));
+        for doc in [architecture, providers] {
+            assert!(!doc.contains("never manages API keys"));
+            assert!(!doc.contains("never manages provider API keys"));
+        }
+        assert!(architecture.contains("configured provider env (API keys included)"));
+        assert!(providers.contains("API keys reach the adapter's child"));
+        let development = include_str!("../../../docs/development.md");
+        assert!(!development.contains("never manages provider API keys"));
+        assert!(development.contains("provider `env`/`envPassThrough`"));
+        let hub = include_str!("../../../docs/hub.md");
+        assert!(hub.contains("omit\n`prompt` (the initial-prompt field"));
+        assert!(hub.contains("`initialPrompt` is not an"));
+        assert!(!hub.contains("omit\n`initialPrompt`"));
+        assert!(cli.contains("`rewind`, `mode`, `model`, `forge`"));
+        let daemon_client = include_str!("../../../examples/daemon-client.py");
+        assert!(daemon_client.contains("a\ncanceled turn exits 130"));
+        assert!(daemon_client.contains("if kind == \"turn_canceled\":\n                return 130"));
+        // `plugin ls --help` states the routed shape, not the
+        // local-only start/list/stop the old help claimed.
+        let mut cmd = Cli::command();
+        let plugin_ls_help = cmd
+            .find_subcommand_mut("plugin")
+            .and_then(|plugin| plugin.find_subcommand_mut("ls"))
+            .map(|ls| ls.render_long_help().to_string())
+            .expect("plugin ls subcommand");
+        assert!(
+            plugin_ls_help.contains("Routes through"),
+            "{plugin_ls_help}"
+        );
+        assert!(
+            !plugin_ls_help.contains("Start configured plugins"),
+            "{plugin_ls_help}"
+        );
     }
 }

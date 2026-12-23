@@ -9,7 +9,8 @@ scratch home, and run the tests.
 - The pinned Rust toolchain (`.tool-versions`: 1.100.1; `cargo`, `rustfmt`, `clippy`).
 - The provider CLIs you want to exercise (Claude Code, Codex, Copilot,
   OpenCode, Pi, Antigravity, Muse Code), installed and authenticated
-  through their own login flows. The core never manages provider API keys.
+  through their own login flows (or provider `env`/`envPassThrough`
+  config; see [SECURITY.md](../SECURITY.md#agent-authentication)).
   The `mock` provider needs nothing and is what tests and demos use.
 
 ## Build and run

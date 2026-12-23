@@ -2,7 +2,8 @@
 //!
 //! Every adapter implements the `AgentClient` / `AgentSession` traits in
 //! `agents-core` (port of `packages/server/src/server/agent/agent-sdk-types.ts`).
-//! Providers handle their own authentication; the core never manages API keys.
+//! Providers handle their own login; configured provider env (API keys
+//! included) is passed to the provider child (SECURITY.md).
 //!
 //! Included adapters:
 //! * [`mock`] — in-process fake (tests, demos, `agents run --provider mock`)

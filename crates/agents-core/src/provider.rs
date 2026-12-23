@@ -2,8 +2,9 @@
 //! event vocabulary.
 //!
 //! Direct port of `packages/server/src/server/agent/agent-sdk-types.ts`.
-//! Providers handle their own authentication; the core never manages API
-//! keys. A provider is addressed by its string id (`"claude"`, `"codex"`,
+//! Providers handle their own login; configured provider env (API keys
+//! included) is passed to the provider child (SECURITY.md). A provider
+//! is addressed by its string id (`"claude"`, `"codex"`,
 //! `"copilot"`, `"opencode"`, `"pi"`, `"antigravity"`, `"muse"`, or a custom
 //! / ACP id); the core never depends on a concrete provider implementation.
 
