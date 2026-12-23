@@ -6,7 +6,9 @@
 //! (`agents_core::tools::builtin_tool_catalog`) over stdio JSON-RPC
 //! (newline-delimited), implementing the MCP methods a host needs:
 //! `initialize`, `tools/list`, `tools/call`, `ping`, plus
-//! `notifications/initialized` (no reply) and, for a live
+//! `notifications/initialized` (no reply),
+//! `notifications/cancelled` (aborts the named in-flight or
+//! pending request, no reply), and, for a live
 //! catalog, server-sent `notifications/tools/list_changed`.
 //!
 //! The transport is stdio only — no HTTP/SSE in v1, matching the TS
@@ -4652,6 +4654,548 @@ fn stdio_byte_weight(line_len: usize, budget_units: u32) -> u32 {
     units.min(budget_units.max(1) as u64) as u32
 }
 
+/// Largest request-id string retained as a cancellation
+/// registry key. Ids are client-chosen and normally short;
+/// a longer string id still dispatches and answers normally,
+/// it just cannot be cancelled by id (the registry would
+/// otherwise pin a frame-sized key per buffered request).
+const MAX_REQUEST_ID_BYTES: usize = 8 * 1024;
+
+/// Cancellation registry key for one JSON-RPC request id.
+/// String and integer ids are distinct (`"1"` never cancels
+/// `1`), and integers above `i64::MAX` keep their own key
+/// instead of wrapping.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RequestKey {
+    Str(String),
+    Int(i64),
+    UInt(u64),
+}
+
+/// Reader-side envelope probe: only `jsonrpc`, `method`,
+/// `id`, and `params.requestId` are extracted, everything
+/// else (tool arguments included) is skipped by the parser
+/// without building a value tree, so a frame-sized
+/// `tools/call` line is classified and registered for
+/// cancellation without paying the handler's full parse in
+/// the reader. Retained strings are capped (an over-cap
+/// method/id reads as absent/invalid for probe purposes).
+/// Any probe failure — malformed JSON, a batch or
+/// non-object, duplicate probe fields, non-object params,
+/// a non-string method/`jsonrpc` — returns `None` and the line takes the normal
+/// dispatch path, where `handle_request_with_budget`
+/// applies the exact envelope/notification rules; such a
+/// line is simply not cancellable and a notification-shaped
+/// one briefly takes the admission path before being
+/// dropped there.
+struct EnvelopeProbe {
+    jsonrpc: Option<String>,
+    method: Option<String>,
+    /// Outer `None`: no `id` member (a notification). Inner
+    /// `None`: an `id` member that is not a cancellable
+    /// string/integer id (null/bool/object/array/fraction,
+    /// or an over-cap string).
+    id: Option<Option<RequestKey>>,
+    params: Option<ParamsProbe>,
+}
+
+struct ParamsProbe {
+    request_id: Option<Option<RequestKey>>,
+}
+
+// Manual `Deserialize` impls, map form only: the derive
+// would also accept the seq form, so a batch array or
+// `params: [123]` could probe as an envelope/cancellation
+// the handler would refuse as a non-object.
+impl<'de> serde::Deserialize<'de> for EnvelopeProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = EnvelopeProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC envelope object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut jsonrpc = None;
+                let mut method = None;
+                let mut id = None;
+                let mut params = None;
+                while let Some(key) = map.next_key::<EnvelopeField>()? {
+                    match key {
+                        EnvelopeField::Jsonrpc => {
+                            if jsonrpc.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value::<ProbeJsonrpc>()?.0);
+                        }
+                        EnvelopeField::Method => {
+                            if method.is_some() {
+                                return Err(serde::de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value::<ProbeMethod>()?.0);
+                        }
+                        EnvelopeField::Id => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value::<ProbeRequestKey>()?.0);
+                        }
+                        EnvelopeField::Params => {
+                            if params.is_some() {
+                                return Err(serde::de::Error::duplicate_field("params"));
+                            }
+                            params = Some(map.next_value::<ProbeParams>()?.0);
+                        }
+                        EnvelopeField::Unknown => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EnvelopeProbe {
+                    jsonrpc: jsonrpc.unwrap_or(None),
+                    method: method.unwrap_or(None),
+                    id: id.unwrap_or(None),
+                    params: params.unwrap_or(None),
+                })
+            }
+        }
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+enum EnvelopeField {
+    Jsonrpc,
+    Method,
+    Id,
+    Params,
+    Unknown,
+}
+
+impl<'de> serde::Deserialize<'de> for EnvelopeField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldVisitor;
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = EnvelopeField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an envelope field name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "jsonrpc" => EnvelopeField::Jsonrpc,
+                    "method" => EnvelopeField::Method,
+                    "id" => EnvelopeField::Id,
+                    "params" => EnvelopeField::Params,
+                    _ => EnvelopeField::Unknown,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+/// `params` value: an object (probed for `requestId`) or
+/// null; anything else is a probe failure.
+struct ProbeParams(Option<ParamsProbe>);
+
+impl<'de> serde::Deserialize<'de> for ProbeParams {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ParamsVisitor;
+        impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
+            type Value = ProbeParams;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a params object or null")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ProbeParams(None))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                params_probe_from_map(map).map(|probe| ProbeParams(Some(probe)))
+            }
+        }
+        deserializer.deserialize_any(ParamsVisitor)
+    }
+}
+
+fn params_probe_from_map<'de, A>(mut map: A) -> Result<ParamsProbe, A::Error>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    let mut request_id = None;
+    while let Some(key) = map.next_key::<ParamsField>()? {
+        match key {
+            ParamsField::RequestId => {
+                if request_id.is_some() {
+                    return Err(serde::de::Error::duplicate_field("requestId"));
+                }
+                request_id = Some(map.next_value::<ProbeRequestKey>()?.0);
+            }
+            ParamsField::Unknown => {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+    }
+    Ok(ParamsProbe {
+        request_id: request_id.unwrap_or(None),
+    })
+}
+
+enum ParamsField {
+    RequestId,
+    Unknown,
+}
+
+impl<'de> serde::Deserialize<'de> for ParamsField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldVisitor;
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = ParamsField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a params field name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "requestId" => ParamsField::RequestId,
+                    _ => ParamsField::Unknown,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct ProbeJsonrpc(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for ProbeJsonrpc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        de_probe_jsonrpc(deserializer).map(ProbeJsonrpc)
+    }
+}
+
+struct ProbeMethod(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for ProbeMethod {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        de_probe_method(deserializer).map(ProbeMethod)
+    }
+}
+
+struct ProbeRequestKey(Option<Option<RequestKey>>);
+
+impl<'de> serde::Deserialize<'de> for ProbeRequestKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        de_request_key(deserializer).map(ProbeRequestKey)
+    }
+}
+
+fn probe_envelope(line: &str) -> Option<EnvelopeProbe> {
+    serde_json::from_str(line).ok()
+}
+
+/// A capped optional string field: absent/null and
+/// over-cap strings read as `None`; a non-string value is
+/// a probe failure (the dispatch path then applies the
+/// envelope rules).
+fn de_capped_string<'de, const CAP: usize, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CappedString<const CAP: usize>;
+    impl<'de, const CAP: usize> serde::de::Visitor<'de> for CappedString<CAP> {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or null")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok((value.len() <= CAP).then(|| value.to_string()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok((value.len() <= CAP).then_some(value))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(CappedString::<CAP>)
+}
+
+fn de_probe_jsonrpc<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_capped_string::<16, D>(deserializer)
+}
+
+fn de_probe_method<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // The longest method the probe must recognize is
+    // `notifications/cancelled`; anything longer is some
+    // other method and need not be retained.
+    de_capped_string::<64, D>(deserializer)
+}
+
+/// An `id` / `params.requestId` value as a registry key:
+/// `Some(Some(key))` for a string/integer id within the
+/// cap, `Some(None)` for a present but non-cancellable id.
+/// Absence is the field default (`None`), never produced
+/// here.
+fn de_request_key<'de, D>(deserializer: D) -> Result<Option<Option<RequestKey>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RequestKeyVisitor;
+    impl<'de> serde::de::Visitor<'de> for RequestKeyVisitor {
+        type Value = Option<Option<RequestKey>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or integer request id")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(
+                (value.len() <= MAX_REQUEST_ID_BYTES).then(|| RequestKey::Str(value.to_string())),
+            ))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(
+                (value.len() <= MAX_REQUEST_ID_BYTES).then_some(RequestKey::Str(value)),
+            ))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(Some(RequestKey::Int(value))))
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(Some(match i64::try_from(value) {
+                Ok(value) => RequestKey::Int(value),
+                Err(_) => RequestKey::UInt(value),
+            })))
+        }
+
+        fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            // Fractional/exponent ids are invalid envelopes
+            // (the handler answers -32600); not cancellable.
+            Ok(Some(None))
+        }
+
+        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(Some(None))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(Some(None))
+        }
+    }
+    deserializer.deserialize_any(RequestKeyVisitor)
+}
+
+/// In-flight/pending requests by id, for
+/// `notifications/cancelled`. Duplicate ids (a client
+/// protocol violation) each get an entry and a cancel
+/// aborts all of them: the client named that id, so none
+/// of its responses may be sent. Each entry carries a
+/// generation token so a finishing task's cleanup removes
+/// only its own entry, never a newer duplicate's.
+#[derive(Default)]
+struct RequestRegistry {
+    next_generation: u64,
+    entries: std::collections::HashMap<RequestKey, Vec<RequestRegistryEntry>>,
+}
+
+struct RequestRegistryEntry {
+    generation: u64,
+    /// Filled in by the reader right after spawning, with
+    /// no await in between, so a cancellation (processed
+    /// only by the reader) never observes the placeholder.
+    /// A task that finishes before the fill removes its
+    /// entry via the guard and the fill then finds nothing.
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+type SharedRequestRegistry = Arc<std::sync::Mutex<RequestRegistry>>;
+
+/// Removes its registry entry on drop: task completion,
+/// cancellation abort, and panic all unregister, so a
+/// later cancel for a completed id is a no-op and a reused
+/// id registers cleanly.
+struct RequestRegistryGuard {
+    registry: SharedRequestRegistry,
+    key: RequestKey,
+    generation: u64,
+}
+
+impl Drop for RequestRegistryGuard {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = registry.entries.get_mut(&self.key) {
+            entries.retain(|entry| entry.generation != self.generation);
+            if entries.is_empty() {
+                registry.entries.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn register_request(registry: &SharedRequestRegistry, key: &RequestKey) -> RequestRegistryGuard {
+    let mut locked = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = locked.next_generation;
+    locked.next_generation = locked.next_generation.wrapping_add(1);
+    locked
+        .entries
+        .entry(key.clone())
+        .or_default()
+        .push(RequestRegistryEntry {
+            generation,
+            abort: None,
+        });
+    RequestRegistryGuard {
+        registry: registry.clone(),
+        key: key.clone(),
+        generation,
+    }
+}
+
+fn set_request_abort(
+    registry: &SharedRequestRegistry,
+    key: &RequestKey,
+    generation: u64,
+    abort: tokio::task::AbortHandle,
+) {
+    let mut locked = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = locked
+        .entries
+        .get_mut(key)
+        .and_then(|entries| entries.iter_mut().find(|e| e.generation == generation))
+    {
+        entry.abort = Some(abort);
+    }
+}
+
+/// Abort every pending/in-flight request registered under
+/// `key`. Unknown or already-completed ids are a no-op.
+/// Aborting a pending task stops its admission (the
+/// executor never runs); aborting an admitted task drops
+/// the handler future, releasing its permits and
+/// suppressing its response unless the response already
+/// reached the writer queue. Work the handler already
+/// detached (a `create_agent` initial turn, a finish
+/// observer, a blocking commit thread) is a separate task
+/// and is not recalled.
+fn cancel_request(registry: &SharedRequestRegistry, key: &RequestKey) {
+    let entries = registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .remove(key)
+        .unwrap_or_default();
+    for entry in entries {
+        if let Some(abort) = entry.abort {
+            abort.abort();
+        }
+    }
+}
+
 impl McpServer {
     pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
         Self::with_catalog(builtin_tool_catalog(), executor)
@@ -5110,11 +5654,19 @@ impl McpServer {
         // Concurrent dispatch: a long tools/call must not block
         // ping/tools/list behind it. Responses correlate by
         // JSON-RPC id, so completion order may differ from
-        // request order. Bounded in-flight by count and by
-        // request bytes (see the byte semaphore below) so a
-        // flooding client cannot spawn unbounded tasks or pin
-        // 32 x 100 MiB of request lines; the reader
-        // backpressures on the semaphores.
+        // request order. The reader reads lines without an
+        // in-flight permit so notifications — above all
+        // `notifications/cancelled` — stay readable while
+        // every in-flight slot is busy; request lines spawn a
+        // task that first waits for admission (the in-flight
+        // semaphore below). Buffered lines (in-flight plus
+        // pending admission, at most twice the in-flight
+        // bound) and their bytes (the byte semaphore below)
+        // stay bounded so a flooding client cannot spawn
+        // unbounded tasks or pin unbounded request lines;
+        // past the buffered bound the reader backpressures,
+        // and a cancellation queued behind that flood waits
+        // with it.
         let server = std::sync::Arc::new(McpServer {
             catalog: self.catalog.clone(),
             executor: self.executor.clone(),
@@ -5201,14 +5753,27 @@ impl McpServer {
             None
         };
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_in_flight));
-        // Byte-weighted budget over dispatched request lines,
-        // in 1 MiB units. A line's weight is only known once
-        // read, so the reader may hold one extra line (at most
-        // the 100 MiB line cap) while waiting for budget; the
-        // dispatched set — line + parsed value + response work
-        // in each task — stays within the budget.
+        // Buffered-line bound: in-flight plus the same number
+        // pending admission. A pending task holds its line
+        // (charged to the byte budget) while waiting for an
+        // in-flight permit, and is cancellable in that state,
+        // so a cancellation behind a queued request is still
+        // read and stops the queued request's admission.
+        let buffered_semaphore =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(max_in_flight.saturating_mul(2)));
+        // Byte-weighted budget over buffered request lines
+        // (pending plus dispatched), in 1 MiB units. A line's
+        // weight is only known once read, so the reader may
+        // hold one extra line (at most the 100 MiB line cap)
+        // while waiting for budget; the buffered set — line +
+        // parsed value + response work in each task — stays
+        // within the budget.
         let byte_semaphore =
             std::sync::Arc::new(tokio::sync::Semaphore::new(byte_budget_units as usize));
+        // Pending/in-flight requests by id for
+        // `notifications/cancelled` (see `cancel_request`).
+        let registry: SharedRequestRegistry =
+            Arc::new(std::sync::Mutex::new(RequestRegistry::default()));
         let mut tasks = tokio::task::JoinSet::new();
         let mut client_closed = false;
         loop {
@@ -5216,21 +5781,6 @@ impl McpServer {
                 client_closed = true;
                 break;
             }
-            // Acquire the in-flight permit *before* reading the
-            // line: the line being read (up to the 100 MiB byte
-            // cap) counts against the same 32 bound as dispatched
-            // requests, instead of the reader holding a 33rd
-            // frame-sized line while waiting for a permit.
-            let permit = tokio::select! {
-                biased;
-                _ = close_rx.changed() => {
-                    client_closed = true;
-                    break;
-                }
-                permit = semaphore.clone().acquire_owned() => {
-                    permit.expect("semaphore open")
-                }
-            };
             let line = tokio::select! {
                 biased;
                 _ = close_rx.changed() => {
@@ -5285,6 +5835,47 @@ impl McpServer {
             }
             trimmed.drain(..start);
             trimmed.truncate(end - start);
+            // Classify in the reader (bounded probe: method,
+            // id, params.requestId only) so notifications
+            // never take an in-flight or buffered permit and
+            // `notifications/cancelled` is acted on even when
+            // every in-flight slot is busy. A notification is
+            // dropped here exactly as the handler drops it —
+            // never dispatched, never answered — and a valid
+            // cancellation aborts the named pending/in-flight
+            // request (unknown/completed ids are a no-op).
+            // Probe failures fall through to dispatch, where
+            // the handler applies the exact envelope rules.
+            let request_key = match probe_envelope(&trimmed) {
+                Some(probe) if probe.id.is_none() => {
+                    if probe.jsonrpc.as_deref() == Some("2.0")
+                        && probe.method.as_deref() == Some("notifications/cancelled")
+                    {
+                        if let Some(key) = probe
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.request_id.as_ref())
+                            .and_then(|key| key.as_ref())
+                        {
+                            cancel_request(&registry, key);
+                        }
+                    }
+                    while tasks.try_join_next().is_some() {}
+                    continue;
+                }
+                Some(probe) => probe.id.flatten(),
+                None => None,
+            };
+            let buffered_permit = tokio::select! {
+                biased;
+                _ = close_rx.changed() => {
+                    client_closed = true;
+                    break;
+                }
+                permit = buffered_semaphore.clone().acquire_owned() => {
+                    permit.expect("semaphore open")
+                }
+            };
             let byte_permit = tokio::select! {
                 biased;
                 _ = close_rx.changed() => {
@@ -5302,9 +5893,36 @@ impl McpServer {
             let writer_budget = writer_budget.clone();
             let mut task_close_rx = close_rx.clone();
             let parse_budget = parse_budget.clone();
-            tasks.spawn(async move {
-                let _permit = permit;
+            let admission = semaphore.clone();
+            // Register before spawning so the pending task is
+            // cancellable while it waits for admission; the
+            // abort handle is filled in right after the spawn
+            // with no await in between (see
+            // `RequestRegistryEntry::abort`).
+            let guard = request_key
+                .as_ref()
+                .map(|key| register_request(&registry, key));
+            let abort_target = guard
+                .as_ref()
+                .map(|guard| (guard.key.clone(), guard.generation));
+            let abort = tasks.spawn(async move {
+                let _guard = guard;
+                let _buffered_permit = buffered_permit;
                 let _byte_permit = byte_permit;
+                // Admission: at most `max_in_flight` handlers
+                // run at once. A cancellation abort drops this
+                // future here, before the executor ever runs;
+                // a dead writer ends the task instead of
+                // admitting work nobody will read. Stdin EOF
+                // alone does not stop admission — queued
+                // requests still drain and answer.
+                let _permit = tokio::select! {
+                    biased;
+                    _ = task_close_rx.wait_for(|closed| *closed) => return,
+                    permit = admission.acquire_owned() => {
+                        permit.expect("semaphore open")
+                    }
+                };
                 let (notifications, response) = server
                     .handle_request_with_budget(&trimmed, &parse_budget)
                     .await;
@@ -5336,6 +5954,9 @@ impl McpServer {
                     }
                 }
             });
+            if let Some((key, generation)) = abort_target {
+                set_request_abort(&registry, &key, generation, abort);
+            }
             while tasks.try_join_next().is_some() {}
         }
         if *close_rx.borrow() {
@@ -5502,7 +6123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_permit_bounds_in_flight_before_reading_more() {
+    async fn stdio_permit_bounds_in_flight_dispatch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -5553,8 +6174,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // Exactly the 32 permits dispatch; the reader holds no
-        // extra line beyond them.
+        // Exactly the 32 in-flight permits dispatch; the
+        // remaining lines wait pending admission (buffered,
+        // cancellable) instead of entering the executor.
         for _ in 0..100 {
             if entered.load(Ordering::SeqCst) >= 32 {
                 break;
@@ -5577,8 +6199,459 @@ mod tests {
         serve.await.unwrap().unwrap();
     }
 
+    #[test]
+    fn envelope_probe_extracts_id_method_and_request_id() {
+        // A request: id and method extracted, a nested
+        // `arguments.requestId` is not `params.requestId`.
+        let probe = probe_envelope(
+            r#"{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"list_agents","arguments":{"requestId":99}}}"#,
+        )
+        .unwrap();
+        assert_eq!(probe.id, Some(Some(RequestKey::Str("1".to_string()))));
+        assert_eq!(probe.method.as_deref(), Some("tools/call"));
+        assert_eq!(probe.params.unwrap().request_id, None);
+
+        // A cancellation: no id member, integer requestId —
+        // distinct from the string "1" above.
+        let probe = probe_envelope(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(probe.id, None);
+        assert_eq!(probe.jsonrpc.as_deref(), Some("2.0"));
+        assert_eq!(probe.method.as_deref(), Some("notifications/cancelled"));
+        assert_eq!(
+            probe.params.unwrap().request_id,
+            Some(Some(RequestKey::Int(1)))
+        );
+
+        // Escaped spellings decode before comparison.
+        let probe = probe_envelope(
+            r#"{"jsonrpc":"2.0","method":"\u006eotifications/cancelled","params":{"requestId":"a"}}"#,
+        )
+        .unwrap();
+        assert_eq!(probe.method.as_deref(), Some("notifications/cancelled"));
+        assert_eq!(
+            probe.params.unwrap().request_id,
+            Some(Some(RequestKey::Str("a".to_string())))
+        );
+
+        // Integer edges: u64 above i64::MAX keeps its own
+        // key; fractions (and -0, which serde_json reads as
+        // a float, matching the handler's invalid-id rule)
+        // are present-but-invalid.
+        let key = |line: &str| probe_envelope(line).unwrap().id;
+        assert_eq!(key(r#"{"id":-0}"#), Some(None));
+        assert_eq!(
+            key(r#"{"id":18446744073709551615}"#),
+            Some(Some(RequestKey::UInt(u64::MAX)))
+        );
+        assert_eq!(key(r#"{"id":1.5}"#), Some(None));
+        assert_eq!(key(r#"{"id":null}"#), Some(None));
+        assert_eq!(key(r#"{"id":true}"#), Some(None));
+        assert_eq!(key(r#"{"id":{"x":1}}"#), Some(None));
+        assert_eq!(key(r#"{"id":[1,2]}"#), Some(None));
+
+        // Over-cap id/method strings are not retained.
+        let long_id = format!(r#"{{"id":"{}"}}"#, "x".repeat(MAX_REQUEST_ID_BYTES + 1));
+        assert_eq!(key(&long_id), Some(None));
+        let long_method = format!(r#"{{"id":1,"method":"{}"}}"#, "x".repeat(65));
+        assert_eq!(probe_envelope(&long_method).unwrap().method, None);
+
+        // Probe failures fall back to dispatch: malformed,
+        // batch/non-object, duplicate probe fields,
+        // non-object params, non-string method.
+        assert!(probe_envelope("not json").is_none());
+        assert!(probe_envelope(r#"[{"id":1}]"#).is_none());
+        assert!(probe_envelope(r#"{"id":1,"id":2}"#).is_none());
+        assert!(probe_envelope(r#"{"id":1,"params":[1]}"#).is_none());
+        assert!(probe_envelope(r#"{"id":1,"method":3}"#).is_none());
+        // Seq form is not an envelope/params object.
+        assert!(
+            probe_envelope(r#"["2.0","notifications/cancelled",null,{"requestId":1}]"#).is_none()
+        );
+        assert!(probe_envelope(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[1]}"#
+        )
+        .is_none());
+        // Escaped field names still match; deeply nested
+        // arguments are skipped iteratively (the handler's
+        // own parse still refuses them), not a crash.
+        assert_eq!(key(r#"{"i\u0064":7}"#), Some(Some(RequestKey::Int(7))));
+        let deep = format!(
+            r#"{{"id":1,"params":{{"arguments":{}}}}}"#,
+            "[".repeat(200) + &"]".repeat(200)
+        );
+        assert_eq!(
+            probe_envelope(&deep).unwrap().id,
+            Some(Some(RequestKey::Int(1)))
+        );
+    }
+
     #[tokio::test]
-    async fn stdio_byte_budget_bounds_dispatched_request_bytes() {
+    async fn cancel_registry_generation_guard_keeps_newer_duplicate() {
+        let registry: SharedRequestRegistry =
+            Arc::new(std::sync::Mutex::new(RequestRegistry::default()));
+        let key = RequestKey::Str("dup".to_string());
+        let first_guard = register_request(&registry, &key);
+        let mut first = tokio::spawn(std::future::pending::<()>());
+        set_request_abort(
+            &registry,
+            &key,
+            first_guard.generation,
+            first.abort_handle(),
+        );
+        let second_guard = register_request(&registry, &key);
+        let second = tokio::spawn(std::future::pending::<()>());
+        set_request_abort(
+            &registry,
+            &key,
+            second_guard.generation,
+            second.abort_handle(),
+        );
+        // The first task finishing must not unregister the
+        // newer duplicate.
+        drop(first_guard);
+        cancel_request(&registry, &key);
+        assert!(second.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut first)
+                .await
+                .is_err(),
+            "stale guard cleanup exposed the first task to the cancel"
+        );
+        first.abort();
+        drop(second_guard);
+        // Unknown id: no-op, no panic.
+        cancel_request(&registry, &RequestKey::Int(7));
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_aborts_blocking_call_and_pending_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        // One in-flight slot: the ping behind the blocking
+        // call stays pending until the call is cancelled.
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    StdioBounds {
+                        max_in_flight: 1,
+                        ..StdioBounds::production()
+                    },
+                )
+                .await
+        });
+        let mut responses = BufReader::new(client_out).lines();
+        macro_rules! send {
+            ($line:expr) => {
+                client_in
+                    .write_all(format!("{}\n", $line).as_bytes())
+                    .await
+                    .unwrap()
+            };
+        }
+        send!(json!({"jsonrpc":"2.0","id":"1","method":"tools/call",
+                   "params":{"name":"list_agents","arguments":{}}})
+        .to_string());
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        send!(json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string());
+        // Integer 1 does not cancel string "1".
+        send!(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                   "params":{"requestId":1}})
+        .to_string());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), responses.next_line())
+                .await
+                .is_err(),
+            "integer requestId cancelled the string-id call (or the pending ping ran)"
+        );
+        // Cancel the pending ping (stops its admission),
+        // then the blocking call (aborts it, suppresses its
+        // response, frees the only in-flight permit).
+        send!(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                   "params":{"requestId":2}})
+        .to_string());
+        send!(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                   "params":{"requestId":"1","reason":"user stopped it"}})
+        .to_string());
+        send!(json!({"jsonrpc":"2.0","id":3,"method":"ping"}).to_string());
+        let resp: Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), responses.next_line())
+                .await
+                .expect("permit was not freed by the cancellation")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["id"], json!(3), "cancelled response leaked: {resp}");
+        assert!(resp.get("result").is_some(), "{resp}");
+        client_in.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must end after stdin closes")
+            .unwrap()
+            .unwrap();
+        // Nothing else ever answers: not the call, not the
+        // pending ping.
+        while let Some(line) = responses.next_line().await.unwrap() {
+            assert!(line.trim().is_empty(), "extra response: {line}");
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_when_in_flight_full_admits_pending_33rd() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_inner(BufReader::new(server_in), server_out)
+                .await
+        });
+        let call = |id: usize| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                   "params":{"name":"list_agents","arguments":{}}})
+            .to_string()
+        };
+        for id in 0..32 {
+            client_in
+                .write_all(format!("{}\n", call(id)).as_bytes())
+                .await
+                .unwrap();
+        }
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 32 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 32);
+        // The 33rd queues pending admission; the
+        // cancellation behind it is still read (the reader
+        // holds no in-flight permit) and frees a slot.
+        client_in
+            .write_all(format!("{}\n", call(32)).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(entered.load(Ordering::SeqCst), 32);
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":0}}\n",
+            )
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 33 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            33,
+            "cancelling one of 32 did not admit the pending 33rd"
+        );
+        release_tx.send(true).unwrap();
+        client_in.shutdown().await.unwrap();
+        let mut lines = BufReader::new(client_out).lines();
+        let mut ids: Vec<i64> = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if !line.trim().is_empty() {
+                let resp: Value = serde_json::from_str(&line).unwrap();
+                assert!(resp.get("result").is_some(), "{resp}");
+                ids.push(resp["id"].as_i64().unwrap());
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=32).collect::<Vec<_>>(), "id 0 must not answer");
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_cancelled_unknown_completed_and_duplicate_ids() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct GatedExecutor {
+            entered: Arc<AtomicUsize>,
+            blocking: Arc<AtomicBool>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for GatedExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                if self.blocking.load(Ordering::SeqCst) {
+                    let mut release = self.release.clone();
+                    let _ = release.wait_for(|released| *released).await;
+                }
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let blocking = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(GatedExecutor {
+            entered: entered.clone(),
+            blocking: blocking.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_inner(BufReader::new(server_in), server_out)
+                .await
+        });
+        let mut responses = BufReader::new(client_out).lines();
+        macro_rules! send {
+            ($line:expr) => {
+                client_in
+                    .write_all(format!("{}\n", $line).as_bytes())
+                    .await
+                    .unwrap()
+            };
+        }
+        macro_rules! recv_id {
+            () => {{
+                let resp: Value = serde_json::from_str(
+                    &tokio::time::timeout(std::time::Duration::from_secs(5), responses.next_line())
+                        .await
+                        .expect("response timed out")
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(resp.get("result").is_some(), "{resp}");
+                resp["id"].clone()
+            }};
+        }
+        let cancelled = |request_id: Value| {
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                   "params":{"requestId":request_id}})
+            .to_string()
+        };
+        let call = |id: Value| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                   "params":{"name":"list_agents","arguments":{}}})
+            .to_string()
+        };
+
+        // Unknown id: a no-op; the server keeps serving.
+        send!(cancelled(json!("nope")));
+        send!(json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string());
+        assert_eq!(recv_id!(), json!(1));
+
+        // Completed id: cancelling after the response is a
+        // no-op, and the id is not poisoned.
+        send!(call(json!("done")));
+        assert_eq!(recv_id!(), json!("done"));
+        send!(cancelled(json!("done")));
+        send!(json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string());
+        assert_eq!(recv_id!(), json!(2));
+
+        // Duplicate ids: both blocking calls register under
+        // "dup" and one cancellation aborts both. A third
+        // call reusing the id afterwards registers cleanly
+        // and is cancellable again. Releasing the gate at
+        // the end proves none of them was merely parked:
+        // any survivor would answer during the drain.
+        blocking.store(true, Ordering::SeqCst);
+        send!(call(json!("dup")));
+        send!(call(json!("dup")));
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 3);
+        send!(cancelled(json!("dup")));
+        send!(call(json!("dup")));
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 4);
+        send!(cancelled(json!("dup")));
+        release_tx.send(true).unwrap();
+        send!(json!({"jsonrpc":"2.0","id":4,"method":"ping"}).to_string());
+        assert_eq!(recv_id!(), json!(4));
+        client_in.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must end after stdin closes")
+            .unwrap()
+            .unwrap();
+        while let Some(line) = responses.next_line().await.unwrap() {
+            assert!(
+                line.trim().is_empty(),
+                "cancelled duplicate answered: {line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_byte_budget_bounds_buffered_request_bytes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

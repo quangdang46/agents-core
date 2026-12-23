@@ -69,8 +69,10 @@ same agents. Do not add `--caller-agent` here: that flag is how
 the daemon stamps an injected per-agent server with its caller's
 identity, and a hand-configured server has no caller agent.
 
-Methods: `initialize`, `ping`, `tools/list`, `tools/call`, plus
-the server-sent `notifications/tools/list_changed` below. No
+Methods: `initialize`, `ping`, `tools/list`, `tools/call`, the
+client-sent `notifications/initialized` and
+`notifications/cancelled`, plus the server-sent
+`notifications/tools/list_changed` below. No
 resources, prompts, sampling, roots, elicitation, logging, or
 completions: those methods answer `-32601`.
 `initialize` is negotiation only, not a lifecycle gate: the
@@ -106,13 +108,31 @@ wrong `jsonrpc` — plus batches and non-objects, which have
 no `id` member to claim notification status, answers
 `-32600` with a null id when no valid id can be echoed.
 A line over the 100 MiB stdio cap is refused with a parse error and discarded to the next
-newline. At most 32 requests are in flight: the permit is taken
-before a line is read, so the line being read counts against the
-bound instead of buffering unboundedly behind it. Dispatched
-request lines also share a 128 MiB byte budget (whole-MiB
-weights), so 32 near-cap lines cannot pin gigabytes; the reader
-backpressures until in-flight requests settle. Each request
-also charges the shared parse budget (the same account as the
+newline. At most 32 requests are in flight, with up to 32 more
+buffered pending admission: the reader reads lines without an
+in-flight permit (so notifications stay readable while every
+slot is busy) and a request task waits for admission before its
+handler runs. Buffered request lines (pending plus in flight)
+share a 128 MiB byte budget (whole-MiB weights), so near-cap
+lines cannot pin gigabytes; past the buffered bound the reader
+backpressures until buffered requests settle, and a
+cancellation queued behind that flood waits with it.
+`notifications/cancelled` (a `jsonrpc: "2.0"` notification
+with `params.requestId`; string and integer ids are distinct)
+aborts the named request: a pending one
+never reaches the executor, an in-flight one's handler is
+dropped, its permits freed, and its response suppressed unless
+it already reached the writer queue (ignore a late response, as
+the MCP cancellation rules require). Cancelling an unknown or
+completed id is a no-op; duplicate in-flight ids are all
+aborted. Cancellation does not roll anything back: a mutation
+may already have committed, and work the handler detached
+before the cancel — a `create_agent` initial turn, a finish
+observer, a blocking commit — runs on. A request whose line
+the reader cannot probe for an id (duplicate probed fields,
+non-object `params`, an id string over 8 KiB) still dispatches
+and answers normally, but cannot be cancelled by id.
+Each request also charges the shared parse budget (the same account as the
 daemon, host-link, plugin, and provider readers) for its
 estimated parse expansion before parsing, held for the whole
 handler including the tool call: a number-dense line expands
