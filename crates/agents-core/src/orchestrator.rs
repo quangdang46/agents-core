@@ -1252,10 +1252,13 @@ impl WorkspaceLane {
 /// abandoned (its child is kill-on-drop / die-with-parent).
 const STOP_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Bounded observation teardown, shared by stop, observation
-/// replace, and workspace archive. The observer loop only selects
-/// on shutdown between refreshes, and a refresh is several
-/// sequential git subprocesses (each with its own timeout), so an
+/// Bounded observation teardown, shared by observation
+/// replace and workspace archive (core stop joins every
+/// observation in parallel instead, see
+/// `AgentsCore::teardown_observations_bounded`). The observer
+/// loop only selects on shutdown between refreshes, and a
+/// refresh is several sequential git subprocesses (each with
+/// its own timeout), so an
 /// unbounded join could hold the archive lane — blind to a queued
 /// undo's cancel — for minutes behind hung git. The gate closes
 /// synchronously inside `unsubscribe_bounded`, so abandoning the
@@ -1273,6 +1276,18 @@ async fn unsubscribe_observation_bounded(
              for workspace {workspace_id}; abandoning task (publish gate closed)"
         );
     }
+}
+
+/// One observation in stop's pending stash
+/// (`Inner::pending_stop_observations`): shared so the parallel
+/// join tasks can each lock and join one observation while the
+/// stash keeps owning it until the join settles — an aborted
+/// stop leaves every entry (gate already closed, join handle
+/// intact) for the resumed stop, like `pending_stop_sessions`.
+#[derive(Clone)]
+struct PendingStopObservation {
+    workspace_id: String,
+    observation: Arc<Mutex<crate::file_observer::WorkspaceObservation>>,
 }
 
 /// Concurrent startup-recovery provider runs (resume-on-startup
@@ -3007,11 +3022,14 @@ struct Inner {
     /// settles.
     pending_stop_sessions: Mutex<Vec<Arc<dyn AgentSession>>>,
     /// Observations a stop drained but has not finished
-    /// unsubscribing, for the same resume reason as
-    /// `pending_stop_sessions`: dropping one only signals its
-    /// task, so an aborted stop must not drop the rest and
-    /// then let a resumed stop report the barrier reached.
-    pending_stop_observations: Mutex<Vec<crate::file_observer::WorkspaceObservation>>,
+    /// joining, for the same resume reason as
+    /// `pending_stop_sessions`. Every entry entered the stash
+    /// with teardown already begun (publish gate closed,
+    /// shutdown signalled) and leaves only once the parallel
+    /// join settles or its aggregate deadline abandons it, so
+    /// an aborted stop neither drops an unsignalled observation
+    /// nor detaches a join the resumed stop should retry.
+    pending_stop_observations: Mutex<Vec<PendingStopObservation>>,
     /// Client instance that created each live session, by
     /// agent id: retired-client pruning is per instance, not
     /// per provider id — a long-lived session from the newest
@@ -5838,33 +5856,115 @@ impl AgentsCore {
         result
     }
 
+    /// Observation teardown for stop: drain every live
+    /// observation into the pending stash, begin teardown for
+    /// ALL of them (publish gate closed + shutdown signalled,
+    /// synchronously, before any join wait), then join them in
+    /// parallel under one aggregate `deadline`. Sequential
+    /// per-observation bounded joins held the lifecycle lock
+    /// for `deadline × N` behind N hung-git refreshes; now N
+    /// hung observations settle in ~one deadline, and no
+    /// workspace event can publish after the barrier even for
+    /// a task abandoned past it.
+    ///
+    /// Stash discipline matches sessions: entries leave the
+    /// stash only once the parallel join settles (joined, or
+    /// abandoned at the deadline). Aborting this future
+    /// mid-join drops the join wrappers, but each entry stays
+    /// stashed with its gate closed and its join handle intact
+    /// (`join_teardown` borrows the handle), so the resumed
+    /// stop re-joins them under a fresh aggregate deadline
+    /// instead of reporting the barrier over detached tasks.
+    async fn teardown_observations_bounded(&self, deadline: std::time::Duration, context: &str) {
+        // Drain + begin-all + stash with no await in between:
+        // an abort while taking either lock leaves both maps
+        // untouched, and once the observations lock is held
+        // the whole move is synchronous. Lock order is pending
+        // → observations; nothing else takes the pending lock,
+        // and the observations lock is only ever held briefly.
+        // Entries resumed from an aborted stop entered the
+        // stash already begun, so the snapshot is begun-all
+        // either way.
+        let snapshot: Vec<PendingStopObservation> = {
+            let mut pending = self.inner.pending_stop_observations.lock().await;
+            {
+                let mut observations = self.inner.observations.lock().await;
+                for (_, mut observation) in observations.drain() {
+                    observation.begin_teardown();
+                    pending.push(PendingStopObservation {
+                        workspace_id: observation.workspace_id().to_string(),
+                        observation: Arc::new(Mutex::new(observation)),
+                    });
+                }
+            }
+            pending.clone()
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let remaining = Arc::new(std::sync::Mutex::new(
+            snapshot
+                .iter()
+                .map(|entry| entry.workspace_id.clone())
+                .collect::<Vec<_>>(),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for entry in &snapshot {
+            let entry = entry.clone();
+            let remaining = remaining.clone();
+            tasks.spawn(async move {
+                {
+                    let mut observation = entry.observation.lock().await;
+                    observation.join_teardown().await;
+                }
+                let mut remaining = remaining.lock().expect("observation teardown lock");
+                if let Some(pos) = remaining.iter().position(|id| id == &entry.workspace_id) {
+                    remaining.remove(pos);
+                }
+            });
+        }
+        // One aggregate deadline for the whole join, not one
+        // per observation. On expiry the timeout drops the
+        // JoinSet, aborting the join wrappers; the observer
+        // tasks themselves detach (never aborted) when the
+        // stash entries are removed below, behind closed
+        // gates, and exit once their hung work returns.
+        let settled = tokio::time::timeout(deadline, async {
+            while let Some(joined) = tasks.join_next().await {
+                if let Err(e) = joined {
+                    eprintln!("warning: observation teardown task failed during {context}: {e}");
+                }
+            }
+        })
+        .await;
+        if settled.is_err() {
+            for workspace_id in remaining.lock().expect("observation teardown lock").iter() {
+                eprintln!(
+                    "warning: observation unsubscribe timed out during {context} \
+                     for workspace {workspace_id}; abandoning task (publish gate closed)"
+                );
+            }
+        }
+        self.inner
+            .pending_stop_observations
+            .lock()
+            .await
+            .retain(|entry| {
+                !snapshot
+                    .iter()
+                    .any(|done| Arc::ptr_eq(&entry.observation, &done.observation))
+            });
+    }
+
     /// Stop body, run under the lifecycle lock in `Stopping`.
     async fn stop_locked(&self) -> Result<()> {
-        // Observation teardown is a bounded barrier: the publish
-        // gate closes synchronously, so no workspace event can
-        // publish after stop resolves even if a task is abandoned
-        // behind hung git past the deadline. Drained
-        // observations move to the pending stash and leave it
-        // one at a time, so an aborted stop keeps the rest for
-        // the resumed stop instead of dropping them unsignalled-
-        // barrier-free (see `Inner::pending_stop_observations`).
-        {
-            let drained: Vec<_> = {
-                let mut map = self.inner.observations.lock().await;
-                map.drain().map(|(_, o)| o).collect()
-            };
-            self.inner
-                .pending_stop_observations
-                .lock()
-                .await
-                .extend(drained);
-        }
-        loop {
-            let Some(observation) = self.inner.pending_stop_observations.lock().await.pop() else {
-                break;
-            };
-            unsubscribe_observation_bounded(observation, STOP_TASK_DEADLINE, "stop").await;
-        }
+        // Observation teardown is a bounded barrier (see
+        // `teardown_observations_bounded`): every publish gate
+        // closes before any join wait, and the joins share one
+        // deadline instead of serializing `deadline × N` under
+        // the lifecycle lock.
+        self.teardown_observations_bounded(STOP_TASK_DEADLINE, "stop")
+            .await;
         // Same stash discipline for sessions: drained into
         // `pending_stop_sessions`, closed from a snapshot, and
         // only removed once the parallel close settles, so an
@@ -28067,6 +28167,131 @@ mod start_mode_tests {
         assert_eq!(shutdowns.load(Ordering::SeqCst), 3);
         core.stop().await.unwrap();
         assert_eq!(shutdowns.load(Ordering::SeqCst), 3, "clean stop no-ops");
+    }
+
+    #[tokio::test]
+    async fn stop_observation_teardown_begins_all_and_joins_in_one_deadline() {
+        // Three hung observations (assembled fakes planted in
+        // the observation map, stuck like a refresh in hung
+        // git): stop must close every publish gate and signal
+        // every shutdown up front, then join in parallel under
+        // one aggregate deadline — the old sequential bounded
+        // joins held the lifecycle lock for deadline × N.
+        // Aborting mid-join keeps all three in the pending
+        // stash for the resumed teardown, and nothing publishes
+        // after the barrier once the hung tasks unwind.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let bus = core.inner.bus.clone();
+        let mut rx = bus.subscribe();
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let mut gates = Vec::new();
+        let mut shutdown_rxs = Vec::new();
+        for i in 0..3 {
+            let gate = Arc::new(crate::file_observer::ObservationGate::default());
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = {
+                let release = release.clone();
+                let finished = finished.clone();
+                let gate = gate.clone();
+                let bus = bus.clone();
+                tokio::spawn(async move {
+                    // Hung refresh: ignores shutdown until
+                    // released, then tries to publish stale.
+                    while !release.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    gate.publish(
+                        &bus,
+                        CoreEvent::AgentState {
+                            agent_id: format!("late-{i}"),
+                        },
+                    );
+                    finished.fetch_add(1, Ordering::SeqCst);
+                })
+            };
+            let workspace_id = format!("ws-hung-{i}");
+            core.inner.observations.lock().await.insert(
+                workspace_id.clone(),
+                crate::file_observer::WorkspaceObservation::assembled_for_test(
+                    workspace_id,
+                    gate.clone(),
+                    shutdown_tx,
+                    task,
+                ),
+            );
+            gates.push(gate);
+            shutdown_rxs.push(shutdown_rx);
+        }
+
+        // Abort the first teardown mid-join: every gate is
+        // already closed and every shutdown already signalled
+        // while all three joins are still hung (begin-all-first,
+        // not begin-join-begin), and the stash keeps all three.
+        let stopping = {
+            let core = core.clone();
+            tokio::spawn(async move {
+                core.teardown_observations_bounded(std::time::Duration::from_secs(30), "stop")
+                    .await
+            })
+        };
+        for _ in 0..400 {
+            if gates.iter().all(|gate| gate.is_removed()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            gates.iter().all(|gate| gate.is_removed()),
+            "all publish gates closed before any join settles"
+        );
+        for shutdown_rx in &mut shutdown_rxs {
+            assert!(shutdown_rx.try_recv().is_ok(), "shutdown signalled");
+        }
+        assert!(core.inner.observations.lock().await.is_empty());
+        assert_eq!(core.inner.pending_stop_observations.lock().await.len(), 3);
+        assert!(!stopping.is_finished(), "joins still hung");
+        stopping.abort();
+        assert!(stopping.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            core.inner.pending_stop_observations.lock().await.len(),
+            3,
+            "aborted join keeps the stash for the resumed stop"
+        );
+
+        // Resumed teardown: three hung joins settle in ~one
+        // aggregate deadline, not three sequential ones.
+        let deadline = std::time::Duration::from_millis(400);
+        let started = std::time::Instant::now();
+        core.teardown_observations_bounded(deadline, "stop").await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(350),
+            "aggregate deadline actually waited: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "3 hung observations settled in ~1 deadline, not 3: {elapsed:?}"
+        );
+        assert!(core.inner.pending_stop_observations.lock().await.is_empty());
+        assert!(core.inner.observations.lock().await.is_empty());
+        assert!(rx.try_recv().is_err(), "nothing published while hung");
+
+        // Abandoned tasks unwind behind closed gates: their
+        // late publish attempts never land.
+        release.store(true, Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while finished.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("abandoned tasks unwind once released");
+        assert!(
+            rx.try_recv().is_err(),
+            "no event published after the teardown barrier"
+        );
     }
 
     #[tokio::test]

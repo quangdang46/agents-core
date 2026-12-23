@@ -18,7 +18,12 @@
 > refresh stuck in hung git cannot hold the archive lane for the
 > sum of its subprocess timeouts and an abandoned task still
 > cannot publish (the loop and the forgeWeb waiter publish through
-> the gate, and the loop rechecks it after each long await);
+> the gate, and the loop rechecks it after each long await). Stop
+> begins teardown for every observation first, then joins them in
+> parallel under one aggregate 10s deadline, so N hung refreshes
+> cannot serialize stop (and the lifecycle lock it holds) for
+> 10s × N; an aborted stop leaves the begun observations in its
+> pending stash for the resumed stop to re-join;
 > dropping without unsubscribe closes the gate, signals shutdown,
 > and the loop joins the native watcher itself. Watch failure,
 > the watch cap, non-git roots, and non-Linux platforms degrade to
