@@ -53,7 +53,14 @@
 //! `docs/file-observation.md`: macOS/Windows native inventory
 //! and the 250k-entry inventory cap. `unsubscribe` is an awaited barrier here: once
 //! it resolves the task has ended and no event can be published,
-//! including when the root was renamed or removed.
+//! including when the root was renamed or removed. Callers that
+//! hold a lane (workspace archive, observation replace) use the
+//! bounded form instead: teardown first closes this observation's
+//! publish gate synchronously, then waits only to a deadline for
+//! the task join. A task abandoned behind hung git work (a refresh
+//! is several sequential subprocesses, each with its own timeout)
+//! therefore cannot publish after the bounded wait gives up, and
+//! exits on its shutdown signal once the hung work returns.
 
 use crate::events::CoreEvent;
 #[cfg(target_os = "linux")]
@@ -63,7 +70,7 @@ use crate::workspace_git::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -255,41 +262,129 @@ impl HealthInner {
     }
 }
 
+/// Per-observation publish gate: the generation check that keeps
+/// the unsubscribe barrier when the join wait is bounded. Teardown
+/// marks the gate removed before waiting; every publish this
+/// observation can make (observer loop, forgeWeb republish waiter)
+/// goes through [`Self::publish`], which checks and publishes under
+/// the same lock the mark takes, so a publish either lands before
+/// the mark or not at all — never after a bounded unsubscribe has
+/// given up on a task still stuck in hung git work. Publishing
+/// never blocks and runs no callbacks, so holding the lock across
+/// it cannot deadlock against teardown.
+#[derive(Default)]
+pub(crate) struct ObservationGate {
+    removed: Mutex<bool>,
+}
+
+impl ObservationGate {
+    fn mark_removed(&self) {
+        *self.removed.lock().expect("observation gate") = true;
+    }
+
+    pub(crate) fn is_removed(&self) -> bool {
+        *self.removed.lock().expect("observation gate")
+    }
+
+    /// Publish unless teardown has marked this observation
+    /// removed. Returns whether the event was published.
+    pub(crate) fn publish(&self, bus: &crate::events::EventBus, event: CoreEvent) -> bool {
+        let removed = self.removed.lock().expect("observation gate");
+        if *removed {
+            return false;
+        }
+        bus.publish(event);
+        true
+    }
+}
+
+/// Waiter ids are unique per observation, not just per workspace:
+/// replacing an observation must not let the old teardown cancel
+/// the new observation's forgeWeb waiter (or vice versa).
+static NEXT_OBSERVATION_ID: AtomicU64 = AtomicU64::new(1);
+
 /// One live workspace observation. Dropping without `unsubscribe`
-/// still stops the task, but only `unsubscribe` is the barrier.
+/// still stops the task and closes its publish gate, but only
+/// `unsubscribe` waits for the task to end.
 pub struct WorkspaceObservation {
     workspace_id: String,
+    waiter_id: String,
+    gate: Arc<ObservationGate>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     health: Arc<HealthInner>,
 }
 
 impl WorkspaceObservation {
-    /// Awaited teardown barrier: after this resolves, no scan,
-    /// queued event, native handle, or callback remains. Safe after
-    /// the root was renamed or removed.
     pub fn health(&self) -> ObservationHealth {
         self.health.snapshot()
     }
 
-    pub async fn unsubscribe(mut self) {
-        // No forgeWeb republish may land after the barrier.
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// Close the publish gate and signal shutdown, synchronously:
+    /// after this returns, no event from this observation can
+    /// publish, whether or not the task has unwound yet. Also
+    /// cancels forgeWeb waiters — this observation's own (unique
+    /// id) and any registered under the bare workspace id by
+    /// read paths, as before — so no republish lands after the
+    /// barrier; a waiter registered later by an in-flight refresh
+    /// is stopped by the gate in its callback instead.
+    fn begin_teardown(&mut self) {
+        self.gate.mark_removed();
+        crate::forge_web::global().cancel_waiter(&self.waiter_id);
         crate::forge_web::global().cancel_waiter(&self.workspace_id);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    }
+
+    /// Awaited teardown barrier: after this resolves, no scan,
+    /// queued event, native handle, or callback remains. Safe after
+    /// the root was renamed or removed. The gate closes when this
+    /// is called, not when the returned future is first polled, so
+    /// wrapping it in a caller timeout cannot reopen a publish
+    /// window; dropping the future detaches the task, which still
+    /// exits on its shutdown signal.
+    pub fn unsubscribe(mut self) -> impl std::future::Future<Output = ()> {
+        self.begin_teardown();
+        let task = self.task.take();
+        async move {
+            if let Some(task) = task {
+                let _ = task.await;
+            }
+        }
+    }
+
+    /// Bounded teardown for lane-holding callers (workspace
+    /// archive, observation replace, stop): close the gate
+    /// synchronously, then wait at most `deadline` for the task
+    /// join. Returns `true` when the task joined. On `false` the
+    /// task is abandoned — detached, never aborted, so it still
+    /// joins its native watcher when the hung work returns — but
+    /// the closed gate keeps the barrier: it cannot publish, and
+    /// it rechecks the gate after each long await and exits
+    /// instead of starting another refresh.
+    pub fn unsubscribe_bounded(
+        mut self,
+        deadline: Duration,
+    ) -> impl std::future::Future<Output = bool> {
+        self.begin_teardown();
+        let task = self.task.take();
+        async move {
+            match task {
+                Some(task) => tokio::time::timeout(deadline, task).await.is_ok(),
+                None => true,
+            }
         }
     }
 }
 
 impl Drop for WorkspaceObservation {
     fn drop(&mut self) {
-        crate::forge_web::global().cancel_waiter(&self.workspace_id);
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        self.begin_teardown();
         // Detach, do not abort: aborting the loop task at an await
         // point would skip the stop-flag store and watcher join at
         // the end of `observe_loop`, leaking the native reader
@@ -335,8 +430,16 @@ fn observe_workspace_tuned(
 ) -> WorkspaceObservation {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let health = Arc::new(HealthInner::default());
+    let gate = Arc::new(ObservationGate::default());
+    let waiter_id = format!(
+        "{}#{}",
+        workspace_id,
+        NEXT_OBSERVATION_ID.fetch_add(1, Ordering::SeqCst)
+    );
     let task = tokio::spawn(observe_loop(
         workspace_id.clone(),
+        waiter_id.clone(),
+        gate.clone(),
         cwd,
         bus,
         shutdown_rx,
@@ -346,6 +449,8 @@ fn observe_workspace_tuned(
     ));
     WorkspaceObservation {
         workspace_id,
+        waiter_id,
+        gate,
         shutdown: Some(shutdown_tx),
         task: Some(task),
         health,
@@ -354,10 +459,14 @@ fn observe_workspace_tuned(
 
 async fn refresh(
     workspace_id: &str,
+    waiter_id: &str,
+    gate: &Arc<ObservationGate>,
     cwd: &str,
     bus: &crate::events::EventBus,
 ) -> Option<WorkspaceGitStatus> {
     let id = workspace_id.to_string();
+    let waiter_id = waiter_id.to_string();
+    let gate = gate.clone();
     let cwd = cwd.to_string();
     let bus = bus.clone();
     tokio::task::spawn_blocking(move || {
@@ -365,9 +474,16 @@ async fn refresh(
         crate::subprocess::with_git_priority(crate::subprocess::GitPriority::Background, || {
             // A pending forgeWeb reference lookup republishes the
             // enriched snapshot when it settles, even without a
-            // file change in between.
-            let waiter =
-                crate::orchestrator::forge_web_republish_waiter(bus, id.clone(), cwd.clone());
+            // file change in between. The waiter carries this
+            // observation's gate: one registered by a refresh that
+            // was still in flight when teardown cancelled waiters
+            // must not publish after the barrier.
+            let waiter = crate::orchestrator::forge_web_republish_waiter_gated(
+                bus,
+                id.clone(),
+                cwd.clone(),
+                Some((waiter_id, gate)),
+            );
             workspace_git_status_waiter(Some(id), &cwd, Some(waiter)).ok()
         })
     })
@@ -410,8 +526,11 @@ fn note_snapshot(last: &mut Option<WorkspaceGitStatus>, status: &WorkspaceGitSta
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn observe_loop(
     workspace_id: String,
+    waiter_id: String,
+    gate: Arc<ObservationGate>,
     cwd: String,
     bus: crate::events::EventBus,
     mut shutdown: oneshot::Receiver<()>,
@@ -419,7 +538,16 @@ async fn observe_loop(
     health: Arc<HealthInner>,
     tuning: ObserverTuning,
 ) {
-    let mut last = refresh(&workspace_id, &cwd, &bus).await;
+    // The gate is rechecked after every long await (git refresh,
+    // exclusion scan, watcher join): shutdown is only selected on
+    // at the top of the loop, so without the recheck a task
+    // abandoned by a bounded unsubscribe would start another
+    // refresh — and could publish — after the barrier instead of
+    // exiting as soon as the hung work returns.
+    let mut last = refresh(&workspace_id, &waiter_id, &gate, &cwd, &bus).await;
+    if gate.is_removed() {
+        return;
+    }
     let is_git = last.as_ref().map(|s| s.is_git_repository).unwrap_or(false);
 
     // Native watcher where available; `None` means degraded polling.
@@ -429,6 +557,9 @@ async fn observe_loop(
     } else {
         Vec::new()
     };
+    if gate.is_removed() {
+        return;
+    }
     // One generation counter for the whole subscription: every
     // native attempt captures the next value, and shutdown or
     // superseding an attempt bumps it, so a setup still walking
@@ -485,13 +616,17 @@ async fn observe_loop(
     // Polling needs no re-read: its first tick compares against the
     // baseline the same way.
     if !polling {
-        if let Some(status) = refresh(&workspace_id, &cwd, &bus).await {
-            if note_snapshot(&mut last, &status) {
+        if let Some(status) = refresh(&workspace_id, &waiter_id, &gate, &cwd, &bus).await {
+            if note_snapshot(&mut last, &status)
+                && gate.publish(
+                    &bus,
+                    CoreEvent::WorkspaceGitStatus {
+                        workspace_id: workspace_id.clone(),
+                        status,
+                    },
+                )
+            {
                 health.publishes.fetch_add(1, Ordering::SeqCst);
-                bus.publish(CoreEvent::WorkspaceGitStatus {
-                    workspace_id: workspace_id.clone(),
-                    status,
-                });
             }
         }
     }
@@ -573,6 +708,9 @@ async fn observe_loop(
             health.set_mode(polling);
             poll_gap = POLL_MIN;
         }
+        if gate.is_removed() {
+            break;
+        }
         // Refresh git-ignore exclusions on wakeup (ignore-file edits
         // and new directories both land here); a changed set restarts
         // the native watcher so pruning matches current ignore rules.
@@ -634,9 +772,15 @@ async fn observe_loop(
                 }
             }
         }
+        if gate.is_removed() {
+            break;
+        }
         health.refreshes.fetch_add(1, Ordering::SeqCst);
-        let Some(status) = refresh(&workspace_id, &cwd, &bus).await else {
+        let Some(status) = refresh(&workspace_id, &waiter_id, &gate, &cwd, &bus).await else {
             health.refresh_failures.fetch_add(1, Ordering::SeqCst);
+            if gate.is_removed() {
+                break;
+            }
             // Root disappeared mid-flight: keep the last snapshot,
             // stay subscribed, teardown remains safe.
             if polling {
@@ -644,6 +788,13 @@ async fn observe_loop(
             }
             continue;
         };
+        // Teardown landed while the refresh was in hung git work:
+        // publish nothing, install no watcher, exit to the join
+        // below. The gate would suppress the publish anyway; this
+        // keeps the abandoned task from doing more work first.
+        if gate.is_removed() {
+            break;
+        }
         // Polling-to-native retry: a root that was not a git
         // repository at subscribe time (or whose watcher setup
         // failed) gets a native watcher once a poll sees a git
@@ -691,11 +842,15 @@ async fn observe_loop(
             continue;
         }
         poll_gap = POLL_MIN;
-        health.publishes.fetch_add(1, Ordering::SeqCst);
-        bus.publish(CoreEvent::WorkspaceGitStatus {
-            workspace_id: workspace_id.clone(),
-            status,
-        });
+        if gate.publish(
+            &bus,
+            CoreEvent::WorkspaceGitStatus {
+                workspace_id: workspace_id.clone(),
+                status,
+            },
+        ) {
+            health.publishes.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     generation.fetch_add(1, Ordering::SeqCst);
@@ -2162,6 +2317,144 @@ mod tests {
                 Duration::from_secs(60),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_unsubscribe_abandons_hung_task_but_gate_keeps_barrier() {
+        // The archive/replace lane must not wait out a hung-git
+        // refresh (several sequential subprocess timeouts), but
+        // abandoning the join must not reopen publishing: the
+        // gate closes synchronously at teardown, so the task's
+        // late publish attempt after it finally unwinds is
+        // suppressed.
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let gate = Arc::new(ObservationGate::default());
+        assert!(gate.publish(
+            &bus,
+            CoreEvent::AgentState {
+                agent_id: "before".into()
+            }
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CoreEvent::AgentState { .. }
+        ));
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let task = {
+            let release = release.clone();
+            let finished = finished.clone();
+            let gate = gate.clone();
+            let bus = bus.clone();
+            tokio::spawn(async move {
+                // Stuck in refresh: ignores shutdown until released,
+                // then tries to publish its stale snapshot.
+                release.notified().await;
+                gate.publish(
+                    &bus,
+                    CoreEvent::AgentState {
+                        agent_id: "after".into(),
+                    },
+                );
+                finished.store(true, Ordering::SeqCst);
+            })
+        };
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let observation = WorkspaceObservation {
+            workspace_id: "ws-hung".into(),
+            waiter_id: "ws-hung#test".into(),
+            gate: gate.clone(),
+            shutdown: Some(shutdown_tx),
+            task: Some(task),
+            health: Arc::new(HealthInner::default()),
+        };
+        let started = std::time::Instant::now();
+        let joined = observation
+            .unsubscribe_bounded(Duration::from_millis(50))
+            .await;
+        assert!(!joined, "hung task is abandoned, not joined");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded wait returned at the deadline, not the task's pace"
+        );
+        assert!(gate.is_removed(), "gate closed before the wait");
+        assert!(!gate.publish(
+            &bus,
+            CoreEvent::AgentState {
+                agent_id: "late".into()
+            }
+        ));
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !finished.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("abandoned task unwinds once released");
+        assert!(
+            rx.try_recv().is_err(),
+            "no event published after bounded unsubscribe"
+        );
+
+        // A task that ends promptly still joins inside the bound.
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
+        let observation = WorkspaceObservation {
+            workspace_id: "ws-prompt".into(),
+            waiter_id: "ws-prompt#test".into(),
+            gate: Arc::new(ObservationGate::default()),
+            shutdown: Some(shutdown_tx),
+            task: Some(tokio::spawn(async {})),
+            health: Arc::new(HealthInner::default()),
+        };
+        assert!(
+            observation
+                .unsubscribe_bounded(Duration::from_secs(5))
+                .await,
+            "prompt task joins"
+        );
+    }
+
+    #[tokio::test]
+    async fn forge_waiter_for_removed_observation_cannot_publish() {
+        // A forgeWeb waiter registered by a refresh still in
+        // flight when teardown cancelled waiters settles after the
+        // barrier; its callback must not republish. A live
+        // observation's waiter still does.
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+
+        let gate = Arc::new(ObservationGate::default());
+        let (waiter_id, waiter) = crate::orchestrator::forge_web_republish_waiter_gated(
+            bus.clone(),
+            "ws-1".into(),
+            cwd.clone(),
+            Some(("ws-1#test".into(), gate.clone())),
+        );
+        assert_eq!(waiter_id, "ws-1#test", "unique per-observation id");
+        gate.mark_removed();
+        waiter();
+        assert!(
+            rx.try_recv().is_err(),
+            "removed observation's waiter published"
+        );
+
+        let live_gate = Arc::new(ObservationGate::default());
+        let (_waiter_id, waiter) = crate::orchestrator::forge_web_republish_waiter_gated(
+            bus.clone(),
+            "ws-1".into(),
+            cwd,
+            Some(("ws-1#live".into(), live_gate)),
+        );
+        waiter();
+        let status = next_status(&mut rx).await;
+        assert_eq!(status.workspace_id.as_deref(), Some("ws-1"));
     }
 
     #[tokio::test]
