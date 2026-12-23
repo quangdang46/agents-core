@@ -21,7 +21,12 @@ startup exits by the typed taxonomy (docs/cli.md): invalid
 config `2`, corrupt-JSON/IO load failure `1`. The injected
 server starts secondary against the home (see
 [architecture.md](architecture.md)); it never
-owns the home the way the daemon does.
+owns the home the way the daemon does. The daemon locates the binary
+to inject via `$AGENTS_MCP_BIN` first (when it resolves to a trusted
+program), then an `agents-mcp` sibling of the daemon executable, then
+`PATH`; if none resolves, injection is skipped — a missing tools
+server must not break provider sessions. There is no legacy
+`PASEO_MCP_BIN` spelling.
 
 ## Client setup
 
@@ -324,6 +329,16 @@ Notes on individual tools:
 - `list_workspaces` accepts `includeArchived` and
   `includeBackground` (both excluded by default), local and
   routed alike.
+- `list_agents` accepts the same `includeArchived` /
+  `includeBackground` pair with the same defaults (both excluded),
+  local and routed alike; exact-ID reads (`inspect_agent`,
+  `agent_logs`) bypass that discovery filtering.
+- `create_agent` inheritance is local-only: with `--caller-agent`
+  injection and no `serverId`, an omitted `workspaceId` inherits the
+  caller agent's workspace and an omitted `background` inherits the
+  caller's setting. With `serverId` neither inherits — the
+  destination has no caller workspace to inherit from — so pass both
+  explicitly for a routed creation that needs them.
 - `agent_logs` reads one timeline page (daemon `agent.logs`,
   routed with `serverId`): `limit` defaults to 200 and must
   be `1..=1000` (the CLI/RPC bound, refused rather than

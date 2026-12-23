@@ -72,10 +72,13 @@ cargo test -p agents-daemon --test integration
 ```
 
 See [testing.md](testing.md) for the testing standard and
-[qa.md](qa.md) for the evidence bar on pull requests. CI
-(`.github/workflows/rust.yml`) runs format checks, the workspace tests,
-clippy as an advisory job, and a Docker build
-(`.github/workflows/docker.yml`).
+[qa.md](qa.md) for the evidence bar on pull requests. CI is four
+workflows, all on `ubuntu-latest` (no macOS/Windows job today):
+`rust.yml` runs the fmt gate, the workspace tests (plus a
+no-`sqlite`-feature core build and examples/smoke), and clippy as an
+advisory (`continue-on-error`) job; `docker.yml` builds the image and
+smoke-tests its auth/bind behavior; `docs.yml` checks documentation
+links; `audit.yml` runs `cargo audit` on a schedule and on push.
 
 Format the crates you touched. The command below is the full CI fmt
 gate list (35 crates), so it is safe to run as-is:

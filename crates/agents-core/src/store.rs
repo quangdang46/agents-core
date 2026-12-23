@@ -1,11 +1,12 @@
 //! SQLite timeline + queue wiring (feature `sqlite`).
 //!
-//! The default durable backend is SQLite (`$HOME/paseo.db`, the same file
-//! the TS daemon uses — see `docs/data-model.md`), provided by the
+//! The default durable backend is SQLite (`$HOME/agents-core.db`; a
+//! legacy `$HOME/paseo.db` migrates on first writable open — see
+//! `docs/data-model.md`), provided by the
 //! `agents-store` crate, which adapts the contract-tested kernel backends
 //! in `crates/agents-protocol`. Homes that already have JSONL
 //! timelines (`$HOME/timeline/*.jsonl`) get them imported once, when
-//! `paseo.db` is first created.
+//! `agents-core.db` is first created.
 //!
 //! What this module does — and does not do:
 //!
@@ -19,8 +20,8 @@
 //!   again (see `crate::orchestrator::append_timeline_item`).
 //! * It does **not** own the JSONL fallback: the orchestrator writes to
 //!   the JSONL store (`crate::timeline::TimelineStore`) only while
-//!   `paseo.db` cannot be opened for a process. Rows written there are not
-//!   auto-migrated later — migration runs only when `paseo.db` is first
+//!   `agents-core.db` cannot be opened for a process. Rows written there are not
+//!   auto-migrated later — migration runs only when `agents-core.db` is first
 //!   created — so a failed SQLite open is visible as a missing database,
 //!   not silent divergence; import them explicitly with
 //!   [`migrate_home_to_sqlite`].
@@ -69,7 +70,7 @@ fn is_unknown_timeline(error: &agents_store::StoreError) -> bool {
     )
 }
 
-/// Open the home's `paseo.db` (creating it, with both modules' schemas,
+/// Open the home's `agents-core.db` (creating it, with both modules' schemas,
 /// when missing). Does not migrate JSONL — see [`ensure_sqlite_store`].
 pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
     // Ensure the 0700 home leaf before the store's generic
@@ -78,7 +79,7 @@ pub fn open_sqlite_store(home: &Path) -> Result<SqliteStore> {
     SqliteStore::open(&agents_db_path(home)?).map_err(store_error)
 }
 
-/// Open the home's existing `paseo.db` read-only for a
+/// Open the home's existing `agents-core.db` read-only for a
 /// `StartMode::ReadOnly` core: `Ok(None)` when the file is absent
 /// (a missing home reads as empty and creates nothing), never
 /// creates or migrates the database.
@@ -95,7 +96,7 @@ pub fn open_sqlite_store_read_only(home: &Path) -> Result<Option<SqliteStore>> {
 /// What [`ensure_sqlite_store`] did.
 pub struct EnsuredStore {
     pub store: SqliteStore,
-    /// True when `paseo.db` did not exist before this call.
+    /// True when `agents-core.db` did not exist before this call.
     pub created: bool,
     /// JSONL migration reports. Non-empty only when `created` and
     /// `$HOME/timeline/*.jsonl` files existed.
@@ -105,7 +106,7 @@ pub struct EnsuredStore {
 /// Marker written before a first-open JSONL migration starts
 /// and removed only after it completes. Its presence on a
 /// later start means the previous migration was interrupted
-/// (crash/kill/failure after `paseo.db` was created), so the
+/// (crash/kill/failure after `agents-core.db` was created), so the
 /// migration resumes instead of being skipped forever because
 /// the database file now exists. Re-running is safe: migration
 /// replaces each agent scope from its JSONL file, and the
@@ -130,7 +131,7 @@ fn has_jsonl_timelines(home: &Path) -> bool {
     })
 }
 
-/// Open the home's `paseo.db`; when the file is newly created, import any
+/// Open the home's `agents-core.db`; when the file is newly created, import any
 /// existing `$HOME/timeline/*.jsonl` files into it, preserving sequence.
 /// An interrupted first migration resumes via the pending
 /// marker (see [`jsonl_migration_marker`]). Re-running against
@@ -1643,7 +1644,7 @@ mod tests {
 
     #[test]
     fn ensure_resumes_interrupted_jsonl_migration() {
-        // Crash window: paseo.db was created and the pending
+        // Crash window: agents-core.db was created and the pending
         // marker written, but migration never completed. The
         // next ensure must import despite the database existing,
         // then clear the marker so it never re-imports over
