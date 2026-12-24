@@ -4778,14 +4778,21 @@ enum RequestKey {
 /// cancellation without paying the handler's full parse in
 /// the reader. Retained strings are capped (an over-cap
 /// method/id reads as absent/invalid for probe purposes).
-/// Any probe failure — malformed JSON, a batch or
-/// non-object, duplicate probe fields, non-object params,
-/// a non-string method/`jsonrpc` — returns `None` and the line takes the normal
+/// The skip itself is budgeted (see
+/// [`MAX_ENVELOPE_PROBE_CHARGE_BYTES`]): an `IgnoredAny`
+/// skip of a number-dense 100 MiB line otherwise scans the
+/// whole frame in the reader, outside the dispatch parse
+/// budget, and a cancellation queued behind it waits for
+/// that scan. Any probe failure — malformed JSON, a batch
+/// or non-object, duplicate probe fields, non-object
+/// params, a non-string method/`jsonrpc`, an over-budget
+/// skip — returns `None` and the line takes the normal
 /// dispatch path, where `handle_request_with_budget`
+/// charges the shared parse budget before parsing and
 /// applies the exact envelope/notification rules; such a
 /// line is simply not cancellable and a notification-shaped
 /// one briefly takes the admission path before being
-/// dropped there.
+/// dropped (or refused pre-parse) there.
 struct EnvelopeProbe {
     jsonrpc: Option<String>,
     method: Option<String>,
@@ -5030,7 +5037,37 @@ impl<'de> serde::Deserialize<'de> for ProbeRequestKey {
     }
 }
 
+/// Budget for one reader-side envelope probe, charged with
+/// the parse-expansion estimator
+/// (`agents_core::parse_budget::estimate_json_parse_charge`):
+/// raw bytes plus a per-node token charge plus string
+/// content. The estimator stops as soon as the charge
+/// passes this cap (and a line longer than the cap refuses
+/// on its raw length alone), so refusing an over-budget
+/// probe costs a bounded prefix scan, never a full pass
+/// over a 100 MiB frame. A line within the cap bounds the
+/// probe's `IgnoredAny` skip work the same way — every
+/// skipped token charges a node, every skipped string its
+/// content, and raw length charges whitespace and scalar
+/// text — so the reader classifies it in work proportional
+/// to the cap and a cancellation behind it is not stuck
+/// behind an unbounded skip. 16 MiB of charge admits a
+/// ~8 MiB string payload or ~250k dense tokens, far past
+/// any ordinary envelope; past it the line still dispatches
+/// and answers normally under the shared parse budget, it
+/// just cannot be cancelled by id (and a notification-shaped
+/// one is dropped/refused on the dispatch path instead of
+/// in the reader).
+const MAX_ENVELOPE_PROBE_CHARGE_BYTES: usize = 16 * 1024 * 1024;
+
 fn probe_envelope(line: &str) -> Option<EnvelopeProbe> {
+    if agents_core::parse_budget::estimate_json_parse_charge(
+        line.as_bytes(),
+        MAX_ENVELOPE_PROBE_CHARGE_BYTES,
+    ) > MAX_ENVELOPE_PROBE_CHARGE_BYTES
+    {
+        return None;
+    }
     serde_json::from_str(line).ok()
 }
 
@@ -5933,8 +5970,9 @@ impl McpServer {
             }
             trimmed.drain(..start);
             trimmed.truncate(end - start);
-            // Classify in the reader (bounded probe: method,
-            // id, params.requestId only) so notifications
+            // Classify in the reader (budgeted probe: method,
+            // id, params.requestId only, skip work capped by
+            // MAX_ENVELOPE_PROBE_CHARGE_BYTES) so notifications
             // never take an in-flight or buffered permit and
             // `notifications/cancelled` is acted on even when
             // every in-flight slot is busy. A notification is
@@ -5942,8 +5980,10 @@ impl McpServer {
             // never dispatched, never answered — and a valid
             // cancellation aborts the named pending/in-flight
             // request (unknown/completed ids are a no-op).
-            // Probe failures fall through to dispatch, where
-            // the handler applies the exact envelope rules.
+            // Probe failures (including an over-budget skip)
+            // fall through to dispatch, where the handler
+            // charges the parse budget and applies the exact
+            // envelope rules.
             let request_key = match probe_envelope(&trimmed) {
                 Some(probe) if probe.id.is_none() => {
                     if probe.jsonrpc.as_deref() == Some("2.0")
@@ -6386,6 +6426,47 @@ mod tests {
             probe_envelope(&deep).unwrap().id,
             Some(Some(RequestKey::Int(1)))
         );
+
+        // The skip is budgeted: a number-dense unknown field
+        // (top-level, inside params, or as an id array) past
+        // the probe charge fails the probe instead of being
+        // scanned whole in the reader — the line falls
+        // through to dispatch and its parse budget. 1M zeros
+        // is ~2 MiB raw but ~64 MiB of node charge.
+        let dense = "0,".repeat(500_000) + "0";
+        for line in [
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":1}},"pad":[{}]}}"#,
+                dense
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{}},"pad":[{}]}}}}"#,
+                dense
+            ),
+            format!(r#"{{"jsonrpc":"2.0","id":[{}],"method":"ping"}}"#, dense),
+        ] {
+            assert!(
+                probe_envelope(&line).is_none(),
+                "dense skip past the probe budget must fail the probe"
+            );
+        }
+        // A string-heavy unknown field past the byte side of
+        // the budget (raw + content charge) fails too.
+        let padded = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{}"}}"#,
+            "x".repeat(9 * 1024 * 1024)
+        );
+        assert!(probe_envelope(&padded).is_none());
+        // Ordinary dense arguments within the budget still
+        // probe (and stay cancellable).
+        let moderate = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{}},"pad":[{}0]}}}}"#,
+            "0,".repeat(10_000)
+        );
+        assert_eq!(
+            probe_envelope(&moderate).unwrap().id,
+            Some(Some(RequestKey::Int(1)))
+        );
     }
 
     #[tokio::test]
@@ -6525,6 +6606,127 @@ mod tests {
             .unwrap();
         // Nothing else ever answers: not the call, not the
         // pending ping.
+        while let Some(line) = responses.next_line().await.unwrap() {
+            assert!(line.trim().is_empty(), "extra response: {line}");
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stdio_dense_unknown_notification_falls_through_and_cancel_still_lands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct BlockingExecutor {
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+        #[async_trait]
+        impl ToolExecutor for BlockingExecutor {
+            async fn call(&self, _name: &str, _args: Value) -> Result<Value, ToolCallError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let mut release = self.release.clone();
+                let _ = release.wait_for(|released| *released).await;
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server = McpServer::new(Arc::new(BlockingExecutor {
+            entered: entered.clone(),
+            release: release_rx,
+        }));
+        let (mut client_in, server_in) = tokio::io::duplex(256 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        // One in-flight slot and a small parse budget: the
+        // dense notification below cannot probe (skip past
+        // the probe budget), so it takes the dispatch path
+        // pending admission and is refused pre-parse by the
+        // parse budget once admitted; the cancellation
+        // behind it must still be read promptly and abort
+        // the blocking call — previously the reader scanned
+        // the whole dense unknown field before reading it.
+        let serve = tokio::spawn(async move {
+            server
+                .serve_stdio_bounded(
+                    BufReader::new(server_in),
+                    server_out,
+                    StdioBounds {
+                        max_in_flight: 1,
+                        parse_budget: agents_core::parse_budget::ParseBudget::new(200_000),
+                        ..StdioBounds::production()
+                    },
+                )
+                .await
+        });
+        let mut responses = BufReader::new(client_out).lines();
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\",\"params\":{\"name\":\"list_agents\",\"arguments\":{}}}\n",
+            )
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        // ~2 MiB raw, ~64 MiB node charge: past the probe
+        // budget and past the injected parse budget.
+        let dense = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\",\"params\":{{\"pad\":[{}0]}}}}\n",
+            "0,".repeat(500_000)
+        );
+        client_in.write_all(dense.as_bytes()).await.unwrap();
+        client_in
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"1\"}}\n",
+            )
+            .await
+            .unwrap();
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        // First answer: the dense line's pre-parse refusal
+        // (null id), admitted only after the cancellation
+        // freed the slot. Second: the ping. The cancelled
+        // call never answers.
+        let refusal: Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), responses.next_line())
+                .await
+                .expect("dense line was not refused on the dispatch path")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refusal["error"]["code"], -32603, "{refusal}");
+        assert!(
+            refusal["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("resource_limit:")),
+            "{refusal}"
+        );
+        assert!(refusal["id"].is_null(), "{refusal}");
+        let pong: Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), responses.next_line())
+                .await
+                .expect("cancellation behind the dense line did not land")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pong["id"], json!(3), "cancelled call leaked: {pong}");
+        assert!(pong.get("result").is_some(), "{pong}");
+        client_in.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve must end after stdin closes")
+            .unwrap()
+            .unwrap();
         while let Some(line) = responses.next_line().await.unwrap() {
             assert!(line.trim().is_empty(), "extra response: {line}");
         }

@@ -73,6 +73,39 @@ const RECV_TICK_MS: u64 = 100;
 /// Max command attempts (TS `connection.command`: initial + 2 retries).
 const COMMAND_MAX_ATTEMPTS: u32 = 3;
 
+/// Largest server-supplied id/cursor (`sessionId`,
+/// `viewCursor`, `nextCursor`, `turnId`, the `view/gap`
+/// `after` cursor, a resumed `modelId`, wire item ids)
+/// retained or echoed back to the server. One provider
+/// stdio line may be 100 MiB, and these values are stored
+/// for the session's life (native id, view cursor, native
+/// turn id), stamped into persistence/runtime info, or
+/// echoed in `view/subscribe` / `view/page` /
+/// `turn/interrupt` requests: uncapped, a hostile or
+/// broken server pins a frame-sized string per field and
+/// makes the client re-send it. Real ids/cursors are
+/// short; past the cap extraction refuses with a provider
+/// error (the caller kills the child / closes the session)
+/// and the value is neither stored nor echoed — the error
+/// names the field and the cap, never the value.
+const MAX_MSP_ID_BYTES: usize = 8 * 1024;
+
+/// Extract one id/cursor field under [`MAX_MSP_ID_BYTES`]:
+/// `Ok(Some(_))` for a string within the cap, `Ok(None)`
+/// for an absent/non-string value (the caller's existing
+/// missing-field rule applies), `Err` for an over-cap
+/// string. The value is borrowed, so an over-cap string is
+/// never cloned into retained state.
+fn msp_capped_id<'a>(value: Option<&'a Value>, field: &str) -> Result<Option<&'a str>> {
+    match value.and_then(Value::as_str) {
+        Some(id) if id.len() > MAX_MSP_ID_BYTES => Err(AgentsError::provider(
+            "muse",
+            format!("MSP {field} exceeds the {MAX_MSP_ID_BYTES} byte id/cursor cap"),
+        )),
+        other => Ok(other),
+    }
+}
+
 /// Generate a UUIDv7 (RFC 9562): 48-bit unix-ms timestamp, version 7,
 /// variant 10, random rest. Randomness comes from `/dev/urandom` with a
 /// time-based fallback; no `rand` dependency is available in this workspace.
@@ -175,8 +208,18 @@ impl MspWireItem {
                 .unwrap_or("")
                 .to_string()
         };
+        // Ids are capped like every other extracted id (see
+        // MAX_MSP_ID_BYTES): this constructor has no error
+        // path, so an over-cap id reads as absent instead of
+        // being retained and echoed into timeline events.
+        let capped = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|id| id.len() <= MAX_MSP_ID_BYTES)
+        };
         MspWireItem {
-            item_id: s("itemId"),
+            item_id: capped("itemId").unwrap_or("").to_string(),
             kind: s("kind"),
             status: s("status"),
             text: value
@@ -186,14 +229,8 @@ impl MspWireItem {
                 .to_string(),
             tool: s("tool"),
             args: s("args"),
-            call_id: value
-                .get("callId")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            turn_id: value
-                .get("turnId")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            call_id: capped("callId").map(str::to_string),
+            turn_id: capped("turnId").map(str::to_string),
         }
     }
 }
@@ -497,19 +534,31 @@ impl AgentClient for MspClient {
                 return Err(e);
             }
         };
-        let native_id = started
-            .get("session")
-            .and_then(|s| s.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+        let native_id = match msp_capped_id(
+            started.get("session").and_then(|s| s.get("sessionId")),
+            "session/start sessionId",
+        ) {
+            Ok(Some(id)) => id.to_string(),
+            Ok(None) => {
                 transport.kill_child();
-                AgentsError::provider("muse", "MSP session/start gave no sessionId")
-            })?
-            .to_string();
-        let view_cursor = started
-            .get("viewCursor")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+                return Err(AgentsError::provider(
+                    "muse",
+                    "MSP session/start gave no sessionId",
+                ));
+            }
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
+        let view_cursor = match msp_capped_id(started.get("viewCursor"), "session/start viewCursor")
+        {
+            Ok(cursor) => cursor.map(str::to_string),
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         // Subscribe to the live view stream; a failure here must not fail
         // session creation — the turn loop backfills via view/page instead.
         if let Some(cursor) = &view_cursor {
@@ -584,26 +633,39 @@ impl AgentClient for MspClient {
             transport.kill_child();
             crate::common::resume_error("muse", e)
         })?;
-        let native_id = resumed
-            .get("session")
-            .and_then(|s| s.get("sessionId"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+        let native_id = match msp_capped_id(
+            resumed.get("session").and_then(|s| s.get("sessionId")),
+            "session/resume sessionId",
+        ) {
+            Ok(Some(id)) => id.to_string(),
+            Ok(None) => {
                 transport.kill_child();
-                AgentsError::provider("muse", "MSP session/resume gave no sessionId")
-            })?
-            .to_string();
+                return Err(AgentsError::provider(
+                    "muse",
+                    "MSP session/resume gave no sessionId",
+                ));
+            }
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         // session/resume carries no modelId: the resumed
         // session keeps the model it was created with. Stamp
         // only what the server reports, and refuse a
         // requested model it does not confirm instead of
         // stamping the request locally (the live set_model
         // refusal is the same rule).
-        let resumed_model = resumed
-            .get("session")
-            .and_then(|s| s.get("modelId"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let resumed_model = match msp_capped_id(
+            resumed.get("session").and_then(|s| s.get("modelId")),
+            "session/resume modelId",
+        ) {
+            Ok(model) => model.map(str::to_string),
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         if let Some(requested) = overrides.model.as_deref() {
             if resumed_model.as_deref() != Some(requested) {
                 transport.kill_child();
@@ -613,10 +675,14 @@ impl AgentClient for MspClient {
                 )));
             }
         }
-        let view_cursor = resumed
-            .get("viewCursor")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let view_cursor =
+            match msp_capped_id(resumed.get("viewCursor"), "session/resume viewCursor") {
+                Ok(cursor) => cursor.map(str::to_string),
+                Err(e) => {
+                    transport.kill_child();
+                    return Err(e);
+                }
+            };
         Ok(Arc::new(MspSession {
             native_id,
             view_cursor: Mutex::new(view_cursor),
@@ -772,6 +838,22 @@ impl MspSession {
             })?;
         }
         let mut cursor = after.or_else(|| self.view_cursor.lock().unwrap().clone());
+        // The starting cursor is echoed in every view/page
+        // request: refuse an over-cap one (a view/gap `after`
+        // or a stored cursor) before it is sent, and kill +
+        // close — cursor state from a server that mints
+        // frame-sized cursors cannot be trusted to resync.
+        if cursor
+            .as_deref()
+            .is_some_and(|cursor| cursor.len() > MAX_MSP_ID_BYTES)
+        {
+            self.closed.store(true, Ordering::SeqCst);
+            self.transport.kill_child();
+            return Err(AgentsError::provider(
+                "muse",
+                format!("MSP view/page cursor exceeds the {MAX_MSP_ID_BYTES} byte id/cursor cap"),
+            ));
+        }
         let mut collected = Vec::new();
         for _ in 0..MAX_BACKFILL_PAGES {
             // Interrupt/close must not wait on a page that may
@@ -862,10 +944,18 @@ impl MspSession {
                     ));
                 }
             }
-            let next = page
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            // nextCursor is retained as the paging cursor,
+            // echoed in the next view/page, and finally stored
+            // as the view cursor: cap it at extraction, never
+            // store or echo an over-cap value.
+            let next = match msp_capped_id(page.get("nextCursor"), "view/page nextCursor") {
+                Ok(next) => next.map(str::to_string),
+                Err(e) => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    self.transport.kill_child();
+                    return Err(e);
+                }
+            };
             match next {
                 Some(next) => cursor = Some(next),
                 None => {
@@ -931,9 +1021,14 @@ impl MspSession {
             let text = delta.get("delta").and_then(|v| v.as_str());
             if let (Some("text"), Some(text)) = (field, text) {
                 agents_core::push_bounded_final_text(final_text, text);
+                // Same id cap as the wire item ids: an
+                // over-cap itemId falls back to the turn-local
+                // message id instead of being echoed into the
+                // timeline event.
                 let message_id = delta
                     .get("itemId")
                     .and_then(|v| v.as_str())
+                    .filter(|id| id.len() <= MAX_MSP_ID_BYTES)
                     .unwrap_or("")
                     .to_string();
                 let _ = events.send(self.timeline_event(
@@ -1066,15 +1161,27 @@ impl AgentSession for MspSession {
                         acceptance = None;
                         match started {
                             Ok(started) => {
-                                accepted = true;
-                                native_turn_id = started
-                                    .get("turnId")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                *self.native_turn_id.lock().unwrap() =
-                                    native_turn_id.clone();
-                                if completed_before_acceptance {
-                                    break;
+                                // The native turn id is retained
+                                // and echoed in turn/interrupt:
+                                // cap it at extraction; an
+                                // over-cap id kills + closes
+                                // instead of being stored.
+                                match msp_capped_id(started.get("turnId"), "turn/start turnId") {
+                                    Ok(turn_id) => {
+                                        accepted = true;
+                                        native_turn_id = turn_id.map(str::to_string);
+                                        *self.native_turn_id.lock().unwrap() =
+                                            native_turn_id.clone();
+                                        if completed_before_acceptance {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.closed.store(true, Ordering::SeqCst);
+                                        self.transport.kill_child();
+                                        outcome = Err(e);
+                                        break;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1089,14 +1196,44 @@ impl AgentSession for MspSession {
             };
             match recv {
                 Ok(Some(JsonRpcIncoming::Notification { method, params, .. })) => {
-                    if let Some(cursor) = params.get("viewCursor").and_then(|v| v.as_str()) {
-                        *self.view_cursor.lock().unwrap() = Some(cursor.to_string());
+                    // A notification viewCursor replaces the
+                    // stored cursor: cap it at extraction; an
+                    // over-cap cursor is never stored, and the
+                    // session dies instead of resyncing from a
+                    // frame-sized cursor.
+                    match msp_capped_id(params.get("viewCursor"), "notification viewCursor") {
+                        Ok(Some(cursor)) => {
+                            *self.view_cursor.lock().unwrap() = Some(cursor.to_string());
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.closed.store(true, Ordering::SeqCst);
+                            self.transport.kill_child();
+                            outcome = Err(e);
+                            break;
+                        }
                     }
                     match method.as_str() {
                         "turn/completed" => {
-                            let done_for_us = params
-                                .get("turnId")
-                                .and_then(|v| v.as_str())
+                            // An over-cap turnId can never name
+                            // the capped native turn; treating
+                            // it as another turn's completion
+                            // would hang this turn, so refuse
+                            // and kill instead of comparing (and
+                            // never retain) the frame-sized id.
+                            let completed_turn = match msp_capped_id(
+                                params.get("turnId"),
+                                "turn/completed turnId",
+                            ) {
+                                Ok(turn_id) => turn_id,
+                                Err(e) => {
+                                    self.closed.store(true, Ordering::SeqCst);
+                                    self.transport.kill_child();
+                                    outcome = Err(e);
+                                    break;
+                                }
+                            };
+                            let done_for_us = completed_turn
                                 .map(|t| Some(t) == native_turn_id.as_deref())
                                 .unwrap_or(true);
                             if done_for_us {
@@ -1107,10 +1244,20 @@ impl AgentSession for MspSession {
                             }
                         }
                         "view/gap" => {
-                            let after = params
-                                .get("after")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
+                            // `after` is echoed as the view/page
+                            // cursor: cap it before backfill can
+                            // send it (backfill re-checks the
+                            // cursor it starts from).
+                            let after =
+                                match msp_capped_id(params.get("after"), "view/gap after cursor") {
+                                    Ok(after) => after.map(str::to_string),
+                                    Err(e) => {
+                                        self.closed.store(true, Ordering::SeqCst);
+                                        self.transport.kill_child();
+                                        outcome = Err(e);
+                                        break;
+                                    }
+                                };
                             match self.backfill(after, &mut incoming, &mut pending).await {
                                 Ok(page_events) => {
                                     for event in &page_events {
@@ -2117,6 +2264,204 @@ done
             "{err}"
         );
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn msp_id_cap_bounds_extraction_without_echoing_value() {
+        // At the cap: retained. Past it: provider error
+        // naming field + cap, never the value. Absent and
+        // non-string read as missing (existing rules apply).
+        let at_cap = json!("x".repeat(MAX_MSP_ID_BYTES));
+        assert_eq!(
+            msp_capped_id(Some(&at_cap), "sessionId").unwrap(),
+            Some("x".repeat(MAX_MSP_ID_BYTES).as_str())
+        );
+        let over = json!("x".repeat(MAX_MSP_ID_BYTES + 1));
+        let err = msp_capped_id(Some(&over), "sessionId").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("MSP sessionId exceeds the 8192 byte id/cursor cap"),
+            "{err}"
+        );
+        assert!(err.to_string().len() < 256, "error echoes the id: {err}");
+        assert_eq!(msp_capped_id(None, "sessionId").unwrap(), None);
+        assert_eq!(
+            msp_capped_id(Some(&json!(null)), "sessionId").unwrap(),
+            None
+        );
+        assert_eq!(msp_capped_id(Some(&json!(7)), "sessionId").unwrap(), None);
+        // Wire item ids past the cap read as absent instead
+        // of being retained into timeline events.
+        let huge = "x".repeat(1024 * 1024);
+        let item = MspWireItem::from_value(&json!({
+            "itemId": huge,
+            "callId": huge,
+            "turnId": huge,
+            "kind": "message",
+            "text": "hi",
+        }));
+        assert_eq!(item.item_id, "");
+        assert_eq!(item.call_id, None);
+        assert_eq!(item.turn_id, None);
+    }
+
+    #[tokio::test]
+    async fn oversize_session_id_and_view_cursor_refuse_create_without_echo() {
+        // A 1 MiB sessionId / viewCursor from session/start
+        // refuses creation (child killed) instead of being
+        // retained as the native id / stored cursor and
+        // echoed in view/subscribe.
+        let fingerprint = MSP_FINGERPRINT;
+        for field in ["sessionId", "viewCursor"] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("requests.log");
+            let started = if field == "sessionId" {
+                r#"awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"session\":{\"sessionId\":\"", id; for (i = 0; i < 1048576; i++) printf "x"; printf "\"},\"viewCursor\":\"cur-1\"}}\n" }'"#
+            } else {
+                r#"awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"session\":{\"sessionId\":\"muse-sess-1\"},\"viewCursor\":\"", id; for (i = 0; i < 1048576; i++) printf "x"; printf "\"}}\n" }'"#
+            };
+            let mock_script = format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"schema\":{{\"fingerprint\":\"{fingerprint}\"}}}}}}"
+      ;;
+    *'"method":"session/start"'*)
+      echo start >> '{log}'
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      {started}
+      ;;
+    *'"method":"view/subscribe"'*)
+      echo subscribe >> '{log}'
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+  esac
+done
+"#,
+                log = log.display(),
+            );
+            let script = crate::write_mock_script(dir.path(), "mock-muse.sh", &mock_script);
+            let client = MspClient::with_command(script, vec![]);
+            let config = AgentSessionConfig {
+                provider: "muse".into(),
+                cwd: "/tmp".into(),
+                ..Default::default()
+            };
+            let err = timeout(Duration::from_secs(15), client.create_session(&config))
+                .await
+                .expect("oversize create must settle bounded")
+                .err()
+                .unwrap_or_else(|| panic!("{field}: oversize value created a session"));
+            assert!(
+                err.to_string()
+                    .contains(&format!("MSP session/start {field} exceeds the 8192 byte")),
+                "{field}: {err}"
+            );
+            assert!(
+                err.to_string().len() < 256,
+                "{field}: error echoes the value: {err}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(
+                logged.contains("start") && !logged.contains("subscribe"),
+                "{field}: oversize value echoed to view/subscribe: {logged}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_next_cursor_view_cursor_and_turn_id_refuse_run() {
+        // Mid-turn extract points: a 1 MiB nextCursor (page),
+        // viewCursor (notification), or turnId (turn/start
+        // acceptance) refuses the turn, kills + closes the
+        // session, and is neither stored (stored cursor /
+        // native turn id unchanged) nor echoed (no second
+        // view/page carrying the huge cursor).
+        let huge_page = r#"awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"events\":[],\"nextCursor\":\"", id; for (i = 0; i < 1048576; i++) printf "x"; printf "\"}}\n" }'"#;
+        let huge_turn = r#"awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"disposition\":\"started\",\"turnId\":\"", id; for (i = 0; i < 1048576; i++) printf "x"; printf "\"}}\n" }'"#;
+        let huge_notification = r#"awk 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"method\":\"session/tokenUsage\",\"params\":{\"sessionId\":\"ses_1\",\"viewCursor\":\""; for (i = 0; i < 1048576; i++) printf "x"; printf "\"}}\n" }'"#;
+        for case in ["nextCursor", "viewCursor", "turnId"] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("requests.log");
+            let mock_script = format!(
+                r#"#!/bin/sh
+pages=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      case '{case}' in
+        nextCursor)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"disposition\":\"started\",\"turnId\":\"turn-1\"}}}}"
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"view/gap","params":{{"sessionId":"ses_1","after":"cur-1"}}}}'
+          ;;
+        viewCursor)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"disposition\":\"started\",\"turnId\":\"turn-1\"}}}}"
+          {huge_notification}
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"ses_1","turnId":"turn-1"}}}}'
+          ;;
+        turnId)
+          {huge_turn}
+          ;;
+      esac
+      ;;
+    *'"method":"view/page"'*)
+      echo page >> '{log}'
+      pages=$((pages+1))
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      if [ $pages -eq 1 ]; then
+        {huge_page}
+      else
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"events\":[],\"nextCursor\":null}}}}"
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"ses_1","turnId":"turn-1"}}}}'
+      fi
+      ;;
+  esac
+done
+"#,
+                log = log.display(),
+            );
+            let script = crate::write_mock_script(dir.path(), "mock-muse.sh", &mock_script);
+            let session = msp_manual_session(&script, crate::SETUP_RPC_TIMEOUT).await;
+            let (tx, _rx) = agents_core::agent_event_channel();
+            let err = timeout(Duration::from_secs(15), session.run("hi", &tx))
+                .await
+                .expect("oversize run must settle bounded")
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("exceeds the 8192 byte id/cursor cap"),
+                "{case}: {err}"
+            );
+            assert!(
+                err.to_string().len() < 256,
+                "{case}: error echoes the value: {err}"
+            );
+            assert!(session.is_dead(), "{case}: session must read dead");
+            assert_eq!(
+                session.view_cursor.lock().unwrap().as_deref(),
+                Some("cur-1"),
+                "{case}: oversize cursor stored"
+            );
+            assert_eq!(
+                session.native_turn_id.lock().unwrap().as_deref(),
+                None,
+                "{case}: oversize turn id retained"
+            );
+            if case == "nextCursor" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let logged = std::fs::read_to_string(&log).unwrap_or_default();
+                assert_eq!(
+                    logged.matches("page").count(),
+                    1,
+                    "oversize nextCursor echoed in a second view/page: {logged}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -128,10 +128,19 @@ completed id is a no-op; duplicate in-flight ids are all
 aborted. Cancellation does not roll anything back: a mutation
 may already have committed, and work the handler detached
 before the cancel — a `create_agent` initial turn, a finish
-observer, a blocking commit — runs on. A request whose line
-the reader cannot probe for an id (duplicate probed fields,
-non-object `params`, an id string over 8 KiB) still dispatches
-and answers normally, but cannot be cancelled by id.
+observer, a blocking commit — runs on. The reader's envelope
+probe (method, id, `params.requestId`; everything else skipped)
+runs under a skip budget — 16 MiB of parse-expansion charge
+(raw bytes, per-node token charge, string content) — so a
+number-dense or frame-sized line is not scanned whole in the
+reader while a cancellation waits behind it. A request whose
+line the reader cannot probe for an id (duplicate probed
+fields, non-object `params`, an id string over 8 KiB, a skip
+past the probe budget) still dispatches and answers normally
+under the parse budget below, but cannot be cancelled by id; a
+notification-shaped line past the probe budget takes the
+dispatch path and is dropped or refused there instead of in
+the reader.
 Each request also charges the shared parse budget (the same account as the
 daemon, host-link, plugin, and provider readers) for its
 estimated parse expansion before parsing, held for the whole
