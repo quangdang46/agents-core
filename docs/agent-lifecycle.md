@@ -517,6 +517,12 @@ The daemon runs one archive lane per workspace, shared by every connection:
 A request takes its place in the lane before its first `await`. Arrival order decides, so an undo
 sent right behind its archive still cancels it.
 
+Agent admission uses the same lane. Creating an agent in a workspace, and publishing a fork of an
+agent in one, recheck under the lane that the workspace is still active before the record lands:
+admission ahead of an archive is included in its cascade, and admission behind one refuses
+instead of leaving an active agent in an archived workspace whose worktree was removed. Restore
+the workspace first, then create or fork.
+
 An aborted archive stops at its next checkpoint and reports `canceled`; the undo unarchives only
 the agents that archive itself archived. Deleting the worktree directory is the point of no
 return: an undo after it recreates the worktree through workspace recovery. The client shows or
