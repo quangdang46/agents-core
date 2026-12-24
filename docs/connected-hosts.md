@@ -279,7 +279,11 @@ string-heavy reply, such as a full timeline page, fits the
 per-link budget with headroom to spare.
 
 Host links cap saved registrations, simultaneous channels, handshake lifetime, in-flight calls,
-and queued outbound frames/bytes. On the destination, virtual channels reserve against the
+and queued outbound frames/bytes. A forwarded frame's serialized bytes are reserved against the
+per-link outbound budget before the frame is admitted or serialized, and the caller's params are
+moved into the frame rather than cloned; the daemon likewise charges its `host.call` params clone
+against the inbound budgets before making it. A frame that does not fit fails `resource_limit`
+with nothing admitted, evicted, or queued. On the destination, virtual channels reserve against the
 physical socket's single 64 MiB outbound budget, shared with the physical session — 64
 channels cannot each buffer a full budget behind one slow consumer. A channel that trips the
 shared budget closes alone (the destination reports
