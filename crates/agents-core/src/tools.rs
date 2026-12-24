@@ -4,7 +4,7 @@
 //! `packages/server/src/server/agent/tools/types.ts`, and the tool policy in
 //! `packages/server/src/server/agent/paseo-tool-policy.ts`:
 //! the daemon owns one tool catalog; MCP is one adapter for it, and
-//! providers with `supportsNativePaseoTools` receive the catalog natively.
+//! providers with `supportsNativeAgentsTools` receive the catalog natively.
 //! The policy is a presentation control, not an authorization boundary for
 //! agents that can reach the host through a shell.
 

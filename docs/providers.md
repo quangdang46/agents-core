@@ -105,11 +105,13 @@ Notes:
 - Four optional flags are not matrix columns because every
   built-in answers the same: `supportsRewindFiles`,
   `supportsRewindBoth`, `supportsSessionListing`, and
-  `supportsNativePaseoTools` are `false` for all built-ins —
+  `supportsNativeAgentsTools` are `false` for all built-ins —
   rewind cuts conversation only (no file restore), no driver
   wires a session-listing surface, and core tools ride MCP
   injection rather than native delivery. Absent still means
   unknown for an embedder client that never declares them.
+  The legacy `supportsNativePaseoTools` spelling is still read
+  as an alias; serialization emits the agents spelling only.
 - ACP fork/persistence/http-MCP are learned from `initialize`
   (`sessionCapabilities.fork` / `agentCapabilities.loadSession` /
   `agentCapabilities.mcpCapabilities.http`), and dynamic modes

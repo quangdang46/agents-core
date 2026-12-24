@@ -98,9 +98,7 @@ pub use orchestrator::{
     FORK_JOURNAL_NAMESPACE, MAX_AGENTS, MAX_AGENT_SPAWN_DEPTH, MAX_CHILDREN_PER_PARENT,
     MAX_SCHEDULES, MAX_SCHEDULE_AGENTS_KEPT, PROMPT_RECEIPT_NAMESPACE,
 };
-pub use plugins::{
-    PluginManifest, PluginProcessMessage, PluginProcessRequest, TunnelEvent, TunnelTarget,
-};
+pub use plugins::PluginManifest;
 pub use provider::{
     agent_event_channel, agent_event_channel_with_limits, bound_permission_field,
     bound_permission_request, bounded_final_text, bounded_persistence_handle,

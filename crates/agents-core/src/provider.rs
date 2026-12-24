@@ -94,10 +94,12 @@ pub struct AgentCapabilityFlags {
     /// instead of through injected MCP. No built-in driver
     /// does (core tools ride MCP injection), so built-ins
     /// declare `Some(false)`; absent/`None` means unknown.
-    // Wire key stays `supportsNativePaseoTools` until the alias unit.
+    // Wire key is `supportsNativeAgentsTools`; the legacy
+    // `supportsNativePaseoTools` spelling is read as an alias.
     #[serde(
         default,
-        rename = "supportsNativePaseoTools",
+        rename = "supportsNativeAgentsTools",
+        alias = "supportsNativePaseoTools",
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_native_agents_tools: Option<bool>,
@@ -2474,6 +2476,35 @@ pub(crate) fn stream_event_retained_len_capped(event: &AgentStreamEvent, cap: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_agents_tools_wire_spelling_and_legacy_alias() {
+        // Serialization emits the agents spelling only.
+        let caps = AgentCapabilityFlags {
+            supports_native_agents_tools: Some(false),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&caps).unwrap();
+        assert_eq!(wire["supportsNativeAgentsTools"], false);
+        assert!(wire.get("supportsNativePaseoTools").is_none());
+
+        // Both spellings read into the same field, and neither
+        // leaks into the flattened `extra` map.
+        for key in ["supportsNativeAgentsTools", "supportsNativePaseoTools"] {
+            let mut wire = serde_json::to_value(AgentCapabilityFlags::default()).unwrap();
+            wire[key] = serde_json::json!(true);
+            let parsed: AgentCapabilityFlags = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed.supports_native_agents_tools, Some(true), "{key}");
+            assert!(!parsed.extra.contains_key(key), "{key}");
+        }
+
+        // Both spellings at once is a duplicate field, never a
+        // silent pick between conflicting values.
+        let mut wire = serde_json::to_value(AgentCapabilityFlags::default()).unwrap();
+        wire["supportsNativeAgentsTools"] = serde_json::json!(true);
+        wire["supportsNativePaseoTools"] = serde_json::json!(false);
+        assert!(serde_json::from_value::<AgentCapabilityFlags>(wire).is_err());
+    }
 
     #[test]
     fn thinking_option_capability_and_catalog_validation() {
