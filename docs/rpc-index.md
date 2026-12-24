@@ -139,8 +139,9 @@ event/response), and
 MCP stdio request lines (refusal answers `-32603`
 `resource_limit`, guard held for the whole handler).
 Past the budget an admitted frame closes 1013 before parse
-(a long-RPC body clone that does not fit answers
-`resource_limit`); a
+(a spawned-RPC body clone — long RPC or mutating inline —
+that does not fit answers `resource_limit` and its handler
+does not run); a
 maximum-size string-heavy frame still fits alone. The
 settle-answered operations run under that same cap: they used
 to spawn unbounded detached tasks inside the handler, so one

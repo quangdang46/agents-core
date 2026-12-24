@@ -131,18 +131,20 @@ pub const MAX_GLOBAL_OUTBOUND_QUEUED_BYTES: usize = 4 * MAX_OUTBOUND_QUEUED_BYTE
 /// frames are charged their estimated parse expansion (raw
 /// text + `Value` tree, pre-scanned by
 /// `agents_core::parse_budget::estimate_json_parse_charge`)
-/// while being parsed and dispatched, and long-RPC body
-/// clones are charged again for the spawned task's lifetime.
+/// while being parsed and dispatched, and spawned-RPC body
+/// clones (long RPCs and mutating inline RPCs alike) are
+/// charged again for the spawned task's lifetime.
 /// Charging raw length alone let a number-dense 100 MiB frame
 /// expand past 1 GiB inside a 256 MiB budget, in parallel
 /// across sockets; the expansion charge tracks retained
 /// memory instead. The account is the process-wide parse
 /// budget shared with host-link and plugin readers
 /// (`agents_core::parse_budget::shared_parse_budget`), sized
-/// so one maximum string-heavy frame plus its long-RPC clone
-/// still fits alone. Try-acquire only: past the cap the frame
-/// is refused (close 1013 before parse, `resource_limit` for
-/// a long-RPC spawn) instead of queueing. Pre-admission frames
+/// so one maximum string-heavy frame plus its spawned-RPC
+/// clone still fits alone. Try-acquire only: past the cap
+/// the frame is refused (close 1013 before parse,
+/// `resource_limit` for a spawned-RPC clone) instead of
+/// queueing. Pre-admission frames
 /// (hello/pairing, already capped at 64 KiB) are exempt so
 /// admission always works.
 pub const MAX_GLOBAL_INBOUND_BYTES: usize = agents_core::parse_budget::MAX_SHARED_PARSE_BYTES;
@@ -153,62 +155,20 @@ pub type GlobalInbound = agents_core::parse_budget::ParseBudget;
 /// RAII charge against [`GlobalInbound`].
 pub type InboundGuard = agents_core::parse_budget::ParseGuard;
 
-/// Cheap retained-size estimate of a parsed body (string/key
-/// lengths + per-node overhead), capped early: charging a
-/// long-RPC clone must not serialize it to measure.
-fn estimate_value_bytes(value: &Value, budget: &mut usize) -> usize {
-    // Iterative with an explicit stack: the recursive walk
-    // returned at depth > 64 without charging the subtree
-    // below the cut, so a body nested past it (serde_json
-    // parses to depth 128) retained its long-RPC clone nearly
-    // free — ~90 MiB of payload under 65 array levels charged
-    // a few KiB. Every node charges however deep it sits;
-    // nodes charge when pushed, so the walk still stops as
-    // soon as the total passes the budget instead of first
-    // queueing a wide container's children uncharged.
-    fn charge(total: &mut usize, value: &Value) {
-        // Matches the parse-budget node charge: a `Value`
-        // slot plus container capacity slack.
-        *total = total.saturating_add(64);
-        if let Value::String(s) = value {
-            *total = total.saturating_add(s.len());
-        }
-    }
-    let mut total = 0;
-    charge(&mut total, value);
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        if total > *budget {
-            break;
-        }
-        match value {
-            Value::Array(items) => {
-                for item in items {
-                    charge(&mut total, item);
-                    if matches!(item, Value::Array(_) | Value::Object(_)) {
-                        stack.push(item);
-                    }
-                    if total > *budget {
-                        break;
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for (key, item) in map {
-                    total = total.saturating_add(key.len());
-                    charge(&mut total, item);
-                    if matches!(item, Value::Array(_) | Value::Object(_)) {
-                        stack.push(item);
-                    }
-                    if total > *budget {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    total
+/// Retained-size charge for a parsed body about to be cloned
+/// into a spawned RPC task, priced by the core's shared
+/// retained estimator (`agents_core::retained_len_capped`):
+/// 128 B per container plus 64 B per scalar/string/key node
+/// and string content, mirroring the parse-budget charge the
+/// original frame already paid. The daemon-local walk this
+/// replaces charged 64 B per container and no node charge
+/// for map keys, undercounting container/map-dense bodies
+/// (`[[],[],…]`, `{"k0":null,…}`) by ~2x against the memory
+/// the clone actually retains. Capped at the daemon-wide
+/// budget: a body past it returns the `cap + 1` sentinel and
+/// the global try-acquire refuses without a full walk.
+fn estimate_value_bytes(value: &Value) -> usize {
+    agents_core::retained_len_capped(value, MAX_GLOBAL_INBOUND_BYTES)
 }
 
 /// Shared daemon-wide outbound account (see
@@ -6137,6 +6097,38 @@ fn is_mutating_inline_rpc(msg_type: &str) -> bool {
     )
 }
 
+/// Charge a spawned RPC's retained body clone against the
+/// daemon-wide inbound budget and this physical connection's
+/// parse account (shared with its virtual channels, so
+/// channel churn cannot multiply one socket's retained-parse
+/// share), before the clone is made. Both spawned shapes go
+/// through here — long RPCs and mutating inline RPCs: the
+/// mutating-inline clone was uncharged, so a dense-junk
+/// prompt/stop/permission body duplicated its `Value` tree
+/// for the handler's lifetime on top of the original frame's
+/// parse charge, past either budget. The caller answers
+/// `resource_limit` with the returned message and runs no
+/// handler on refusal; on success the guards move into the
+/// spawned task and release on finish or abort. A physical
+/// refusal drops the global guard, so a refused clone
+/// leaves neither account charged.
+async fn try_charge_body_clone(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    body: &Value,
+) -> Result<(InboundGuard, InboundGuard), &'static str> {
+    let body_bytes = estimate_value_bytes(body).max(1);
+    let inbound_guard = ctx
+        .global_inbound
+        .try_acquire(body_bytes)
+        .ok_or("daemon inbound budget exceeded; retry")?;
+    let physical_inbound = session.lock().await.physical_inbound_budget();
+    let physical_inbound_guard = physical_inbound
+        .try_acquire(body_bytes)
+        .ok_or("connection inbound budget exceeded; retry")?;
+    Ok((inbound_guard, physical_inbound_guard))
+}
+
 async fn dispatch_admitted(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
@@ -6192,33 +6184,16 @@ async fn dispatch_admitted(
             }
         };
         // The spawned task retains a body clone past dispatch:
-        // charge its estimated size to the global inbound
-        // budget for the task's lifetime.
-        let mut estimate_budget = MAX_GLOBAL_INBOUND_BYTES;
-        let body_bytes = estimate_value_bytes(body, &mut estimate_budget);
-        let Some(inbound_guard) = ctx.global_inbound.try_acquire(body_bytes.max(1)) else {
-            err(
-                out,
-                request_id,
-                "resource_limit",
-                "daemon inbound budget exceeded; retry",
-            );
-            return;
-        };
-        // The retained clone also charges this physical
-        // connection's parse account (shared with its virtual
-        // channels), so channel churn cannot multiply the
-        // retained-parse share of one socket.
-        let physical_inbound = session.lock().await.physical_inbound_budget();
-        let Some(physical_inbound_guard) = physical_inbound.try_acquire(body_bytes.max(1)) else {
-            err(
-                out,
-                request_id,
-                "resource_limit",
-                "connection inbound budget exceeded; retry",
-            );
-            return;
-        };
+        // charge it against both inbound budgets before
+        // cloning (see `try_charge_body_clone`).
+        let (inbound_guard, physical_inbound_guard) =
+            match try_charge_body_clone(ctx, session, body).await {
+                Ok(guards) => guards,
+                Err(message) => {
+                    err(out, request_id, "resource_limit", message);
+                    return;
+                }
+            };
         let (ctx, session, out, msg_type, request_id, body) = (
             ctx.clone(),
             session.clone(),
@@ -6247,6 +6222,20 @@ async fn dispatch_admitted(
         return;
     }
     if is_mutating_inline_rpc(msg_type) {
+        // Awaited inline, but still spawned with a body clone
+        // retained beside the original frame's parse charge
+        // for the handler's lifetime: charge the clone
+        // against both inbound budgets before cloning, like
+        // a long RPC. Past either budget the handler does
+        // not run and the caller answers `resource_limit`.
+        let (inbound_guard, physical_inbound_guard) =
+            match try_charge_body_clone(ctx, session, body).await {
+                Ok(guards) => guards,
+                Err(message) => {
+                    err(out, request_id, "resource_limit", message);
+                    return;
+                }
+            };
         let (ctx, session, out, msg_type, request_id, body) = (
             ctx.clone(),
             session.clone(),
@@ -6256,6 +6245,10 @@ async fn dispatch_admitted(
             body.clone(),
         );
         let handle = spawn_long_rpc(&session.clone(), async move {
+            // Held for the whole spawned run; dropped on
+            // finish or abort.
+            let _inbound_guard = inbound_guard;
+            let _physical_inbound_guard = physical_inbound_guard;
             dispatch_admitted_inner(
                 &ctx,
                 &session,
@@ -14280,6 +14273,95 @@ mod bounds_tests {
     }
 
     #[tokio::test]
+    async fn mutating_inline_clone_charged_against_inbound_budgets() {
+        // Regression: the mutating-inline spawn cloned the
+        // body uncharged, so a dense-junk prompt duplicated
+        // its `Value` tree beside the original frame's parse
+        // charge past either inbound budget. The clone now
+        // charges global + physical before cloning: past
+        // either budget the answer is `resource_limit` and
+        // the handler does not run (a run would answer
+        // `agent_not_found` for this agent id, as the small
+        // prompt at the end shows).
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let session = create_prompt_session();
+        let physical = GlobalInbound::new(4096);
+        session.lock().await.physical_inbound = Some(physical.clone());
+        let dense_prompt = json!({
+            "agentId": "no-such-agent",
+            "prompt": "hi",
+            "junk": Value::Array(vec![Value::Array(vec![]); 1_000]),
+        });
+        async fn dispatch_prompt(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            body: &Value,
+        ) -> Value {
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(
+                ctx,
+                session,
+                &channel.out,
+                "agent.prompt.request",
+                Some("req-1"),
+                body,
+            )
+            .await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected prompt reply, got {other:?}"),
+            }
+        }
+
+        // Small physical budget: the dense clone refuses on
+        // the connection account and the global charge taken
+        // first is released, leaving neither account charged.
+        let refused = dispatch_prompt(&ctx, &session, &dense_prompt).await;
+        assert_eq!(refused["error"]["code"], "resource_limit", "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("connection inbound budget")),
+            "{refused}"
+        );
+        assert_eq!(ctx.global_inbound.used_bytes(), 0);
+        assert_eq!(physical.used_bytes(), 0);
+
+        // Small global budget (physical roomy): the same
+        // clone refuses on the daemon account instead.
+        let roomy_physical = GlobalInbound::new(MAX_PHYSICAL_INBOUND_BYTES);
+        session.lock().await.physical_inbound = Some(roomy_physical.clone());
+        ctx.global_inbound = GlobalInbound::new(4096);
+        let refused = dispatch_prompt(&ctx, &session, &dense_prompt).await;
+        assert_eq!(refused["error"]["code"], "resource_limit", "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("daemon inbound budget")),
+            "{refused}"
+        );
+        assert_eq!(ctx.global_inbound.used_bytes(), 0);
+        assert_eq!(roomy_physical.used_bytes(), 0);
+
+        // A prompt whose clone fits both budgets reaches the
+        // handler (`agent_not_found`), and its clone charge
+        // is released when the handler settles.
+        ctx.global_inbound = GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES);
+        let reply = dispatch_prompt(
+            &ctx,
+            &session,
+            &json!({ "agentId": "no-such-agent", "prompt": "hi" }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "agent_not_found", "{reply}");
+        assert_eq!(ctx.global_inbound.used_bytes(), 0);
+        assert_eq!(roomy_physical.used_bytes(), 0);
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
     async fn create_rejects_initial_prompt_field() {
         // `initialPrompt` is not an agent.create field (the
         // initial prompt is `prompt`; docs/hub.md once named
@@ -17222,8 +17304,7 @@ mod hostlink_daemon_tests {
         assert!(account.try_acquire(60).is_some());
         drop(b);
         // Estimate charges string payload, not just node count.
-        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
-        let est = estimate_value_bytes(&json!({ "prompt": "x".repeat(1000) }), &mut budget);
+        let est = estimate_value_bytes(&json!({ "prompt": "x".repeat(1000) }));
         assert!(est >= 1000, "{est}");
     }
 
@@ -17237,21 +17318,41 @@ mod hostlink_daemon_tests {
         for _ in 0..100 {
             value = Value::Array(vec![value]);
         }
-        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
-        let est = estimate_value_bytes(&value, &mut budget);
+        let est = estimate_value_bytes(&value);
         assert!(est >= 1_000_000, "{est}");
         // A small budget trips on the deep payload instead of
         // the estimate slipping under it.
-        let mut small = 4096;
-        assert!(estimate_value_bytes(&value, &mut small) > small);
+        assert!(est > 4096, "{est}");
         // Deep but tiny still estimates tiny: the charge is
         // the real subtree, not a depth sentinel refusal.
         let mut tiny = json!(1);
         for _ in 0..100 {
             tiny = Value::Array(vec![tiny]);
         }
-        let mut budget = MAX_GLOBAL_INBOUND_BYTES;
-        assert_eq!(estimate_value_bytes(&tiny, &mut budget), 101 * 64);
+        // 100 containers at the retained container charge
+        // plus the scalar node.
+        assert_eq!(estimate_value_bytes(&tiny), 100 * 128 + 64);
+    }
+
+    #[test]
+    fn estimate_value_bytes_covers_retained_for_dense_containers_and_objects() {
+        // Regression: the daemon-local walk charged 64 B per
+        // container and no node charge for map keys, so a
+        // container/map-dense clone was charged ~half the
+        // retained size the core estimator prices it at —
+        // the clone could pin ~2x its inbound charge. The
+        // estimate must cover `retained_len_capped` for both
+        // dense shapes.
+        let empties = Value::Array(vec![Value::Array(vec![]); 1_000]);
+        let est = estimate_value_bytes(&empties);
+        let retained = agents_core::retained_len_capped(&empties, usize::MAX);
+        assert!(est >= retained, "empties est {est} < retained {retained}");
+        assert!(est >= 1_000 * 128, "empties est {est}");
+        let object = Value::Object((0..1_000).map(|i| (format!("k{i}"), Value::Null)).collect());
+        let est = estimate_value_bytes(&object);
+        let retained = agents_core::retained_len_capped(&object, usize::MAX);
+        assert!(est >= retained, "object est {est} < retained {retained}");
+        assert!(est >= 1_000 * 128, "object est {est}");
     }
 
     #[test]
