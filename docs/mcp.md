@@ -463,6 +463,14 @@ Notes on individual tools:
   Blank optional schedule strings (`name`, `model`, `modeId`,
   `thinkingOptionId`, `title`, `systemPrompt`) are refused at
   admission on CLI and daemon RPC too, not only here.
+- `create_agent` / `schedule_create` config inputs
+  (`systemPrompt`, `providerOptions`, `featureValues`,
+  `mcpServers`) are size-capped before the call is routed or
+  executed, so an oversized value is never cloned into a
+  forwarded frame or retained on the agent/schedule record.
+  The limits are the core admission caps in
+  [data-model.md](data-model.md); the tool schemas advertise
+  the entry counts (`maxProperties`) and byte limits.
 - `respond_to_permission` requires an explicit `behavior`
   (`allow`/`deny`); omission is never consent. With
   `serverId` it forwards `agent.permission.respond` to the

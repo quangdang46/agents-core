@@ -2464,6 +2464,136 @@ const KNOWN_TOOLS: &[&str] = &[
 /// named non-UTC zone would silently fire at the wrong wall time.
 const UTC_ONLY_TIMEZONES: &[&str] = &["UTC", "Etc/UTC", "GMT", "Etc/GMT"];
 
+/// Agent-config input caps for `create_agent` /
+/// `schedule_create`, checked on the raw arguments before
+/// the executor or the routed mapping clones them
+/// (`object_arg`/`mcp_servers_arg` clone the subtree, the
+/// routed params clone it again into the forwarded frame)
+/// and before the core retains them durably on the agent
+/// record / schedule target. Same limits the core applies
+/// at admission (core `validate_agent_config_caps`, which
+/// local creation and schedule admission
+/// re-check on the typed values, including the folded
+/// `featureValues` + `providerOptions` merge); this raw
+/// pass is what keeps an oversized value from being copied
+/// or forwarded to a connected host at all. Wrong-typed
+/// values skip here and fail the generic type check below;
+/// malformed `mcpServers` shapes skip the nested counts and
+/// fail `mcp_servers_arg` in the executor/routed mapping.
+fn validate_agent_config_arg_caps(
+    name: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), ToolCallError> {
+    use agents_core::provider::{
+        MAX_AGENT_CONFIG_RETAINED_BYTES, MAX_MCP_SERVERS, MAX_MCP_SERVERS_BYTES,
+        MAX_MCP_SERVER_ARGS, MAX_MCP_SERVER_MAP_ENTRIES, MAX_PROVIDER_OPTIONS_BYTES,
+        MAX_PROVIDER_OPTIONS_ENTRIES, MAX_SYSTEM_PROMPT_BYTES,
+    };
+    let err = |field: &str, message: String| {
+        ToolCallError(format!("tool '{name}' argument '{field}' {message}"))
+    };
+    if let Some(prompt) = obj.get("systemPrompt").and_then(Value::as_str) {
+        if prompt.len() > MAX_SYSTEM_PROMPT_BYTES {
+            return Err(err(
+                "systemPrompt",
+                format!(
+                    "is {} bytes, over the {MAX_SYSTEM_PROMPT_BYTES} byte limit",
+                    prompt.len()
+                ),
+            ));
+        }
+    }
+    // Serialized + retained capped walks on the borrowed
+    // value: pricing an over-limit object costs a bounded
+    // prefix walk and allocates nothing.
+    let check_object = |field: &str,
+                        value: &Value,
+                        entries: usize,
+                        max_entries: usize,
+                        max_bytes: usize|
+     -> Result<(), ToolCallError> {
+        if entries > max_entries {
+            return Err(err(
+                field,
+                format!("has {entries} entries, over the {max_entries} entry limit"),
+            ));
+        }
+        if agents_core::serialized_len_capped(value, max_bytes) > max_bytes {
+            return Err(err(
+                field,
+                format!("is over the {max_bytes} byte limit serialized"),
+            ));
+        }
+        if agents_core::retained_len_capped(value, MAX_AGENT_CONFIG_RETAINED_BYTES)
+            > MAX_AGENT_CONFIG_RETAINED_BYTES
+        {
+            return Err(err(
+                field,
+                format!(
+                    "retained size is over the \
+                     {MAX_AGENT_CONFIG_RETAINED_BYTES} byte limit"
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for field in ["providerOptions", "featureValues"] {
+        if let Some(options) = obj.get(field).and_then(Value::as_object) {
+            check_object(
+                field,
+                &obj[field],
+                options.len(),
+                MAX_PROVIDER_OPTIONS_ENTRIES,
+                MAX_PROVIDER_OPTIONS_BYTES,
+            )?;
+        }
+    }
+    if let Some(servers) = obj.get("mcpServers").and_then(Value::as_object) {
+        // Nested counts first (field-named, never the
+        // client-controlled server name, which is itself
+        // unbounded until the byte cap below).
+        for server in servers.values() {
+            let Some(server) = server.as_object() else {
+                continue;
+            };
+            if let Some(args) = server.get("args").and_then(Value::as_array) {
+                if args.len() > MAX_MCP_SERVER_ARGS {
+                    return Err(err(
+                        "mcpServers",
+                        format!(
+                            "server 'args' has {} entries, over the \
+                             {MAX_MCP_SERVER_ARGS} entry limit",
+                            args.len()
+                        ),
+                    ));
+                }
+            }
+            for field in ["env", "headers"] {
+                if let Some(map) = server.get(field).and_then(Value::as_object) {
+                    if map.len() > MAX_MCP_SERVER_MAP_ENTRIES {
+                        return Err(err(
+                            "mcpServers",
+                            format!(
+                                "server '{field}' has {} entries, over the \
+                                 {MAX_MCP_SERVER_MAP_ENTRIES} entry limit",
+                                map.len()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        check_object(
+            "mcpServers",
+            &obj["mcpServers"],
+            servers.len(),
+            MAX_MCP_SERVERS,
+            MAX_MCP_SERVERS_BYTES,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError> {
     if !KNOWN_TOOLS.contains(&name) {
         return Ok(());
@@ -2517,6 +2647,12 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
                 Some(_) => {}
             }
         }
+    }
+    if matches!(name, "create_agent" | "schedule_create") {
+        // Durably retained config inputs are size-capped as
+        // invalid params here, before routing/executor clones
+        // (see validate_agent_config_arg_caps).
+        validate_agent_config_arg_caps(name, obj)?;
     }
     if name == "workspace_status" {
         // workspaceId|cwd one-of (schema oneOf, daemon
@@ -4003,10 +4139,10 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "background": { "type": "boolean", "description": "Background agent; omission inherits the caller agent's setting on local creation only (with serverId, omission does not inherit)" },
                     "autoArchive": { "type": "boolean", "description": "Archive the agent after its first terminal turn" },
                     "thinkingOptionId": { "type": "string", "description": "Thinking option for the new agent" },
-                    "systemPrompt": { "type": "string", "description": "System prompt for the new agent (Claude/OpenCode drivers only; other providers reject it)" },
-                    "providerOptions": { "type": "object", "description": "Provider options object; only Claude/Codex/OpenCode consume it, other providers reject non-null values (docs/custom-providers.md)" },
-                    "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
-                    "mcpServers": { "type": "object", "description": "MCP server configs for the new agent" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for the new agent, at most 262144 bytes (Claude/OpenCode drivers only; other providers reject it)" },
+                    "providerOptions": { "type": "object", "maxProperties": agents_core::provider::MAX_PROVIDER_OPTIONS_ENTRIES, "description": "Provider options object, at most 64 entries and 262144 bytes serialized; only Claude/Codex/OpenCode consume it, other providers reject non-null values (docs/custom-providers.md)" },
+                    "featureValues": { "type": "object", "maxProperties": agents_core::provider::MAX_PROVIDER_OPTIONS_ENTRIES, "description": "Legacy feature preferences, folded under providerOptions; at most 64 entries and 262144 bytes serialized" },
+                    "mcpServers": { "type": "object", "maxProperties": agents_core::provider::MAX_MCP_SERVERS, "description": "MCP server configs for the new agent, at most 64 servers and 262144 bytes serialized" },
                     "serverId": { "type": "string", "description": "Connected host to create on (from list_hosts); omission selects this daemon" },
                     "notifyAgentId": { "type": "string", "description": "Local caller agent to notify durably when the remote child settles (requires serverId)" },
                     "notifyOnFinish": { "type": "boolean", "description": "Default true; false suppresses the parent finish notification" },
@@ -4310,10 +4446,10 @@ pub fn tool_input_schema(name: &str) -> Value {
                     "modeId": { "type": "string" },
                     "thinkingOptionId": { "type": "string", "description": "Thinking option for each run's new agent" },
                     "title": { "type": "string", "description": "Title for each run's new agent (defaults to the schedule name)" },
-                    "providerOptions": { "type": "object", "description": "Provider options for each run's new agent; only Claude/Codex/OpenCode consume it, other providers reject non-null values at tick time" },
-                    "featureValues": { "type": "object", "description": "Legacy feature preferences, folded under providerOptions" },
-                    "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent (Claude/OpenCode drivers only; other providers reject it at run creation)" },
-                    "mcpServers": { "type": "object", "description": "MCP server configs for each run's new agent" },
+                    "providerOptions": { "type": "object", "maxProperties": agents_core::provider::MAX_PROVIDER_OPTIONS_ENTRIES, "description": "Provider options for each run's new agent, at most 64 entries and 262144 bytes serialized; only Claude/Codex/OpenCode consume it, other providers reject non-null values at tick time" },
+                    "featureValues": { "type": "object", "maxProperties": agents_core::provider::MAX_PROVIDER_OPTIONS_ENTRIES, "description": "Legacy feature preferences, folded under providerOptions; at most 64 entries and 262144 bytes serialized" },
+                    "systemPrompt": { "type": "string", "description": "System prompt for each run's new agent, at most 262144 bytes (Claude/OpenCode drivers only; other providers reject it at run creation)" },
+                    "mcpServers": { "type": "object", "maxProperties": agents_core::provider::MAX_MCP_SERVERS, "description": "MCP server configs for each run's new agent, at most 64 servers and 262144 bytes serialized" },
                     "timezone": { "type": "string", "enum": UTC_ONLY_TIMEZONES, "description": "Cron timezone; UTC only (UTC, Etc/UTC, GMT, or Etc/GMT) — non-UTC timezones are not supported yet" },
                     "images": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
                     "attachments": { "type": "array", "description": "Not supported yet; non-empty is rejected" },
@@ -8219,6 +8355,132 @@ mod tests {
             listed["self"]["serverId"],
             json!(agents_core::load_or_create_server_id(home.path()).unwrap())
         );
+    }
+
+    #[test]
+    fn agent_config_input_caps_reject_before_clone_or_route() {
+        // create_agent/schedule_create config inputs are
+        // retained durably (agent record / schedule target),
+        // so oversized providerOptions/featureValues/
+        // systemPrompt/mcpServers refuse as invalid params
+        // in validate_tool_args — before the executor or the
+        // routed mapping clones them — with the schema
+        // advertising the same count/byte caps.
+        use agents_core::provider::{
+            MAX_MCP_SERVERS, MAX_PROVIDER_OPTIONS_BYTES, MAX_PROVIDER_OPTIONS_ENTRIES,
+            MAX_SYSTEM_PROMPT_BYTES,
+        };
+        for tool in ["create_agent", "schedule_create"] {
+            let schema = tool_input_schema(tool);
+            for (field, max) in [
+                ("providerOptions", MAX_PROVIDER_OPTIONS_ENTRIES),
+                ("featureValues", MAX_PROVIDER_OPTIONS_ENTRIES),
+                ("mcpServers", MAX_MCP_SERVERS),
+            ] {
+                let spec = &schema["properties"][field];
+                assert_eq!(spec["maxProperties"], json!(max), "{tool}.{field}");
+                assert!(
+                    spec["description"]
+                        .as_str()
+                        .is_some_and(|d| d.contains(&MAX_PROVIDER_OPTIONS_BYTES.to_string())),
+                    "{tool}.{field}: {spec}"
+                );
+            }
+            assert!(
+                schema["properties"]["systemPrompt"]["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(&MAX_SYSTEM_PROMPT_BYTES.to_string())),
+                "{tool} systemPrompt"
+            );
+        }
+        let create = |extra: Value| {
+            let mut args = json!({"provider": "mock", "cwd": "/tmp"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            args
+        };
+        let schedule = |extra: Value| {
+            let mut args =
+                json!({"prompt": "x", "everyMs": 60000, "provider": "mock", "cwd": "/tmp"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            args
+        };
+        // At-cap small config passes both tools.
+        for (tool, args) in [
+            (
+                "create_agent",
+                create(json!({
+                    "systemPrompt": "be terse",
+                    "providerOptions": {"effort": "high"},
+                    "mcpServers": {"docs": {"type": "stdio", "command": "docs-mcp"}}
+                })),
+            ),
+            (
+                "schedule_create",
+                schedule(json!({
+                    "systemPrompt": "be terse",
+                    "providerOptions": {"effort": "high"},
+                    "mcpServers": {"docs": {"type": "stdio", "command": "docs-mcp"}}
+                })),
+            ),
+        ] {
+            assert!(validate_tool_args(tool, &args).is_ok(), "{tool} {args}");
+        }
+        let many_options: serde_json::Map<String, Value> = (0..=MAX_PROVIDER_OPTIONS_ENTRIES)
+            .map(|i| (format!("k{i}"), Value::Null))
+            .collect();
+        let many_servers: serde_json::Map<String, Value> = (0..=MAX_MCP_SERVERS)
+            .map(|i| {
+                (
+                    format!("s{i}"),
+                    json!({"type": "stdio", "command": "docs-mcp"}),
+                )
+            })
+            .collect();
+        for extra in [
+            json!({"systemPrompt": "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)}),
+            json!({"providerOptions": {"settings": "x".repeat(MAX_PROVIDER_OPTIONS_BYTES)}}),
+            json!({"featureValues": {"settings": "x".repeat(MAX_PROVIDER_OPTIONS_BYTES)}}),
+            json!({"providerOptions": many_options}),
+            json!({"mcpServers": many_servers}),
+            json!({"mcpServers": {"docs": {
+                "type": "stdio", "command": "docs-mcp",
+                "args": vec!["a"; agents_core::provider::MAX_MCP_SERVER_ARGS + 1]
+            }}}),
+            json!({"mcpServers": {"docs": {
+                "type": "stdio", "command": "docs-mcp",
+                "env": (0..=agents_core::provider::MAX_MCP_SERVER_MAP_ENTRIES)
+                    .map(|i| (format!("K{i}"), json!("v")))
+                    .collect::<serde_json::Map<String, Value>>()
+            }}}),
+            // Node-dense: serialized under the cap, retained
+            // over the backstop.
+            json!({"providerOptions": {
+                "allowedTools": vec![0; agents_core::provider::MAX_AGENT_CONFIG_RETAINED_BYTES / 32]
+            }}),
+        ] {
+            for (tool, args) in [
+                ("create_agent", create(extra.clone())),
+                ("schedule_create", schedule(extra)),
+            ] {
+                let err = validate_tool_args(tool, &args).unwrap_err();
+                assert!(err.to_string().contains("limit"), "{tool}: {err}");
+            }
+        }
+        // Routed schedule_create also refuses through the
+        // shared target builder (core admission caps) even
+        // if a caller bypassed validate_tool_args.
+        let err = routed_params(
+            "schedule_create",
+            &schedule(json!({
+                "systemPrompt": "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1)
+            })),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("'systemPrompt'"), "{err}");
     }
 
     #[test]

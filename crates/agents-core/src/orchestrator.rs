@@ -6300,6 +6300,22 @@ impl AgentsCore {
         // create failing as `invalid_request` / CLI exit 2.
         validate_optional_setting(config.model.as_deref(), "model")?;
         validate_optional_setting(config.thinking_option_id.as_deref(), "thinkingOptionId")?;
+        // Client config size caps, before the provider lookup
+        // and any catalog fetch: the agent's own
+        // systemPrompt/providerOptions/mcpServers persist on
+        // the record, so an oversized value refuses here
+        // instead of being retained durably (or failing the
+        // record write past the state-file cap). Provider
+        // defaults merged below and daemon appends are
+        // operator config, not capped as client input.
+        // `featureValues` already folded into
+        // `provider_options` by every surface.
+        crate::provider::validate_agent_config_caps(
+            config.system_prompt.as_deref(),
+            config.provider_options.as_ref(),
+            None,
+            config.mcp_servers.as_ref(),
+        )?;
         let client = self
             .inner
             .providers
@@ -29735,6 +29751,67 @@ mod provider_options_tests {
         })
         .await
         .unwrap();
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_agent_config_rejected_at_creation_without_record() {
+        // Durably retained config inputs are capped at
+        // creation on the core path every surface shares
+        // (MCP/daemon RPC/CLI/schedule tick): an oversized
+        // systemPrompt/providerOptions/mcpServers refuses
+        // before any record persists, even for a provider
+        // that supports all three.
+        let home = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let core = started_core(home.path(), seen).await;
+        let cwd = home.path().to_string_lossy().into_owned();
+        let base = AgentSessionConfig {
+            provider: "strict".into(),
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+        for config in [
+            AgentSessionConfig {
+                system_prompt: Some("x".repeat(crate::provider::MAX_SYSTEM_PROMPT_BYTES + 1)),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                provider_options: Some(options(json!({
+                    "nested": "x".repeat(crate::provider::MAX_PROVIDER_OPTIONS_BYTES)
+                }))),
+                ..base.clone()
+            },
+            AgentSessionConfig {
+                mcp_servers: Some(
+                    (0..=crate::provider::MAX_MCP_SERVERS)
+                        .map(|i| {
+                            (
+                                format!("s{i}"),
+                                McpServerConfig::Stdio {
+                                    command: "docs-mcp".into(),
+                                    args: None,
+                                    env: None,
+                                    always_load: None,
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+                ..base.clone()
+            },
+        ] {
+            let err = core.create_agent(config).await.unwrap_err();
+            assert!(
+                matches!(err, AgentsError::InvalidConfig(_)) && err.to_string().contains("limit"),
+                "{err:?}"
+            );
+            assert!(
+                core.list_snapshots(true, true).is_empty(),
+                "rejected creation persists no record"
+            );
+        }
+        core.create_agent(base).await.unwrap();
         core.stop().await.unwrap();
     }
 

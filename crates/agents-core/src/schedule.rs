@@ -256,12 +256,24 @@ impl ScheduleTarget {
     /// schedule string field has blank-as-clear semantics.
     /// Nested `providerOptions`/`featureValues`/`mcpServers`
     /// values are opaque client data (an empty env value is
-    /// legitimate) and are not blank-checked.
+    /// legitimate) and are not blank-checked. They are
+    /// size-capped here, though (`validate_agent_config_caps`,
+    /// the same caps agent creation applies): the target is
+    /// retained durably in the schedule record and copied
+    /// into every run's agent record, so an oversized config
+    /// refuses at admission instead of being stored and then
+    /// failing every tick (or the record's durable write).
+    /// A legacy on-disk target over the caps still loads
+    /// (`validate` does not cap); its runs refuse at agent
+    /// creation with the same error.
     pub fn validate_admission(&self) -> Result<()> {
         self.validate()?;
         if let ScheduleTarget::NewAgent {
             title,
             system_prompt,
+            provider_options,
+            feature_values,
+            mcp_servers,
             ..
         } = self
         {
@@ -272,6 +284,12 @@ impl ScheduleTarget {
                     )));
                 }
             }
+            crate::provider::validate_agent_config_caps(
+                system_prompt.as_deref(),
+                provider_options.as_ref(),
+                feature_values.as_ref(),
+                mcp_servers.as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -1894,6 +1912,32 @@ mod tests {
             },
         )]));
         assert!(target.validate_admission().is_ok());
+        // Oversized durable config refuses at admission (the
+        // same caps agent creation applies), while load
+        // validation stays uncapped so a legacy record over
+        // the caps still loads and only its runs refuse.
+        let mut target = base();
+        let ScheduleTarget::NewAgent { system_prompt, .. } = &mut target else {
+            unreachable!()
+        };
+        *system_prompt = Some("x".repeat(crate::provider::MAX_SYSTEM_PROMPT_BYTES + 1));
+        let err = target.validate_admission().unwrap_err();
+        assert!(err.to_string().contains("'systemPrompt'"), "{err}");
+        assert!(target.validate().is_ok(), "legacy load uncapped");
+        let mut target = base();
+        let ScheduleTarget::NewAgent {
+            provider_options, ..
+        } = &mut target
+        else {
+            unreachable!()
+        };
+        *provider_options = Some(
+            (0..=crate::provider::MAX_PROVIDER_OPTIONS_ENTRIES)
+                .map(|i| (format!("k{i}"), serde_json::Value::Null))
+                .collect(),
+        );
+        let err = target.validate_admission().unwrap_err();
+        assert!(err.to_string().contains("'providerOptions'"), "{err}");
         // Schedule name: blank refused, absent/non-blank fine.
         assert!(validate_schedule_name(None).is_ok());
         assert!(validate_schedule_name(Some("nightly")).is_ok());

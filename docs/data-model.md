@@ -155,6 +155,19 @@ orphaned rows, never a record whose history was deleted under it.
 | `systemPrompt`     | `string?`                  | Custom system prompt; delivered only by drivers with `supportsSystemPrompt` (Claude, OpenCode serve), rejected at creation otherwise — see [providers.md](providers.md) |
 | `mcpServers`       | `Record<string, any>?`     | MCP server configurations; only fields the driver's wire format carries are accepted (Claude: all incl. `alwaysLoad`; Codex: stdio/http-url, no `sse`/`headers`/`alwaysLoad`; ACP: no `alwaysLoad`; no-MCP drivers reject any), rejected key-specific at creation otherwise — see [providers.md](providers.md) |
 
+Client-supplied `systemPrompt`, `providerOptions`/`featureValues`, and
+`mcpServers` are size-capped at admission, on agent creation and on
+schedule `new-agent` targets alike (every surface: MCP, daemon RPC,
+CLI): at most 262144 bytes per field (`providerOptions`/`mcpServers`
+serialized, with a 1 MiB retained-size backstop against node-dense
+values), at most 64 `providerOptions`/`featureValues` entries, 64 MCP
+servers, and 64 `args`/`env`/`headers` entries per server. The folded
+`featureValues` + `providerOptions` record must fit the same caps.
+Records already on disk over the caps still load and resume; only new
+admission (and a schedule run's agent creation) refuses. Operator
+provider defaults and daemon system-prompt appends are config, not
+client input, and are not capped by this rule.
+
 ### Nested: RuntimeInfo
 
 | Field              | Type                       | Description                    |
