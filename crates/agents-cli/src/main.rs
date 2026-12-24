@@ -8640,29 +8640,46 @@ mod cli_taxonomy_tests {
     /// `config.json` flock (up to 10s) plus fsync. That wait
     /// must happen on the blocking pool: on a current-thread
     /// runtime a sibling timer can only fire while the update
-    /// is queued if the worker thread is free. The queued
-    /// update still applies after the external holder
-    /// releases — serialization is unchanged, only the
-    /// waiting thread moves.
+    /// is queued if the worker thread is free. The external
+    /// holder releases only after the sibling assert, so no
+    /// elapsed bound is needed — the sibling completing at
+    /// all while the update is still queued is the proof,
+    /// however long load stretches it. The queued update
+    /// still applies after the release — serialization is
+    /// unchanged, only the waiting thread moves.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_config_update_waits_on_flock_without_pinning_worker() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let home = config_test_home("flock");
         let held = agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&home.join("config.json")),
             Duration::from_secs(1),
         )
         .unwrap();
-        // Release the external flock from another thread after
-        // a delay the sibling timer must beat.
+        // Release the external flock from another thread, but
+        // only once the test signals that the sibling assert
+        // has run. The recv timeout is a deadlock failsafe
+        // for the pinned-worker regression (the signal can
+        // then never be sent), not part of the proof.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(800));
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
             drop(held);
         });
+        // Entered signal: the update task announces itself
+        // just before entering the payload, so the sibling
+        // assert cannot pass vacuously because the update
+        // was never scheduled. On a current-thread runtime
+        // the task then runs that same poll until it yields
+        // at the blocking-pool await — or pins the worker,
+        // in which case this test task never resumes and
+        // the timeout / unfinished asserts below fail.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let update = {
             let home = home.clone();
             tokio::spawn(async move {
+                let _ = entered_tx.send(());
                 local_daemon_config_update_payload(
                     home,
                     serde_json::json!({"daemon": {"appendSystemPrompt": "queued"}}),
@@ -8670,20 +8687,23 @@ mod cli_taxonomy_tests {
                 .await
             })
         };
-        let sibling_started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("update task must start while the flock is held")
+            .unwrap();
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             tokio::time::sleep(Duration::from_millis(50)),
         )
         .await
         .expect("sibling timer must progress while the update waits on the flock");
-        let sibling_elapsed = sibling_started.elapsed();
-        assert!(
-            sibling_elapsed < Duration::from_millis(400),
-            "sibling timer took {sibling_elapsed:?}: the update pinned the worker"
-        );
         assert!(!update.is_finished(), "update must still wait on the flock");
-        let payload = update.await.unwrap().unwrap();
+        let _ = release_tx.send(());
+        let payload = tokio::time::timeout(Duration::from_secs(30), update)
+            .await
+            .expect("update must apply once the flock is released")
+            .unwrap()
+            .unwrap();
         releaser.join().unwrap();
         assert_eq!(payload["config"]["daemon"]["appendSystemPrompt"], "queued");
         let stored: serde_json::Value =
@@ -8716,13 +8736,17 @@ mod cli_taxonomy_tests {
     /// wait must happen on the blocking pool: on a
     /// current-thread runtime a sibling timer can only fire
     /// while the import is queued if the worker thread is
-    /// free. The queued import still applies after the
-    /// external holder releases — serialization is
-    /// unchanged, only the waiting thread moves.
+    /// free. The external holder releases only after the
+    /// sibling assert, so no elapsed bound is needed — the
+    /// sibling completing at all while the import is still
+    /// queued is the proof, however long load stretches it.
+    /// The queued import still applies after the release —
+    /// serialization is unchanged, only the waiting thread
+    /// moves.
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn skills_import_waits_on_flock_without_pinning_worker() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let (home, user, source) = skills_test_dirs("flock");
         let controller = std::sync::Arc::new(agents_core::SkillsController::new(
             home.clone(),
@@ -8734,30 +8758,50 @@ mod cli_taxonomy_tests {
             Duration::from_secs(1),
         )
         .unwrap();
-        // Release the external flock from another thread after
-        // a delay the sibling timer must beat.
+        // Release the external flock from another thread, but
+        // only once the test signals that the sibling assert
+        // has run. The recv timeout is a deadlock failsafe
+        // for the pinned-worker regression (the signal can
+        // then never be sent, and the import's own flock wait
+        // runs to 60s), not part of the proof.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(800));
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
             drop(held);
         });
+        // Entered signal: the import task announces itself
+        // just before entering the payload, so the sibling
+        // assert cannot pass vacuously because the import
+        // was never scheduled. On a current-thread runtime
+        // the task then runs that same poll until it yields
+        // at the blocking-pool await — or pins the worker,
+        // in which case this test task never resumes and
+        // the timeout / unfinished asserts below fail.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let import = {
             let controller = controller.clone();
-            tokio::spawn(async move { skills_import_legacy_payload(controller).await })
+            tokio::spawn(async move {
+                let _ = entered_tx.send(());
+                skills_import_legacy_payload(controller).await
+            })
         };
-        let sibling_started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("import task must start while the flock is held")
+            .unwrap();
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             tokio::time::sleep(Duration::from_millis(50)),
         )
         .await
         .expect("sibling timer must progress while the import waits on the flock");
-        let sibling_elapsed = sibling_started.elapsed();
-        assert!(
-            sibling_elapsed < Duration::from_millis(400),
-            "sibling timer took {sibling_elapsed:?}: the import pinned the worker"
-        );
         assert!(!import.is_finished(), "import must still wait on the flock");
-        let payload = import.await.unwrap().unwrap();
+        let _ = release_tx.send(());
+        let payload = tokio::time::timeout(Duration::from_secs(30), import)
+            .await
+            .expect("import must apply once the flock is released")
+            .unwrap()
+            .unwrap();
         releaser.join().unwrap();
         assert_eq!(payload["imported"], true);
         let stored: serde_json::Value =
