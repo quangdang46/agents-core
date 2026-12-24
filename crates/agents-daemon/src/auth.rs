@@ -1380,28 +1380,35 @@ type StoreSnapshot = (Option<Option<FileFingerprint>>, Arc<AuthStore>);
 /// component carries the fingerprint of the file it was parsed
 /// from; `None` fingerprint means "not yet known" (never parsed,
 /// or invalidated by an internal write), `Some(None)` means the
-/// file was absent. The epoch/configured answers derive from
-/// these exactly as the uncached reads did, including the
-/// corrupt-store fallback (no hash, no tombstone, legacy may
-/// still apply).
+/// file was absent. An unreadable store fails closed: its
+/// tombstone is unknown, so the legacy hash must not apply —
+/// a corrupt store would otherwise resurrect a retired legacy
+/// password. An absent store is not unreadable (`load_store`
+/// returns the empty default), so the legacy fallback still
+/// applies there.
 #[derive(Debug, Default, Clone)]
 struct PasswordFactsCache {
     store_fingerprint: Option<Option<FileFingerprint>>,
     store_hash: Option<String>,
     legacy_retired: bool,
+    store_unreadable: bool,
     config_fingerprint: Option<Option<FileFingerprint>>,
     legacy_hash: Option<String>,
 }
 
 impl PasswordFactsCache {
     /// The store component alone decides the epoch (a stored
-    /// hash wins over legacy; the tombstone retires it), so the
-    /// config file need not even be stat'ed.
+    /// hash wins over legacy; the tombstone retires it; an
+    /// unreadable store retires it fail-closed), so the config
+    /// file need not even be stat'ed.
     fn store_determines_epoch(&self) -> bool {
-        self.store_hash.is_some() || self.legacy_retired
+        self.store_unreadable || self.store_hash.is_some() || self.legacy_retired
     }
 
     fn epoch(&self) -> Option<String> {
+        if self.store_unreadable {
+            return None;
+        }
         if let Some(hash) = &self.store_hash {
             return Some(format!("store:{hash}"));
         }
@@ -1527,14 +1534,28 @@ impl AuthManager {
     /// over [`MAX_BCRYPT_VERIFY_COST`] — is not guessed at (it
     /// may be a redaction placeholder, or a planted CPU DoS);
     /// it is reported and ignored, never migrated.
-    /// Best-effort: on any failure the legacy hash remains
-    /// readable as a verify/configured fallback below.
+    /// Best-effort: if the migration write fails while the
+    /// store stays readable and untombstoned, the legacy hash
+    /// remains readable as a verify/configured fallback below.
+    /// An unreadable store fails closed instead: the tombstone
+    /// is unknown, so the legacy hash is neither migrated nor
+    /// honoured (and left in place for when the store is
+    /// repaired — scrubbing it would destroy the only copy on
+    /// a transient read failure).
     fn migrate_legacy_config_password(&self) {
-        if self.legacy_password_retired() {
-            // Tombstoned: still scrub a reappeared legacy hash
-            // from config.json, but never migrate it back in.
-            let _ = self.remove_legacy_config_password();
-            return;
+        match self.legacy_password_retired() {
+            Ok(true) => {
+                // Tombstoned: still scrub a reappeared legacy
+                // hash from config.json, but never migrate it
+                // back in.
+                let _ = self.remove_legacy_config_password();
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("daemon auth: auth store unreadable, legacy password not honoured: {e}");
+                return;
+            }
         }
         let Some(legacy) = self.legacy_config_password() else {
             return;
@@ -1569,9 +1590,8 @@ impl AuthManager {
         }
     }
 
-    fn legacy_password_retired(&self) -> bool {
+    fn legacy_password_retired(&self) -> AuthResult<bool> {
         self.read_store(|s| s.legacy_password_retired)
-            .unwrap_or(false)
     }
 
     fn legacy_config_password(&self) -> Option<String> {
@@ -1877,6 +1897,7 @@ impl AuthManager {
         let mut cache = self.password_facts.write().expect("password facts lock");
         cache.store_hash = store.password_hash.clone();
         cache.legacy_retired = store.legacy_password_retired;
+        cache.store_unreadable = false;
         cache.store_fingerprint = fingerprint;
     }
 
@@ -2089,13 +2110,17 @@ impl AuthManager {
                 Ok(store) => {
                     cache.store_hash = store.password_hash;
                     cache.legacy_retired = store.legacy_password_retired;
+                    cache.store_unreadable = false;
                 }
                 Err(_) => {
-                    // The uncached reads treated an unreadable
-                    // store as no hash and no tombstone, with
-                    // the legacy fallback still applying.
+                    // Fail closed: the tombstone is unknown, so
+                    // the legacy fallback must not apply (it
+                    // could resurrect a retired password). An
+                    // absent store loads as the empty default
+                    // above, so legacy still applies there.
                     cache.store_hash = None;
                     cache.legacy_retired = false;
+                    cache.store_unreadable = true;
                 }
             }
             cache.store_fingerprint = Some(store_fingerprint);
@@ -2135,7 +2160,18 @@ impl AuthManager {
         if candidate.len() > MAX_PASSWORD_BYTES {
             return (false, epoch);
         }
-        let stored = self.read_store(|s| s.password_hash.clone()).ok().flatten();
+        // One read for both facts: separate reads could pair
+        // a hash from before a rotation with a tombstone from
+        // after it. A read error fails closed with no legacy
+        // fallback — the tombstone is unknown, so honouring
+        // the legacy hash could resurrect a retired password.
+        // An absent store reads as the empty default, so the
+        // legacy fallback still applies there.
+        let stored = match self.read_store(|s| (s.password_hash.clone(), s.legacy_password_retired))
+        {
+            Ok(stored) => stored,
+            Err(_) => return (false, epoch),
+        };
         let ok = match stored {
             // A stored hash is verified only if it is a
             // well-formed bcrypt hash within the verify cost
@@ -2143,18 +2179,14 @@ impl AuthManager {
             // fails closed promptly and does not fall through
             // to the legacy fallback — the store having a hash
             // retires the legacy one.
-            Some(hash) => {
+            (Some(hash), _) => {
                 is_bcrypt_hash(&hash) && bcrypt::verify(candidate, &hash).unwrap_or(false)
             }
-            None => {
-                let legacy = (!self.legacy_password_retired())
-                    .then(|| self.legacy_config_password().filter(|v| is_bcrypt_hash(v)))
-                    .flatten();
-                match legacy {
-                    Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
-                    None => false,
-                }
-            }
+            (None, true) => false,
+            (None, false) => match self.legacy_config_password().filter(|v| is_bcrypt_hash(v)) {
+                Some(hash) => bcrypt::verify(candidate, &hash).unwrap_or(false),
+                None => false,
+            },
         };
         (ok, epoch)
     }
@@ -4580,6 +4612,70 @@ mod tests {
         )
         .unwrap();
         assert!(config["daemon"]["auth"].get("password").is_none());
+    }
+
+    #[test]
+    fn corrupt_store_does_not_resurrect_retired_legacy_password() {
+        // Retire the legacy password (tombstone in the store),
+        // then a legacy hash reappears in config.json and the
+        // store becomes unreadable. The tombstone is now
+        // unknown: verify/epoch must fail closed instead of
+        // falling back to the legacy hash.
+        let (auth, home) = manager();
+        auth.set_password_hash(None).unwrap();
+        let hash = bcrypt::hash("correct horse", 4).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": hash}}}).to_string(),
+        )
+        .unwrap();
+        assert!(!auth.verify_password("correct horse"), "tombstone readable");
+        std::fs::write(home.path().join("daemon-auth.json"), "{not json").unwrap();
+        assert!(
+            !auth.verify_password("correct horse"),
+            "corrupt store must not resurrect the retired legacy password"
+        );
+        assert!(!auth.password_configured());
+        assert_eq!(auth.password_epoch(), None);
+        // A fresh manager (migration path) likewise neither
+        // migrates nor honours it, and leaves it in place for
+        // when the store is repaired.
+        let auth2 = AuthManager::new(home.path().to_path_buf(), None);
+        assert!(!auth2.verify_password("correct horse"));
+        assert!(!auth2.password_configured());
+        assert_eq!(auth2.password_epoch(), None);
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            config["daemon"]["auth"].get("password").is_some(),
+            "unreadable store must not scrub the legacy hash"
+        );
+    }
+
+    #[test]
+    fn absent_store_still_honours_legacy_password() {
+        // No daemon-auth.json at all is not corruption: the
+        // store reads as the empty default (no hash, no
+        // tombstone), so the legacy fallback still applies.
+        let (auth, home) = manager();
+        assert!(!auth.store_path().exists());
+        let hash = bcrypt::hash("correct horse", 4).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"daemon": {"auth": {"password": hash}}}).to_string(),
+        )
+        .unwrap();
+        assert!(auth.password_configured());
+        assert!(
+            auth.password_epoch()
+                .is_some_and(|e| e.starts_with("legacy:")),
+            "legacy epoch with absent store"
+        );
+        assert!(auth.verify_password("correct horse"));
+        assert!(!auth.verify_password("wrong"));
+        assert!(!auth.store_path().exists(), "reads create no store");
     }
 
     #[test]
