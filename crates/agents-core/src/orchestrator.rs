@@ -2330,6 +2330,23 @@ impl Drop for TurnPermit {
     }
 }
 
+/// Whether a turn queued at the turn gate may still start
+/// its provider run (loop 63): the gate wait is an await
+/// like any other, so stop / registry-replace / interrupt
+/// can land while a turn queues behind the cap.
+enum TurnGateRecheck {
+    /// Generation, session, and machine all still own the turn.
+    Live,
+    /// The session was evicted/closed under the queued turn
+    /// (registry replace) or the turn was interrupted: settle
+    /// canceled without starting the provider.
+    Canceled,
+    /// `stop()` superseded the turn's start epoch (and closed
+    /// its session): abandon without settling, so nothing
+    /// persists or publishes after stop returned.
+    StaleGeneration,
+}
+
 struct TurnAbortGuard {
     core: AgentsCore,
     agent_id: String,
@@ -9680,7 +9697,39 @@ impl AgentsCore {
         // covers the provider run; a turn interrupted
         // while queued never starts its provider.
         let turn_limits = self.turn_limits();
-        let turn_permit = self.acquire_turn_permit(id, turn_generation).await;
+        let mut turn_permit = self
+            .acquire_turn_permit(id, turn_generation, generation, &session)
+            .await;
+        // Post-permit recheck (loop 63): stop or a registry
+        // replace can close/evict this turn's session while
+        // it queues at the gate — or between the gate's last
+        // poll and admission — and the machine alone does not
+        // move for either. Spawning on that session ran the
+        // provider on a closed transport and settled
+        // (persist + publish) after stop returned.
+        match self
+            .recheck_turn_gate(id, turn_generation, generation, &session)
+            .await
+        {
+            TurnGateRecheck::Live => {}
+            TurnGateRecheck::Canceled => {
+                // Free the slot for the next queued turn; the
+                // canceled settle below runs as for an
+                // interrupt while queued.
+                turn_permit = None;
+            }
+            TurnGateRecheck::StaleGeneration => {
+                // No settle at all: the record/machine stay
+                // `running` for the next primary start's
+                // stale-running repair, and the disarmed guard
+                // keeps its drop from settling either. The
+                // caller sees the same `NotStarted` as work
+                // queued on the op lock across stop.
+                drop(turn_permit);
+                turn_guard.disarm();
+                return Err(AgentsError::NotStarted);
+            }
+        }
 
         // Bounded turn-event sink: a provider producing events
         // faster than the core records them (or single huge
@@ -9695,10 +9744,10 @@ impl AgentsCore {
         let mut run_handle = if turn_permit.is_some() {
             tokio::spawn(async move { run_session.run(&prompt_owned, &tx).await })
         } else {
-            // Interrupted while queued at the turn gate:
-            // settle as canceled without starting the
-            // provider (the event loop below collects this
-            // outcome immediately).
+            // Interrupted (or session evicted) while queued
+            // at the turn gate: settle as canceled without
+            // starting the provider (the event loop below
+            // collects this outcome immediately).
             tokio::spawn(async move {
                 Ok(AgentRunResult {
                     session_id: String::new(),
@@ -10623,19 +10672,74 @@ impl AgentsCore {
             .store(idle_deadline_ms, Ordering::SeqCst);
     }
 
+    /// Recheck a gate-queued turn's right to start its
+    /// provider (loop 63): the core generation first (a
+    /// stale epoch touches no new-epoch state), then that
+    /// the sessions map still holds this exact session
+    /// (stop drains it, a registry replace evicts a queued
+    /// turn's not-yet-active session, both close it), then
+    /// that the machine still runs this turn (interrupt).
+    async fn recheck_turn_gate(
+        &self,
+        id: &str,
+        turn_generation: u64,
+        generation: u64,
+        session: &Arc<dyn AgentSession>,
+    ) -> TurnGateRecheck {
+        if !self.is_current_generation(generation) {
+            return TurnGateRecheck::StaleGeneration;
+        }
+        let session_live = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, session));
+        if !session_live {
+            return TurnGateRecheck::Canceled;
+        }
+        let machines = self.inner.machines.lock().await;
+        let still_running = machines
+            .get(id)
+            .map(|m| m.run_generation == turn_generation && m.status == AgentStatus::Running)
+            .unwrap_or(false);
+        if still_running {
+            TurnGateRecheck::Live
+        } else {
+            TurnGateRecheck::Canceled
+        }
+    }
+
     /// Admit one provider turn through the turn gate
     /// (loop 59 M1): at most `max_concurrent_turns`
     /// provider runs at once across all agents; turns
     /// past the cap queue here instead of failing.
-    /// `None` means the turn was interrupted (or its
-    /// agent left `running`) while queued and must not
-    /// start its provider. The interrupt check polls
-    /// the state machine on a short cadence because
-    /// `interrupt_agent` signals through the machine +
-    /// session, neither of which wakes gate waiters.
-    async fn acquire_turn_permit(&self, id: &str, turn_generation: u64) -> Option<TurnPermit> {
+    /// `None` means the turn must not start its provider:
+    /// interrupted, its session evicted/closed, or its
+    /// start epoch superseded while queued (the caller
+    /// rechecks to tell the stale-epoch abandon apart from
+    /// the canceled settle). The recheck polls on a short
+    /// cadence because none of interrupt / stop / registry
+    /// replace wakes gate waiters — and a queued turn whose
+    /// session is already gone must not hold its op lock
+    /// until a wedged permit holder releases.
+    async fn acquire_turn_permit(
+        &self,
+        id: &str,
+        turn_generation: u64,
+        generation: u64,
+        session: &Arc<dyn AgentSession>,
+    ) -> Option<TurnPermit> {
         let gate = self.inner.turn_gate.clone();
         loop {
+            if !matches!(
+                self.recheck_turn_gate(id, turn_generation, generation, session)
+                    .await,
+                TurnGateRecheck::Live
+            ) {
+                return None;
+            }
             let cap = self.turn_limits().max_concurrent_turns.max(1);
             let admitted = {
                 let mut in_flight = gate.in_flight.lock().unwrap();
@@ -10648,18 +10752,6 @@ impl AgentsCore {
             };
             if admitted {
                 return Some(TurnPermit { gate });
-            }
-            {
-                let machines = self.inner.machines.lock().await;
-                let still_running = machines
-                    .get(id)
-                    .map(|m| {
-                        m.run_generation == turn_generation && m.status == AgentStatus::Running
-                    })
-                    .unwrap_or(false);
-                if !still_running {
-                    return None;
-                }
             }
             tokio::select! {
                 _ = gate.notify.notified() => {}
@@ -30409,6 +30501,11 @@ mod turn_event_budget_tests {
 
     struct BlockingSession {
         state: Arc<BlockingState>,
+        /// Per-session turn activity, like a real provider:
+        /// a queued turn's session is not active yet, so a
+        /// registry replace evicts it while the running
+        /// turn's session is kept.
+        active: AtomicBool,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
@@ -30428,6 +30525,7 @@ mod turn_event_budget_tests {
             _prompt: &str,
             _events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
+            self.active.store(true, Ordering::SeqCst);
             let slot = self.state.started.fetch_add(1, Ordering::SeqCst) + 1;
             let current = self.state.current.fetch_add(1, Ordering::SeqCst) + 1;
             self.state
@@ -30443,6 +30541,7 @@ mod turn_event_budget_tests {
                 }
             }
             self.state.current.fetch_sub(1, Ordering::SeqCst);
+            self.active.store(false, Ordering::SeqCst);
             Ok(AgentRunResult {
                 session_id: "blocking".into(),
                 final_text: "ok".into(),
@@ -30500,6 +30599,9 @@ mod turn_event_budget_tests {
         fn describe_persistence(&self) -> Option<crate::PersistenceHandle> {
             None
         }
+        fn is_turn_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
     }
 
     struct BlockingClient {
@@ -30518,6 +30620,7 @@ mod turn_event_budget_tests {
         async fn create_session(&self, _c: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
             Ok(Arc::new(BlockingSession {
                 state: self.state.clone(),
+                active: AtomicBool::new(false),
                 flags: self.flags.clone(),
             }))
         }
@@ -30678,6 +30781,171 @@ mod turn_event_budget_tests {
         let result_b2 = core.run_agent(&b, "again").await.unwrap();
         assert_eq!(result_b2.final_text, "ok");
         assert_eq!(state.started.load(Ordering::SeqCst), 2);
+        core.stop().await.unwrap();
+    }
+
+    /// Loop 63: a turn queued at the gate when `stop()`
+    /// closes its session must not spawn its provider run
+    /// once a permit frees, nor settle (persist/publish)
+    /// after stop returned. It abandons as `NotStarted`
+    /// without waiting for the permit holder, leaving the
+    /// record `running` for the next start's repair.
+    #[tokio::test]
+    async fn turn_gate_queued_turn_stop_abandons_without_settle() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(1, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let core_a = core.clone();
+        let a2 = a.clone();
+        let handle_a = tokio::spawn(async move { core_a.run_agent(&a2, "go").await });
+        wait_until("first turn started", || {
+            state.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let core_b = core.clone();
+        let b2 = b.clone();
+        let handle_b = tokio::spawn(async move { core_b.run_agent(&b2, "go").await });
+        wait_until("queued turn running", || {
+            core.snapshot(&b)
+                .map(|s| s.record.last_status == AgentStatus::Running)
+                .unwrap_or(false)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(state.started.load(Ordering::SeqCst), 1);
+        // Stop closes both sessions while B queues and A
+        // still holds the only permit.
+        core.stop().await.unwrap();
+        let outcome_b = tokio::time::timeout(std::time::Duration::from_secs(10), handle_b)
+            .await
+            .expect("queued turn must abandon after stop, not wait for the permit")
+            .unwrap();
+        assert!(
+            matches!(outcome_b, Err(AgentsError::NotStarted)),
+            "{outcome_b:?}"
+        );
+        assert_eq!(
+            state.started.load(Ordering::SeqCst),
+            1,
+            "queued turn must never start its provider on the closed session"
+        );
+        assert_eq!(
+            core.snapshot(&b).unwrap().record.last_status,
+            AgentStatus::Running,
+            "no settle persists after stop returned"
+        );
+        // The already-running turn finishes on release; the
+        // next start repairs B's stale `running` to closed.
+        state.released.store(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        let result_a = handle_a.await.unwrap().unwrap();
+        assert_eq!(result_a.final_text, "ok");
+        core.start().await.unwrap();
+        assert_eq!(
+            core.snapshot(&b).unwrap().record.last_status,
+            AgentStatus::Closed,
+            "stale running repaired on restart"
+        );
+        core.stop().await.unwrap();
+    }
+
+    /// Loop 63: a registry replace evicts a queued turn's
+    /// not-yet-active session (the running turn's session
+    /// is kept). The queued turn settles canceled without
+    /// spawning on the closed session or waiting for the
+    /// permit holder.
+    #[tokio::test]
+    async fn turn_gate_queued_turn_registry_replace_settles_canceled() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(1, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let core_a = core.clone();
+        let a2 = a.clone();
+        let handle_a = tokio::spawn(async move { core_a.run_agent(&a2, "go").await });
+        wait_until("first turn started", || {
+            state.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let core_b = core.clone();
+        let b2 = b.clone();
+        let handle_b = tokio::spawn(async move { core_b.run_agent(&b2, "go").await });
+        wait_until("queued turn running", || {
+            core.snapshot(&b)
+                .map(|s| s.record.last_status == AgentStatus::Running)
+                .unwrap_or(false)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(state.started.load(Ordering::SeqCst), 1);
+        // Removing the provider evicts B's idle queued
+        // session; A's mid-turn session stays.
+        core.replace_provider_registry(ProviderRegistry::new())
+            .await;
+        assert!(!core.inner.sessions.lock().await.contains_key(&b));
+        assert!(core.inner.sessions.lock().await.contains_key(&a));
+        let result_b = tokio::time::timeout(std::time::Duration::from_secs(10), handle_b)
+            .await
+            .expect("queued turn must settle after eviction, not wait for the permit")
+            .unwrap()
+            .unwrap();
+        assert!(
+            result_b.canceled,
+            "evicted queued turn settles canceled: {result_b:?}"
+        );
+        assert_eq!(
+            state.started.load(Ordering::SeqCst),
+            1,
+            "queued turn must never start its provider on the evicted session"
+        );
+        assert_eq!(
+            core.snapshot(&b).unwrap().record.last_status,
+            AgentStatus::Error,
+            "canceled settle lands while the core is started"
+        );
+        state.released.store(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        let result_a = handle_a.await.unwrap().unwrap();
+        assert_eq!(result_a.final_text, "ok");
         core.stop().await.unwrap();
     }
 
