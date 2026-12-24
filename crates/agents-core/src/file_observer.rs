@@ -313,6 +313,11 @@ pub struct WorkspaceObservation {
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     health: Arc<HealthInner>,
+    /// `begin_teardown` already ran: a resumed stop re-joining
+    /// this observation must not cancel forgeWeb waiters again
+    /// (the bare-workspace-id cancel could hit a waiter's
+    /// successor) or re-signal.
+    teardown_begun: bool,
 }
 
 impl WorkspaceObservation {
@@ -332,12 +337,58 @@ impl WorkspaceObservation {
     /// read paths, as before — so no republish lands after the
     /// barrier; a waiter registered later by an in-flight refresh
     /// is stopped by the gate in its callback instead.
-    fn begin_teardown(&mut self) {
+    /// Idempotent: core stop begins teardown for every drained
+    /// observation up front, then joins them in parallel, and a
+    /// resumed stop re-joins the same observations after an
+    /// aborted join — neither may repeat the waiter cancels.
+    pub(crate) fn begin_teardown(&mut self) {
+        if self.teardown_begun {
+            return;
+        }
+        self.teardown_begun = true;
         self.gate.mark_removed();
         crate::forge_web::global().cancel_waiter(&self.waiter_id);
         crate::forge_web::global().cancel_waiter(&self.workspace_id);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+    }
+
+    /// Join the observer task after [`Self::begin_teardown`],
+    /// borrowing the handle instead of taking it: dropping this
+    /// future mid-join (an aborted stop) leaves the handle in
+    /// place, so the resumed stop can join again instead of the
+    /// task being detached by the abort. The handle is cleared
+    /// only once the join actually settles. Callers bound the
+    /// wait; past their deadline they drop the observation,
+    /// which detaches the task behind its closed gate.
+    pub(crate) async fn join_teardown(&mut self) {
+        self.begin_teardown();
+        if let Some(task) = self.task.as_mut() {
+            let _ = std::pin::Pin::new(task).await;
+            self.task = None;
+        }
+    }
+
+    /// Assembled fake for core-stop tests: a caller-supplied
+    /// task (hung, publish-attempting) and gate, planted in the
+    /// core's observation map without a real watcher.
+    #[cfg(test)]
+    pub(crate) fn assembled_for_test(
+        workspace_id: String,
+        gate: Arc<ObservationGate>,
+        shutdown: oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        let waiter_id = format!("{workspace_id}#test");
+        WorkspaceObservation {
+            workspace_id,
+            waiter_id,
+            gate,
+            shutdown: Some(shutdown),
+            task: Some(task),
+            health: Arc::new(HealthInner::default()),
+            teardown_begun: false,
         }
     }
 
@@ -359,7 +410,7 @@ impl WorkspaceObservation {
     }
 
     /// Bounded teardown for lane-holding callers (workspace
-    /// archive, observation replace, stop): close the gate
+    /// archive, observation replace): close the gate
     /// synchronously, then wait at most `deadline` for the task
     /// join. Returns `true` when the task joined. On `false` the
     /// task is abandoned — detached, never aborted, so it still
@@ -454,6 +505,7 @@ fn observe_workspace_tuned(
         shutdown: Some(shutdown_tx),
         task: Some(task),
         health,
+        teardown_begun: false,
     }
 }
 
@@ -2369,6 +2421,7 @@ mod tests {
             shutdown: Some(shutdown_tx),
             task: Some(task),
             health: Arc::new(HealthInner::default()),
+            teardown_begun: false,
         };
         let started = std::time::Instant::now();
         let joined = observation
@@ -2409,6 +2462,7 @@ mod tests {
             shutdown: Some(shutdown_tx),
             task: Some(tokio::spawn(async {})),
             health: Arc::new(HealthInner::default()),
+            teardown_begun: false,
         };
         assert!(
             observation
