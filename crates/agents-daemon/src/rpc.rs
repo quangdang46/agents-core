@@ -3443,8 +3443,11 @@ async fn handle_channel_envelope(
     }
     // Requested attenuation, validated like hello.sessionPermissions:
     // invalid permission strings reject, never silently drop.
+    // `null` is absent, as in hello (serde Option) and the
+    // envelope's own `close` above: a client that serializes
+    // unset optionals as null must not be refused for it.
     let requested: Option<Vec<String>> = match body.get("sessionPermissions") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::Array(items)) => {
             // Same caps as hello.sessionPermissions, checked
             // before cloning: a max-size frame of tiny strings
@@ -3483,10 +3486,12 @@ async fn handle_channel_envelope(
     // both fields or neither, bounded like channelId. The
     // destination qualifies it under the physical link principal,
     // so the assertion only ever names a producer inside that
-    // principal's namespace.
+    // principal's namespace. `null` counts as absent on each
+    // side (as above): both null is no assertion, one null
+    // beside a value is still half an assertion and refused.
     let origin: Option<(String, String)> = match (
-        body.get("originServerId"),
-        body.get("originProducer"),
+        body.get("originServerId").filter(|v| !v.is_null()),
+        body.get("originProducer").filter(|v| !v.is_null()),
     ) {
         (None, None) => None,
         (Some(server), Some(producer)) => {

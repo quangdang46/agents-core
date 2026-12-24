@@ -665,7 +665,13 @@ The matrix in detail:
   `--json` `code: "timeout"`, never generic `1`/`error`. A
   response timeout means the request was already sent and the
   daemon may still complete it — the outcome is unknown, so
-  check state before retrying a mutation. Routed plugin
+  check state before retrying a mutation. Frames the
+  one-shot client does not consume (wrong `requestId`,
+  unknown type, pre-`server_info` noise, Binary/Ping/Pong)
+  charge a cumulative budget across the hello and response
+  waits (10,000 frames / 64 MiB at parse-charged bytes);
+  past it the call errors (exit `1`) instead of skipping a
+  flood until the deadline. Routed plugin
   calls that may respawn a plugin and then wait for its
   answer get a 90s response deadline (above the plugin
   manager's 80s respawn-plus-request worst case;
