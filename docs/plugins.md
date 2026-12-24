@@ -770,7 +770,13 @@ typed `plugins_disabled` error (CLI exit `2`), never
   serialize per plugin — the second replaces the first's
   registration — and the insert only ever replaces the exact
   registration the reload shut down, so a racing start or
-  reload is never overwritten into an orphan process. `plugin.restart.request` by
+  reload is never overwritten into an orphan process. A stop
+  or restart queued behind a reload re-resolves the id onto
+  the replacement registration instead of acting on the
+  replaced one, so it stops or respawns the current plugin;
+  if the registration keeps changing past a bounded number
+  of re-resolutions it fails with a retry error instead.
+  `plugin.restart.request` by
   contrast respawns the already-loaded manifest/grants,
   behind the same authority epoch: losing `daemon.manage`
   while a restart queues or its fresh generation

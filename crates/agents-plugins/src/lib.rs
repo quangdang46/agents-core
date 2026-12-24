@@ -399,6 +399,13 @@ const DEFAULT_AUTO_RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// respawn after a crash is immediate.
 const DEFAULT_RESTART_BACKOFF_BASE: Duration = Duration::from_millis(200);
 const DEFAULT_RESTART_BACKOFF_CAP: Duration = Duration::from_secs(5);
+/// Bounded re-resolutions of a plugin id by `stop`/`restart`
+/// when a reload replaces the registration while the call is
+/// queued on the old registration's lifecycle lock. Each
+/// replacement consumes one attempt; past the bound the call
+/// fails with a retry error instead of acting on a stale
+/// registration or queueing behind reloads forever.
+const MAX_LIFECYCLE_REGISTRATION_ATTEMPTS: usize = 4;
 
 /// Default deadline for a plugin to answer `initialize`
 /// ([`PluginManager::initialize_timeout`]).
@@ -3048,6 +3055,29 @@ impl PluginManager {
         }
     }
 
+    /// Whether `process` is still the registered incarnation
+    /// of its id. A lifecycle transition that queued on
+    /// `process.lifecycle` must recheck this after acquiring
+    /// the lock: a reload may have replaced the registration
+    /// while it queued, and acting on the stale incarnation
+    /// would stop/respawn an unregistered orphan while the
+    /// current registration keeps running (and clear the
+    /// current registration's exposures, which are keyed by
+    /// id, not incarnation).
+    async fn is_current_registration(&self, process: &Arc<PluginProcess>) -> bool {
+        self.plugins
+            .lock()
+            .await
+            .get(&process.id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, process))
+    }
+
+    fn registration_changed_error(id: &str, operation: &str) -> PluginError {
+        PluginError::Manifest(format!(
+            "plugin '{id}' registration changed repeatedly during {operation}; retry the {operation}"
+        ))
+    }
+
     /// Plugins in deterministic id order. The backing map's
     /// iteration order changes per process, which reshuffled
     /// `plugin.list` output between runs.
@@ -4911,76 +4941,93 @@ impl PluginManager {
         id: &str,
         commit_guard: Option<agents_core::CommitGuard>,
     ) -> Result<PluginInfo> {
-        let process = self.get(id).await?;
-        // Failed entry with a manifest: fall through and
-        // respawn it. Source/manifest-failed entry: nothing to
-        // spawn — return the stored error, keep `Failed`.
-        if process.manifest.is_none() {
-            return Err(Self::load_failure_error(&process).await);
-        }
         let epoch_at_entry = self.shutdown_epoch.load(Ordering::SeqCst);
-        let terminal_at_entry = process.terminal.load(Ordering::SeqCst);
-        if self.shutdown_active.load(Ordering::SeqCst) > 0 {
-            return Err(PluginError::NotRunning {
-                plugin: process.id.clone(),
-                message: "plugin manager is shutting down".to_string(),
-            });
+        // Re-resolve the id if a reload replaces the
+        // registration while this restart queues on the old
+        // incarnation's lifecycle lock: respawning the stale
+        // incarnation would run an unregistered orphan in
+        // parallel with the current registration. The commit
+        // guard is claimed only on the attempt that passes
+        // the recheck, after its queue.
+        for _attempt in 0..MAX_LIFECYCLE_REGISTRATION_ATTEMPTS {
+            let process = self.get(id).await?;
+            // Failed entry with a manifest: fall through and
+            // respawn it. Source/manifest-failed entry: nothing to
+            // spawn — return the stored error, keep `Failed`.
+            if process.manifest.is_none() {
+                return Err(Self::load_failure_error(&process).await);
+            }
+            let terminal_at_entry = process.terminal.load(Ordering::SeqCst);
+            if self.shutdown_active.load(Ordering::SeqCst) > 0 {
+                return Err(PluginError::NotRunning {
+                    plugin: process.id.clone(),
+                    message: "plugin manager is shutting down".to_string(),
+                });
+            }
+            let _lifecycle = process.lifecycle.lock().await;
+            if !self.is_current_registration(&process).await {
+                drop(_lifecycle);
+                continue;
+            }
+            if self.shutdown_active.load(Ordering::SeqCst) > 0
+                || (process.terminal.load(Ordering::SeqCst) && !terminal_at_entry)
+            {
+                return Err(PluginError::NotRunning {
+                    plugin: process.id.clone(),
+                    message: "plugin manager is shutting down".to_string(),
+                });
+            }
+            // First commit point: stopping the old generation.
+            // Nothing above touched it (terminal flag, restart
+            // budget, exposures all still the old generation's),
+            // so a refusal here — authority ended while queued
+            // on the lifecycle lock — leaves it running as-is.
+            Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")?;
+            process.terminal.store(false, Ordering::SeqCst);
+            process.inner.lock().await.auto_restarts.clear();
+            // The old generation's exposures die with it; clear
+            // before teardown so an in-flight open cannot promote
+            // its reservation into the new generation.
+            self.clear_exposures_for(&process.id);
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
+            // Epoch recheck before seeding settings (stopping
+            // the old generation awaited since the first claim):
+            // authority that ended during the stop must not seed
+            // or spawn; the plugin stays stopped terminally.
+            if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")
+            {
+                shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+                return Err(e);
+            }
+            // A settings-seed failure is retryable here too.
+            if let Err(e) = self.seed_initial_settings(&process).await {
+                process.mark_failed(&e.to_string()).await;
+                return Err(e);
+            }
+            // Epoch recheck at the spawn point (stopping the old
+            // generation and seeding settings awaited since the
+            // first claim): a refusal leaves the plugin stopped
+            // terminally, so auto-respawn cannot revive it under
+            // the revoked authority.
+            if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")
+            {
+                shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+                return Err(e);
+            }
+            process.restart_count.fetch_add(1, Ordering::SeqCst);
+            self.spawn_and_initialize_locked(&process).await?;
+            // Authority ended during initialize: stop the fresh
+            // generation instead of reporting a restart the
+            // session no longer had authority to commit.
+            if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")
+            {
+                shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+                return Err(e);
+            }
+            self.reopen_hook_worker(epoch_at_entry);
+            return Ok(process.info().await);
         }
-        let _lifecycle = process.lifecycle.lock().await;
-        if self.shutdown_active.load(Ordering::SeqCst) > 0
-            || (process.terminal.load(Ordering::SeqCst) && !terminal_at_entry)
-        {
-            return Err(PluginError::NotRunning {
-                plugin: process.id.clone(),
-                message: "plugin manager is shutting down".to_string(),
-            });
-        }
-        // First commit point: stopping the old generation.
-        // Nothing above touched it (terminal flag, restart
-        // budget, exposures all still the old generation's),
-        // so a refusal here — authority ended while queued
-        // on the lifecycle lock — leaves it running as-is.
-        Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")?;
-        process.terminal.store(false, Ordering::SeqCst);
-        process.inner.lock().await.auto_restarts.clear();
-        // The old generation's exposures die with it; clear
-        // before teardown so an in-flight open cannot promote
-        // its reservation into the new generation.
-        self.clear_exposures_for(&process.id);
-        shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
-        // Epoch recheck before seeding settings (stopping
-        // the old generation awaited since the first claim):
-        // authority that ended during the stop must not seed
-        // or spawn; the plugin stays stopped terminally.
-        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
-            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
-            return Err(e);
-        }
-        // A settings-seed failure is retryable here too.
-        if let Err(e) = self.seed_initial_settings(&process).await {
-            process.mark_failed(&e.to_string()).await;
-            return Err(e);
-        }
-        // Epoch recheck at the spawn point (stopping the old
-        // generation and seeding settings awaited since the
-        // first claim): a refusal leaves the plugin stopped
-        // terminally, so auto-respawn cannot revive it under
-        // the revoked authority.
-        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
-            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
-            return Err(e);
-        }
-        process.restart_count.fetch_add(1, Ordering::SeqCst);
-        self.spawn_and_initialize_locked(&process).await?;
-        // Authority ended during initialize: stop the fresh
-        // generation instead of reporting a restart the
-        // session no longer had authority to commit.
-        if let Err(e) = Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart") {
-            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
-            return Err(e);
-        }
-        self.reopen_hook_worker(epoch_at_entry);
-        Ok(process.info().await)
+        Err(Self::registration_changed_error(id, "restart"))
     }
 
     /// Reload one plugin from a freshly resolved directory:
@@ -5222,19 +5269,9 @@ impl PluginManager {
             ),
             None => (LogBuffer::default(), 0, 0, TokenBucket::new()),
         };
-        // First commit point: stopping the old generation.
-        // Manifest validation above stays side-effect free, so
-        // a refusal here leaves the running plugin alone.
-        Self::claim_commit_guard(expected_id, commit_guard, "reload")?;
-        if let Some(old) = &old {
-            let _lifecycle = old.lifecycle.lock().await;
-            self.clear_exposures_for(expected_id);
-            shutdown_process_inner_locked(old.clone(), self.write_timeout, true).await;
-        } else {
-            // No registration to stop, but stale exposures for
-            // this id (if any) must not carry into the new one.
-            self.clear_exposures_for(expected_id);
-        }
+        // Build the replacement before stopping the old
+        // generation so its lifecycle lock can be held from
+        // before it becomes visible in the registry (below).
         let process = Arc::new(PluginProcess {
             id: manifest.id.clone(),
             directory: directory.to_path_buf(),
@@ -5267,6 +5304,55 @@ impl PluginManager {
             auto_restart: self.auto_restart,
             initial_settings,
         });
+        // Hold the replacement's lifecycle lock from before
+        // it is registered through seeding and spawning:
+        // nobody else can see it yet, so this never queues,
+        // and a stop/restart that re-resolves onto it after
+        // the insert queues behind the spawn instead of
+        // stopping the unspawned replacement that this reload
+        // would then spawn past.
+        let _new_lifecycle = process.lifecycle.lock().await;
+        // Hold the old incarnation's lifecycle lock through
+        // the compare-and-swap insert below. Dropping it
+        // after stopping the old generation but before the
+        // insert let a stop/restart queued on it acquire the
+        // lock while the registry still pointed at the old
+        // incarnation, pass its recheck, and then stop or
+        // respawn that incarnation in parallel with the
+        // replacement. With the lock held through the
+        // insert, such a caller acquires it only once the
+        // registry points at the replacement, rechecks
+        // stale, and re-resolves onto the replacement.
+        let old_lifecycle = match &old {
+            Some(old) => Some(old.lifecycle.lock().await),
+            None => None,
+        };
+        // Recheck after queueing on the old lifecycle lock:
+        // the registration this reload captured may have been
+        // replaced while it queued (a start that registered
+        // the id is the `None` case, caught by the insert
+        // compare-and-swap below). Acting on the stale
+        // incarnation would clear the current registration's
+        // exposures and stop a process the registry no longer
+        // points at, so refuse with a retry error and leave
+        // the current registration untouched.
+        if let Some(old) = &old {
+            if !self.is_current_registration(old).await {
+                return Err(PluginError::Manifest(format!(
+                    "plugin '{expected_id}' registration changed during reload; retry the reload"
+                )));
+            }
+        }
+        // First commit point: stopping the old generation.
+        // Manifest validation and the recheck above stay
+        // side-effect free, and the claim is after the
+        // lifecycle queue, so a refusal here leaves the
+        // running plugin alone.
+        Self::claim_commit_guard(expected_id, commit_guard, "reload")?;
+        if let Some(old) = &old {
+            self.clear_exposures_for(expected_id);
+            shutdown_process_inner_locked(old.clone(), self.write_timeout, true).await;
+        }
         // Recheck shutdown before registering the replacement:
         // a shutdown that began while the old generation was
         // stopping snapshot only the old registration, so
@@ -5304,6 +5390,23 @@ impl PluginManager {
             }
             plugins.insert(process.id.clone(), process.clone());
         }
+        if old.is_none() {
+            // No registration was stopped, but stale exposures
+            // for this id (if any) must not carry into the new
+            // one. Cleared only after the compare-and-swap
+            // proved the id was still unregistered, so a start
+            // that registered it in between keeps its
+            // exposures; the replacement has not spawned and
+            // its lifecycle lock is held above, so no exposure
+            // of its own can exist yet.
+            self.clear_exposures_for(expected_id);
+        }
+        // The registry now points at the replacement: a
+        // stop/restart queued on the old incarnation can
+        // acquire its lifecycle lock, recheck stale, and
+        // re-resolve onto the replacement, queueing on the
+        // replacement lifecycle lock held above.
+        drop(old_lifecycle);
         // Epoch recheck before seeding settings (the insert
         // queued on the registry lock since the last claim):
         // a refusal leaves the replacement registered and
@@ -5313,7 +5416,8 @@ impl PluginManager {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
-        let _lifecycle = process.lifecycle.lock().await;
+        // The replacement lifecycle lock has been held since
+        // before the insert (see above).
         if self.shutdown_began_since(epoch_at_entry) {
             // Shutdown began after the insert, so its snapshot
             // includes this registration and its stop task is
@@ -5379,16 +5483,31 @@ impl PluginManager {
         id: &str,
         commit_guard: Option<agents_core::CommitGuard>,
     ) -> Result<PluginInfo> {
-        let process = self.get(id).await?;
-        let _lifecycle = process.lifecycle.lock().await;
-        // Commit point: nothing above touched the generation
-        // (terminal flag, exposures, child all still the
-        // running generation's), so a refusal here leaves it
-        // running as-is.
-        Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "stop")?;
-        self.clear_exposures_for(&process.id);
-        shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
-        Ok(process.info().await)
+        // Re-resolve the id if a reload replaces the
+        // registration while this stop queues on the old
+        // incarnation's lifecycle lock: stopping the stale
+        // incarnation would clear the current registration's
+        // exposures (keyed by id) and report `Stopped` while
+        // the current registration keeps running. The commit
+        // guard is claimed only on the attempt that passes
+        // the recheck, after its queue.
+        for _attempt in 0..MAX_LIFECYCLE_REGISTRATION_ATTEMPTS {
+            let process = self.get(id).await?;
+            let _lifecycle = process.lifecycle.lock().await;
+            if !self.is_current_registration(&process).await {
+                drop(_lifecycle);
+                continue;
+            }
+            // Commit point: nothing above touched the generation
+            // (terminal flag, exposures, child all still the
+            // running generation's), so a refusal here leaves it
+            // running as-is.
+            Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "stop")?;
+            self.clear_exposures_for(&process.id);
+            shutdown_process_inner_locked(process.clone(), self.write_timeout, true).await;
+            return Ok(process.info().await);
+        }
+        Err(Self::registration_changed_error(id, "stop"))
     }
 
     /// Stop the hook worker and every plugin in parallel: one
@@ -12541,6 +12660,260 @@ for line in sys.stdin:
             assert_eq!(spawn_count(&dir), 1, "terminal stop auto-respawned");
             manager.shutdown_all().await;
         }
+    }
+
+    fn plant_exposure(manager: &PluginManager, exposure_id: &str, plugin_id: &str) {
+        manager.lock_exposures().insert(
+            exposure_id.to_string(),
+            TunnelExposure {
+                plugin_id: plugin_id.to_string(),
+                provider_id: "edge".to_string(),
+                live: true,
+                closing: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_queued_before_reload_stops_current_registration() {
+        // Stop captures the old registration and queues on its
+        // lifecycle lock behind a reload. The reload replaces
+        // the registration and spawns a fresh generation; the
+        // stop must then re-resolve and stop the current
+        // registration, not clear its exposures, stop the
+        // stale incarnation, and report `Stopped` while the
+        // current generation keeps running.
+        let dir = write_plugin("pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let old = manager.get("test-plugin").await.unwrap();
+        plant_exposure(&manager, "exp-stale", "test-plugin");
+        plant_exposure(&manager, "exp-other", "other-plugin");
+        // Hold the old lifecycle lock so the reload queues on
+        // it first and the stop queues behind the reload,
+        // having already captured the old registration.
+        let lifecycle = old.lifecycle.lock().await;
+        let reload = {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                manager
+                    .replace_registration(&path, "test-plugin", None, None)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stop = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.stop("test-plugin").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(lifecycle);
+
+        let info = reload.await.unwrap().unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.restart_count, 1);
+        assert_eq!(spawn_count(&dir), 2);
+        let current = manager.get("test-plugin").await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&old, &current),
+            "reload kept the old registration"
+        );
+
+        let info = stop.await.unwrap().unwrap();
+        assert_eq!(info.status, PluginStatus::Stopped);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+        assert!(current.terminal.load(Ordering::SeqCst));
+        {
+            let inner = current.inner.lock().await;
+            assert_eq!(inner.status, PluginStatus::Stopped);
+            assert!(inner.child.is_none(), "stop left the current child running");
+            assert!(inner.pid.is_none(), "stop left the current pid");
+        }
+        {
+            let inner = old.inner.lock().await;
+            assert_eq!(inner.status, PluginStatus::Stopped);
+            assert!(inner.child.is_none(), "old incarnation respawned");
+        }
+        assert_eq!(spawn_count(&dir), 2, "stop respawned a generation");
+        // The current generation's exposures died with its
+        // stop; another plugin's exposure is intact.
+        assert!(!manager.lock_exposures().contains_key("exp-stale"));
+        assert!(
+            manager.lock_exposures().contains_key("exp-other"),
+            "stop cleared another plugin's exposure"
+        );
+        assert_no_live_spawned_pids(&dir).await;
+        let err = manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
+        assert_eq!(spawn_count(&dir), 2, "terminal stop auto-respawned");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn restart_queued_before_reload_restarts_current_registration() {
+        // Restart captures the old registration and queues on
+        // its lifecycle lock behind a reload. The reload
+        // replaces the registration and spawns a fresh
+        // generation; the restart must then re-resolve and
+        // restart the current registration, not respawn the
+        // stale incarnation as an unregistered orphan running
+        // in parallel with it.
+        let dir = write_plugin("pidfile", &["workspace.read"]);
+        let manager = Arc::new(PluginManager::new(None, None));
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let old = manager.get("test-plugin").await.unwrap();
+        plant_exposure(&manager, "exp-stale", "test-plugin");
+        plant_exposure(&manager, "exp-other", "other-plugin");
+        let lifecycle = old.lifecycle.lock().await;
+        let reload = {
+            let manager = manager.clone();
+            let path = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                manager
+                    .replace_registration(&path, "test-plugin", None, None)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let restart = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart("test-plugin").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(lifecycle);
+
+        let info = reload.await.unwrap().unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.restart_count, 1);
+        let current = manager.get("test-plugin").await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&old, &current),
+            "reload kept the old registration"
+        );
+
+        let info = restart.await.unwrap().unwrap();
+        assert_eq!(info.status, PluginStatus::Running);
+        assert_eq!(info.restart_count, 2);
+        assert_eq!(spawn_count(&dir), 3);
+        assert_eq!(manager.list().await[0].status, PluginStatus::Running);
+        assert!(Arc::ptr_eq(
+            &current,
+            &manager.get("test-plugin").await.unwrap()
+        ));
+        {
+            let inner = old.inner.lock().await;
+            assert_eq!(inner.status, PluginStatus::Stopped);
+            assert!(
+                inner.child.is_none(),
+                "restart respawned the stale incarnation"
+            );
+            assert!(inner.pid.is_none(), "restart left a stale pid");
+        }
+        assert!(old.terminal.load(Ordering::SeqCst));
+        let current_pid = {
+            let inner = current.inner.lock().await;
+            assert_eq!(inner.status, PluginStatus::Running);
+            assert!(inner.child.is_some(), "current generation has no child");
+            inner.pid.expect("current generation pid")
+        };
+        // Exactly one spawned generation is alive: the
+        // current registration's, with no orphan beside it.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            spawned_pids(&dir)
+                .into_iter()
+                .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+                .collect::<Vec<_>>(),
+            vec![current_pid],
+            "a stale generation is running beside the current one"
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = current_pid;
+        // Generation changes cleared the plugin's own
+        // exposure; another plugin's exposure is intact.
+        assert!(!manager.lock_exposures().contains_key("exp-stale"));
+        assert!(
+            manager.lock_exposures().contains_key("exp-other"),
+            "restart cleared another plugin's exposure"
+        );
+        manager
+            .call_tool(
+                "test-plugin",
+                "echo",
+                json!({}),
+                &perms(&["workspace.read"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spawn_count(&dir), 3, "call respawned a generation");
+        manager.shutdown_all().await;
+        assert_no_live_spawned_pids(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn stop_registration_changing_past_bound_fails_with_retry_error() {
+        // Assembled fake registrations replace the id on every
+        // stop attempt: the stop re-resolves a bounded number
+        // of times, then fails with a clear retry error
+        // instead of acting on a stale incarnation. No fake is
+        // stopped and the planted exposure stays intact.
+        let manager = Arc::new(PluginManager::new(None, None));
+        plant_exposure(&manager, "exp-planted", "test-plugin");
+        let mut fakes = Vec::new();
+        for _ in 0..=MAX_LIFECYCLE_REGISTRATION_ATTEMPTS {
+            fakes.push(test_process());
+        }
+        let mut lifecycle_guards = Vec::new();
+        for fake in &fakes {
+            lifecycle_guards.push(fake.lifecycle.lock().await);
+        }
+        manager
+            .plugins
+            .lock()
+            .await
+            .insert("test-plugin".to_string(), fakes[0].clone());
+        let stop = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.stop("test-plugin").await })
+        };
+        // Each release lets the stop acquire that fake's
+        // lifecycle lock after the registry has already moved
+        // to the next fake, so every attempt rechecks stale.
+        for (index, guard) in lifecycle_guards.into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if index + 1 < fakes.len() {
+                manager
+                    .plugins
+                    .lock()
+                    .await
+                    .insert("test-plugin".to_string(), fakes[index + 1].clone());
+            }
+            drop(guard);
+        }
+        let err = stop.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Manifest(message) if message.contains("retry the stop")),
+            "{err}"
+        );
+        assert!(
+            fakes
+                .iter()
+                .all(|fake| !fake.terminal.load(Ordering::SeqCst)),
+            "bounded stop acted on a stale registration"
+        );
+        assert!(
+            manager.lock_exposures().contains_key("exp-planted"),
+            "bounded stop cleared exposures"
+        );
     }
 
     #[tokio::test]
