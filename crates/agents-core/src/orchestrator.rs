@@ -4841,6 +4841,38 @@ impl AgentsCore {
         .await
     }
 
+    /// Refuse admitting a new agent (create/fork publish)
+    /// into a workspace that is missing or archived. Callers
+    /// hold the workspace's archive lane, so the check and
+    /// the record insert it guards are atomic against
+    /// archive/restore: either admission lands first and the
+    /// archive cascade snapshot (taken under the same lane)
+    /// includes the new agent, or the archive lands first
+    /// and this recheck refuses instead of stranding an
+    /// active agent in an archived workspace whose owned
+    /// worktree the archive removed.
+    async fn ensure_workspace_admissible(&self, workspace_id: &str) -> Result<()> {
+        let workspace_id_owned = workspace_id.to_string();
+        let workspace = self
+            .workspace_read(move |workspaces| {
+                workspaces.get_workspace(&workspace_id_owned).cloned()
+            })
+            .await;
+        match workspace {
+            None => Err(AgentsError::WorkspaceNotFound(workspace_id.to_string())),
+            Some(workspace) if workspace.is_archived() => {
+                Err(Self::workspace_archived_error(workspace_id))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn workspace_archived_error(workspace_id: &str) -> AgentsError {
+        AgentsError::InvalidConfig(format!(
+            "workspace '{workspace_id}' is archived; restore it before creating or forking an agent in it"
+        ))
+    }
+
     /// Start the core as the home's primary owner (the daemon):
     /// create the home layout, load registries and schedules,
     /// repair stale `running` records to `closed`, resume
@@ -6250,13 +6282,23 @@ impl AgentsCore {
                 ));
             }
             self.refresh_external_state().await;
-            let exists = self
+            let workspace = self
                 .list_workspaces(true)
                 .await
-                .iter()
-                .any(|w| w.workspace_id == workspace_id);
-            if !exists {
-                return Err(AgentsError::WorkspaceNotFound(workspace_id.to_string()));
+                .into_iter()
+                .find(|w| w.workspace_id == workspace_id);
+            match workspace {
+                None => {
+                    return Err(AgentsError::WorkspaceNotFound(workspace_id.to_string()));
+                }
+                // Fast fail only: the authoritative check is
+                // the recheck under the archive lane at insert
+                // (`ensure_workspace_admissible`), which also
+                // catches an archive landing during validation.
+                Some(workspace) if workspace.is_archived() => {
+                    return Err(Self::workspace_archived_error(workspace_id));
+                }
+                Some(_) => {}
             }
         }
         // Config re-read off the async worker (blocking pool).
@@ -6419,6 +6461,29 @@ impl AgentsCore {
         }
         if let Some(internal) = config.internal {
             record.internal = Some(internal);
+        }
+        // Workspace admission lane: hold the workspace's
+        // archive lane across the recheck and the insert, so
+        // a concurrent archive either snapshots this agent
+        // into its cascade (admission first) or archives the
+        // workspace first and the recheck refuses. Without
+        // the lane an agent could land after the cascade
+        // snapshot, active in an archived workspace whose
+        // owned worktree was removed. Validation above stays
+        // outside the lane (catalog fetch must not block
+        // archive/undo); the commit guard still claims at
+        // the insert, so eviction while queued on the lane
+        // inserts nothing.
+        let lane = match &config.workspace_id {
+            Some(workspace_id) => Some(self.workspace_lane(workspace_id).await),
+            None => None,
+        };
+        let _lane_guard = match &lane {
+            Some(lane) => Some(lane.lock.lock().await),
+            None => None,
+        };
+        if let Some(workspace_id) = &config.workspace_id {
+            self.ensure_workspace_admissible(workspace_id).await?;
         }
         // Admission (agent/child/depth caps) reserves its
         // slot inside the insert, atomically with the cap
@@ -14441,8 +14506,23 @@ impl AgentsCore {
             self.registry_read(move |registry| registry.check_admission(None, &limits))
                 .await?;
         }
+        // Workspace admission, fast fail: a fork into an
+        // archived workspace refuses before the provider
+        // fork spends work (and leaves a provider-side
+        // residue) the publish recheck would discard. The
+        // lane is taken briefly and released before the
+        // source op lock — never held across it, so the
+        // archive cascade (lane -> op lock) cannot deadlock
+        // against this fork. The authoritative check is the
+        // publish recheck under the lane below, which
+        // catches an archive landing during the copy.
+        if let Some(workspace_id) = &record.workspace_id {
+            let lane = self.workspace_lane(workspace_id).await;
+            let _lane_guard = lane.lock.lock().await;
+            self.ensure_workspace_admissible(workspace_id).await?;
+        }
         let lock = self.agent_op_lock(id).await;
-        let _guard = lock.lock().await;
+        let op_guard = lock.lock().await;
         let session = self.ensure_session(id, generation).await?;
         if session.capabilities().supports_fork_current != Some(true) {
             return Err(AgentsError::ForkUnsupported {
@@ -14529,17 +14609,44 @@ impl AgentsCore {
             self.clear_fork_journal(&forked.id).await;
             return Err(e);
         }
-        // Publish claim inside the per-record flock: an
-        // eviction during the copy or the flock wait refuses
-        // the insert and the rollback below discards the
-        // copied timeline and journal.
-        let limits = self.agent_admission_limits();
-        let forked = match self
-            .registry_blocking_gated(guard, move |registry, guard| {
+        // The copy is done, so the source op lock has done
+        // its job: drop it before taking the workspace
+        // archive lane for publish. Holding it while queued
+        // on the lane would deadlock against an archive
+        // holding the lane and waiting on this agent's op
+        // lock for its cascade (lane -> op lock order).
+        drop(op_guard);
+        // Publish under the workspace admission lane, with
+        // the archived recheck: either the fork lands first
+        // and a queued archive's cascade snapshot includes
+        // it, or the archive lands first (worktree removal
+        // included) and the recheck refuses, rolling the
+        // copied timeline and journal back below instead of
+        // stranding an active fork in the archived
+        // workspace. The publish claim still lands inside
+        // the per-record flock: an eviction during the copy,
+        // the lane wait, or the flock wait refuses the
+        // insert and the same rollback discards the copy.
+        let publish = async {
+            let lane = match &forked.workspace_id {
+                Some(workspace_id) => Some(self.workspace_lane(workspace_id).await),
+                None => None,
+            };
+            let _lane_guard = match &lane {
+                Some(lane) => Some(lane.lock.lock().await),
+                None => None,
+            };
+            if let Some(workspace_id) = &forked.workspace_id {
+                self.ensure_workspace_admissible(workspace_id).await?;
+            }
+            let limits = self.agent_admission_limits();
+            self.registry_blocking_gated(guard, move |registry, guard| {
                 registry.insert_admitted_gated(forked, guard, &limits)
             })
             .await
-        {
+        }
+        .await;
+        let forked = match publish {
             Ok(forked) => forked,
             Err(e) => {
                 self.discard_timeline(&forked_id).await;
@@ -35550,6 +35657,131 @@ mod queue_track_tests {
         }
         drop(lane);
         core.stop().await.unwrap();
+    }
+
+    /// Create/fork admission takes the workspace archive
+    /// lane: queued behind an archive, neither lands after
+    /// the cascade snapshot as an active agent in the
+    /// archived workspace (owned worktree removed). Both
+    /// refuse at the under-lane recheck, and admission works
+    /// again after restore.
+    #[tokio::test]
+    async fn create_and_fork_queue_on_archive_lane_and_refuse_archived_workspace() {
+        let f = fork_fixture().await;
+        let repo_home = tempfile::tempdir().unwrap();
+        let repo = git_repo(&repo_home.path().join("repo"));
+        let project = f.core.create_project(&repo).await.unwrap();
+        let workspace = f
+            .core
+            .create_native_worktree_workspace(
+                &project.project_id,
+                &repo,
+                "feat-admission",
+                None,
+                "branch-off",
+            )
+            .await
+            .unwrap();
+        let root = workspace.worktree_root.clone().unwrap();
+        // cwd stays the main repo (which survives archive) so
+        // only the workspace admission check can refuse.
+        let source = f
+            .core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: repo.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Hold the lane so the archive queues first, then
+        // create and fork queue behind it in known order.
+        let lane = f.core.workspace_lane(&workspace.workspace_id).await;
+        let guard = lane.lock.lock().await;
+        let archive = {
+            let (core, wid) = (f.core.clone(), workspace.workspace_id.clone());
+            tokio::spawn(async move { core.archive_workspace(&wid).await })
+        };
+        for _ in 0..400 {
+            if lane.state.lock().unwrap().archive_seqs.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(lane.state.lock().unwrap().archive_seqs.len(), 1);
+        let create = {
+            let (core, cwd, wid) = (f.core.clone(), repo.clone(), workspace.workspace_id.clone());
+            tokio::spawn(async move {
+                core.create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd,
+                    workspace_id: Some(wid),
+                    ..Default::default()
+                })
+                .await
+            })
+        };
+        let fork = {
+            let (core, source_id) = (f.core.clone(), source.id.clone());
+            tokio::spawn(async move { core.fork_agent(&source_id, None).await })
+        };
+        // Neither admission may complete while the lane is
+        // held: landing now would escape the queued
+        // archive's cascade snapshot.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!create.is_finished(), "create bypassed the archive lane");
+        assert!(!fork.is_finished(), "fork bypassed the archive lane");
+        drop(guard);
+        archive.await.unwrap().unwrap();
+        assert!(
+            !std::path::Path::new(&root).exists(),
+            "archive must remove the owned worktree"
+        );
+        let create_err = create.await.unwrap().unwrap_err();
+        assert!(
+            create_err.to_string().contains("is archived"),
+            "create behind archive must refuse, got: {create_err}"
+        );
+        let fork_err = fork.await.unwrap().unwrap_err();
+        assert!(
+            fork_err.to_string().contains("is archived"),
+            "fork behind archive must refuse, got: {fork_err}"
+        );
+        // Only the fixture agent and the cascade-archived
+        // source exist; no active agent points at the
+        // archived workspace.
+        let snapshots = f.core.list_snapshots(true, true);
+        assert_eq!(snapshots.len(), 2, "refused admissions persisted agents");
+        assert!(
+            snapshots.iter().all(|snapshot| {
+                snapshot.record.workspace_id.as_deref() != Some(workspace.workspace_id.as_str())
+                    || snapshot.record.is_archived()
+            }),
+            "active agent stranded in archived workspace"
+        );
+        assert!(f.core.snapshot(&source.id).unwrap().record.is_archived());
+        // Restore reopens admission for both paths.
+        f.core
+            .restore_workspace(&workspace.workspace_id)
+            .await
+            .unwrap();
+        f.core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: repo.clone(),
+                workspace_id: Some(workspace.workspace_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let forked = f.core.fork_agent(&source.id, None).await.unwrap();
+        assert_eq!(
+            forked.workspace_id.as_deref(),
+            Some(workspace.workspace_id.as_str())
+        );
+        drop(lane);
+        f.core.stop().await.unwrap();
     }
 
     /// A pure workspace read must not queue behind a mutation
