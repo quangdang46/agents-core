@@ -2215,11 +2215,15 @@ impl AgentClient for OpenCodeClient {
                 http_status_error("POST /session", status, &value),
             ));
         }
-        let session_id = value
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AgentsError::provider(&self.id, "session create gave no id"))?
-            .to_string();
+        // Byte cap beside the presence check: retained,
+        // persisted, and echoed in every session path.
+        let session_id = crate::common::capped_provider_id(
+            value.get("id"),
+            &self.id,
+            "OpenCode session create id",
+        )?
+        .ok_or_else(|| AgentsError::provider(&self.id, "session create gave no id"))?
+        .to_string();
         Ok(self.session(config, session_id, http, resolved))
     }
 
@@ -2727,7 +2731,14 @@ impl OpenCodeSession {
                     ),
                 ));
             }
-            if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+            // Same byte cap as session create: an over-cap
+            // respawn id is refused, never adopted as the
+            // retained/persisted session id.
+            if let Some(id) = crate::common::capped_provider_id(
+                value.get("id"),
+                &self.provider_id,
+                "OpenCode session create id",
+            )? {
                 *self.session_id.lock().unwrap() = id.to_string();
             }
         }

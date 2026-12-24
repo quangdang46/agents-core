@@ -83,12 +83,15 @@ Notes:
   `session/resume` sends no model, so a requested resume
   model the resumed session does not report rejects instead
   of stamping locally, and a live `set_model` change rejects
-  the same way. Server-supplied MSP ids and cursors
-  (`sessionId`, `viewCursor`, `nextCursor`, `turnId`) are
-  capped at 8 KiB where they are extracted: an over-cap
-  value is a provider error and the child is killed, never
-  stored for the session's life or echoed back in
-  `view/subscribe`, `view/page`, or `turn/interrupt`.
+  the same way. Provider-supplied ids retained or echoed
+  back are capped at 8 KiB where they are extracted
+  (`MAX_PROVIDER_ID_BYTES`): session/native ids, permission
+  request ids, and MSP cursors. An over-cap session id
+  refuses creation (or reads as absent on stream-capture
+  paths), an over-cap permission id is auto-denied at
+  admission, and an over-cap persisted handle is stale —
+  the value is never stored for the session's life,
+  persisted, or echoed back on resume/respond.
 - Catalog modes carry `isUnattended` only when the semantics are
   known: `true` for Claude `bypassPermissions` and Codex/OpenCode
   `full-access`, `false` for the other built-in Claude/Codex/

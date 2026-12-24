@@ -690,9 +690,12 @@ fn parse_codex_json_line(line: &str) -> CodexLine {
         return CodexLine::Raw;
     };
     match value.get("type").and_then(|t| t.as_str()) {
+        // Over-cap reads as absent: never retained as the
+        // resume id (`exec resume <id>`) or persisted.
         Some("thread.started") => value
             .get("thread_id")
             .and_then(|t| t.as_str())
+            .filter(|id| agents_core::provider_id_within_cap(id))
             .map(|id| CodexLine::Thread(id.to_string()))
             .unwrap_or(CodexLine::Ignore),
         Some("item.completed") => {
@@ -730,6 +733,7 @@ fn parse_opencode_json_line(line: &str) -> OpencodeLine {
     let session = value
         .get("sessionID")
         .and_then(|v| v.as_str())
+        .filter(|id| agents_core::provider_id_within_cap(id))
         .map(str::to_string);
     let part = value.get("part");
     if part.and_then(|p| p.get("type")).and_then(|t| t.as_str()) == Some("text") {
@@ -1909,6 +1913,14 @@ mod tests {
             parse_codex_json_line("plain text"),
             CodexLine::Raw
         ));
+        // Over-cap thread id reads as absent, never the resume id.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        assert!(matches!(
+            parse_codex_json_line(&format!(
+                r#"{{"type":"thread.started","thread_id":"{over}"}}"#
+            )),
+            CodexLine::Ignore
+        ));
     }
 
     #[test]
@@ -1926,6 +1938,14 @@ mod tests {
         assert!(matches!(
             parse_opencode_json_line("plain"),
             OpencodeLine::Raw
+        ));
+        // Over-cap sessionID reads as absent, never the resume id.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        assert!(matches!(
+            parse_opencode_json_line(&format!(
+                r#"{{"type":"step_start","sessionID":"{over}","part":{{}}}}"#
+            )),
+            OpencodeLine::Ignore
         ));
     }
 

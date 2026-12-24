@@ -111,6 +111,46 @@ pub(crate) fn persistence_handle(provider: String, session_id: String) -> Persis
     }
 }
 
+/// Extract one provider-supplied id field under
+/// `agents_core::MAX_PROVIDER_ID_BYTES` (the MSP 8 KiB
+/// precedent, generalized): `Ok(Some(_))` for a string within
+/// the cap, `Ok(None)` for an absent/non-string value (the
+/// caller's existing missing-field rule applies), `Err` for
+/// an over-cap string. Borrowed, so an over-cap string is
+/// never cloned into retained state; the error names the
+/// field and the cap, never the value.
+pub(crate) fn capped_provider_id<'a>(
+    value: Option<&'a serde_json::Value>,
+    provider: &str,
+    field: &str,
+) -> Result<Option<&'a str>> {
+    match value.and_then(serde_json::Value::as_str) {
+        Some(id) if !agents_core::provider_id_within_cap(id) => Err(AgentsError::provider(
+            provider,
+            format!(
+                "{field} exceeds the {} byte provider id cap",
+                agents_core::MAX_PROVIDER_ID_BYTES
+            ),
+        )),
+        other => Ok(other),
+    }
+}
+
+/// True when a raw JSON-RPC request id may be retained as a
+/// permission answer target: a string within the provider id
+/// cap, or a scalar (number/bool/null, whose rendering is
+/// short). A composite id (array/object) or an over-cap
+/// string is refused at admission and answered
+/// cancelled/declined at once instead of being stored in the
+/// pending map and echoed on respond.
+pub(crate) fn rpc_request_id_within_cap(id: &serde_json::Value) -> bool {
+    match id {
+        serde_json::Value::String(text) => agents_core::provider_id_within_cap(text),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => false,
+        _ => true,
+    }
+}
+
 /// The deliverable-or-refuse fields of a permission
 /// response: `(approve, selected_action_id, deny_message)`,
 /// with empty strings normalized to `None` (an empty value
@@ -878,6 +918,27 @@ pub(crate) fn resume_handle_id(
             ),
         ));
     }
+    // An over-cap persisted id (minted before the cap, or by
+    // a driver that missed it) is stale like a blank one:
+    // resuming it would retain and re-echo a frame-sized
+    // string, so the core falls back to a fresh session.
+    // Both fields are checked, not just the selected resume
+    // key — some drivers retain the whole handle.
+    if !agents_core::provider_id_within_cap(&handle.session_id)
+        || handle
+            .native_handle
+            .as_deref()
+            .is_some_and(|native| !agents_core::provider_id_within_cap(native))
+    {
+        return Err(AgentsError::stale_session_handle(
+            provider.to_string(),
+            format!(
+                "{label} resume handle exceeds the {} byte provider id cap; \
+                 start a fresh session",
+                agents_core::MAX_PROVIDER_ID_BYTES
+            ),
+        ));
+    }
     let id = if native_fallback {
         handle
             .native_handle
@@ -1018,6 +1079,13 @@ impl<V> PendingPermissions<V> {
     /// reached refuses without storing (the caller answers
     /// the request cancelled/declined at once instead).
     pub(crate) fn admit(&self, request_id: String, entry: V, cap: usize) -> bool {
+        // Byte cap beside the count cap: an over-cap id is
+        // refused like a duplicate/cap excess (the caller
+        // answers cancelled/declined at once), never stored
+        // as a frame-sized map key.
+        if !agents_core::provider_id_within_cap(&request_id) {
+            return false;
+        }
         let mut inner = self.lock();
         if inner.entries.len() >= cap || inner.entries.contains_key(&request_id) {
             false
@@ -1490,6 +1558,79 @@ mod turn_claim_tests {
             description: None,
             input: None,
             detail: None,
+        }
+    }
+
+    #[test]
+    fn provider_id_caps_refuse_overlong_ids() {
+        use serde_json::json;
+        let at_cap = json!("x".repeat(agents_core::MAX_PROVIDER_ID_BYTES));
+        assert_eq!(
+            capped_provider_id(Some(&at_cap), "acp", "session/new sessionId")
+                .unwrap()
+                .map(str::len),
+            Some(agents_core::MAX_PROVIDER_ID_BYTES)
+        );
+        let over = json!("x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1));
+        let err = capped_provider_id(Some(&over), "acp", "session/new sessionId").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("session/new sessionId exceeds the 8192 byte provider id cap"),
+            "{err}"
+        );
+        assert_eq!(capped_provider_id(None, "acp", "sessionId").unwrap(), None);
+        assert_eq!(
+            capped_provider_id(Some(&json!(7)), "acp", "sessionId").unwrap(),
+            None
+        );
+        // Raw RPC ids: capped strings and scalars may be
+        // retained as answer targets; over-cap strings and
+        // composites may not.
+        assert!(rpc_request_id_within_cap(&at_cap));
+        assert!(!rpc_request_id_within_cap(&over));
+        assert!(rpc_request_id_within_cap(&json!(42)));
+        assert!(!rpc_request_id_within_cap(&json!({"id": "x"})));
+        assert!(!rpc_request_id_within_cap(&json!(["x"])));
+        // Pending admission refuses an over-cap key beside
+        // the count cap, without storing it.
+        let map = PendingPermissions::new();
+        assert!(!map.admit(
+            "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1),
+            1,
+            agents_core::MAX_PENDING_PERMISSIONS
+        ));
+        assert!(map.is_empty());
+        assert!(map.admit(
+            "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES),
+            1,
+            agents_core::MAX_PENDING_PERMISSIONS
+        ));
+        // An over-cap persisted handle (either field) is
+        // stale, so resume falls back fresh instead of
+        // echoing it; at-cap resumes.
+        let over_id = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        for handle in [
+            PersistenceHandle {
+                provider: "claude".into(),
+                session_id: over_id.clone(),
+                native_handle: None,
+                metadata: None,
+            },
+            PersistenceHandle {
+                provider: "claude".into(),
+                session_id: "s1".into(),
+                native_handle: Some(over_id.clone()),
+                metadata: None,
+            },
+        ] {
+            let err =
+                resume_handle_id("claude", Some("claude"), "Claude", &handle, true).unwrap_err();
+            assert!(err.is_stale_session_handle(), "{err:?}");
+            assert!(
+                err.to_string().contains("8192 byte provider id cap"),
+                "{err}"
+            );
+            assert!(!err.to_string().contains(&over_id), "value echoed: {err}");
         }
     }
 

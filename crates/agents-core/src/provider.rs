@@ -901,13 +901,49 @@ pub const TURN_EVENT_QUEUED_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// deny answer) instead of growing the pending list without bound;
 /// 64 concurrent approvals is far past any real parallel-tool turn.
 pub const MAX_PENDING_PERMISSIONS: usize = 64;
+/// Byte cap for one provider-supplied id retained or echoed
+/// back: a permission request id (pending map key + request
+/// copy + published event, x [`MAX_PENDING_PERMISSIONS`]) and
+/// a provider session/native id (session state, persistence
+/// handle, runtime info, resume/fork echo). The count caps
+/// alone let each entry pin a frame-sized string (~100 MiB
+/// stdio line) for the session's life and re-send it on every
+/// resume/respond. Real ids are short; 8 KiB is the MSP
+/// id/cursor precedent, generalized to every driver. An id is
+/// never truncated (respond/resume must match it exactly):
+/// over-cap permission requests are auto-denied at admission,
+/// over-cap session ids refuse session creation (or read as
+/// absent on stream-capture paths with no error channel), and
+/// an over-cap persisted handle is stale. The cap error names
+/// the field and the cap, never the value.
+pub const MAX_PROVIDER_ID_BYTES: usize = 8 * 1024;
+
+/// True when `id` fits [`MAX_PROVIDER_ID_BYTES`].
+pub fn provider_id_within_cap(id: &str) -> bool {
+    id.len() <= MAX_PROVIDER_ID_BYTES
+}
+
+/// A persistence handle whose session/native ids both fit
+/// [`MAX_PROVIDER_ID_BYTES`], else `None` (core
+/// defense-in-depth at adoption: a driver that missed the
+/// extraction cap must not get a frame-sized id persisted
+/// into the record and echoed on every later resume).
+pub fn bounded_persistence_handle(handle: Option<PersistenceHandle>) -> Option<PersistenceHandle> {
+    handle.filter(|handle| {
+        provider_id_within_cap(&handle.session_id)
+            && handle
+                .native_handle
+                .as_deref()
+                .is_none_or(provider_id_within_cap)
+    })
+}
+
 /// Byte bound for one permission request's text fields
 /// (name/kind/title/description) and its structured
 /// input/detail payload. The count cap alone let 64 requests
 /// pin 64 x ~100 MiB of provider-controlled text in the
 /// pending map, event ring, and outbound replies. The id is
-/// never truncated (respond must match it); providers
-/// auto-deny overlong ids at admission instead.
+/// bounded by [`MAX_PROVIDER_ID_BYTES`] instead of truncation.
 pub const MAX_PERMISSION_FIELD_BYTES: usize = 4096;
 pub const MAX_PERMISSION_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -3228,6 +3264,27 @@ mod tests {
         bound_permission_request(&mut request);
         assert!(request.input.is_some());
         assert!(request.detail.is_some());
+    }
+
+    #[test]
+    fn provider_id_cap_bounds_persistence_handles() {
+        let at_cap = "x".repeat(MAX_PROVIDER_ID_BYTES);
+        let over = "x".repeat(MAX_PROVIDER_ID_BYTES + 1);
+        assert!(provider_id_within_cap(&at_cap));
+        assert!(!provider_id_within_cap(&over));
+        let handle = |session_id: String, native_handle: Option<String>| {
+            Some(PersistenceHandle {
+                provider: "mock".into(),
+                session_id,
+                native_handle,
+                metadata: None,
+            })
+        };
+        assert!(bounded_persistence_handle(handle(at_cap.clone(), None)).is_some());
+        assert!(bounded_persistence_handle(handle(over.clone(), None)).is_none());
+        assert!(bounded_persistence_handle(handle("s1".into(), Some(over))).is_none());
+        assert!(bounded_persistence_handle(handle("s1".into(), Some(at_cap))).is_some());
+        assert!(bounded_persistence_handle(None).is_none());
     }
 
     #[tokio::test]
