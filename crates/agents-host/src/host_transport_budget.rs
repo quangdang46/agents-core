@@ -32,6 +32,10 @@ impl HostTransportBudget {
         self.used
     }
 
+    pub fn limit_bytes(&self) -> i64 {
+        self.limit
+    }
+
     /// `assertCapacity`: Err carries the TS error message.
     pub fn assert_capacity(&self, bytes: i64) -> Result<(), &'static str> {
         if bytes > self.limit - self.used {

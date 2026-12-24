@@ -6268,34 +6268,37 @@ fn is_mutating_inline_rpc(msg_type: &str) -> bool {
     )
 }
 
-/// Charge a spawned RPC's retained body clone against the
-/// daemon-wide inbound budget and this physical connection's
-/// parse account (shared with its virtual channels, so
-/// channel churn cannot multiply one socket's retained-parse
-/// share), before the clone is made. Both spawned shapes go
-/// through here — long RPCs and mutating inline RPCs: the
-/// mutating-inline clone was uncharged, so a dense-junk
-/// prompt/stop/permission body duplicated its `Value` tree
-/// for the handler's lifetime on top of the original frame's
-/// parse charge, past either budget. The caller answers
-/// `resource_limit` with the returned message and runs no
-/// handler on refusal; on success the guards move into the
-/// spawned task and release on finish or abort. A physical
+/// Charge a retained `Value` clone against the daemon-wide
+/// inbound budget and this physical connection's parse
+/// account (shared with its virtual channels, so channel
+/// churn cannot multiply one socket's retained-parse
+/// share), before the clone is made. Spawned RPC body
+/// clones go through here — long RPCs and mutating inline
+/// RPCs alike: the mutating-inline clone was uncharged, so
+/// a dense-junk prompt/stop/permission body duplicated its
+/// `Value` tree for the handler's lifetime on top of the
+/// original frame's parse charge, past either budget. So
+/// does the `host.call` params clone, which duplicates the
+/// client-controlled payload beside the already-charged
+/// spawned body for the forwarded call's lifetime. The
+/// caller answers `resource_limit` with the returned
+/// message and clones/runs nothing on refusal; on success
+/// the guards are held for as long as the clone is
+/// retained and release on finish or abort. A physical
 /// refusal drops the global guard, so a refused clone
 /// leaves neither account charged.
-async fn try_charge_body_clone(
-    ctx: &RpcContext,
+async fn try_charge_clone(
+    global_inbound: &Arc<GlobalInbound>,
     session: &Arc<Mutex<SessionState>>,
-    body: &Value,
+    value: &Value,
 ) -> Result<(InboundGuard, InboundGuard), &'static str> {
-    let body_bytes = estimate_value_bytes(body).max(1);
-    let inbound_guard = ctx
-        .global_inbound
-        .try_acquire(body_bytes)
+    let value_bytes = estimate_value_bytes(value).max(1);
+    let inbound_guard = global_inbound
+        .try_acquire(value_bytes)
         .ok_or("daemon inbound budget exceeded; retry")?;
     let physical_inbound = session.lock().await.physical_inbound_budget();
     let physical_inbound_guard = physical_inbound
-        .try_acquire(body_bytes)
+        .try_acquire(value_bytes)
         .ok_or("connection inbound budget exceeded; retry")?;
     Ok((inbound_guard, physical_inbound_guard))
 }
@@ -6356,9 +6359,9 @@ async fn dispatch_admitted(
         };
         // The spawned task retains a body clone past dispatch:
         // charge it against both inbound budgets before
-        // cloning (see `try_charge_body_clone`).
+        // cloning (see `try_charge_clone`).
         let (inbound_guard, physical_inbound_guard) =
-            match try_charge_body_clone(ctx, session, body).await {
+            match try_charge_clone(&ctx.global_inbound, session, body).await {
                 Ok(guards) => guards,
                 Err(message) => {
                     err(out, request_id, "resource_limit", message);
@@ -6400,7 +6403,7 @@ async fn dispatch_admitted(
         // a long RPC. Past either budget the handler does
         // not run and the caller answers `resource_limit`.
         let (inbound_guard, physical_inbound_guard) =
-            match try_charge_body_clone(ctx, session, body).await {
+            match try_charge_clone(&ctx.global_inbound, session, body).await {
                 Ok(guards) => guards,
                 Err(message) => {
                     err(out, request_id, "resource_limit", message);
@@ -10606,10 +10609,28 @@ async fn dispatch_admitted_inner(
             // `params` absent/null means no params; a present
             // non-object is malformed, never silently dropped
             // with the bare RPC forwarded (host-link re-checks
-            // for non-daemon callers).
-            let params = match body.get("params") {
-                None | Some(Value::Null) => Value::Null,
-                Some(params @ Value::Object(_)) => params.clone(),
+            // for non-daemon callers). The params clone is
+            // charged against both inbound budgets before it
+            // is made (see `try_charge_clone`): the spawned
+            // body already pays for one copy of this
+            // client-controlled payload, and the clone sat
+            // beside it uncharged through the connect wait
+            // and the forwarded call, per concurrent handler.
+            // The guards hold across `call_gated` — the clone
+            // is consumed building the forwarded frame
+            // inside it, and releasing earlier would need a
+            // completion signal the call does not expose.
+            let (params, _params_guards) = match body.get("params") {
+                None | Some(Value::Null) => (Value::Null, None),
+                Some(params @ Value::Object(_)) => {
+                    match try_charge_clone(&ctx.global_inbound, session, params).await {
+                        Ok(guards) => (params.clone(), Some(guards)),
+                        Err(message) => {
+                            err(out, request_id, "resource_limit", message);
+                            return;
+                        }
+                    }
+                }
                 Some(_) => {
                     err(
                         out,
@@ -14342,6 +14363,41 @@ mod bounds_tests {
         drop(permits_b);
         let _permits_c = try_admit_long_rpc(&session_c, &global).await.unwrap();
         drop(permits_a);
+    }
+
+    #[tokio::test]
+    async fn clone_charge_refuses_before_cloning_and_releases() {
+        // The `host.call` params clone (and spawned body
+        // clones) pay their retained estimate against the
+        // inbound budgets before the clone is made: a second
+        // retained clone past the budget refuses with
+        // nothing extra charged, and dropping the guards
+        // releases the charge for the next clone.
+        let global_inbound = GlobalInbound::new(1024 * 1024);
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            ..Default::default()
+        }));
+        let params = json!({ "blob": "x".repeat(600 * 1024) });
+        let guards = try_charge_clone(&global_inbound, &session, &params)
+            .await
+            .expect("first clone fits");
+        let charged = global_inbound.used_bytes();
+        assert!(charged > 600 * 1024, "{charged}");
+        let err = try_charge_clone(&global_inbound, &session, &params)
+            .await
+            .expect_err("second retained clone exceeds the budget");
+        assert_eq!(err, "daemon inbound budget exceeded; retry");
+        assert_eq!(
+            global_inbound.used_bytes(),
+            charged,
+            "refusal charged nothing"
+        );
+        drop(guards);
+        assert_eq!(global_inbound.used_bytes(), 0);
+        let _guards = try_charge_clone(&global_inbound, &session, &params)
+            .await
+            .expect("clone fits again after release");
     }
 
     /// Context whose mock provider hangs each turn for

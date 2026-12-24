@@ -663,34 +663,77 @@ fn validate_call_envelope(registration_id: &str, rpc: &str, params: &Value) -> R
 }
 
 /// Build the forwarded RPC frame. `type`/`requestId` are
-/// authoritative: caller params merge first and envelope fields
-/// are stripped, so params cannot retarget the frame at a
+/// authoritative: envelope fields are stripped from the
+/// caller params, so params cannot retarget the frame at a
 /// non-allowlisted RPC (bypassing the permission check above) or
 /// spoof request correlation / virtual-session attenuation.
-fn build_forwarded_message(rpc: &str, request_id: &str, params: &Value) -> Value {
-    let mut message = json!({});
-    if let (Some(obj), Some(params_obj)) = (message.as_object_mut(), params.as_object()) {
-        for (key, value) in params_obj {
-            if matches!(
-                key.as_str(),
-                "type"
-                    | "requestId"
-                    | "request_id"
-                    | "sessionPermissions"
-                    | "channelId"
-                    | "originServerId"
-                    | "originProducer"
-            ) {
-                continue;
+/// Params are consumed by value and mutated in place: the
+/// payload is client-controlled and can be frame-sized, so
+/// cloning it into a second tree (beside the caller's body
+/// and the serialized text) multiplied its retained bytes
+/// outside every budget.
+fn build_forwarded_message(rpc: &str, request_id: &str, params: Value) -> Value {
+    let mut obj = match params {
+        Value::Object(mut obj) => {
+            for key in [
+                "type",
+                "requestId",
+                "request_id",
+                "sessionPermissions",
+                "channelId",
+                "originServerId",
+                "originProducer",
+            ] {
+                obj.remove(key);
             }
-            obj.insert(key.clone(), value.clone());
+            obj
         }
-    }
-    if let Some(obj) = message.as_object_mut() {
-        obj.insert("type".to_string(), json!(format!("{rpc}.request")));
-        obj.insert("requestId".to_string(), json!(request_id));
-    }
-    message
+        _ => serde_json::Map::new(),
+    };
+    obj.insert("type".to_string(), Value::String(format!("{rpc}.request")));
+    obj.insert(
+        "requestId".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    Value::Object(obj)
+}
+
+/// Wrap a forwarded message in its virtual-session envelope,
+/// moving the message tree in. Building this with `json!`
+/// cloned the whole message (`to_value` on the interpolated
+/// `Value`), a second frame-sized tree beside the params
+/// and the serialized text, made before the transport
+/// budget reservation that was supposed to bound it.
+fn build_forwarded_frame(
+    channel_id: &str,
+    effective: Vec<String>,
+    origin_server_id: &str,
+    origin_producer: &str,
+    message: Value,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_string(), Value::String("session".to_string()));
+    obj.insert(
+        "channelId".to_string(),
+        Value::String(channel_id.to_string()),
+    );
+    obj.insert(
+        "sessionPermissions".to_string(),
+        Value::Array(effective.into_iter().map(Value::String).collect()),
+    );
+    // Origin assertion inside the link principal's
+    // namespace; B qualifies it, params cannot spoof it
+    // (stripped in build_forwarded_message).
+    obj.insert(
+        "originServerId".to_string(),
+        Value::String(origin_server_id.to_string()),
+    );
+    obj.insert(
+        "originProducer".to_string(),
+        Value::String(origin_producer.to_string()),
+    );
+    obj.insert("message".to_string(), message);
+    Value::Object(obj)
 }
 
 /// Effective grants for a forwarded call: caller grants intersected
@@ -742,6 +785,36 @@ impl BudgetReservation {
             budget: budget.clone(),
             id,
         })
+    }
+
+    /// Reserve a forwarded frame's serialized bytes before
+    /// the serialized copy exists. The frame tree is priced
+    /// with a counting serializer (no allocation, traversal
+    /// aborts past the budget's remaining capacity), so a
+    /// frame that does not fit is refused without ever
+    /// materializing its text — previously `to_string` ran
+    /// first and the reservation only bounded the queue,
+    /// while concurrent callers each held an unreserved
+    /// frame-sized text beside their params/message trees.
+    /// Returns the reservation and the exact serialized
+    /// length it covers. The remaining-capacity snapshot
+    /// only bounds the pricing walk; the reservation itself
+    /// re-checks capacity under the lock, so a race that
+    /// fills the budget in between still refuses.
+    fn reserve_frame(
+        budget: &TransportBudget,
+        frame: &Value,
+    ) -> Result<(Self, usize), &'static str> {
+        let remaining = {
+            let budget = budget.lock().unwrap_or_else(|e| e.into_inner());
+            (budget.limit_bytes() - budget.buffered_bytes()).max(0)
+        };
+        let frame_len = agents_core::serialized_len_capped(frame, remaining as usize);
+        if frame_len > remaining as usize {
+            return Err(agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_MESSAGE);
+        }
+        let reservation = Self::reserve(budget, frame_len as i64)?;
+        Ok((reservation, frame_len))
     }
 }
 
@@ -2613,6 +2686,49 @@ impl HostLinkManager {
                 )
             }
         });
+        // Build the frame by moving params (no payload clone)
+        // and reserve its serialized bytes against the
+        // 256 MiB transport budget before admission,
+        // eviction, or serialization: overflow is a
+        // `resource_limit` refusal for this call only, with
+        // nothing admitted, evicted, queued, or copied — the
+        // link stays alive for calls that fit once the queue
+        // drains. The reservation is RAII over a synchronous
+        // mutex and every path below up to `try_send` is
+        // synchronous, so aborting this call at any later
+        // await (or while it waits for its reply, once the
+        // queued frame owns the reservation) cannot leak it.
+        // Epoch predicate before pricing (a maximum-size
+        // frame is real work to spend on a dead session),
+        // before serializing, and again immediately before
+        // `try_send` below: no await separates that last
+        // check from the queueing, so an eviction that
+        // already bumped the epoch refuses instead of
+        // landing the mutation.
+        if !authority_current() {
+            return Err(authority_changed());
+        }
+        let message = build_forwarded_message(rpc, &request_id, params);
+        let frame = match &channel_id {
+            Some(channel_id) => build_forwarded_frame(
+                channel_id,
+                effective,
+                &self.self_server_id,
+                caller_producer,
+                message,
+            ),
+            None => message,
+        };
+        let (reservation, frame_len) = match BudgetReservation::reserve_frame(&link.budget, &frame)
+        {
+            Ok(reserved) => reserved,
+            Err(message) => {
+                return Err(format!(
+                    "{}: {message}",
+                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
+                ));
+            }
+        };
         // Atomic with close and with channel-close handling (see
         // `Link::insert_pending_on_channel`): the link may have
         // died after `link_for` returned it, and inserting into a
@@ -2648,7 +2764,6 @@ impl HostLinkManager {
             link: link.clone(),
             request_id: request_id.clone(),
         };
-        let message = build_forwarded_message(rpc, &request_id, &params);
         if !authority_current() {
             // Refused before the eviction close queued:
             // restore the evicted channel, queue nothing,
@@ -2692,52 +2807,18 @@ impl HostLinkManager {
                 "host link lost before send (outcome unknown)".to_string()
             });
         }
-        let frame = if let Some(channel_id) = &channel_id {
-            json!({
-                "type": "session",
-                "channelId": channel_id,
-                "sessionPermissions": effective,
-                // Origin assertion inside the link principal's
-                // namespace; B qualifies it, params cannot spoof it
-                // (stripped in build_forwarded_message).
-                "originServerId": self.self_server_id,
-                "originProducer": caller_producer,
-                "message": message,
-            })
-        } else {
-            message
-        };
-        // Reserve the escaped (serialized) frame bytes against the
-        // 256 MiB transport budget before queueing; the writer
-        // releases the reservation after the write. Overflow is a
-        // `resource_limit` refusal for this call only — the link
-        // stays alive for calls that fit once the queue drains.
-        // The reservation is RAII over a synchronous mutex:
-        // reserving and every refusal-path release below have
-        // no await point, so aborting this call at any later
-        // await (or while it waits for its reply) cannot leak
-        // the reservation.
-        // Epoch predicate before serializing (a maximum-size
-        // frame is real work to spend on a dead session) and
-        // again immediately before `try_send` below: no
-        // await separates that last check from the queueing,
-        // so an eviction that already bumped the epoch
-        // refuses instead of landing the mutation.
         if !authority_current() {
+            drop(reservation);
             link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
             return Err(authority_changed());
         }
+        // Serialize only now, under the reservation taken
+        // above; drop the tree as soon as the text exists so
+        // the two never sit retained together past this
+        // synchronous segment.
         let frame_text = frame.to_string();
-        let reservation = match BudgetReservation::reserve(&link.budget, frame_text.len() as i64) {
-            Ok(reservation) => reservation,
-            Err(message) => {
-                link.rollback_admission(&request_id, channel_id.as_deref(), &admission, false);
-                return Err(format!(
-                    "{}: {message}",
-                    agents_host::host_transport_budget::HOST_TRANSPORT_BUDGET_LIMIT_CODE
-                ));
-            }
-        };
+        debug_assert_eq!(frame_text.len(), frame_len);
+        drop(frame);
         // Channel may have closed while the frame was built:
         // never queue an envelope for a failed call. Dropping
         // the reservation releases it synchronously.
@@ -4919,7 +5000,7 @@ pump(sock, sys.stdout.buffer)
         let message = build_forwarded_message(
             "agent.list",
             "req-1",
-            &json!({
+            json!({
                 "type": "daemon.auth.password.set.request",
                 "requestId": "spoofed",
                 "request_id": "spoofed",
@@ -5062,7 +5143,63 @@ pump(sock, sys.stdout.buffer)
         // Link not marked dead: probe reuses the same connection.
         links.probe(&registration_id).await.unwrap();
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+        // The reservation is taken before admission, so a
+        // refused frame admitted nothing: no pending entry,
+        // no tracked channel (hence no eviction either), and
+        // no budget held.
+        {
+            let cached = links.links.lock().unwrap();
+            let link = cached.values().next().expect("link cached");
+            let state = link.lock_state();
+            assert!(
+                state.pending.is_empty(),
+                "refused frame left a pending call"
+            );
+            assert!(state.channels.is_empty(), "refused frame tracked a channel");
+            assert_eq!(link.budget.lock().unwrap().buffered_bytes(), 0);
+        }
         links.disconnect_all().await;
+    }
+
+    #[test]
+    fn reserve_frame_prices_exactly_and_refuses_without_charging() {
+        // The forwarded frame is reserved before its
+        // serialized copy is made: pricing is exact
+        // (escaped bytes included), a frame past the
+        // remaining budget refuses with nothing charged,
+        // and an exact fit reserves exactly its length.
+        let budget: TransportBudget = Arc::new(StdMutex::new(
+            agents_host::host_transport_budget::HostTransportBudget::new(64),
+        ));
+        let buffered = |budget: &TransportBudget| budget.lock().unwrap().buffered_bytes();
+        let oversize = json!({ "blob": "x".repeat(1024) });
+        assert!(BudgetReservation::reserve_frame(&budget, &oversize).is_err());
+        assert_eq!(buffered(&budget), 0, "refused frame charged the budget");
+
+        let frame = build_forwarded_frame(
+            "routed:local:workspace.read",
+            vec!["workspace.read".to_string()],
+            "self-server",
+            "local",
+            build_forwarded_message(
+                "agent.list",
+                "req-1",
+                json!({ "note": "a\"b\\c\nd", "limit": 5 }),
+            ),
+        );
+        let exact = frame.to_string().len();
+        let exact_budget: TransportBudget = Arc::new(StdMutex::new(
+            agents_host::host_transport_budget::HostTransportBudget::new(exact as i64),
+        ));
+        let (reservation, frame_len) =
+            BudgetReservation::reserve_frame(&exact_budget, &frame).unwrap();
+        assert_eq!(frame_len, exact);
+        assert_eq!(buffered(&exact_budget), exact as i64);
+        // A second frame no longer fits beside the first.
+        assert!(BudgetReservation::reserve_frame(&exact_budget, &frame).is_err());
+        assert_eq!(buffered(&exact_budget), exact as i64);
+        drop(reservation);
+        assert_eq!(buffered(&exact_budget), 0);
     }
 
     #[test]
@@ -5340,10 +5477,13 @@ pump(sock, sys.stdout.buffer)
         let (url, _connections, _events) = fake_host(FakeMode::Keepalive).await;
         let (links, registration_id) = fast_manager(home.path(), url);
         let params = json!({"note": "a\"b\\c\nd"});
-        let frame_len =
-            build_forwarded_message("agent.list", &uuid::Uuid::new_v4().to_string(), &params)
-                .to_string()
-                .len() as i64;
+        let frame_len = build_forwarded_message(
+            "agent.list",
+            &uuid::Uuid::new_v4().to_string(),
+            params.clone(),
+        )
+        .to_string()
+        .len() as i64;
         let links = links.with_transport_budget_limit(frame_len);
         let caller: HashSet<String> = ["workspace.read"].iter().map(|s| s.to_string()).collect();
         for _ in 0..2 {
