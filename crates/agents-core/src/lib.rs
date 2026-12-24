@@ -103,15 +103,16 @@ pub use plugins::{
 };
 pub use provider::{
     agent_event_channel, agent_event_channel_with_limits, bound_permission_field,
-    bound_permission_request, bounded_final_text, parse_permission_response,
-    push_bounded_final_text, retained_len_capped, serialized_len_capped,
-    validate_mcp_servers_for_format, validate_provider_options, validate_system_prompt,
-    validate_thinking_option, validate_thinking_option_catalog, AgentCapabilityFlags, AgentClient,
-    AgentEventReceiver, AgentEventSendError, AgentEventSink, AgentModelDefinition,
-    AgentPermissionRequest, AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession,
-    AgentSessionConfig, AgentStreamEvent, AgentUsage, McpServerConfig, McpServerFormat,
-    ProviderCatalog, RewindTarget, FINAL_TEXT_TRUNCATION_MARKER, MAX_FINAL_TEXT_BYTES,
-    MAX_PENDING_PERMISSIONS, TURN_EVENT_CHANNEL_CAPACITY, TURN_EVENT_QUEUED_BYTES_BUDGET,
+    bound_permission_request, bounded_final_text, bounded_persistence_handle,
+    parse_permission_response, provider_id_within_cap, push_bounded_final_text,
+    retained_len_capped, serialized_len_capped, validate_mcp_servers_for_format,
+    validate_provider_options, validate_system_prompt, validate_thinking_option,
+    validate_thinking_option_catalog, AgentCapabilityFlags, AgentClient, AgentEventReceiver,
+    AgentEventSendError, AgentEventSink, AgentModelDefinition, AgentPermissionRequest,
+    AgentPermissionResponse, AgentProvider, AgentRunResult, AgentSession, AgentSessionConfig,
+    AgentStreamEvent, AgentUsage, McpServerConfig, McpServerFormat, ProviderCatalog, RewindTarget,
+    FINAL_TEXT_TRUNCATION_MARKER, MAX_FINAL_TEXT_BYTES, MAX_PENDING_PERMISSIONS,
+    MAX_PROVIDER_ID_BYTES, TURN_EVENT_CHANNEL_CAPACITY, TURN_EVENT_QUEUED_BYTES_BUDGET,
 };
 pub use redact::{redact_secret_text, redact_secret_values, redacted_json};
 pub use schedule::{

@@ -3541,7 +3541,11 @@ fn registry_settle_turn(
                 record.last_error_code = Some(code.unwrap_or_else(|| "turn_failed".into()));
                 changed = true;
             }
-            if let Some(handle) = settle.persistence {
+            // Core defense-in-depth: an over-cap session/native
+            // id is never persisted into the record (drivers cap
+            // at extraction; a missed one must not pin a
+            // frame-sized id durably). The old handle stays.
+            if let Some(handle) = crate::provider::bounded_persistence_handle(settle.persistence) {
                 record.persistence = Some(handle);
                 changed = true;
             }
@@ -10442,6 +10446,24 @@ impl AgentsCore {
     /// would pin the event ring and the daemon outbound
     /// budget.
     fn publish_agent_stream_event(&self, agent_id: &str, event: &AgentStreamEvent) {
+        // Over-cap permission ids are never published (event
+        // ring / outbound retention), checked before the clone
+        // so the frame-sized string is not duplicated either.
+        // Drivers auto-deny them at admission; this covers a
+        // driver that missed the cap.
+        match event {
+            AgentStreamEvent::PermissionRequested { request, .. }
+                if !crate::provider::provider_id_within_cap(&request.id) =>
+            {
+                return;
+            }
+            AgentStreamEvent::PermissionResolved { request_id, .. }
+                if !crate::provider::provider_id_within_cap(request_id) =>
+            {
+                return;
+            }
+            _ => {}
+        }
         let mut event = event.clone();
         if let AgentStreamEvent::Timeline { item, .. } = &mut event {
             *item = crate::timeline::limit_timeline_item(item.clone());
@@ -10629,6 +10651,13 @@ impl AgentsCore {
             AgentStreamEvent::PermissionRequested {
                 request, turn_id, ..
             } => {
+                // Over-cap id: not stored, not published (like
+                // the count cap below) — respond could never
+                // match a truncated id, and storing it pins a
+                // frame-sized string per pending entry.
+                if !crate::provider::provider_id_within_cap(&request.id) {
+                    return;
+                }
                 let mut bounded = request.clone();
                 crate::provider::bound_permission_request(&mut bounded);
                 let request = &bounded;
@@ -13350,6 +13379,15 @@ impl AgentsCore {
         request_id: &str,
         response: AgentPermissionResponse,
     ) -> Result<Option<String>> {
+        // An over-cap request id can never be pending
+        // (admission caps it): refuse without echoing the
+        // frame-sized value into the error / resolved event.
+        if !crate::provider::provider_id_within_cap(request_id) {
+            return Err(AgentsError::PermissionRequestNotFound(format!(
+                "<over the {} byte provider id cap>",
+                crate::provider::MAX_PROVIDER_ID_BYTES
+            )));
+        }
         self.require_started()?;
         self.require_writable("respond_to_permission")?;
         // No driver consumes updatedInput/interrupt yet:
@@ -14840,7 +14878,9 @@ impl AgentsCore {
         forked.last_mode_id = record.last_mode_id.clone();
         forked.background = record.background;
         forked.config = record.config.clone();
-        forked.persistence = Some(handle);
+        // Over-cap fork ids are not persisted (driver caps at
+        // extraction; core defense-in-depth).
+        forked.persistence = crate::provider::bounded_persistence_handle(Some(handle));
         // Publish last: copy the timeline under the new id BEFORE
         // the record exists, chunk by chunk with strict
         // appends. A crash or a failed chunk (source page or
@@ -15824,6 +15864,9 @@ impl AgentsCore {
         // or the rows: from here a crash is reconciled by
         // completing the cut, never by resuming the cut
         // conversation against the full timeline.
+        // Over-cap rewind ids are neither journaled nor
+        // adopted (driver caps at extraction; core defense).
+        let handle = crate::provider::bounded_persistence_handle(handle);
         intent.phase = "provider_done".to_string();
         intent.handle = handle.clone();
         self.write_rewind_intent_async(&intent).await?;
@@ -32142,6 +32185,87 @@ mod turn_event_budget_tests {
             pending["agent-1"].len(),
             crate::provider::MAX_PENDING_PERMISSIONS
         );
+    }
+
+    #[tokio::test]
+    async fn overcap_permission_id_not_stored_published_or_echoed() {
+        // Byte cap beside the count cap (core defense for a
+        // driver that missed admission): an over-cap id is
+        // neither stored pending nor published to the event
+        // ring, and respond refuses it without echoing it.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let mut events = core.subscribe();
+        let over = "x".repeat(crate::provider::MAX_PROVIDER_ID_BYTES + 1);
+        let mut final_text = String::new();
+        let mut final_message_id = None;
+        let mut usage = None;
+        for event in [
+            AgentStreamEvent::PermissionRequested {
+                provider: "mock".into(),
+                request: crate::provider::AgentPermissionRequest {
+                    id: over.clone(),
+                    provider: "mock".into(),
+                    name: "tool".into(),
+                    kind: "tool".into(),
+                    title: None,
+                    description: None,
+                    input: None,
+                    detail: None,
+                },
+                turn_id: Some("t".into()),
+            },
+            AgentStreamEvent::PermissionResolved {
+                provider: "mock".into(),
+                request_id: over.clone(),
+                resolution: AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: None,
+                    interrupt: None,
+                },
+                turn_id: Some("t".into()),
+            },
+        ] {
+            core.handle_stream_event(
+                "agent-1",
+                1,
+                &event,
+                &mut final_text,
+                &mut final_message_id,
+                &mut usage,
+            )
+            .await;
+        }
+        assert!(
+            core.inner
+                .pending_permissions
+                .lock()
+                .await
+                .get("agent-1")
+                .is_none_or(|list| list.is_empty()),
+            "over-cap permission stored pending"
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !format!("{event:?}").contains(&over),
+                "over-cap permission id published"
+            );
+        }
+        let err = core
+            .respond_to_permission(
+                "agent-1",
+                &over,
+                AgentPermissionResponse::Deny {
+                    selected_action_id: None,
+                    message: None,
+                    interrupt: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentsError::PermissionRequestNotFound(_)));
+        assert!(!err.to_string().contains(&over), "value echoed: {err}");
+        assert!(err.to_string().len() < 128, "{err}");
     }
 }
 

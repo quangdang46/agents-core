@@ -1360,14 +1360,29 @@ impl AgentClient for AcpClient {
                 return Err(e);
             }
         };
-        let session_id = new_session
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+        // Byte cap beside the presence check: the id is
+        // retained for the session's life, persisted, and
+        // echoed in every session/* request — an over-cap id
+        // refuses creation (child killed, value never stored
+        // or echoed), like MSP session/start.
+        let session_id = match crate::common::capped_provider_id(
+            new_session.get("sessionId"),
+            &self.spec.id,
+            "ACP session/new sessionId",
+        ) {
+            Ok(Some(id)) => id.to_string(),
+            Ok(None) => {
                 transport.kill_child();
-                AgentsError::provider(&*self.spec.id, "ACP session/new gave no sessionId")
-            })?
-            .to_string();
+                return Err(AgentsError::provider(
+                    &*self.spec.id,
+                    "ACP session/new gave no sessionId",
+                ));
+            }
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         let session = self.build_session(
             session_id,
             transport,
@@ -1996,6 +2011,19 @@ impl AcpSession {
                 if method == "session/request_permission" {
                     // The request id is the JSON-RPC id; ACP params
                     // carry sessionId/toolCall/options, no requestId.
+                    // Byte cap before any clone: an over-cap (or
+                    // composite) id answered `cancelled` at once
+                    // instead of being retained x64 in the pending
+                    // list + answer-target map and published —
+                    // the count cap alone pinned frame-sized ids.
+                    // The cancelled answer still echoes the raw
+                    // id once, as JSON-RPC matching requires; it
+                    // is never stored or surfaced.
+                    if !crate::common::rpc_request_id_within_cap(&id) {
+                        self.transport
+                            .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
+                        return;
+                    }
                     let request_id = match &id {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
@@ -2568,13 +2596,13 @@ impl AgentSession for AcpSession {
         let forked = self
             .request_draining("session/fork", json!({ "sessionId": self.session_id }))
             .await?;
-        let session_id = forked
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AgentsError::provider(&self.provider, "ACP session/fork gave no sessionId")
-            })?
-            .to_string();
+        let session_id = crate::common::capped_provider_id(
+            forked.get("sessionId"),
+            &self.provider,
+            "ACP session/fork sessionId",
+        )?
+        .ok_or_else(|| AgentsError::provider(&self.provider, "ACP session/fork gave no sessionId"))?
+        .to_string();
         Ok(crate::common::persistence_handle(
             self.provider.clone(),
             session_id,
@@ -5031,6 +5059,121 @@ done
         assert_eq!(cancelled, 70);
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversize_session_and_permission_ids_refused() {
+        // Byte cap beside the count cap: a 100 KiB sessionId
+        // refuses creation instead of being retained/persisted
+        // and echoed in every session/* request, and a 100 KiB
+        // permission request id is answered `cancelled` at
+        // once instead of being stored/surfaced x64.
+        let spec = || AcpSpec {
+            id: std::borrow::Cow::Borrowed("mock-acp"),
+            label: std::borrow::Cow::Borrowed("Mock ACP"),
+            binary: std::borrow::Cow::Borrowed("mock-acp"),
+            args: vec![],
+            env: HashMap::new(),
+            extra_args: Vec::new(),
+            models: Vec::new(),
+            models_configured: false,
+        };
+        let config = AgentSessionConfig {
+            provider: "mock-acp".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        // Oversize session/new id.
+        let dir = tempfile::tempdir().unwrap();
+        let script_body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"", id; for (i = 0; i < 102400; i++) printf "x"; printf "\"}}\n" }'
+      ;;
+  esac
+done
+"#;
+        let script = crate::write_mock_script(dir.path(), "mock-acp.sh", script_body);
+        let client = AcpClient::with_binary(spec(), script);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.create_session(&config),
+        )
+        .await
+        .expect("oversize create must settle bounded")
+        .err()
+        .expect("oversize sessionId created a session");
+        assert!(
+            err.to_string()
+                .contains("ACP session/new sessionId exceeds the 8192 byte provider id cap"),
+            "{err}"
+        );
+        assert!(err.to_string().len() < 256, "value echoed: {err}");
+        // Oversize permission request id.
+        let dir = tempfile::tempdir().unwrap();
+        let answers = dir.path().join("answers.log");
+        let script_body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1}}}}"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"acp-perm-1\"}}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      awk 'BEGIN {{ printf "{{\"jsonrpc\":\"2.0\",\"id\":\""; for (i = 0; i < 102400; i++) printf "x"; printf "\",\"method\":\"session/request_permission\",\"params\":{{\"sessionId\":\"acp-perm-1\",\"toolCall\":{{\"toolCallId\":\"tc1\",\"title\":\"Edit\"}},\"options\":[{{\"optionId\":\"once\",\"kind\":\"allow_once\",\"name\":\"Allow once\"}}]}}}}\n" }}'
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      ;;
+    *'"outcome":"cancelled"'*)
+      echo cancelled >> '{}'
+      ;;
+  esac
+done
+"#,
+            answers.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "mock-acp.sh", &script_body);
+        let client = AcpClient::with_binary(spec(), script);
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(15), session.run("hi", &tx))
+                .await
+                .expect("turn must complete")
+                .unwrap();
+        assert!(!result.canceled);
+        drop(tx);
+        let mut requested = 0usize;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
+                requested += 1;
+            }
+        }
+        assert_eq!(requested, 0, "oversize permission id surfaced");
+        assert!(session.get_pending_permissions().is_empty());
+        let mut cancelled = 0usize;
+        for _ in 0..50 {
+            cancelled = std::fs::read_to_string(&answers)
+                .map(|text| text.lines().count())
+                .unwrap_or(0);
+            if cancelled >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(cancelled, 1, "oversize permission not cancelled at once");
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

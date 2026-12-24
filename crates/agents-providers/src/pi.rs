@@ -712,18 +712,27 @@ impl PiTransport {
 /// `sessionId` is the id, `sessionFile` the native handle Pi
 /// resumes from (`--session <path|id>`).
 fn persistence_from_state(provider: &str, state: &Value) -> Option<PersistenceHandle> {
-    let session_id = state.get("sessionId")?.as_str()?.trim().to_string();
-    if session_id.is_empty() {
+    // Over-cap either field reads as no handle (this
+    // constructor has no error channel): a frame-sized
+    // sessionId/sessionFile must not be retained, persisted,
+    // or echoed as `--session <id|path>` on resume. Dropping
+    // only the native handle would keep a session id whose
+    // resumability is unproven, so the whole handle drops.
+    let session_id = state.get("sessionId")?.as_str()?.trim();
+    if session_id.is_empty() || !agents_core::provider_id_within_cap(session_id) {
+        return None;
+    }
+    let native_handle = state
+        .get("sessionFile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    if native_handle.is_some_and(|native| !agents_core::provider_id_within_cap(native)) {
         return None;
     }
     Some(PersistenceHandle {
         provider: provider.to_string(),
-        session_id,
-        native_handle: state
-            .get("sessionFile")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string),
+        session_id: session_id.to_string(),
+        native_handle: native_handle.map(str::to_string),
         metadata: None,
     })
 }
@@ -2022,10 +2031,13 @@ impl AgentSession for PiSession {
             .map(|list| {
                 list.iter()
                     .filter_map(|m| {
-                        Some((
-                            m.get("entryId")?.as_str()?.to_string(),
-                            m.get("text")?.as_str()?.to_string(),
-                        ))
+                        // Over-cap entry ids are not retained
+                        // or echoed in the fork request.
+                        let entry_id = m.get("entryId")?.as_str()?;
+                        if !agents_core::provider_id_within_cap(entry_id) {
+                            return None;
+                        }
+                        Some((entry_id.to_string(), m.get("text")?.as_str()?.to_string()))
                     })
                     .collect()
             })
@@ -2070,6 +2082,30 @@ impl AgentSession for PiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversize_state_ids_read_as_no_handle() {
+        // Over-cap sessionId or sessionFile drops the whole
+        // handle: neither is retained, persisted, or echoed
+        // as `--session <id|path>` on resume.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        assert!(persistence_from_state(
+            "pi",
+            &serde_json::json!({"sessionId": over, "sessionFile": "/tmp/pi.jsonl"})
+        )
+        .is_none());
+        assert!(persistence_from_state(
+            "pi",
+            &serde_json::json!({"sessionId": "s1", "sessionFile": over})
+        )
+        .is_none());
+        let handle = persistence_from_state(
+            "pi",
+            &serde_json::json!({"sessionId": "s1", "sessionFile": "/tmp/pi.jsonl"}),
+        )
+        .unwrap();
+        assert_eq!(handle.session_id, "s1");
+    }
 
     #[test]
     fn rpc_timeout_ms_option_overrides_default() {

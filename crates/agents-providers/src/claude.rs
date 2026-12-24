@@ -142,9 +142,13 @@ fn parse_stream_json_value(value: &Value) -> Vec<ClaudeStreamEvent> {
                 }]
             } else {
                 vec![ClaudeStreamEvent::System {
+                    // Over-cap reads as absent (stream capture
+                    // has no error channel): never retained as
+                    // the resume id or persisted.
                     session_id: value
                         .get("session_id")
                         .and_then(|v| v.as_str())
+                        .filter(|id| agents_core::provider_id_within_cap(id))
                         .map(str::to_string),
                 }]
             }
@@ -170,6 +174,7 @@ fn parse_stream_json_value(value: &Value) -> Vec<ClaudeStreamEvent> {
             session_id: value
                 .get("session_id")
                 .and_then(|v| v.as_str())
+                .filter(|id| agents_core::provider_id_within_cap(id))
                 .map(str::to_string),
             text: value
                 .get("result")
@@ -2494,6 +2499,28 @@ impl AgentSession for ClaudeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversize_session_id_reads_as_absent() {
+        // Stream capture has no error channel: an over-cap
+        // session_id (init or result) is dropped, never
+        // retained as the resume id or persisted.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        for line in [
+            format!(r#"{{"type":"system","subtype":"init","session_id":"{over}"}}"#),
+            format!(
+                r#"{{"type":"result","subtype":"success","session_id":"{over}","result":"done","is_error":false}}"#
+            ),
+        ] {
+            let events = parse_stream_json_line(&line);
+            let captured = events.iter().find_map(|event| match event {
+                ClaudeStreamEvent::System { session_id } => Some(session_id.clone()),
+                ClaudeStreamEvent::TurnResult { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            });
+            assert_eq!(captured, Some(None), "{line:.80}");
+        }
+    }
 
     #[tokio::test]
     async fn clear_model_returns_to_catalog_default() {

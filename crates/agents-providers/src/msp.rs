@@ -88,7 +88,7 @@ const COMMAND_MAX_ATTEMPTS: u32 = 3;
 /// error (the caller kills the child / closes the session)
 /// and the value is neither stored nor echoed — the error
 /// names the field and the cap, never the value.
-const MAX_MSP_ID_BYTES: usize = 8 * 1024;
+const MAX_MSP_ID_BYTES: usize = agents_core::MAX_PROVIDER_ID_BYTES;
 
 /// Extract one id/cursor field under [`MAX_MSP_ID_BYTES`]:
 /// `Ok(Some(_))` for a string within the cap, `Ok(None)`

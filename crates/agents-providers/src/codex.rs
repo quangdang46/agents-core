@@ -495,12 +495,18 @@ pub fn turn_start_params_with_tier(
 /// Real AppServer nests it as `{ turn: { id, status, ... } }`; the
 /// flat `turnId` form is kept for older/mock shapes.
 pub fn native_turn_id(params: &Value) -> Option<String> {
+    // Over-cap reads as absent (no error channel here): the
+    // id is retained for the turn and echoed in
+    // turn/interrupt / turn/steer, so a frame-sized one must
+    // never be stored; completion matching then falls back
+    // to the thread check.
     params
         .get("turn")
         .and_then(|t| t.get("id"))
         .and_then(|v| v.as_str())
         .or_else(|| params.get("turnId").and_then(|v| v.as_str()))
         .or_else(|| params.get("turn_id").and_then(|v| v.as_str()))
+        .filter(|id| agents_core::provider_id_within_cap(id))
         .map(str::to_string)
 }
 
@@ -768,15 +774,26 @@ impl CodexClient {
                 return Err(e);
             }
         };
-        let thread_id = started
-            .get("thread")
-            .and_then(|t| t.get("id"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
+        // Byte cap beside the presence check: retained,
+        // persisted, and echoed in every thread/* request.
+        let thread_id = match crate::common::capped_provider_id(
+            started.get("thread").and_then(|t| t.get("id")),
+            &self.id,
+            "AppServer thread/start thread id",
+        ) {
+            Ok(Some(id)) => id.to_string(),
+            Ok(None) => {
                 transport.kill_child();
-                AgentsError::provider(&self.id, "AppServer thread/start gave no thread id")
-            })?
-            .to_string();
+                return Err(AgentsError::provider(
+                    &self.id,
+                    "AppServer thread/start gave no thread id",
+                ));
+            }
+            Err(e) => {
+                transport.kill_child();
+                return Err(e);
+            }
+        };
         Ok(self.session(config, thread_id, transport, incoming))
     }
 }
@@ -1428,7 +1445,11 @@ impl AgentSession for CodexSession {
                     if let Some(child) = params
                         .get("threadId")
                         .and_then(|v| v.as_str())
-                        .filter(|t| *t != thread_id)
+                        // Over-cap child ids are not published
+                        // as descriptor ids (retained/persisted
+                        // downstream); the frame is dropped
+                        // like an unmapped notification.
+                        .filter(|t| *t != thread_id && agents_core::provider_id_within_cap(t))
                     {
                         let event = match method.as_str() {
                             "thread/started" | "turn/started" => serde_json::json!({
@@ -1565,13 +1586,28 @@ impl AgentSession for CodexSession {
                         // waits until respond_to_permission answers
                         // with {decision: accept|decline}. Never
                         // auto-accept.
-                        let request_id = format!(
-                            "codex-approval-{}",
-                            params
-                                .get("itemId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown")
-                        );
+                        // Byte cap before the format!/clone: the
+                        // derived id is retained x64 as map key
+                        // + request copy and published, and the
+                        // raw RPC id is retained as the answer
+                        // target. Over-cap either way declines
+                        // at once (never auto-accept, never
+                        // stored/surfaced); the decline echoes
+                        // the raw id once, as JSON-RPC matching
+                        // requires.
+                        let item_id = params
+                            .get("itemId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        if !crate::common::rpc_request_id_within_cap(&id)
+                            || "codex-approval-".len() + item_id.len()
+                                > agents_core::MAX_PROVIDER_ID_BYTES
+                        {
+                            self.transport()
+                                .respond_detached(id, json!({ "decision": "decline" }));
+                            continue;
+                        }
+                        let request_id = format!("codex-approval-{item_id}");
                         let title = params
                             .get("command")
                             .and_then(|v| v.as_str())
@@ -1947,14 +1983,17 @@ impl AgentSession for CodexSession {
         let forked = self
             .request_draining("thread/fork", params, Duration::from_secs(30))
             .await?;
-        let new_thread_id = forked
-            .get("thread")
-            .and_then(|t| t.get("id"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
-            })?
-            .to_string();
+        // Over-cap fork id refuses before the verify read
+        // echoes it and before adoption/persistence.
+        let new_thread_id = crate::common::capped_provider_id(
+            forked.get("thread").and_then(|t| t.get("id")),
+            &self.provider_id,
+            "AppServer thread/fork thread id",
+        )?
+        .ok_or_else(|| {
+            AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
+        })?
+        .to_string();
         // Verify: the fork must hold exactly the turns before the
         // cut. The fork response may omit turns; read it back.
         let verify = self
@@ -2029,14 +2068,17 @@ impl AgentSession for CodexSession {
         let forked = self
             .request_draining("thread/fork", params, Duration::from_secs(30))
             .await?;
-        let new_thread_id = forked
-            .get("thread")
-            .and_then(|t| t.get("id"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
-            })?
-            .to_string();
+        // Over-cap fork id refuses before the verify read
+        // echoes it and before adoption/persistence.
+        let new_thread_id = crate::common::capped_provider_id(
+            forked.get("thread").and_then(|t| t.get("id")),
+            &self.provider_id,
+            "AppServer thread/fork thread id",
+        )?
+        .ok_or_else(|| {
+            AgentsError::provider(&self.provider_id, "AppServer thread/fork gave no thread id")
+        })?
+        .to_string();
         let verify = self
             .request_draining(
                 "thread/read",
@@ -3144,6 +3186,9 @@ done
             Some("t2")
         );
         assert_eq!(native_turn_id(&json!({})), None);
+        // Over-cap native turn ids read as absent, never retained/echoed.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        assert_eq!(native_turn_id(&json!({"turn": {"id": over}})), None);
         // Stale completion from a previous turn never matches.
         assert!(completion_matches(
             &json!({"threadId":"th","turn":{"id":"t1"}}),
@@ -3279,6 +3324,116 @@ done
             resolve_rewind_turn(&turns, &target("nope", Some(9))),
             Err(AgentsError::RewindMessageNotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn oversize_thread_and_approval_ids_refused() {
+        // Byte cap beside the count cap: a 100 KiB thread id
+        // refuses creation instead of being retained/persisted
+        // and echoed in every thread/* request, and an
+        // approval whose itemId makes the derived permission
+        // id over-cap is declined at once instead of being
+        // stored/surfaced x64.
+        let config = AgentSessionConfig {
+            provider: "codex".into(),
+            cwd: "/tmp".into(),
+            model: Some("gpt-5".into()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = crate::write_mock_script(
+            dir.path(),
+            "mock-codex.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      awk -v id="$id" 'BEGIN { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"thread\":{\"id\":\"", id; for (i = 0; i < 102400; i++) printf "x"; printf "\"}}}\n" }'
+      ;;
+  esac
+done
+"#,
+        );
+        let client = CodexClient::with_command(script, vec![]);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.create_session(&config),
+        )
+        .await
+        .expect("oversize create must settle bounded")
+        .err()
+        .expect("oversize thread id created a session");
+        assert!(
+            err.to_string()
+                .contains("AppServer thread/start thread id exceeds the 8192 byte provider id cap"),
+            "{err}"
+        );
+        assert!(err.to_string().len() < 256, "value echoed: {err}");
+        // Oversize approval itemId.
+        let dir = tempfile::tempdir().unwrap();
+        let answers = dir.path().join("answers.log");
+        let script_body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"thread-1\"}}}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"native-1\"}}}}}}"
+      awk 'BEGIN {{ printf "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"item/commandExecution/requestApproval\",\"params\":{{\"threadId\":\"thread-1\",\"itemId\":\""; for (i = 0; i < 102400; i++) printf "x"; printf "\",\"command\":\"ls\"}}}}\n" }}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thread-1","turn":{{"id":"native-1","status":"completed"}}}}}}'
+      ;;
+    *'"decision":"decline"'*)
+      echo decline >> '{}'
+      ;;
+  esac
+done
+"#,
+            answers.display()
+        );
+        let script = crate::write_mock_script(dir.path(), "mock-codex.sh", &script_body);
+        let client = CodexClient::with_command(script, vec![]);
+        let session = client.create_session(&config).await.unwrap();
+        let (tx, mut rx) = agents_core::agent_event_channel();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(15), session.run("hi", &tx))
+                .await
+                .expect("turn must complete")
+                .unwrap();
+        assert!(!result.canceled);
+        drop(tx);
+        let mut requested = 0usize;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
+                requested += 1;
+            }
+        }
+        assert_eq!(requested, 0, "oversize approval id surfaced");
+        assert!(session.get_pending_permissions().is_empty());
+        let mut declined = 0usize;
+        for _ in 0..50 {
+            declined = std::fs::read_to_string(&answers)
+                .map(|text| text.lines().count())
+                .unwrap_or(0);
+            if declined >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(declined, 1, "oversize approval not declined at once");
+        session.close().await.unwrap();
     }
 
     /// Full AppServer loop against a mock `codex` (shell script speaking
