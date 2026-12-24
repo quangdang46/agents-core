@@ -1,3 +1,5 @@
+#![allow(deprecated)] // contract vectors cover the deprecated latent helper
+
 use agents_protocol::timeline_backend::{
     SqliteTimelineBackend, TimelineEntry, TimelineScope, TimelineSeed,
 };

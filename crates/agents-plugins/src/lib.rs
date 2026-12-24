@@ -2402,6 +2402,16 @@ impl PluginManager {
             auto_restart: self.auto_restart,
             initial_settings,
         });
+        // Hold the lifecycle lock from before registration
+        // through seeding and spawn (mirroring the reload
+        // replacement): registering first and seeding before
+        // taking it let a stop that landed during seeding
+        // acquire the free lock, stop the still-unspawned
+        // process terminally, and return — after which this
+        // start spawned anyway, leaving the plugin terminal
+        // yet `Running`. With the lock held here, that stop
+        // queues and stops the spawned generation instead.
+        let _lifecycle = process.lifecycle.lock().await;
         // Reserve the id atomically: the duplicate check above
         // is only error precedence, this insert-or-refuse under
         // one lock hold is what stops two concurrent starts of
@@ -2425,7 +2435,20 @@ impl PluginManager {
             process.mark_failed(&e.to_string()).await;
             return Err(e);
         }
-        let _lifecycle = process.lifecycle.lock().await;
+        if process.terminal.load(Ordering::SeqCst) {
+            // Defence in depth at the spawn point: nothing
+            // should be able to mark this incarnation terminal
+            // while the lifecycle lock above is held (stop and
+            // shutdown both queue on it), but if a terminal
+            // stop ever lands during seeding again, refuse to
+            // spawn rather than resurrect a stopped plugin
+            // into terminal-yet-`Running`. The registration
+            // stays, stopped, for list/logs/restart.
+            return Err(PluginError::NotRunning {
+                plugin: process.id.clone(),
+                message: "plugin was stopped while starting".to_string(),
+            });
+        }
         if self.shutdown_active.load(Ordering::SeqCst) > 0
             || self.shutdown_epoch.load(Ordering::SeqCst) != epoch_at_entry
         {
@@ -12660,6 +12683,96 @@ for line in sys.stdin:
             assert_eq!(spawn_count(&dir), 1, "terminal stop auto-respawned");
             manager.shutdown_all().await;
         }
+    }
+
+    #[test]
+    fn stop_during_start_settings_seed_queues_and_stops_spawned_generation() {
+        // Start race: `start_plugin_expected` registered the
+        // process, then seeded settings, and only then took
+        // the lifecycle lock. A stop landing during seeding
+        // acquired the free lock, stopped the unspawned
+        // process terminally, and returned — and the start
+        // spawned anyway, leaving the plugin terminal yet
+        // `Running`. The start now holds the lifecycle lock
+        // from before registration, so the stop queues behind
+        // seeding/spawn and stops the spawned generation.
+        //
+        // Deterministic seeding window: a one-thread blocking
+        // pool occupied by a blocker, so the seed's
+        // `spawn_blocking` write queues behind it while the
+        // registration is already visible.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let home = tempfile::tempdir().unwrap();
+            let dir = write_plugin("echo", &["workspace.read"]);
+            let manager = Arc::new(PluginManager::new(None, Some(home.path().to_path_buf())));
+            let blocker_started = Arc::new(AtomicBool::new(false));
+            let blocker_release = Arc::new(AtomicBool::new(false));
+            let blocker = {
+                let started = blocker_started.clone();
+                let release = blocker_release.clone();
+                tokio::task::spawn_blocking(move || {
+                    started.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+            while !blocker_started.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let start = {
+                let manager = manager.clone();
+                let path = dir.path().to_path_buf();
+                tokio::spawn(async move {
+                    manager
+                        .start_plugin_with_settings(&path, None, Some(json!({"theme": "dark"})))
+                        .await
+                })
+            };
+            // Registration visible, seeding still queued on
+            // the occupied blocking pool.
+            let process = loop {
+                if let Ok(process) = manager.get("test-plugin").await {
+                    break process;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let stop = {
+                let manager = manager.clone();
+                tokio::spawn(async move { manager.stop("test-plugin").await })
+            };
+            // Give the stop every chance to land during
+            // seeding: it must queue on the lifecycle lock,
+            // not complete against the unspawned process.
+            // Capture, then release the blocker before
+            // asserting, so a regression fails the test
+            // instead of wedging runtime shutdown on the
+            // occupied blocking thread.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let stop_finished_during_seed = stop.is_finished();
+            let terminal_during_seed = process.terminal.load(Ordering::SeqCst);
+            blocker_release.store(true, Ordering::SeqCst);
+            blocker.await.unwrap();
+            let info = start.await.unwrap().unwrap();
+            assert!(
+                !stop_finished_during_seed,
+                "stop completed during start seeding (terminal yet about to spawn)"
+            );
+            assert!(!terminal_during_seed);
+            assert_eq!(info.status, PluginStatus::Running);
+            let info = stop.await.unwrap().unwrap();
+            assert_eq!(info.status, PluginStatus::Stopped);
+            assert!(process.terminal.load(Ordering::SeqCst));
+            assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+            assert_eq!(spawn_count(&dir), 1);
+            assert_no_live_spawned_pids(&dir).await;
+            manager.shutdown_all().await;
+        });
     }
 
     fn plant_exposure(manager: &PluginManager, exposure_id: &str, plugin_id: &str) {

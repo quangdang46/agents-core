@@ -1489,6 +1489,27 @@ impl SqliteTimelineBackend {
         Ok(row.get("item").cloned())
     }
 
+    /// The last assistant message text, if any.
+    ///
+    /// Deprecated: no production caller. Page the tail with
+    /// [`Self::read_rows_tail_page`] instead. Removal (or a
+    /// cfg gate) is an owner decision; the helper stays
+    /// available, warning only.
+    ///
+    /// Scan bound: the backward walk stops at the first
+    /// non-assistant/notification row and, mirroring
+    /// `last_assistant_message_from_rows`, at the first row
+    /// that does not continue the newest assistant message
+    /// (a skippable notification does not stop it) — older
+    /// history past that break is never read. What remains
+    /// unbounded is the trailing run itself: a last message
+    /// split into arbitrarily many continuing chunks, or
+    /// arbitrarily many skippable notifications interleaved
+    /// with them, is materialized whole, because any cap
+    /// there would silently truncate the returned text.
+    /// Callers that need a hard bound must page the tail
+    /// and apply their own budget.
+    #[deprecated(note = "no production caller; page the tail with read_rows_tail_page instead")]
     pub fn last_assistant_message(&self, scope: &TimelineScope) -> Result<Option<String>> {
         let conn = self.reader();
         let record = require_scope(&conn, scope)?;
@@ -1508,12 +1529,35 @@ impl SqliteTimelineBackend {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut parsed_rows: Vec<Value> = Vec::new();
+        // Newest assistant row collected so far; the scan
+        // stops where `last_assistant_message_from_rows`
+        // would break, instead of parsing (and text-assembling)
+        // the whole trailing assistant/notification run only
+        // for that fold to discard everything past the break.
+        let mut next_assistant: Option<Value> = None;
         for record_row in records {
             let (item_type_str, row_json) = record_row?;
             if item_type_str != "assistant_message" && item_type_str != "notification" {
                 break;
             }
-            parsed_rows.push(parse_row_json(&row_json)?);
+            let row = parse_row_json(&row_json)?;
+            if let Some(next_row) = next_assistant.as_ref() {
+                if !continues_assistant_rows(&row, next_row) {
+                    let is_notification =
+                        row["item"].get("type").and_then(Value::as_str) == Some("notification");
+                    let skippable = is_notification
+                        && next_row["item"].get("messageId").is_some()
+                        && (row.get("turnId").is_none()
+                            || row.get("turnId") == next_row.get("turnId"));
+                    if !skippable {
+                        break;
+                    }
+                }
+            }
+            if row["item"].get("type").and_then(Value::as_str) == Some("assistant_message") {
+                next_assistant = Some(row.clone());
+            }
+            parsed_rows.push(row);
         }
         drop(stmt);
         let rows = with_text_batch(&conn, record.id, parsed_rows)?;
@@ -3709,6 +3753,7 @@ mod corrupt_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated latent helper
 mod fetch_retire_batch_tests {
     use super::*;
 
@@ -3873,6 +3918,47 @@ mod fetch_retire_batch_tests {
         let tail_page = b.read_rows_tail_page(&scope, 3, 0).unwrap();
         assert_eq!(texts(&tail_page), vec!["", "q2", "AB"]);
         assert!(b.retired_rows(&scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_assistant_message_scan_stops_at_continuity_break() {
+        // The backward scan stops where the fold breaks: an
+        // older assistant message from another turn is never
+        // read, so even a corrupt text chunk planted on it
+        // cannot fail (or join) the last message. A skippable
+        // notification between continuing chunks of the last
+        // message is still crossed.
+        let (b, scope) = backend_with("agent");
+        b.append(
+            &scope,
+            &[
+                user("q1", "m1", "t1"), // 1
+                assistant("old", "t1"), // 2
+                entry(
+                    json!({"type":"assistant_message","text":"Hel","messageId":"m9"}),
+                    "t2",
+                ), // 3
+                entry(
+                    json!({"type":"notification","level":"info","message":"hi"}),
+                    "t2",
+                ), // 4
+                entry(
+                    json!({"type":"assistant_message","text":"lo","messageId":"m9"}),
+                    "t2",
+                ), // 5
+            ],
+        )
+        .unwrap();
+        b.connection()
+            .execute_batch(
+                "INSERT INTO timeline_text (scope_id, seq_start, seq, text_json)
+                   SELECT id, 2, 100, '{bad' FROM timeline_scopes;",
+            )
+            .unwrap();
+        assert_eq!(
+            b.last_assistant_message(&scope).unwrap().as_deref(),
+            Some("Hello")
+        );
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //! at a TS-written fixture database; the in-process Rust vectors below are
 //! the always-on gate.
 
+#![allow(deprecated)] // contract vectors cover the deprecated latent helper
+
 use agents_protocol::queue_store::{
     EnqueueStoreInput, EnqueueStoreResult, PromoteStoreResult, QueuedMessageState,
     QueuedMessageUrgency, SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,

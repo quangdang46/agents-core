@@ -52,8 +52,10 @@ was dropped because the TS tree no longer exists here.
 - ACP `session/load` falls back to a fresh session when resume
   is unavailable; restart recovery resends the resume prompt.
 - Voice/speech config parses and is ignored; MCP `browser_*`
-  tools return an explicit error; stopping an agent from
-  another process works only via detach/daemon paths.
+  tools were dropped with the UI — they are not listed, and
+  calling one returns the unknown-tool error; stopping an
+  agent from another process works only via detach/daemon
+  paths.
 - Bundled skills content is operator-supplied
   (`AGENTS_SKILLS_SOURCE`); old Paseo skill texts are not
   re-shipped.
