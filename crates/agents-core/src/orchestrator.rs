@@ -2347,6 +2347,37 @@ enum TurnGateRecheck {
     StaleGeneration,
 }
 
+/// The exact session + machine turn an interrupt captured
+/// (loop 63): the queue-hold persist and the provider
+/// interrupt are both awaits, and the captured turn can
+/// settle — and a newer turn start on the same or a
+/// replacement session — during either. Rechecking this
+/// identity after each await keeps a stale Stop from
+/// cancelling the newer turn (or idling its record): the
+/// session by `Arc` identity, the machine by
+/// `(run_generation, active_turn_id, status)` — generation
+/// alone misses a settle to idle/error, status alone
+/// misses a settle + restart.
+struct InterruptTarget {
+    session: Option<Arc<dyn AgentSession>>,
+    session_active: bool,
+    machine: Option<(u64, Option<String>, AgentStatus)>,
+}
+
+impl InterruptTarget {
+    /// A turn was live at capture: the provider session
+    /// said so, or the machine was running one (a turn
+    /// queued at the turn gate is machine-running before
+    /// the provider starts it).
+    fn was_active(&self) -> bool {
+        self.session_active
+            || self
+                .machine
+                .as_ref()
+                .is_some_and(|(_, _, status)| *status == AgentStatus::Running)
+    }
+}
+
 struct TurnAbortGuard {
     core: AgentsCore,
     agent_id: String,
@@ -11821,13 +11852,60 @@ impl AgentsCore {
         self.interrupt_agent_inner(id, true).await
     }
 
+    /// Capture the session + machine turn an interrupt is
+    /// aimed at, as one snapshot: both locks held together
+    /// (sessions, then machines — no path takes them in the
+    /// reverse order), so a settle + session swap + new turn
+    /// cannot interleave into a mixed pair (old session,
+    /// newer machine) that a later recheck would wave
+    /// through.
+    async fn capture_interrupt_target(&self, id: &str) -> InterruptTarget {
+        let (session, machine) = {
+            let sessions = self.inner.sessions.lock().await;
+            let session = sessions.get(id).cloned();
+            let machines = self.inner.machines.lock().await;
+            let machine = machines
+                .get(id)
+                .map(|m| (m.run_generation, m.active_turn_id.clone(), m.status));
+            (session, machine)
+        };
+        let session_active = session
+            .as_ref()
+            .map(|s| s.is_turn_active())
+            .unwrap_or(false);
+        InterruptTarget {
+            session,
+            session_active,
+            machine,
+        }
+    }
+
+    /// Whether the captured interrupt target is still the
+    /// live session + machine turn (see [`InterruptTarget`]).
+    async fn interrupt_target_is_current(&self, id: &str, target: &InterruptTarget) -> bool {
+        let sessions = self.inner.sessions.lock().await;
+        let session_current = match (&target.session, sessions.get(id)) {
+            (Some(captured), Some(current)) => Arc::ptr_eq(captured, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !session_current {
+            return false;
+        }
+        let machines = self.inner.machines.lock().await;
+        let machine = machines
+            .get(id)
+            .map(|m| (m.run_generation, m.active_turn_id.clone(), m.status));
+        machine == target.machine
+    }
+
     /// [`Self::interrupt_agent`] with the queue hold left to
     /// the caller: rewind holds the queue itself under its
     /// RAII reopen guard, so the interrupt's own hold +
     /// abort-rollback (which re-holds on drop) must not fight
     /// the guard's reopen.
     async fn interrupt_agent_inner(&self, id: &str, hold_queue: bool) -> Result<bool> {
-        self.require_started()?;
+        let generation = self.require_started_generation()?;
         self.require_writable("interrupt_agent")?;
         // Unknown agent is an error, not a silent "not running":
         // stop/cancel callers must distinguish a typo'd id from a
@@ -11835,11 +11913,12 @@ impl AgentsCore {
         if self.snapshot_async(id).await.is_none() {
             return Err(AgentsError::AgentNotFound(id.to_string()));
         }
-        let session = self.inner.sessions.lock().await.get(id).cloned();
-        let session_active = session
-            .as_ref()
-            .map(|s| s.is_turn_active())
-            .unwrap_or(false);
+        let target = self.capture_interrupt_target(id).await;
+        // Stop + restart during the snapshot/capture: the
+        // captured session/machine belong to the new epoch,
+        // which this Stop never aimed at — hold nothing
+        // there.
+        self.require_generation(generation)?;
         // Hold the queue BEFORE the provider interrupt, and
         // persist the hold before it too: messages admitted
         // before the Stop wait until a direct prompt reopens
@@ -11885,16 +11964,59 @@ impl AgentsCore {
         if let Some(rollback) = &mut rollback {
             rollback.disarm();
         }
-        if let Some(session) = session {
+        // Recheck the captured target after the hold persist
+        // (loop 63): the captured turn may have settled
+        // during it and a newer turn started — on the same
+        // session (direct prompt) or a replacement
+        // (provider switch / resume). Interrupting now
+        // would cancel that newer turn, which this Stop
+        // never aimed at; the same applies to a Stop that
+        // captured an idle agent a turn has since started
+        // on. Report nothing interrupted and leave the
+        // newer turn, its machine, and its record alone.
+        // The queue hold stays, as on a provider error: it
+        // was the Stop's intent for messages admitted
+        // before it, and a direct prompt reopens it. A
+        // stale epoch refuses outright instead of touching
+        // the new epoch's session.
+        self.require_generation(generation)?;
+        if !self.interrupt_target_is_current(id, &target).await {
+            return Ok(false);
+        }
+        if let Some(session) = &target.session {
             session.interrupt().await?;
         }
-        let mut machines = self.inner.machines.lock().await;
-        let machine_interrupted = machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false);
-        drop(machines);
+        // Recheck again after the provider await, and
+        // interrupt the machine only if it is still the
+        // captured turn, atomically under both locks: the
+        // captured turn settling during the provider
+        // interrupt (its own settle owns the machine and
+        // record, error included) or a newer turn starting
+        // must not be machine-interrupted or idled here.
+        // The provider interrupt did cut the captured
+        // turn, so report it interrupted either way.
+        let machine_interrupted = {
+            let sessions = self.inner.sessions.lock().await;
+            let session_current = match (&target.session, sessions.get(id)) {
+                (Some(captured), Some(current)) => Arc::ptr_eq(captured, current),
+                (None, None) => true,
+                _ => false,
+            };
+            let mut machines = self.inner.machines.lock().await;
+            let machine_current = machines
+                .get(id)
+                .map(|m| (m.run_generation, m.active_turn_id.clone(), m.status))
+                == target.machine;
+            if session_current && machine_current && self.is_current_generation(generation) {
+                machines.get_mut(id).map(|m| m.interrupt()).unwrap_or(false)
+            } else {
+                return Ok(target.was_active());
+            }
+        };
         // The provider session is ground truth for a live turn:
         // a machine settled early (prior interrupt) or a turn
         // the machine never saw must not report false.
-        let interrupted = machine_interrupted || session_active;
+        let interrupted = machine_interrupted || target.session_active;
         if interrupted {
             self.set_status(id, AgentStatus::Idle, None).await?;
         }
@@ -14460,13 +14582,20 @@ impl AgentsCore {
     ) -> Result<AgentRecord> {
         let generation = self.require_started_generation()?;
         self.require_writable("fork_agent")?;
-        let record = {
+        // Pre-lock snapshot, fast-fail only (running source,
+        // unsupported provider, archived workspace): the
+        // operation-lock wait below can span a provider
+        // switch, a config/title/workspace update, a turn,
+        // or a delete, so nothing built from this snapshot
+        // may reach the forked record. The authoritative
+        // record is re-read under the lock.
+        let preflight_record = {
             let owned_id = id.to_string();
             self.registry_read(move |registry| registry.get(&owned_id))
                 .await
         }
         .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
-        if record.last_status == AgentStatus::Running {
+        if preflight_record.last_status == AgentStatus::Running {
             return Err(AgentsError::Other(format!(
                 "agent '{id}' is running; fork after the turn settles"
             )));
@@ -14479,13 +14608,15 @@ impl AgentsCore {
                 .providers
                 .read()
                 .await
-                .get(&record.provider)
+                .get(&preflight_record.provider)
                 .map(|client| client.capabilities_snapshot().supports_fork_current)
-                .ok_or_else(|| AgentsError::ProviderUnavailable(record.provider.clone()))?,
+                .ok_or_else(|| {
+                    AgentsError::ProviderUnavailable(preflight_record.provider.clone())
+                })?,
         };
         if supported == Some(false) {
             return Err(AgentsError::ForkUnsupported {
-                provider: record.provider.clone(),
+                provider: preflight_record.provider.clone(),
             });
         }
         // Recheck (not claim) before the operation-lock wait
@@ -14516,14 +14647,54 @@ impl AgentsCore {
         // against this fork. The authoritative check is the
         // publish recheck under the lane below, which
         // catches an archive landing during the copy.
-        if let Some(workspace_id) = &record.workspace_id {
+        if let Some(workspace_id) = &preflight_record.workspace_id {
             let lane = self.workspace_lane(workspace_id).await;
             let _lane_guard = lane.lock.lock().await;
             self.ensure_workspace_admissible(workspace_id).await?;
         }
         let lock = self.agent_op_lock(id).await;
         let op_guard = lock.lock().await;
+        // Re-read the source record under the operation
+        // lock (loop 63): everything that can replace it —
+        // provider switch, turn, archive, delete — takes
+        // this lock, so the record read here is the one
+        // `ensure_session` resolves a session for. Building
+        // the fork from the pre-lock snapshot mixed that
+        // snapshot's provider/cwd/workspace/config with
+        // the post-switch session's fork handle. Existence
+        // and running are revalidated too: a source deleted
+        // or started while this fork queued must not be
+        // resurrected or forked mid-turn from the snapshot.
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id))
+                .await
+        }
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if record.last_status == AgentStatus::Running {
+            return Err(AgentsError::Other(format!(
+                "agent '{id}' is running; fork after the turn settles"
+            )));
+        }
         let session = self.ensure_session(id, generation).await?;
+        // Re-read once more after the ensure await: record
+        // fields a non-operation-lock path can move
+        // (title/config/mode) must be the ones current
+        // when the fork is built, not the ones from before
+        // a possibly long session spawn. The workspace
+        // publish recheck below then lanes on this
+        // record's workspace, not the preflight one.
+        let record = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| registry.get(&owned_id))
+                .await
+        }
+        .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?;
+        if record.last_status == AgentStatus::Running {
+            return Err(AgentsError::Other(format!(
+                "agent '{id}' is running; fork after the turn settles"
+            )));
+        }
         if session.capabilities().supports_fork_current != Some(true) {
             return Err(AgentsError::ForkUnsupported {
                 provider: record.provider.clone(),
@@ -32291,11 +32462,24 @@ mod queue_track_tests {
         bump_epoch: Option<Arc<AtomicU64>>,
     }
 
+    /// Interrupt probe: call count plus an optional gate
+    /// parking the provider interrupt after it releases
+    /// the blocked run, so a test can settle the captured
+    /// turn and start a newer one during the interrupt
+    /// await.
+    #[derive(Default)]
+    struct InterruptProbe {
+        calls: usize,
+        gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    }
+
     /// Session whose runs block while `block` is set (interrupt or
     /// clearing `block` releases them) and whose steer outcome is
     /// configurable, so queue rows can be observed mid-turn and
     /// mid-dispatch.
     struct QueueFakeSession {
+        provider_name: String,
+        interrupt_probe: Arc<std::sync::Mutex<InterruptProbe>>,
         block: Arc<AtomicBool>,
         steer_ok: Arc<AtomicBool>,
         runs: Arc<std::sync::Mutex<Vec<String>>>,
@@ -32308,7 +32492,7 @@ mod queue_track_tests {
     #[async_trait::async_trait]
     impl AgentSession for QueueFakeSession {
         fn provider(&self) -> &str {
-            "mock"
+            &self.provider_name
         }
         fn id(&self) -> Option<String> {
             Some("queue-fake".into())
@@ -32353,7 +32537,18 @@ mod queue_track_tests {
             }
         }
         async fn interrupt(&self) -> Result<()> {
+            let gate = {
+                let mut probe = self.interrupt_probe.lock().unwrap();
+                probe.calls += 1;
+                probe.gate.clone()
+            };
             self.block.store(false, Ordering::SeqCst);
+            if let Some((entered, release)) = gate {
+                entered.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
             Ok(())
         }
         async fn close(&self) -> Result<()> {
@@ -32426,7 +32621,7 @@ mod queue_track_tests {
                 }
             }
             Ok(Some(crate::PersistenceHandle {
-                provider: "mock".into(),
+                provider: self.provider_name.clone(),
                 session_id: "rewound-session".into(),
                 native_handle: None,
                 metadata: None,
@@ -32456,7 +32651,7 @@ mod queue_track_tests {
                 epoch.fetch_add(1, Ordering::SeqCst);
             }
             Ok(crate::PersistenceHandle {
-                provider: "mock".into(),
+                provider: self.provider_name.clone(),
                 session_id: "forked-session".into(),
                 native_handle: None,
                 metadata: None,
@@ -32471,7 +32666,7 @@ mod queue_track_tests {
     #[async_trait::async_trait]
     impl AgentClient for QueueFakeClient {
         fn provider(&self) -> &str {
-            "mock"
+            &self.session.provider_name
         }
         fn capabilities(&self) -> &crate::provider::AgentCapabilityFlags {
             &self.flags
@@ -32503,6 +32698,7 @@ mod queue_track_tests {
         steered: Arc<std::sync::Mutex<Vec<String>>>,
         rewind_probe: Arc<std::sync::Mutex<RewindProbe>>,
         fork_probe: Arc<std::sync::Mutex<ForkProbe>>,
+        interrupt_probe: Arc<std::sync::Mutex<InterruptProbe>>,
         subagent_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         home: PathBuf,
         _home: tempfile::TempDir,
@@ -32532,6 +32728,7 @@ mod queue_track_tests {
         let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rewind_probe = Arc::new(std::sync::Mutex::new(RewindProbe::default()));
         let fork_probe = Arc::new(std::sync::Mutex::new(ForkProbe::default()));
+        let interrupt_probe = Arc::new(std::sync::Mutex::new(InterruptProbe::default()));
         let subagent_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let flags = crate::provider::AgentCapabilityFlags {
             supports_rewind_conversation: rewind.then_some(true),
@@ -32539,6 +32736,8 @@ mod queue_track_tests {
             ..Default::default()
         };
         let session = Arc::new(QueueFakeSession {
+            provider_name: "mock".into(),
+            interrupt_probe: interrupt_probe.clone(),
             block: block.clone(),
             steer_ok: steer_ok.clone(),
             runs: runs.clone(),
@@ -32569,6 +32768,7 @@ mod queue_track_tests {
             steered,
             rewind_probe,
             fork_probe,
+            interrupt_probe,
             subagent_events,
             home: home.path().to_path_buf(),
             _home: home,
@@ -33708,6 +33908,240 @@ mod queue_track_tests {
         assert!(snapshot.held, "{snapshot:?}");
         assert_eq!(snapshot.messages.len(), 1);
         assert_eq!(f.runs.lock().unwrap().clone(), vec!["first".to_string()]);
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 63: a Stop whose queue-hold persist is still in
+    /// flight when the captured turn settles and a newer
+    /// turn starts must not cancel the newer turn. The old
+    /// order interrupted whatever session/machine was live
+    /// after the persist await, so this Stop killed the
+    /// second turn and reported it interrupted.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn interrupt_stale_after_hold_persist_leaves_newer_turn() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "queued one").await;
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let stop = tokio::spawn(async move { core.interrupt_agent(&agent_id).await });
+        wait_gate_entered(&gate).await;
+        // Captured turn settles (held queue does not drain),
+        // then a newer direct turn starts on the same
+        // session while the Stop is parked in its persist.
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let second = tokio::spawn(async move { core.run_agent(&agent_id, "second").await });
+        wait_running(&f).await;
+        assert_eq!(
+            f.runs.lock().unwrap().clone(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        gate.release();
+        assert!(
+            !stop.await.unwrap().unwrap(),
+            "stale Stop must report nothing interrupted"
+        );
+        assert_eq!(
+            f.interrupt_probe.lock().unwrap().calls,
+            0,
+            "stale Stop reached the provider interrupt"
+        );
+        assert!(
+            f.block.load(Ordering::SeqCst),
+            "newer turn was cancelled by the stale Stop"
+        );
+        assert_eq!(
+            f.core.snapshot(&f.agent_id).unwrap().record.last_status,
+            AgentStatus::Running
+        );
+        f.block.store(false, Ordering::SeqCst);
+        second.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 63: the captured turn settles and a newer turn
+    /// starts during the provider interrupt await itself.
+    /// The interrupt did cut the captured turn (report
+    /// true), but the machine interrupt + idle stamp after
+    /// the await must not land on the newer turn.
+    #[tokio::test]
+    async fn interrupt_newer_turn_during_provider_await_not_idled() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "queued one").await;
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        f.interrupt_probe.lock().unwrap().gate = Some((entered.clone(), release.clone()));
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let stop = tokio::spawn(async move { core.interrupt_agent(&agent_id).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "provider interrupt never entered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // The fake interrupt already released the first run;
+        // it settles and a newer turn starts before the
+        // provider interrupt resolves.
+        running.await.unwrap().unwrap();
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let second = tokio::spawn(async move { core.run_agent(&agent_id, "second").await });
+        wait_running(&f).await;
+        release.store(true, Ordering::SeqCst);
+        assert!(
+            stop.await.unwrap().unwrap(),
+            "the captured turn was interrupted"
+        );
+        assert!(
+            f.block.load(Ordering::SeqCst),
+            "newer turn was cancelled by the stale Stop"
+        );
+        assert_eq!(
+            f.core.snapshot(&f.agent_id).unwrap().record.last_status,
+            AgentStatus::Running,
+            "newer turn was idled by the stale Stop"
+        );
+        f.block.store(false, Ordering::SeqCst);
+        second.await.unwrap().unwrap();
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 63: a fork queued on the source operation lock
+    /// while a provider switch lands must build the forked
+    /// record from the post-switch record, matching the
+    /// post-switch session's fork handle. The old order
+    /// built it from the pre-lock snapshot: provider A
+    /// record fields carrying provider B's handle.
+    #[tokio::test]
+    async fn fork_rereads_record_under_op_lock_after_provider_switch() {
+        let f = fork_fixture().await;
+        // Pre-switch source fields.
+        {
+            let owned_id = f.agent_id.clone();
+            f.core
+                .registry_blocking(move |registry| {
+                    registry.update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            record.title = Some("before".into());
+                            record.last_mode_id = Some("mode-a".into());
+                            record.config = Some(SerializableConfig {
+                                model: Some("model-a".into()),
+                                ..Default::default()
+                            });
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        // Provider B, registered up front like a configured
+        // switch target; its session replaces the source's
+        // while the fork waits on the operation lock.
+        let flags = crate::provider::AgentCapabilityFlags {
+            supports_fork_current: Some(true),
+            ..Default::default()
+        };
+        let b_session = Arc::new(QueueFakeSession {
+            provider_name: "provider-b".into(),
+            interrupt_probe: Arc::new(std::sync::Mutex::new(InterruptProbe::default())),
+            block: f.block.clone(),
+            steer_ok: f.steer_ok.clone(),
+            runs: f.runs.clone(),
+            steered: f.steered.clone(),
+            rewind_probe: f.rewind_probe.clone(),
+            fork_probe: Arc::new(std::sync::Mutex::new(ForkProbe::default())),
+            flags: flags.clone(),
+            subagent_events: f.subagent_events.clone(),
+        });
+        f.core
+            .register_provider(Arc::new(QueueFakeClient {
+                session: b_session.clone(),
+                flags,
+            }))
+            .await;
+        let lock = f.core.agent_op_lock(&f.agent_id).await;
+        let guard = lock.lock().await;
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let fork = tokio::spawn(async move { core.fork_agent(&agent_id, None).await });
+        // Let the fork take its pre-lock snapshot and queue
+        // on the operation lock (the established pattern
+        // for op-lock waiters in this suite).
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The switch, under the lock the test holds: record
+        // and live session move to provider B together.
+        {
+            let owned_id = f.agent_id.clone();
+            f.core
+                .registry_blocking(move |registry| {
+                    registry.update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            record.provider = "provider-b".into();
+                            record.title = Some("after".into());
+                            record.last_mode_id = Some("mode-b".into());
+                            record.background = Some(true);
+                            record.config = Some(SerializableConfig {
+                                model: Some("model-b".into()),
+                                ..Default::default()
+                            });
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        f.core
+            .inner
+            .sessions
+            .lock()
+            .await
+            .insert(f.agent_id.clone(), b_session);
+        drop(guard);
+        let forked = fork
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("fork of {} failed: {e:?}", f.agent_id));
+        assert_eq!(forked.provider, "provider-b");
+        assert_eq!(forked.cwd, f.home.to_string_lossy());
+        assert_eq!(forked.title.as_deref(), Some("after"));
+        assert_eq!(forked.last_mode_id.as_deref(), Some("mode-b"));
+        assert_eq!(forked.background, Some(true));
+        assert_eq!(
+            forked.config.as_ref().and_then(|c| c.model.as_deref()),
+            Some("model-b")
+        );
+        assert_eq!(
+            forked.persistence.as_ref().map(|h| h.provider.as_str()),
+            Some("provider-b"),
+            "forked record and fork handle must name one provider"
+        );
         f.core.stop().await.unwrap();
     }
 
