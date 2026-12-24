@@ -410,6 +410,24 @@ impl LogBuffer {
 /// Bounded lifecycle-hook queue. When full, new hook events are
 /// dropped and logged instead of blocking event fan-out.
 pub const HOOK_QUEUE_CAPACITY: usize = 64;
+/// Retained-byte budget for the lifecycle-hook queue: the job
+/// count alone let 64 arbitrarily large payload `Value`s pin
+/// unbounded memory behind a slow hook. Each queued (and
+/// in-flight) job is charged its payload's retained-size
+/// estimate (`agents_core::retained_len_capped`, node-charged
+/// so a dense payload cannot pin many times its serialized
+/// length) plus its hook name and a fixed per-job overhead;
+/// a dispatch that no longer fits — including a single
+/// payload over the whole budget — drops with the same
+/// coalesced log as a full queue instead of blocking fan-out.
+/// The charge is held until the worker finishes or drops the
+/// job, so queue plus in-flight retention stays within the
+/// budget. Aligns with the other 4 MiB aggregate retained
+/// budgets ([`MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES`]).
+pub const MAX_HOOK_QUEUE_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+/// Fixed per-job charge on top of name + payload: the job
+/// struct, channel slot, and timeout/epoch bookkeeping.
+const HOOK_JOB_OVERHEAD_BYTES: usize = 256;
 /// Grant required before a declared lifecycle hook is invoked.
 /// Hook payloads name agents/workspaces, so delivery is a
 /// workspace read.
@@ -2294,11 +2312,34 @@ pub struct PluginManager {
     /// hooks work again after a post-shutdown revival.
     hook_worker_closed: AtomicBool,
     /// Hook events dropped by `dispatch_hook` (queue full,
-    /// no runtime, worker closed, shutting down): the drop
-    /// log is coalesced to the first and every 1000th, with
-    /// the running total, instead of one stderr line per
-    /// dropped event on the fan-out path.
-    hook_dropped: AtomicU64,
+    /// retained-byte budget full, no runtime, worker closed,
+    /// shutting down) or by the worker (stale epoch): the
+    /// drop log is coalesced to the first and every 1000th,
+    /// with the running total, instead of one stderr line
+    /// per dropped event on the fan-out path. Shared with
+    /// the worker so its stale-epoch drops coalesce into
+    /// the same count.
+    hook_dropped: Arc<AtomicU64>,
+    /// Retained bytes currently charged to queued and
+    /// in-flight hook jobs, against
+    /// [`MAX_HOOK_QUEUE_RETAINED_BYTES`]. Reserved by
+    /// `dispatch_hook`, released by the job's charge guard
+    /// when the worker finishes or drops it (or when a
+    /// refused dispatch drops it unsent).
+    hook_queue_bytes: Arc<AtomicUsize>,
+    /// Hook-delivery epoch: bumped whenever a plugin
+    /// generation becomes `Running` (start, explicit
+    /// restart, reload, auto-respawn) and when
+    /// `shutdown_all` begins. `dispatch_hook` stamps each
+    /// job with the current epoch and the worker drops a
+    /// job whose stamp is stale, so an event queued before
+    /// a restart is never delivered to the new generation
+    /// (or to a plugin that started after the event). The
+    /// epoch is manager-wide, not per plugin: a generation
+    /// change anywhere drops still-queued events for every
+    /// plugin — hooks are notifications, not a delivery
+    /// guarantee, and the queue is short-lived.
+    hook_epoch: Arc<AtomicU64>,
     host: Option<Arc<dyn PluginHost>>,
     core_home: Option<PathBuf>,
     settings: Option<PluginSettingsStore>,
@@ -2367,7 +2408,9 @@ impl PluginManager {
             hook_tx: StdMutex::new(None),
             hook_worker: StdMutex::new(None),
             hook_worker_closed: AtomicBool::new(false),
-            hook_dropped: AtomicU64::new(0),
+            hook_dropped: Arc::new(AtomicU64::new(0)),
+            hook_queue_bytes: Arc::new(AtomicUsize::new(0)),
+            hook_epoch: Arc::new(AtomicU64::new(0)),
             host,
             core_home,
             settings,
@@ -3165,6 +3208,13 @@ impl PluginManager {
         }
         inner.last_known = Some(declared.clone());
         inner.declarations = declared;
+        // A new generation is about to become reachable:
+        // advance the hook epoch under the same `inner`
+        // hold that publishes `Running`, so hook jobs
+        // stamped before this generation existed (queued
+        // pre-restart, or during initialize) are dropped
+        // by the worker instead of delivered to it.
+        self.hook_epoch.fetch_add(1, Ordering::SeqCst);
         inner.status = PluginStatus::Running;
         process
             .running_generation
@@ -4938,6 +4988,7 @@ impl PluginManager {
             self.request_timeout,
             self.write_timeout,
             true,
+            None,
         )
         .await
     }
@@ -4972,38 +5023,30 @@ impl PluginManager {
         false
     }
 
+    /// Log one dropped hook event, coalesced (see the
+    /// free `note_hook_drop`).
+    fn log_hook_drop(&self, hook: &str, reason: &str) {
+        log_hook_drop(&self.hook_dropped, hook, reason);
+    }
+
     /// Queue a lifecycle hook on the bounded worker without
     /// awaiting any plugin: event fan-out to clients is never
     /// delayed by a slow hook. Returns `true` when queued.
-    /// When the queue is full, no runtime is running, or the
-    /// manager is shutting down / shut down (until a plugin
-    /// runs again) the event is dropped and the drop logged
+    /// The queue is bounded by job count
+    /// ([`HOOK_QUEUE_CAPACITY`]) and by retained bytes
+    /// ([`MAX_HOOK_QUEUE_RETAINED_BYTES`], charged on the
+    /// payload's retained-size estimate). When either bound
+    /// is full, no runtime is running, or the manager is
+    /// shutting down / shut down (until a plugin runs
+    /// again) the event is dropped and the drop logged
     /// coalesced (first and every 1000th, with the total) —
     /// hooks are notifications, not a delivery guarantee,
     /// and dispatch never respawns the worker past a
-    /// shutdown.
-    /// Count one dropped hook event and return the log
-    /// line to emit, coalesced: the first drop and every
-    /// 1000th log, carrying the running total, so a fan-out
-    /// flood against a full/closed queue cannot turn into
-    /// one daemon stderr line per event.
-    fn note_hook_drop(&self, hook: &str, reason: &str) -> Option<String> {
-        let dropped = self.hook_dropped.fetch_add(1, Ordering::SeqCst) + 1;
-        if dropped == 1 || dropped.is_multiple_of(1000) {
-            Some(format!(
-                "daemon: plugin hook '{hook}' dropped: {reason} ({dropped} dropped total)"
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn log_hook_drop(&self, hook: &str, reason: &str) {
-        if let Some(line) = self.note_hook_drop(hook, reason) {
-            eprintln!("{line}");
-        }
-    }
-
+    /// shutdown. Each job is stamped with the current hook
+    /// epoch; the worker drops it if a plugin generation
+    /// has started (or a shutdown has begun) since, so a
+    /// queued event is never delivered to a generation
+    /// that did not exist when it was dispatched.
     pub fn dispatch_hook(&self, hook: &str, payload: Value) -> bool {
         let tx = {
             let mut slot = self.hook_tx.lock().unwrap();
@@ -5029,17 +5072,45 @@ impl PluginManager {
                     return false;
                 }
                 let (tx, rx) = mpsc::channel(HOOK_QUEUE_CAPACITY);
-                let worker = tokio::spawn(hook_worker(self.plugins.clone(), rx));
+                let worker = tokio::spawn(hook_worker(
+                    self.plugins.clone(),
+                    rx,
+                    self.hook_epoch.clone(),
+                    self.hook_dropped.clone(),
+                ));
                 *self.hook_worker.lock().unwrap() = Some(worker);
                 *slot = Some(tx);
             }
             slot.as_ref().expect("hook sender").clone()
         };
+        // Charge the retained-byte budget before queueing:
+        // the count cap alone let 64 large payloads pin
+        // unbounded memory behind a slow hook. Pricing is
+        // capped at the budget, so an over-budget payload
+        // costs a bounded prefix walk, and a payload that
+        // does not fit the remaining budget drops here
+        // with the coalesced log instead of queueing.
+        let charge_bytes = HOOK_JOB_OVERHEAD_BYTES
+            .saturating_add(hook.len())
+            .saturating_add(agents_core::retained_len_capped(
+                &payload,
+                MAX_HOOK_QUEUE_RETAINED_BYTES,
+            ));
+        let Some(charge) = HookQueueCharge::try_reserve(&self.hook_queue_bytes, charge_bytes)
+        else {
+            self.log_hook_drop(
+                hook,
+                &format!("queue retained-byte budget full ({MAX_HOOK_QUEUE_RETAINED_BYTES} bytes)"),
+            );
+            return false;
+        };
         let job = HookJob {
             name: hook.to_string(),
             payload,
+            epoch: self.hook_epoch.load(Ordering::SeqCst),
             request_timeout: self.request_timeout,
             write_timeout: self.write_timeout,
+            _charge: charge,
         };
         match tx.try_send(job) {
             Ok(()) => true,
@@ -5679,6 +5750,11 @@ impl PluginManager {
     /// only the leader handle mid-grace.
     pub async fn shutdown_all(&self) {
         self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
+        // Queued hook jobs predate this shutdown: stale
+        // their epoch so the worker drops any it dequeues
+        // before the abort below lands, and none can be
+        // delivered to a generation started after revival.
+        self.hook_epoch.fetch_add(1, Ordering::SeqCst);
         self.shutdown_active.fetch_add(1, Ordering::SeqCst);
         let _shutdown_active = ShutdownActiveGuard(&self.shutdown_active);
         // Every exposure's owning generation is stopping.
@@ -7038,8 +7114,84 @@ fn parse_initialize_declarations(
 struct HookJob {
     name: String,
     payload: Value,
+    /// Hook epoch at dispatch (see
+    /// `PluginManager::hook_epoch`): the worker drops the
+    /// job instead of delivering it once the epoch has
+    /// moved — a plugin generation started, or a shutdown
+    /// began, after the event was queued.
+    epoch: u64,
     request_timeout: Duration,
     write_timeout: Duration,
+    /// Retained-byte reservation against
+    /// [`MAX_HOOK_QUEUE_RETAINED_BYTES`], released when
+    /// the job is dropped: after the worker finishes it,
+    /// when the worker drops it as stale, when a refused
+    /// dispatch drops it unsent, or when the queue is
+    /// torn down with jobs still in it.
+    _charge: HookQueueCharge,
+}
+
+/// RAII reservation in the hook queue's retained-byte
+/// budget. `try_reserve` is a CAS loop so concurrent
+/// dispatchers cannot jointly overrun the budget; the
+/// counter only ever holds reservations that fit, so it
+/// never exceeds the budget.
+struct HookQueueCharge {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl HookQueueCharge {
+    fn try_reserve(counter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            if bytes > MAX_HOOK_QUEUE_RETAINED_BYTES.saturating_sub(current) {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + bytes,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Some(HookQueueCharge {
+                        counter: counter.clone(),
+                        bytes,
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HookQueueCharge {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// Count one dropped hook event and return the log line
+/// to emit, coalesced: the first drop and every 1000th
+/// log, carrying the running total. Shared by
+/// `dispatch_hook` refusals and the worker's stale-epoch
+/// drops so both coalesce into one count.
+fn note_hook_drop(dropped_counter: &AtomicU64, hook: &str, reason: &str) -> Option<String> {
+    let dropped = dropped_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    if dropped == 1 || dropped.is_multiple_of(1000) {
+        Some(format!(
+            "daemon: plugin hook '{hook}' dropped: {reason} ({dropped} dropped total)"
+        ))
+    } else {
+        None
+    }
+}
+
+fn log_hook_drop(dropped_counter: &AtomicU64, hook: &str, reason: &str) {
+    if let Some(line) = note_hook_drop(dropped_counter, hook, reason) {
+        eprintln!("{line}");
+    }
 }
 
 /// Invoke `hook` on every running plugin that declared it and
@@ -7058,7 +7210,13 @@ struct HookJob {
 /// failures) each successful value is dropped on
 /// completion and replaced by `Null`, so a dispatch never
 /// accumulates results nobody reads and delivery is never
-/// refused by the retained budget.
+/// refused by the retained budget. With `epoch` (the
+/// queued worker's dispatch stamp) each invocation
+/// rechecks it before writing: a generation that started
+/// after the job was dequeued — while target collection
+/// or an earlier plugin's invocation awaited — must not
+/// receive the stale event, so that invocation is
+/// skipped silently instead of erroring.
 async fn emit_hook_to_plugins(
     plugins: &Mutex<BTreeMap<String, Arc<PluginProcess>>>,
     hook: &str,
@@ -7066,6 +7224,7 @@ async fn emit_hook_to_plugins(
     request_timeout: Duration,
     write_timeout: Duration,
     retain_results: bool,
+    epoch: Option<(Arc<AtomicU64>, u64)>,
 ) -> Vec<(String, Result<Value>)> {
     let processes: Vec<_> = plugins.lock().await.values().cloned().collect();
     let mut targets = Vec::new();
@@ -7095,7 +7254,13 @@ async fn emit_hook_to_plugins(
         .map(|process| {
             let hook = hook.clone();
             let payload = payload.clone();
+            let epoch = epoch.clone();
             async move {
+                if let Some((current_epoch, stamped_epoch)) = &epoch {
+                    if current_epoch.load(Ordering::SeqCst) != *stamped_epoch {
+                        return (process.id.clone(), Ok(Value::Null));
+                    }
+                }
                 let result = request_process(
                     &process,
                     "plugin.hook.invoke",
@@ -7172,12 +7337,27 @@ async fn emit_hook_to_plugins(
 /// Bounded hook worker: jobs run one at a time (hook order is
 /// preserved), plugins within a job run with bounded
 /// concurrency. Results are not retained — only failures
-/// are logged, never fatal.
+/// are logged, never fatal. A job whose epoch stamp is
+/// stale (a plugin generation started, or a shutdown
+/// began, after it was queued) is dropped with the
+/// coalesced drop log instead of being delivered to a
+/// generation that did not exist at dispatch; dropping it
+/// releases its retained-byte charge.
 async fn hook_worker(
     plugins: Arc<Mutex<BTreeMap<String, Arc<PluginProcess>>>>,
     mut rx: mpsc::Receiver<HookJob>,
+    hook_epoch: Arc<AtomicU64>,
+    hook_dropped: Arc<AtomicU64>,
 ) {
     while let Some(job) = rx.recv().await {
+        if job.epoch != hook_epoch.load(Ordering::SeqCst) {
+            log_hook_drop(
+                &hook_dropped,
+                &job.name,
+                "stale epoch (plugin generation changed since dispatch)",
+            );
+            continue;
+        }
         for (plugin_id, result) in emit_hook_to_plugins(
             &plugins,
             &job.name,
@@ -7185,6 +7365,7 @@ async fn hook_worker(
             job.request_timeout,
             job.write_timeout,
             false,
+            Some((hook_epoch.clone(), job.epoch)),
         )
         .await
         {
@@ -8081,9 +8262,12 @@ for line in sys.stdin:
         else:
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"echo":msg["params"]["arguments"]}})
     elif method == "plugin.hook.invoke":
+        if mode in ("slow-hook", "hook-record"):
+            with open("hook-events", "a") as f:
+                f.write(str(msg["params"]["payload"].get("agentId")) + "\n")
         if mode == "slow-hook":
             open("hook-started", "w").write("1")
-            time.sleep(1)
+            time.sleep(msg["params"]["payload"].get("sleep", 1))
             open("hook-done", "w").write("1")
         if mode == "big-hook-result":
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"blob":"x"*(1024*1024)}})
@@ -10451,6 +10635,113 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn dispatch_hook_queue_retained_byte_budget_drops() {
+        let dir = write_plugin("slow-hook", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        // A single payload over the whole retained-byte
+        // budget drops even into an empty queue, and
+        // reserves nothing.
+        assert!(!manager.dispatch_hook(
+            "agent.state",
+            json!({"blob": "x".repeat(MAX_HOOK_QUEUE_RETAINED_BYTES)})
+        ));
+        assert_eq!(manager.hook_queue_bytes.load(Ordering::SeqCst), 0);
+        // Occupy the worker, then fill the queue with
+        // 768 KiB payloads: the byte budget must bind
+        // after a handful of jobs, far below the 64-job
+        // count cap that used to be the only bound.
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "first", "sleep": 3})));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("hook-started").exists() {
+            assert!(Instant::now() < deadline, "first hook never started");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut queued = 0;
+        let mut dropped = 0;
+        for _ in 0..HOOK_QUEUE_CAPACITY {
+            if manager.dispatch_hook(
+                "agent.state",
+                json!({"blob": "x".repeat(768 * 1024), "sleep": 0}),
+            ) {
+                queued += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!(queued > 0, "no payload queued");
+        assert!(
+            queued < HOOK_QUEUE_CAPACITY / 2,
+            "byte budget never bound: queued {queued} of {HOOK_QUEUE_CAPACITY}"
+        );
+        assert!(dropped > 0, "nothing dropped: queued {queued}");
+        let charged = manager.hook_queue_bytes.load(Ordering::SeqCst);
+        assert!(
+            charged <= MAX_HOOK_QUEUE_RETAINED_BYTES,
+            "charged {charged} over budget {MAX_HOOK_QUEUE_RETAINED_BYTES}"
+        );
+        assert!(
+            charged > MAX_HOOK_QUEUE_RETAINED_BYTES - 1024 * 1024,
+            "queue not actually filled: charged {charged}"
+        );
+        // Every refusal went through the coalesced drop
+        // count (the oversize single payload included).
+        assert!(manager.hook_dropped.load(Ordering::SeqCst) > dropped);
+        manager.shutdown_all().await;
+        // Aborting the worker drops the queued and
+        // in-flight jobs, releasing every charge.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.hook_queue_bytes.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "hook queue charges leaked");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_hook_not_delivered_to_restarted_generation() {
+        // A slow plugin occupies the worker while a second
+        // plugin restarts: the event queued before the
+        // restart must not be delivered to the restarted
+        // plugin's new generation once the worker frees.
+        let slow_dir = write_plugin_with_id("slow-hook", &["workspace.read"], "slow-plugin");
+        let target_dir = write_plugin_with_id("hook-record", &["workspace.read"], "test-plugin");
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(slow_dir.path(), None).await.unwrap();
+        manager.start_plugin(target_dir.path(), None).await.unwrap();
+        let target_events = |dir: &tempfile::TempDir| -> Vec<String> {
+            std::fs::read_to_string(dir.path().join("hook-events"))
+                .map(|text| text.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "first", "sleep": 3})));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while target_events(&target_dir) != ["first"] {
+            assert!(Instant::now() < deadline, "first hook never reached target");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Queued behind the slow first job, then the target
+        // restarts (new generation) before the worker can
+        // dequeue it.
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "stale", "sleep": 0})));
+        manager.restart("test-plugin").await.unwrap();
+        // A fresh dispatch after the restart is stamped
+        // with the new epoch and still delivers.
+        assert!(manager.dispatch_hook("agent.state", json!({"agentId": "fresh", "sleep": 0})));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !target_events(&target_dir).contains(&"fresh".to_string()) {
+            assert!(Instant::now() < deadline, "fresh hook never delivered");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            target_events(&target_dir),
+            vec!["first".to_string(), "fresh".to_string()],
+            "pre-restart queued hook reached the new generation"
+        );
+        assert!(manager.hook_dropped.load(Ordering::SeqCst) >= 1);
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn stderr_and_blank_stdout_flood_bucketed_and_counted() {
         let dir = write_plugin("stderr-blank-flood", &["workspace.read"]);
         let manager = PluginManager::new(None, None);
@@ -12141,14 +12432,14 @@ for line in sys.stdin:
     #[test]
     fn hook_drop_log_is_coalesced() {
         let manager = PluginManager::new(None, None);
-        let first = manager.note_hook_drop("agent.state", "queue full (64)");
+        let first = note_hook_drop(&manager.hook_dropped, "agent.state", "queue full (64)");
         assert!(first.unwrap().contains("(1 dropped total)"));
         for _ in 0..998 {
-            assert!(manager
-                .note_hook_drop("agent.state", "queue full (64)")
-                .is_none());
+            assert!(
+                note_hook_drop(&manager.hook_dropped, "agent.state", "queue full (64)").is_none()
+            );
         }
-        let thousandth = manager.note_hook_drop("agent.state", "queue full (64)");
+        let thousandth = note_hook_drop(&manager.hook_dropped, "agent.state", "queue full (64)");
         assert!(thousandth.unwrap().contains("(1000 dropped total)"));
     }
 

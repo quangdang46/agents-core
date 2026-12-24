@@ -742,10 +742,18 @@ typed `plugins_disabled` error (CLI exit `2`), never
   arrive needs a reader thread plus pending-id correlation —
   see `plugin-examples/reference-python`. Delivery is decoupled
   from client event fan-out: events queue on a bounded worker
-  (64 jobs, `try_send`); a full queue drops the hook event
-  rather than blocking fan-out. Drops (full queue, no runtime,
-  shutting down) are logged coalesced — the first and every
-  1000th, with the running total. Dispatch during or after
+  (64 jobs and 4 MiB of retained payload, `try_send`); a full
+  queue drops the hook event rather than blocking fan-out.
+  Each queued event is stamped with the current hook epoch,
+  which advances whenever a plugin generation starts
+  (start, restart, reload, auto-respawn) or shutdown begins;
+  the worker drops a stale-stamped event instead of
+  delivering it to a generation that did not exist when the
+  event was queued, so an event queued before a restart
+  never reaches the new generation. Drops (full queue, byte
+  budget, stale epoch, no runtime, shutting down) are logged
+  coalesced — the first and every 1000th, with the running
+  total. Dispatch during or after
   daemon shutdown refuses instead of respawning the hook worker
   past the shutdown; it works again once a plugin next starts
   or restarts. Within one event at most 8 plugins are invoked
