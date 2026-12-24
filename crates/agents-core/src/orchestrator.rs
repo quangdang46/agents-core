@@ -970,9 +970,8 @@ fn validate_optional_setting(value: Option<&str>, field: &str) -> Result<()> {
 /// modes are not known yet (an ACP catalog before the
 /// first session advertises its mode select publishes
 /// `modes: []` with `incomplete: true`, never a synthetic
-/// `default` that would block the agent's real modes; a
-/// failed catalog fetch declares nothing either), so the
-/// mode passes through to the driver, which validates it
+/// `default` that would block the agent's real modes), so
+/// the mode passes through to the driver, which validates it
 /// against its own spec — static mode lists for
 /// Claude/Codex/OpenCode/Pi/CLI/MSP/mock, the advertised
 /// values for ACP — at session create/resume and
@@ -999,7 +998,10 @@ fn validate_known_mode(
 
 /// [`validate_known_mode`] against a fetched catalog (`None`
 /// = fetch failed / not fetched: nothing declared to check
-/// against, same pass-through as an empty mode list).
+/// against, same pass-through as an empty mode list, on the
+/// creation/switch/schedule paths that use this helper;
+/// `set_mode` refuses a failed catalog fetch explicitly
+/// instead of reaching the check with an empty list).
 fn validate_catalog_mode(
     provider: &str,
     catalog: Option<&crate::provider::ProviderCatalog>,
@@ -6267,9 +6269,9 @@ impl AgentsCore {
     /// session checks its own stored merged options in
     /// `set_mode` instead (defaults edited after creation
     /// apply only at the next launch/resume). No client
-    /// registered: nothing can check the selection, the
-    /// same unverified persistence `set_mode` already
-    /// allows for an unknown catalog.
+    /// registered: nothing can check the selection, so it
+    /// persists unverified, as for a successfully fetched
+    /// empty catalog.
     async fn validate_offline_set_mode(&self, record: &AgentRecord, mode_id: &str) -> Result<()> {
         let Some(client) = self.inner.providers.read().await.get(&record.provider) else {
             return Ok(());
@@ -14266,11 +14268,71 @@ impl AgentsCore {
         Ok(record)
     }
 
+    /// Recheck that the target a mode/model change was
+    /// validated against is still the target it would land
+    /// on: the record still exists under the same provider
+    /// and the live session is still the captured `Arc`
+    /// (or still absent, offline). The catalog/offline
+    /// validation awaits in `set_mode_gated` — and the
+    /// record/session snapshot awaits in both — otherwise
+    /// let a provider switch / resume / close landing
+    /// mid-validation receive (or be stamped with) a
+    /// selection validated for its predecessor. Before the
+    /// apply the identity check is strict; after a live
+    /// apply `allow_session_gone` permits the session
+    /// having closed in the meantime (the selection then
+    /// persists for the next resume under the same
+    /// provider), but a replacement session or a provider
+    /// change still refuses the persist. `mismatch_suffix`
+    /// states what the refusal leaves behind.
+    async fn recheck_mode_model_target(
+        &self,
+        id: &str,
+        provider: &str,
+        session: &Option<Arc<dyn AgentSession>>,
+        op: &str,
+        allow_session_gone: bool,
+        mismatch_suffix: &str,
+    ) -> Result<()> {
+        let current_provider = {
+            let owned_id = id.to_string();
+            self.registry_read(move |registry| {
+                registry.get(&owned_id).map(|record| record.provider)
+            })
+            .await
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
+        };
+        if current_provider != provider {
+            return Err(AgentsError::Other(format!(
+                "{op} aborted for agent {id}: provider changed from '{provider}' \
+                 to '{current_provider}' during the operation{mismatch_suffix}"
+            )));
+        }
+        let current = self.inner.sessions.lock().await.get(id).cloned();
+        let same_session = match (session, &current) {
+            (Some(captured), Some(current)) => Arc::ptr_eq(captured, current),
+            (Some(_), None) => allow_session_gone,
+            (None, None) => true,
+            (None, Some(_)) => false,
+        };
+        if !same_session {
+            return Err(AgentsError::Other(format!(
+                "{op} aborted for agent {id}: live session changed \
+                 during the operation{mismatch_suffix}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Set the agent's mode (live session when attached).
     /// Unknown agent is `AgentNotFound` before any provider call.
     /// When the mode catalog is known (live session modes, else a
     /// successfully fetched provider catalog with modes), a mode
     /// outside it is refused instead of persisted as fiction.
+    /// A catalog fetch that fails refuses explicitly instead
+    /// of reading as an empty catalog that validates nothing;
+    /// only a successfully fetched empty catalog (modes not
+    /// advertised yet) passes the mode to the driver check.
     /// A selection a mode-overriding `providerOptions` value
     /// would undo (Claude `permissionMode`, Codex
     /// `approval_policy`/`sandbox_mode`, OpenCode `agent`)
@@ -14284,16 +14346,23 @@ impl AgentsCore {
     }
 
     /// [`Self::set_mode`] with a commit guard claimed after
-    /// catalog/offline validation and immediately before
-    /// the provider apply (or, offline, before the persist):
+    /// catalog/offline validation, the session/provider
+    /// identity recheck, and immediately before the
+    /// provider apply (or, offline, before the persist):
     /// a session evicted/attenuated, or a handler aborted,
     /// during the catalog fetch applies nothing live and
-    /// persists nothing. Once claimed, the caller's
-    /// detached unit runs apply + persist to completion, so
-    /// abort/eviction after the claim cannot leave the live
-    /// session on a mode the record never persisted (or the
-    /// reverse). A provider refusal after the claim still
-    /// persists nothing, as before.
+    /// persists nothing, as does a session replaced (or a
+    /// record switched to another provider) during it.
+    /// Once claimed, the caller's detached unit runs the
+    /// apply and persist to completion, so abort/eviction after
+    /// the claim cannot leave the live session on a mode
+    /// the record never persisted (or the reverse). A
+    /// provider refusal after the claim still persists
+    /// nothing, as before; a persist failure (or a
+    /// replacement landing during the apply) after the
+    /// live session took the mode is an explicit
+    /// divergence error, never a bare storage error the
+    /// caller could read as "nothing changed".
     pub async fn set_mode_gated(
         &self,
         id: &str,
@@ -14314,12 +14383,27 @@ impl AgentsCore {
         };
         let provider = record.provider.clone();
         let session = self.inner.sessions.lock().await.get(id).cloned();
+        // A failed catalog fetch is not an empty catalog:
+        // empty means "modes not advertised yet" and the
+        // driver re-checks, while an error means the mode
+        // could not be validated at all — refuse instead
+        // of applying/persisting it unvalidated.
+        let catalog_error = |error: AgentsError| {
+            AgentsError::provider(
+                provider.clone(),
+                format!(
+                    "could not fetch the mode catalog to validate mode \
+                     '{mode_id}' for agent {id}; mode not applied or \
+                     persisted: {error}"
+                ),
+            )
+        };
         let known_modes: Vec<String> = match &session {
             Some(session) => session
                 .get_available_modes()
                 .await
                 .map(|modes| modes.into_iter().map(|m| m.id).collect())
-                .unwrap_or_default(),
+                .map_err(catalog_error)?,
             None => {
                 let client = self.inner.providers.read().await.get(&provider);
                 match client {
@@ -14327,44 +14411,99 @@ impl AgentsCore {
                         .fetch_catalog()
                         .await
                         .map(|c| c.modes.into_iter().map(|m| m.id).collect())
-                        .unwrap_or_default(),
+                        .map_err(catalog_error)?,
                     None => Vec::new(),
                 }
             }
         };
         validate_known_mode(&provider, &known_modes, Some(mode_id))?;
-        match session {
-            Some(session) => {
-                claim_guard(guard.as_ref())?;
-                session.set_mode(mode_id).await?
-            }
-            None => {
-                self.validate_offline_set_mode(&record, mode_id).await?;
-                claim_guard(guard.as_ref())?;
-            }
+        if session.is_none() {
+            self.validate_offline_set_mode(&record, mode_id).await?;
+        }
+        // The catalog/offline awaits above are the window a
+        // provider switch, resume, or close lands in:
+        // refuse rather than apply a mode validated for a
+        // predecessor session/provider to its replacement
+        // (or persist it onto the replacement's record).
+        self.recheck_mode_model_target(
+            id,
+            &provider,
+            &session,
+            "set_mode",
+            false,
+            "; nothing was applied or persisted",
+        )
+        .await?;
+        claim_guard(guard.as_ref())?;
+        let applied_live = session.is_some();
+        if let Some(live) = &session {
+            live.set_mode(mode_id).await?;
+            // A replacement landing during the apply must
+            // not be stamped with the predecessor's mode.
+            self.recheck_mode_model_target(
+                id,
+                &provider,
+                &session,
+                "set_mode",
+                true,
+                "; the live session already applied the mode, so live \
+                 and persisted state may diverge",
+            )
+            .await
+            .map_err(|error| match error {
+                AgentsError::AgentNotFound(_) => AgentsError::Other(format!(
+                    "set_mode applied mode '{mode_id}' to the live session \
+                     for agent {id}, but the agent record is gone; live \
+                     and persisted state may diverge"
+                )),
+                other => other,
+            })?;
         }
         let owned_id = id.to_string();
         let owned_mode = mode_id.to_string();
-        self.registry_blocking(move |registry| {
-            registry
-                .update_gated(
-                    &owned_id,
-                    None,
-                    |record| {
-                        record.last_mode_id = Some(owned_mode.clone());
-                        record.config.get_or_insert_with(Default::default).mode_id =
-                            Some(owned_mode.clone());
-                        if let Some(info) = &mut record.runtime_info {
-                            info.mode_id = Some(owned_mode);
-                        }
-                        record.touch();
-                        Ok(true)
-                    },
-                    |_| {},
-                )
-                .map(|_| ())
-        })
-        .await
+        let owned_provider = provider.clone();
+        let persisted = self
+            .registry_blocking(move |registry| {
+                registry
+                    .update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            // Atomic under the record id lock:
+                            // a provider switch landing after
+                            // the session recheck still cannot
+                            // be stamped with this mode.
+                            if record.provider != owned_provider {
+                                return Err(AgentsError::Other(format!(
+                                    "set_mode aborted for agent {owned_id}: \
+                                     provider changed from '{owned_provider}' \
+                                     to '{}' during the operation",
+                                    record.provider
+                                )));
+                            }
+                            record.last_mode_id = Some(owned_mode.clone());
+                            record.config.get_or_insert_with(Default::default).mode_id =
+                                Some(owned_mode.clone());
+                            if let Some(info) = &mut record.runtime_info {
+                                info.mode_id = Some(owned_mode);
+                            }
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            })
+            .await;
+        match persisted {
+            Ok(()) => Ok(()),
+            Err(error) if applied_live => Err(AgentsError::Other(format!(
+                "set_mode applied mode '{mode_id}' to the live session \
+                 for agent {id} but persisting it failed ({error}); \
+                 live and persisted state may diverge"
+            ))),
+            Err(error) => Err(error),
+        }
     }
 
     /// Set the agent's model (live session when attached) and
@@ -14384,12 +14523,18 @@ impl AgentsCore {
     }
 
     /// [`Self::set_model`] with a commit guard claimed
-    /// after the existence check and immediately before
-    /// the provider apply (or, offline, before the
-    /// persist), as in [`Self::set_mode_gated`]: eviction/
-    /// attenuation/abort before the claim applies and
-    /// persists nothing; after it, the caller's detached
-    /// unit completes apply + persist together.
+    /// after the existence check and the session/provider
+    /// identity recheck, immediately before the provider
+    /// apply (or, offline, before the persist), as in
+    /// [`Self::set_mode_gated`]: eviction/attenuation/
+    /// abort before the claim applies and persists
+    /// nothing, as does a session replaced (or a record
+    /// switched to another provider) between the snapshot
+    /// and the apply; after it, the caller's detached
+    /// unit completes the apply and persist together. A persist
+    /// failure (or a replacement landing during the
+    /// apply) after the live session took the model is an
+    /// explicit divergence error.
     pub async fn set_model_gated(
         &self,
         id: &str,
@@ -14404,54 +14549,109 @@ impl AgentsCore {
                 ));
             }
         }
-        {
+        let provider = {
             let owned_id = id.to_string();
-            if self
-                .registry_read(move |registry| registry.get(&owned_id).is_none())
-                .await
-            {
-                return Err(AgentsError::AgentNotFound(id.to_string()));
-            }
-        }
+            self.registry_read(move |registry| {
+                registry.get(&owned_id).map(|record| record.provider)
+            })
+            .await
+            .ok_or_else(|| AgentsError::AgentNotFound(id.to_string()))?
+        };
+        let session = self.inner.sessions.lock().await.get(id).cloned();
+        // Snapshot awaits above can straddle a provider
+        // switch / resume / close: the captured session
+        // and provider must still be the live pair before
+        // anything applies to (or is stamped on) either.
+        self.recheck_mode_model_target(
+            id,
+            &provider,
+            &session,
+            "set_model",
+            false,
+            "; nothing was applied or persisted",
+        )
+        .await?;
+        claim_guard(guard.as_ref())?;
         let mut effective_model = model_id.map(str::to_string);
         let mut live_runtime = None;
-        claim_guard(guard.as_ref())?;
-        if let Some(session) = self.inner.sessions.lock().await.get(id).cloned() {
-            session.set_model(model_id).await?;
+        let applied_live = session.is_some();
+        if let Some(live) = &session {
+            live.set_model(model_id).await?;
             // Stamp what the session reports applied (the
             // catalog/agent default after a clear); only a
             // failed runtime read falls back to the request.
-            if let Ok(runtime) = session.get_runtime_info().await {
+            if let Ok(runtime) = live.get_runtime_info().await {
                 effective_model = runtime.model.clone();
                 live_runtime = Some(runtime);
             }
+            // A replacement landing during the apply must
+            // not be stamped with the predecessor's model.
+            self.recheck_mode_model_target(
+                id,
+                &provider,
+                &session,
+                "set_model",
+                true,
+                "; the live session already applied the model, so live \
+                 and persisted state may diverge",
+            )
+            .await
+            .map_err(|error| match error {
+                AgentsError::AgentNotFound(_) => AgentsError::Other(format!(
+                    "set_model applied to the live session for agent {id}, \
+                     but the agent record is gone; live and persisted \
+                     state may diverge"
+                )),
+                other => other,
+            })?;
         }
         let owned_id = id.to_string();
         let owned_model = model_id.map(str::to_string);
-        self.registry_blocking(move |registry| {
-            registry
-                .update_gated(
-                    &owned_id,
-                    None,
-                    |record| {
-                        record.config.get_or_insert_with(Default::default).model = owned_model;
-                        match &mut record.runtime_info {
-                            Some(info) => info.model = effective_model,
-                            // No stamp yet but a live session
-                            // applied the selection: adopt its
-                            // reported runtime so the wire
-                            // model is the effective model (the
-                            // default after a clear), not null.
-                            None => record.runtime_info = live_runtime,
-                        }
-                        record.touch();
-                        Ok(true)
-                    },
-                    |_| {},
-                )
-                .map(|_| ())
-        })
-        .await
+        let owned_provider = provider.clone();
+        let persisted = self
+            .registry_blocking(move |registry| {
+                registry
+                    .update_gated(
+                        &owned_id,
+                        None,
+                        |record| {
+                            // Atomic under the record id lock,
+                            // as in `set_mode_gated`.
+                            if record.provider != owned_provider {
+                                return Err(AgentsError::Other(format!(
+                                    "set_model aborted for agent {owned_id}: \
+                                     provider changed from '{owned_provider}' \
+                                     to '{}' during the operation",
+                                    record.provider
+                                )));
+                            }
+                            record.config.get_or_insert_with(Default::default).model = owned_model;
+                            match &mut record.runtime_info {
+                                Some(info) => info.model = effective_model,
+                                // No stamp yet but a live session
+                                // applied the selection: adopt its
+                                // reported runtime so the wire
+                                // model is the effective model (the
+                                // default after a clear), not null.
+                                None => record.runtime_info = live_runtime,
+                            }
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            })
+            .await;
+        match persisted {
+            Ok(()) => Ok(()),
+            Err(error) if applied_live => Err(AgentsError::Other(format!(
+                "set_model applied to the live session for agent {id} \
+                 but persisting it failed ({error}); live and \
+                 persisted state may diverge"
+            ))),
+            Err(error) => Err(error),
+        }
     }
 
     /// Mint the forked agent's id and journal the fork intent
@@ -19973,11 +20173,49 @@ mod idle_collection_tests {
         /// `describe_persistence` (settle must persist it in
         /// the same save as status/error).
         persistence: AtomicBool,
+        /// `get_available_modes` fails (set_mode catalog
+        /// error must refuse, not read as empty).
+        modes_error: AtomicBool,
+        /// `fetch_catalog` fails (offline set_mode catalog
+        /// error must refuse, not read as empty).
+        catalog_error: AtomicBool,
+        /// `fetch_catalog` succeeds with no modes (unknown
+        /// catalog: the mode passes to the driver check).
+        catalog_empty: AtomicBool,
+        /// One-shot (entered, release) gate inside
+        /// `get_available_modes`, to race a session
+        /// replacement / provider change / record
+        /// corruption against a blocked set_mode catalog
+        /// fetch deterministically.
+        modes_gate: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        /// One-shot (entered, release) gate inside
+        /// `set_model`, to race a replacement against a
+        /// blocked live apply.
+        set_model_gate:
+            std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
 
     impl FakeBehavior {
         fn set_can_stop(&self, outcome: FakeCanStop) {
             *self.can_stop.lock().unwrap() = Some(outcome);
+        }
+        /// Arm a one-shot gate; returns (entered, release).
+        fn arm_gate(
+            slot: &std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *slot.lock().unwrap() = Some((entered.clone(), release.clone()));
+            (entered, release)
+        }
+        async fn wait_gate(
+            slot: &std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        ) {
+            let gate = slot.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
         }
     }
 
@@ -20050,6 +20288,10 @@ mod idle_collection_tests {
             })
         }
         async fn get_available_modes(&self) -> Result<Vec<crate::AgentMode>> {
+            FakeBehavior::wait_gate(&self.behavior.modes_gate).await;
+            if self.behavior.modes_error.load(Ordering::SeqCst) {
+                return Err(AgentsError::provider("mock", "mode catalog exploded"));
+            }
             Ok(["default", "plan"]
                 .into_iter()
                 .map(|id| crate::AgentMode {
@@ -20070,6 +20312,7 @@ mod idle_collection_tests {
             Ok(())
         }
         async fn set_model(&self, m: Option<&str>) -> Result<()> {
+            FakeBehavior::wait_gate(&self.behavior.set_model_gate).await;
             *self.behavior.model.lock().unwrap() = m
                 .map(str::to_string)
                 .or_else(|| Some("mock-default".into()));
@@ -20199,6 +20442,12 @@ mod idle_collection_tests {
             Ok(())
         }
         async fn fetch_catalog(&self) -> Result<crate::provider::ProviderCatalog> {
+            if self.behavior.catalog_error.load(Ordering::SeqCst) {
+                return Err(AgentsError::provider("mock", "catalog exploded"));
+            }
+            if self.behavior.catalog_empty.load(Ordering::SeqCst) {
+                return Ok(crate::provider::ProviderCatalog::default());
+            }
             Ok(crate::provider::ProviderCatalog {
                 modes: ["default", "plan"]
                     .into_iter()
@@ -22304,6 +22553,288 @@ mod idle_collection_tests {
             None
         );
         core2.stop().await.unwrap();
+    }
+
+    /// A session replaced (or a record switched to another
+    /// provider) while `set_mode` is blocked fetching the
+    /// mode catalog must not receive or be stamped with a
+    /// mode validated for its predecessor; a failed catalog
+    /// fetch refuses explicitly instead of validating
+    /// nothing, while a successfully fetched empty catalog
+    /// still passes the mode through.
+    #[tokio::test]
+    async fn set_mode_rechecks_session_and_provider_after_catalog_and_refuses_catalog_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        let original = core
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get(&record.id)
+            .cloned()
+            .expect("live session after run");
+        let wait_entered = |entered: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await
+                .expect("set_mode reached the blocked catalog fetch");
+        };
+
+        // Blocked catalog + session replaced: neither the
+        // captured nor the replacement session takes the
+        // mode, and the record is not stamped.
+        let replacement = Arc::new(FakeBehavior::default());
+        let (entered, release) = FakeBehavior::arm_gate(&behavior.modes_gate);
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            tokio::spawn(async move { core.set_mode(&id, "plan").await })
+        };
+        wait_entered(entered).await;
+        core.inner.sessions.lock().await.insert(
+            record.id.clone(),
+            Arc::new(FakeSession {
+                flags: Default::default(),
+                behavior: replacement.clone(),
+            }),
+        );
+        release.notify_one();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("live session changed"),
+            "{error}"
+        );
+        assert_eq!(*behavior.mode.lock().unwrap(), None);
+        assert_eq!(*replacement.mode.lock().unwrap(), None);
+        assert_eq!(core.snapshot(&record.id).unwrap().record.last_mode_id, None);
+        core.inner
+            .sessions
+            .lock()
+            .await
+            .insert(record.id.clone(), original.clone());
+
+        // Blocked catalog + provider changed under the same
+        // session: same refusal, nothing applied/persisted.
+        let (entered, release) = FakeBehavior::arm_gate(&behavior.modes_gate);
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            tokio::spawn(async move { core.set_mode(&id, "plan").await })
+        };
+        wait_entered(entered).await;
+        let set_provider = |core: &AgentsCore, id: &str, provider: &'static str| {
+            let id = id.to_string();
+            let core = core.clone();
+            async move {
+                core.registry_blocking(move |registry| {
+                    registry
+                        .update_gated(
+                            &id,
+                            None,
+                            |record| {
+                                record.provider = provider.into();
+                                record.touch();
+                                Ok(true)
+                            },
+                            |_| {},
+                        )
+                        .map(|_| ())
+                })
+                .await
+                .unwrap()
+            }
+        };
+        set_provider(&core, &record.id, "other").await;
+        release.notify_one();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("provider changed"), "{error}");
+        assert_eq!(*behavior.mode.lock().unwrap(), None);
+        assert_eq!(core.snapshot(&record.id).unwrap().record.last_mode_id, None);
+        set_provider(&core, &record.id, "mock").await;
+
+        // Live catalog error: even a real mode refuses
+        // explicitly (and a bogus one is not waved through
+        // as if the catalog were empty).
+        behavior.modes_error.store(true, Ordering::SeqCst);
+        for mode in ["plan", "bogus"] {
+            let error = core.set_mode(&record.id, mode).await.unwrap_err();
+            assert!(
+                error.to_string().contains("mode catalog")
+                    && error.to_string().contains("mode catalog exploded"),
+                "{mode}: {error}"
+            );
+        }
+        assert_eq!(*behavior.mode.lock().unwrap(), None);
+        assert_eq!(core.snapshot(&record.id).unwrap().record.last_mode_id, None);
+        behavior.modes_error.store(false, Ordering::SeqCst);
+
+        // Offline catalog error refuses the same way; a
+        // successfully fetched empty catalog is the
+        // distinct unknown-catalog case and passes.
+        core.inner.sessions.lock().await.remove(&record.id);
+        behavior.catalog_error.store(true, Ordering::SeqCst);
+        let error = core.set_mode(&record.id, "plan").await.unwrap_err();
+        assert!(
+            error.to_string().contains("mode catalog")
+                && error.to_string().contains("catalog exploded"),
+            "{error}"
+        );
+        assert_eq!(core.snapshot(&record.id).unwrap().record.last_mode_id, None);
+        behavior.catalog_error.store(false, Ordering::SeqCst);
+        behavior.catalog_empty.store(true, Ordering::SeqCst);
+        core.set_mode(&record.id, "plan").await.unwrap();
+        assert_eq!(
+            core.snapshot(&record.id)
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("plan")
+        );
+        core.stop().await.unwrap();
+    }
+
+    /// A replacement landing while `set_model` is blocked
+    /// in the live apply is not stamped with the
+    /// predecessor's model, and a persist failure after a
+    /// live `set_mode` apply is an explicit divergence
+    /// error with the record left at its previous mode.
+    #[tokio::test]
+    async fn set_model_replacement_and_set_mode_persist_failure_are_explicit_divergence() {
+        let home = tempfile::tempdir().unwrap();
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+
+        // Blocked live set_model + session replaced and
+        // provider switched: the old session took the
+        // model, the replacement and its record did not,
+        // and the error says live/persisted may diverge.
+        let replacement = Arc::new(FakeBehavior::default());
+        let (entered, release) = FakeBehavior::arm_gate(&behavior.set_model_gate);
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            tokio::spawn(async move { core.set_model(&id, Some("mock-9")).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("set_model reached the blocked live apply");
+        core.inner.sessions.lock().await.insert(
+            record.id.clone(),
+            Arc::new(FakeSession {
+                flags: Default::default(),
+                behavior: replacement.clone(),
+            }),
+        );
+        {
+            let id = record.id.clone();
+            core.registry_blocking(move |registry| {
+                registry
+                    .update_gated(
+                        &id,
+                        None,
+                        |record| {
+                            record.provider = "other".into();
+                            record.touch();
+                            Ok(true)
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            })
+            .await
+            .unwrap();
+        }
+        release.notify_one();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("may diverge"), "{error}");
+        assert_eq!(
+            behavior.model.lock().unwrap().as_deref(),
+            Some("mock-9"),
+            "captured session applied the model"
+        );
+        assert_eq!(*replacement.model.lock().unwrap(), None);
+        let snap = core.snapshot(&record.id).unwrap();
+        assert_eq!(snap.record.provider, "other");
+        assert_eq!(
+            snap.record.config.as_ref().and_then(|c| c.model.clone()),
+            None,
+            "replacement record must not be stamped"
+        );
+
+        // Persist failure after a live set_mode apply:
+        // corrupt the record file while the catalog fetch
+        // is blocked, so the apply lands live and the
+        // persist then refuses — reported as divergence,
+        // with the in-memory record at its previous mode.
+        let behavior = Arc::new(FakeBehavior::default());
+        let core = AgentsCore::new(CoreConfig::new(home.path().join("second").to_path_buf()));
+        core.register_provider(Arc::new(FakeClient::with_behavior(behavior.clone())))
+            .await;
+        core.start().await.unwrap();
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core.run_agent(&record.id, "hi").await.unwrap();
+        core.set_mode(&record.id, "plan").await.unwrap();
+        let record_path = core.inner.registry.path_for(&record);
+        let (entered, release) = FakeBehavior::arm_gate(&behavior.modes_gate);
+        let task = {
+            let (core, id) = (core.clone(), record.id.clone());
+            tokio::spawn(async move { core.set_mode(&id, "default").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("set_mode reached the blocked catalog fetch");
+        std::fs::write(&record_path, "not json").unwrap();
+        release.notify_one();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("persisting it failed")
+                && error.to_string().contains("may diverge"),
+            "{error}"
+        );
+        assert_eq!(
+            behavior.mode.lock().unwrap().as_deref(),
+            Some("default"),
+            "live session applied the mode"
+        );
+        assert_eq!(
+            core.snapshot(&record.id)
+                .unwrap()
+                .record
+                .last_mode_id
+                .as_deref(),
+            Some("plan"),
+            "record keeps the previous persisted mode"
+        );
     }
 
     /// Gated agent/workspace mutations queued on their flock
