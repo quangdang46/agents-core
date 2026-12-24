@@ -179,15 +179,49 @@ impl AcpConfigOption {
 
 /// Catalog/permission parse bounds: one 100 MiB frame must not
 /// clone millions of model/mode/permission entries into caches
-/// held for the client's life.
+/// held for the client's life. The per-field caps alone still
+/// multiply out: 64 options × 512 values × ~3 KiB of strings is
+/// ~96 MiB retained in the session, and cloning the
+/// thought_level list into every model turned a ~3 MiB frame
+/// (512 models + 512 thinking values at the string cap) into
+/// ~800 MiB of cached catalog. The aggregate retained-byte
+/// caps bound both: the session's parsed options, and the
+/// catalog built from them (cloned again on every fetch).
+/// Charges price each string at its length plus a slot, and
+/// each entry at a fixed overhead covering its struct and
+/// container slack, mirroring `retained_len_capped` in core.
 const MAX_CONFIG_OPTIONS: usize = 64;
 const MAX_CONFIG_VALUES: usize = 512;
 const MAX_CONFIG_DEPTH: usize = 8;
 const MAX_CONFIG_STRING_BYTES: usize = 1024;
 const MAX_PERMISSION_OPTIONS: usize = 64;
+const MAX_CONFIG_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CATALOG_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 
 fn bounded_config_string(value: &str) -> Option<String> {
     (value.len() <= MAX_CONFIG_STRING_BYTES).then(|| value.to_string())
+}
+
+fn retained_string_bytes(value: &str) -> usize {
+    value.len().saturating_add(64)
+}
+
+fn retained_option_string_bytes(value: Option<&str>) -> usize {
+    value.map_or(64, retained_string_bytes)
+}
+
+/// Retained charge for one `(value, label, description)`
+/// select entry under a per-entry struct/container overhead.
+fn retained_entry_bytes(
+    overhead: usize,
+    value: &str,
+    label: &str,
+    description: Option<&str>,
+) -> usize {
+    overhead
+        .saturating_add(retained_string_bytes(value))
+        .saturating_add(retained_string_bytes(label))
+        .saturating_add(retained_option_string_bytes(description))
 }
 
 fn flatten_select_values(options: &[Value], out: &mut Vec<(String, String, Option<String>)>) {
@@ -234,40 +268,111 @@ fn flatten_select_values_at(
     }
 }
 
+/// Raw `(id, category)` of a config option as the retained
+/// option will carry them (over-cap strings drop to absent),
+/// for deciding which options the catalog/session lookups
+/// will actually find before allocating any of them.
+fn raw_config_option_id_category(option: &Value) -> Option<(&str, Option<&str>)> {
+    let id = option
+        .get("id")
+        .or_else(|| option.get("configId"))
+        .and_then(|v| v.as_str())
+        .filter(|id| id.len() <= MAX_CONFIG_STRING_BYTES)?;
+    let category = option
+        .get("category")
+        .and_then(|v| v.as_str())
+        .filter(|category| category.len() <= MAX_CONFIG_STRING_BYTES);
+    Some((id, category))
+}
+
 /// Parse `configOptions` out of a session setup / set_config_option
 /// result. Empty when the agent advertises none.
+///
+/// Retained bytes are capped in aggregate
+/// (`MAX_CONFIG_RETAINED_BYTES`), not just per field: entries
+/// that do not fit drop, smaller later entries may still fit.
+/// The budget is allocated to the selects the session and
+/// catalog actually read — the first model, mode, and
+/// thought_level (or uncategorized `effort`) options, in that
+/// order — before any other advertised option, so a flood of
+/// unused selects ahead of them cannot starve the catalog.
+/// Retained options keep their advertised order, so
+/// first-match lookups see the same option as before.
 pub fn parse_config_options(result: &Value) -> Vec<AcpConfigOption> {
     let Some(options) = result.get("configOptions").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    options
+    let candidates: Vec<&Value> = options
         .iter()
         .take(MAX_CONFIG_OPTIONS)
-        .filter_map(|option| {
-            let id = bounded_config_string(
-                option
-                    .get("id")
-                    .or_else(|| option.get("configId"))
-                    .and_then(|v| v.as_str())?,
-            )?;
-            let mut values = Vec::new();
-            if let Some(entries) = option.get("options").and_then(|v| v.as_array()) {
-                flatten_select_values(entries, &mut values);
-            }
-            Some(AcpConfigOption {
-                id,
-                category: option
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .and_then(bounded_config_string),
-                current: option
-                    .get("currentValue")
-                    .and_then(|v| v.as_str())
-                    .and_then(bounded_config_string),
-                values,
-            })
+        .filter(|option| raw_config_option_id_category(option).is_some())
+        .collect();
+    let is_kind = |option: &Value, kind: &str| {
+        raw_config_option_id_category(option)
+            .is_some_and(|(id, category)| category == Some(kind) || id == kind)
+    };
+    let first_of = |kind: &str| candidates.iter().position(|option| is_kind(option, kind));
+    let thought = first_of("thought_level").or_else(|| {
+        candidates.iter().position(|option| {
+            raw_config_option_id_category(option)
+                .is_some_and(|(id, category)| id == "effort" && category.is_none())
         })
-        .collect()
+    });
+    let mut order: Vec<usize> = Vec::new();
+    for index in [first_of("model"), first_of("mode"), thought]
+        .into_iter()
+        .flatten()
+    {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    let rest: Vec<usize> = (0..candidates.len())
+        .filter(|index| !order.contains(index))
+        .collect();
+    order.extend(rest);
+
+    let mut used = 0usize;
+    let mut retained: Vec<(usize, AcpConfigOption)> = Vec::new();
+    for index in order {
+        let option = candidates[index];
+        let (id, category) = raw_config_option_id_category(option).expect("candidate checked");
+        let current = option
+            .get("currentValue")
+            .and_then(|v| v.as_str())
+            .filter(|current| current.len() <= MAX_CONFIG_STRING_BYTES);
+        let header = 256usize
+            .saturating_add(retained_string_bytes(id))
+            .saturating_add(retained_option_string_bytes(category))
+            .saturating_add(retained_option_string_bytes(current));
+        if used.saturating_add(header) > MAX_CONFIG_RETAINED_BYTES {
+            continue;
+        }
+        used += header;
+        let mut flattened = Vec::new();
+        if let Some(entries) = option.get("options").and_then(|v| v.as_array()) {
+            flatten_select_values(entries, &mut flattened);
+        }
+        let mut values = Vec::new();
+        for entry in flattened {
+            let charge = retained_entry_bytes(256, &entry.0, &entry.1, entry.2.as_deref());
+            if used.saturating_add(charge) <= MAX_CONFIG_RETAINED_BYTES {
+                used += charge;
+                values.push(entry);
+            }
+        }
+        retained.push((
+            index,
+            AcpConfigOption {
+                id: id.to_string(),
+                category: category.map(str::to_string),
+                current: current.map(str::to_string),
+                values,
+            },
+        ));
+    }
+    retained.sort_by_key(|(index, _)| *index);
+    retained.into_iter().map(|(_, option)| option).collect()
 }
 
 fn find_option<'a>(options: &'a [AcpConfigOption], kind: &str) -> Option<&'a AcpConfigOption> {
@@ -295,72 +400,122 @@ fn catalog_from_options(provider: &str, options: &[AcpConfigOption]) -> Option<P
     if model.is_none() && mode.is_none() {
         return None;
     }
+    // Aggregate retained-byte cap, charged before cloning:
+    // models and modes first (each retained once), then the
+    // thinking bundle replicated into every model. Entries
+    // that do not fit drop and flag the catalog incomplete;
+    // smaller later entries may still fit.
+    let mut used = 512usize.saturating_add(retained_option_string_bytes(
+        mode.and_then(|option| option.current.as_deref()),
+    ));
+    let mut truncated = false;
+    let mut models: Vec<AgentModelDefinition> = Vec::new();
+    if let Some(option) = model {
+        for (value, label, description) in &option.values {
+            let charge = retained_entry_bytes(512, value, label, description.as_deref())
+                .saturating_add(retained_string_bytes(provider));
+            if used.saturating_add(charge) > MAX_CATALOG_RETAINED_BYTES {
+                truncated = true;
+                continue;
+            }
+            used += charge;
+            models.push(AgentModelDefinition {
+                provider: provider.into(),
+                id: value.clone(),
+                aliases: None,
+                is_selectable: Some(true),
+                label: label.clone(),
+                description: description.clone(),
+                is_default: Some(option.current.as_deref() == Some(value.as_str())),
+                context_window_max_tokens: None,
+                thinking_options: None,
+                default_thinking_option_id: None,
+                legacy: None,
+            });
+        }
+    }
+    // ACP advertises mode id/label/description only; whether
+    // a mode runs unattended is not on the wire, so
+    // `is_unattended: None` (absent), never a guessed `false`.
+    let mut modes: Vec<AgentMode> = Vec::new();
+    if let Some(option) = mode {
+        for (value, label, description) in &option.values {
+            let charge = retained_entry_bytes(512, value, label, description.as_deref());
+            if used.saturating_add(charge) > MAX_CATALOG_RETAINED_BYTES {
+                truncated = true;
+                continue;
+            }
+            used += charge;
+            modes.push(AgentMode {
+                id: value.clone(),
+                label: label.clone(),
+                description: description.clone(),
+                icon: None,
+                color_tier: None,
+                is_unattended: None,
+            });
+        }
+    }
     // The thought_level select is session-level, not
     // per-model; the catalog shape carries thinking options
     // per model, so every advertised model carries the same
     // list and the select's current value as default. This
     // is what core catalog validation checks a selection
-    // against before dispatch.
+    // against before dispatch. That replication is the clone
+    // amplification the cap exists for, so the bundle is
+    // charged per retained model and attached whole or not
+    // at all: a truncated list would make catalog validation
+    // reject thinking ids the session still advertises,
+    // while no list passes validation through to the
+    // session's own select check.
     let thought = find_thought_option(options);
-    let thinking_options: Option<Vec<agents_core::agent::AgentSelectOption>> = thought
-        .filter(|option| !option.values.is_empty())
-        .map(|option| {
-            option
-                .values
-                .iter()
-                .map(
-                    |(value, label, description)| agents_core::agent::AgentSelectOption {
-                        id: value.clone(),
-                        label: label.clone(),
-                        description: description.clone(),
-                        is_default: option.current.as_deref() == Some(value.as_str()),
-                    },
-                )
-                .collect()
-        });
-    let default_thinking_option_id = thought.and_then(|option| option.current.clone());
-    let models: Vec<AgentModelDefinition> = model
-        .map(|option| {
-            option
-                .values
-                .iter()
-                .map(|(value, label, description)| AgentModelDefinition {
-                    provider: provider.into(),
-                    id: value.clone(),
-                    aliases: None,
-                    is_selectable: Some(true),
-                    label: label.clone(),
-                    description: description.clone(),
-                    is_default: Some(option.current.as_deref() == Some(value.as_str())),
-                    context_window_max_tokens: None,
-                    thinking_options: thinking_options.clone(),
-                    default_thinking_option_id: default_thinking_option_id.clone(),
-                    legacy: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // ACP advertises mode id/label/description only; whether
-    // a mode runs unattended is not on the wire, so
-    // `is_unattended: None` (absent), never a guessed `false`.
-    let modes: Vec<AgentMode> = mode
-        .map(|option| {
-            option
-                .values
-                .iter()
-                .map(|(value, label, description)| AgentMode {
-                    id: value.clone(),
-                    label: label.clone(),
-                    description: description.clone(),
-                    icon: None,
-                    color_tier: None,
-                    is_unattended: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    if let Some(option) = thought.filter(|_| !models.is_empty()) {
+        let per_model = option
+            .values
+            .iter()
+            .fold(
+                if option.values.is_empty() {
+                    0usize
+                } else {
+                    128
+                },
+                |total, (value, label, description)| {
+                    total.saturating_add(retained_entry_bytes(
+                        384,
+                        value,
+                        label,
+                        description.as_deref(),
+                    ))
+                },
+            )
+            .saturating_add(retained_option_string_bytes(option.current.as_deref()));
+        let replicated = per_model.saturating_mul(models.len());
+        if used.saturating_add(replicated) <= MAX_CATALOG_RETAINED_BYTES {
+            let thinking_options: Option<Vec<agents_core::agent::AgentSelectOption>> =
+                (!option.values.is_empty()).then(|| {
+                    option
+                        .values
+                        .iter()
+                        .map(
+                            |(value, label, description)| agents_core::agent::AgentSelectOption {
+                                id: value.clone(),
+                                label: label.clone(),
+                                description: description.clone(),
+                                is_default: option.current.as_deref() == Some(value.as_str()),
+                            },
+                        )
+                        .collect()
+                });
+            for model in &mut models {
+                model.thinking_options = thinking_options.clone();
+                model.default_thinking_option_id = option.current.clone();
+            }
+        } else if !option.values.is_empty() || option.current.is_some() {
+            truncated = true;
+        }
+    }
     Some(ProviderCatalog {
-        incomplete: Some(models.is_empty() || modes.is_empty()),
+        incomplete: Some(models.is_empty() || modes.is_empty() || truncated),
         // Only a reported current mode is the default: an
         // advertised select with no `currentValue` does not
         // make its first entry the agent's default.
@@ -2538,6 +2693,174 @@ mod tests {
         let parsed = parse_permission_options(&params);
         assert_eq!(parsed.len(), MAX_PERMISSION_OPTIONS);
         assert!(parsed[0].name.len() <= 4096 + 64);
+    }
+
+    /// Retained charge of parsed options, mirroring the
+    /// accounting `parse_config_options` allocates against.
+    fn config_options_retained_bytes(options: &[AcpConfigOption]) -> usize {
+        options
+            .iter()
+            .map(|option| {
+                256 + retained_string_bytes(&option.id)
+                    + retained_option_string_bytes(option.category.as_deref())
+                    + retained_option_string_bytes(option.current.as_deref())
+                    + option
+                        .values
+                        .iter()
+                        .map(|(value, label, description)| {
+                            retained_entry_bytes(256, value, label, description.as_deref())
+                        })
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn catalog_thinking_clone_amplification_is_capped() {
+        // Worst case inside the per-field caps: 512 models
+        // and 512 thinking values, every string at the cap.
+        // Cloning the thinking list into every model retained
+        // ~800 MiB from a ~3 MiB frame; the aggregate cap
+        // keeps the models/modes, drops the thinking bundle
+        // whole (a truncated list would make catalog
+        // validation reject ids the session still advertises),
+        // and flags the catalog incomplete. Built directly,
+        // bypassing the parse cap, so the catalog cap stands
+        // on its own.
+        let big_values = |prefix: &str| {
+            (0..MAX_CONFIG_VALUES)
+                .map(|i| {
+                    (
+                        format!("{prefix}{i}{}", "v".repeat(1000)),
+                        "l".repeat(MAX_CONFIG_STRING_BYTES),
+                        Some("d".repeat(MAX_CONFIG_STRING_BYTES)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let models = big_values("m");
+        let thinking = big_values("t");
+        let options = vec![
+            AcpConfigOption {
+                id: "model".into(),
+                category: Some("model".into()),
+                current: Some(models[0].0.clone()),
+                values: models,
+            },
+            AcpConfigOption {
+                id: "mode".into(),
+                category: Some("mode".into()),
+                current: Some("build".into()),
+                values: vec![("build".into(), "Build".into(), None)],
+            },
+            AcpConfigOption {
+                id: "thought".into(),
+                category: Some("thought_level".into()),
+                current: Some(thinking[0].0.clone()),
+                values: thinking,
+            },
+        ];
+        let catalog = catalog_from_options("cursor", &options).unwrap();
+        assert_eq!(catalog.models.len(), MAX_CONFIG_VALUES);
+        assert_eq!(catalog.modes.len(), 1);
+        assert!(catalog
+            .models
+            .iter()
+            .all(|model| model.thinking_options.is_none()
+                && model.default_thinking_option_id.is_none()));
+        assert_eq!(catalog.incomplete, Some(true));
+        assert!(
+            agents_core::retained_len_capped(&catalog, MAX_CATALOG_RETAINED_BYTES)
+                <= MAX_CATALOG_RETAINED_BYTES
+        );
+
+        // A large but ordinary catalog stays whole: 512
+        // short-named models, one mode, four thinking levels
+        // replicated into every model fit the cap.
+        let options = parse_config_options(&serde_json::json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": "m0", "options":
+                (0..MAX_CONFIG_VALUES).map(|i| serde_json::json!({
+                    "value": format!("m{i}"), "name": format!("M{i}")
+                })).collect::<Vec<_>>()},
+            {"id": "mode", "category": "mode", "currentValue": "build", "options": [
+                {"value": "build", "name": "Build"},
+            ]},
+            {"id": "thought", "category": "thought_level", "currentValue": "low", "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "XHigh"},
+            ]},
+        ]}));
+        let catalog = catalog_from_options("cursor", &options).unwrap();
+        assert_eq!(catalog.models.len(), MAX_CONFIG_VALUES);
+        assert!(catalog.models.iter().all(|model| model
+            .thinking_options
+            .as_ref()
+            .is_some_and(|thinking| thinking.len() == 4)
+            && model.default_thinking_option_id.as_deref() == Some("low")));
+        assert_eq!(catalog.incomplete, Some(false));
+    }
+
+    #[test]
+    fn config_parse_aggregate_cap_prioritizes_catalog_selects() {
+        // Unused selects advertised ahead of the catalog
+        // selects, each at the per-field caps, must not
+        // consume the whole retained budget: model/mode/
+        // thought_level allocate first, total retained bytes
+        // stay capped, and advertised order is preserved.
+        let big_entries = |prefix: &str| {
+            (0..MAX_CONFIG_VALUES)
+                .map(|i| {
+                    serde_json::json!({
+                        "value": format!("{prefix}{i}{}", "v".repeat(1000)),
+                        "name": "l".repeat(MAX_CONFIG_STRING_BYTES),
+                        "description": "d".repeat(MAX_CONFIG_STRING_BYTES),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut config_options: Vec<Value> = (0..8)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("junk{i}"), "category": "junk",
+                    "options": big_entries(&format!("j{i}-")),
+                })
+            })
+            .collect();
+        config_options.push(serde_json::json!({
+            "id": "model", "category": "model", "currentValue": "m1", "options": [
+                {"value": "m1", "name": "M1"},
+                {"value": "m2", "name": "M2"},
+            ],
+        }));
+        config_options.push(serde_json::json!({
+            "id": "mode", "category": "mode", "currentValue": "build", "options": [
+                {"value": "build", "name": "Build"},
+            ],
+        }));
+        config_options.push(serde_json::json!({
+            "id": "thought", "category": "thought_level", "currentValue": "low", "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+            ],
+        }));
+        let options = parse_config_options(&serde_json::json!({"configOptions": config_options}));
+        assert!(
+            config_options_retained_bytes(&options) <= MAX_CONFIG_RETAINED_BYTES,
+            "{} retained",
+            config_options_retained_bytes(&options)
+        );
+        assert_eq!(find_option(&options, "model").unwrap().values.len(), 2);
+        assert_eq!(find_option(&options, "mode").unwrap().values.len(), 1);
+        assert_eq!(find_thought_option(&options).unwrap().values.len(), 2);
+        // Advertised order preserved: junk first, catalog
+        // selects last, as the agent sent them.
+        assert_eq!(options.first().unwrap().id, "junk0");
+        assert_eq!(options.last().unwrap().id, "thought");
+        let catalog = catalog_from_options("cursor", &options).unwrap();
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.incomplete, Some(false));
     }
 
     #[tokio::test]
