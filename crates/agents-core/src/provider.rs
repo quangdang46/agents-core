@@ -1394,6 +1394,173 @@ pub struct ProviderCatalog {
     pub incomplete: Option<bool>,
 }
 
+/// Admission caps for the agent-config inputs a client can
+/// have retained durably on an agent record or a schedule
+/// target (`systemPrompt`, `providerOptions`/`featureValues`,
+/// `mcpServers`). Without them a single create could pin a
+/// frame-sized value (the MCP stdio line cap is 100 MiB) in
+/// the record, clone it on every launch/resume/list, and —
+/// past the 4 MiB state-file cap — be accepted in memory only
+/// to fail its durable write or vanish on restart. Each field
+/// is capped well under [`crate::MAX_STATE_FILE_BYTES`] so a
+/// maximal config still leaves the rest of the record (and a
+/// schedule's prompt plus bounded run history) room to
+/// persist: 256 KiB serialized per field (4x the 64 KiB
+/// metadata/forge-body record budgets, generous for a system
+/// prompt, a Claude `settings` object, or MCP env/headers),
+/// plus a 1 MiB retained-size backstop so a node-dense value
+/// (`[0,0,…]`, two serialized bytes per element) cannot pin
+/// many times its serialized size in memory. Entry counts
+/// mirror the plugin-manifest caps (64 env entries / command
+/// args); the known `providerOptions` sets have at most 12
+/// keys, and 64 MCP servers already spawn 64 processes per
+/// session. Operator-owned provider defaults and daemon
+/// appends are not client config and are not capped here
+/// (the config file has its own cap); legacy records already
+/// on disk still load and resume — only new admission
+/// refuses.
+pub const MAX_SYSTEM_PROMPT_BYTES: usize = 256 * 1024;
+pub const MAX_PROVIDER_OPTIONS_BYTES: usize = 256 * 1024;
+pub const MAX_MCP_SERVERS_BYTES: usize = 256 * 1024;
+/// Retained-size backstop shared by the two object fields
+/// (see [`retained_len_capped`]).
+pub const MAX_AGENT_CONFIG_RETAINED_BYTES: usize = 1024 * 1024;
+pub const MAX_PROVIDER_OPTIONS_ENTRIES: usize = 64;
+pub const MAX_MCP_SERVERS: usize = 64;
+pub const MAX_MCP_SERVER_ARGS: usize = 64;
+/// Per-server `env`/`headers` entry cap.
+pub const MAX_MCP_SERVER_MAP_ENTRIES: usize = 64;
+
+fn check_config_object_caps<T: serde::Serialize>(
+    field: &str,
+    entries: usize,
+    max_entries: usize,
+    value: &T,
+    max_bytes: usize,
+) -> Result<()> {
+    if entries > max_entries {
+        return Err(AgentsError::InvalidConfig(format!(
+            "'{field}' has {entries} entries, over the {max_entries} entry limit"
+        )));
+    }
+    // Capped counting walks, never serialize-to-measure: an
+    // over-limit value must not allocate a second full copy
+    // (or walk past the cap) just to be refused. Values may
+    // carry credentials, so errors name only the field and
+    // the limit, never a key or value.
+    if serialized_len_capped(value, max_bytes) > max_bytes {
+        return Err(AgentsError::InvalidConfig(format!(
+            "'{field}' is over the {max_bytes} byte limit serialized"
+        )));
+    }
+    if retained_len_capped(value, MAX_AGENT_CONFIG_RETAINED_BYTES) > MAX_AGENT_CONFIG_RETAINED_BYTES
+    {
+        return Err(AgentsError::InvalidConfig(format!(
+            "'{field}' retained size is over the \
+             {MAX_AGENT_CONFIG_RETAINED_BYTES} byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Admission caps (above) for one new agent config, shared by
+/// agent creation and schedule-target admission so every
+/// surface (MCP, daemon RPC, CLI) refuses the same oversized
+/// config instead of retaining it durably. `feature_values`
+/// folds under `provider_options` at creation, so when both
+/// are present the folded record must fit the
+/// `providerOptions` caps too — admitting each half under the
+/// cap while their merge is over it would store a schedule
+/// whose every run fails creation. The merge runs only after
+/// each half is individually capped, so its clone is bounded.
+pub fn validate_agent_config_caps(
+    system_prompt: Option<&str>,
+    provider_options: Option<&HashMap<String, Value>>,
+    feature_values: Option<&HashMap<String, Value>>,
+    mcp_servers: Option<&HashMap<String, McpServerConfig>>,
+) -> Result<()> {
+    if let Some(prompt) = system_prompt {
+        if prompt.len() > MAX_SYSTEM_PROMPT_BYTES {
+            return Err(AgentsError::InvalidConfig(format!(
+                "'systemPrompt' is {} bytes, over the \
+                 {MAX_SYSTEM_PROMPT_BYTES} byte limit",
+                prompt.len()
+            )));
+        }
+    }
+    for (field, options) in [
+        ("providerOptions", provider_options),
+        ("featureValues", feature_values),
+    ] {
+        if let Some(options) = options {
+            check_config_object_caps(
+                field,
+                options.len(),
+                MAX_PROVIDER_OPTIONS_ENTRIES,
+                options,
+                MAX_PROVIDER_OPTIONS_BYTES,
+            )?;
+        }
+    }
+    if provider_options.is_some() && feature_values.is_some() {
+        if let Some(merged) = merge_provider_options(feature_values, provider_options) {
+            check_config_object_caps(
+                "providerOptions",
+                merged.len(),
+                MAX_PROVIDER_OPTIONS_ENTRIES,
+                &merged,
+                MAX_PROVIDER_OPTIONS_BYTES,
+            )?;
+        }
+    }
+    if let Some(servers) = mcp_servers {
+        if servers.len() > MAX_MCP_SERVERS {
+            return Err(AgentsError::InvalidConfig(format!(
+                "'mcpServers' has {} entries, over the \
+                 {MAX_MCP_SERVERS} entry limit",
+                servers.len()
+            )));
+        }
+        // Per-server counts before the byte walks: a server
+        // name is client-controlled and unbounded on its own,
+        // so errors name the field, never the server.
+        for server in servers.values() {
+            let (args, map_field, map) = match server {
+                McpServerConfig::Stdio { args, env, .. } => (args.as_ref(), "env", env.as_ref()),
+                McpServerConfig::Http { headers, .. } | McpServerConfig::Sse { headers, .. } => {
+                    (None, "headers", headers.as_ref())
+                }
+            };
+            if let Some(args) = args {
+                if args.len() > MAX_MCP_SERVER_ARGS {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "'mcpServers' server 'args' has {} entries, over the \
+                         {MAX_MCP_SERVER_ARGS} entry limit",
+                        args.len()
+                    )));
+                }
+            }
+            if let Some(map) = map {
+                if map.len() > MAX_MCP_SERVER_MAP_ENTRIES {
+                    return Err(AgentsError::InvalidConfig(format!(
+                        "'mcpServers' server '{map_field}' has {} entries, over the \
+                         {MAX_MCP_SERVER_MAP_ENTRIES} entry limit",
+                        map.len()
+                    )));
+                }
+            }
+        }
+        check_config_object_caps(
+            "mcpServers",
+            servers.len(),
+            MAX_MCP_SERVERS,
+            servers,
+            MAX_MCP_SERVERS_BYTES,
+        )?;
+    }
+    Ok(())
+}
+
 /// Reject a non-blank system prompt for a provider whose
 /// driver has no proven system/developer prompt surface wired
 /// (`supports_system_prompt` is not `Some(true)`). Blank/absent
@@ -2407,6 +2574,124 @@ mod tests {
             .unwrap()
             .get("supportsProviderOptions")
             .is_none());
+    }
+
+    #[test]
+    fn agent_config_caps_bound_durable_inputs() {
+        // Absent/small config passes; each field refuses over
+        // its byte/count cap with the field and limit named,
+        // never a value (options/env may carry credentials).
+        assert!(validate_agent_config_caps(None, None, None, None).is_ok());
+        let at_prompt = "x".repeat(MAX_SYSTEM_PROMPT_BYTES);
+        assert!(validate_agent_config_caps(Some(&at_prompt), None, None, None).is_ok());
+        let over_prompt = "x".repeat(MAX_SYSTEM_PROMPT_BYTES + 1);
+        let err = validate_agent_config_caps(Some(&over_prompt), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("'systemPrompt'"), "{err}");
+        assert!(
+            err.to_string()
+                .contains(&MAX_SYSTEM_PROMPT_BYTES.to_string()),
+            "{err}"
+        );
+
+        let options =
+            |value: Value| -> HashMap<String, Value> { serde_json::from_value(value).unwrap() };
+        // Entry count: at cap passes, one over refuses.
+        let many: HashMap<String, Value> = (0..MAX_PROVIDER_OPTIONS_ENTRIES)
+            .map(|i| (format!("k{i}"), Value::Null))
+            .collect();
+        assert!(validate_agent_config_caps(None, Some(&many), None, None).is_ok());
+        let mut too_many = many.clone();
+        too_many.insert("one-more".into(), Value::Null);
+        let err = validate_agent_config_caps(None, Some(&too_many), None, None).unwrap_err();
+        assert!(err.to_string().contains("'providerOptions'"), "{err}");
+        assert!(err.to_string().contains("entry limit"), "{err}");
+        // Serialized bytes: a single huge string value.
+        let big = options(serde_json::json!({
+            "settings": "x".repeat(MAX_PROVIDER_OPTIONS_BYTES)
+        }));
+        let err = validate_agent_config_caps(None, Some(&big), None, None).unwrap_err();
+        assert!(err.to_string().contains("byte limit serialized"), "{err}");
+        // Node-dense value under the serialized cap still
+        // refuses on retained size: [0,0,…] is two serialized
+        // bytes per element but a full slot per element kept.
+        let dense = options(serde_json::json!({
+            "allowedTools": vec![0; MAX_AGENT_CONFIG_RETAINED_BYTES / 32]
+        }));
+        assert!(
+            serialized_len_capped(&dense, MAX_PROVIDER_OPTIONS_BYTES) <= MAX_PROVIDER_OPTIONS_BYTES
+        );
+        let err = validate_agent_config_caps(None, Some(&dense), None, None).unwrap_err();
+        assert!(err.to_string().contains("retained size"), "{err}");
+        // featureValues is capped under its own name, and the
+        // folded merge must fit too: two halves each under
+        // the cap whose merge is over it refuse as
+        // providerOptions (a schedule storing both would
+        // otherwise fail every run's creation).
+        let half = "x".repeat(MAX_PROVIDER_OPTIONS_BYTES * 3 / 4);
+        let feature = options(serde_json::json!({ "a": half }));
+        let explicit = options(serde_json::json!({ "b": half }));
+        assert!(validate_agent_config_caps(None, None, Some(&feature), None).is_ok());
+        let err =
+            validate_agent_config_caps(None, Some(&explicit), Some(&feature), None).unwrap_err();
+        assert!(err.to_string().contains("'providerOptions'"), "{err}");
+
+        // mcpServers: server count, per-server args/env
+        // counts, and serialized bytes.
+        let stdio = |args: Option<Vec<String>>, env: Option<HashMap<String, String>>| {
+            McpServerConfig::Stdio {
+                command: "docs-mcp".into(),
+                args,
+                env,
+                always_load: None,
+            }
+        };
+        let servers: HashMap<String, McpServerConfig> = (0..MAX_MCP_SERVERS)
+            .map(|i| (format!("s{i}"), stdio(None, None)))
+            .collect();
+        assert!(validate_agent_config_caps(None, None, None, Some(&servers)).is_ok());
+        let mut too_many = servers.clone();
+        too_many.insert("one-more".into(), stdio(None, None));
+        let err = validate_agent_config_caps(None, None, None, Some(&too_many)).unwrap_err();
+        assert!(err.to_string().contains("'mcpServers'"), "{err}");
+        assert!(err.to_string().contains("entry limit"), "{err}");
+        for server in [
+            stdio(Some(vec!["a".into(); MAX_MCP_SERVER_ARGS + 1]), None),
+            stdio(
+                None,
+                Some(
+                    (0..=MAX_MCP_SERVER_MAP_ENTRIES)
+                        .map(|i| (format!("K{i}"), "v".into()))
+                        .collect(),
+                ),
+            ),
+            McpServerConfig::Http {
+                url: "https://example.invalid/mcp".into(),
+                headers: Some(
+                    (0..=MAX_MCP_SERVER_MAP_ENTRIES)
+                        .map(|i| (format!("H{i}"), "v".into()))
+                        .collect(),
+                ),
+                always_load: None,
+            },
+        ] {
+            let one = HashMap::from([("docs".to_string(), server)]);
+            let err = validate_agent_config_caps(None, None, None, Some(&one)).unwrap_err();
+            assert!(err.to_string().contains("entry limit"), "{err}");
+            assert!(!err.to_string().contains("docs"), "{err}");
+        }
+        let big_env = HashMap::from([(
+            "docs".to_string(),
+            stdio(
+                None,
+                Some(HashMap::from([(
+                    "TOKEN".into(),
+                    "x".repeat(MAX_MCP_SERVERS_BYTES),
+                )])),
+            ),
+        )]);
+        let err = validate_agent_config_caps(None, None, None, Some(&big_env)).unwrap_err();
+        assert!(err.to_string().contains("byte limit serialized"), "{err}");
+        assert!(!err.to_string().contains("TOKEN"), "{err}");
     }
 
     #[test]
