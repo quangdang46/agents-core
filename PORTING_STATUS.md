@@ -6,6 +6,103 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 62 (2026-12-23, 8 units stacked on main `391cbe9`,
+  head `a6b7485`, not yet merged): spawned-RPC body clones
+  in the daemon charge retained size against the global
+  and per-physical inbound budgets before cloning
+  (`resource_limit` past either, handler does not run);
+  the MCP stdio writer sheds large lines instead of
+  waiting on its queue budget; plugin hook dispatch
+  concurrency and retained hook results are bounded;
+  plugin stop/restart recheck registration after the
+  lifecycle queue; core joins stop observations in
+  parallel under one aggregate deadline; the CLI daemon
+  client bounds ignored frames cumulatively (10,000
+  frames / 64MiB per call) and accepts null
+  channel-envelope optionals; MCP envelope-probe skip is
+  bounded and MSP ids/cursors are capped; plugin start
+  holds the lifecycle lock across seeding and the latent
+  unbounded store helpers (`load_items`,
+  `list_all`/`load_queues`, `last_assistant_message`)
+  are deprecated with bounded page/tail replacements
+  named. Audit residual L4 is closed by the ignored-frame
+  budget; L5 is narrowed, not closed — the helpers have
+  no production caller and are deprecated, but deletion
+  still waits on the contract vectors that exercise them
+  as oracles. Tests 2141 passed / 0 failed /
+  2 ignored measured full workspace
+  (`cargo test --workspace --locked`) at stack head
+  `a6b7485` before this docs unit; fmt (CI 35-crate list)
+  and clippy workspace `-D warnings` verified with this
+  unit. Real 4-provider gate NOT proven for loop 62:
+  OpenRouter free models hit severe rate limits and no
+  provider key was present in the coordinator env, so
+  this stack ships on unit tests only until the real
+  gate runs; the loop 58-61 waiver (below) does not
+  cover it. Backlog: host-link deadline-exemption
+  ceiling (owner number, below), finish-notification
+  'following' (owner fork, below), L5 helper deletion;
+  owner/design/external list otherwise unchanged.
+- Loops 58-61 held stack (authored 2026-12-19, merged
+  2026-12-23/24 to main `391cbe9`, PR #778-#800): the
+  late loop-58 units (#778-#782), late loop-59 units
+  (#783-#791), loop 60 (#792-#795), and loop 61 (#796,
+  #797, #799, #800) were held by the mechanical ship
+  gate, then shipped under the owner's waiver scoped to
+  that held stack only. The waiver does not cover later
+  batches. Real 4-provider gate is NOT proven for loops
+  45-61; those loops must not be described as real-gate
+  proven. OpenRouter free models were rate-limited
+  (severe 429s, especially on tool calls) and no
+  provider key was present in the coordinator env.
+- Loop 61 (merged PR #796, #797, #799, #800): MCP
+  `notifications/cancelled` covers pending and in-flight
+  requests; host-link exempts the remaining forwardable
+  long RPCs from the call deadline; plugin contribution
+  results and usage-listing retention are capped;
+  `plugin.stop` is gated behind the session authority
+  epoch. The growing host-link deadline-exemption list
+  needs an owner-set ceiling (which RPCs may be exempt,
+  and how many) instead of accreting per loop.
+- Loop 60 (merged PR #792-#795): MCP stdio writer queue
+  is byte-bounded with a single-response cap; retained
+  size is charged in MSP backfill and CLI daemon
+  updates and daemon frames are parse-guarded;
+  observation unsubscribe on archive/replace is bounded
+  and publishes are gated on teardown; docs mark
+  following, terminal, setup, and presence as target
+  contract, not shipped behaviour. Finish-notification
+  'following' remains an owner fork (caller scope,
+  Claude idle-wakeup ingestion, delegated-pending
+  definition, wire exposure, 24h/restart/epoch
+  semantics) — do not invent it.
+- Late loop 59 (merged PR #783-#791): redaction gaps
+  (double-space auth, all cookie pairs, newline values,
+  bare pass/seed); origin cache refuses credential
+  query/fragment/scp passwords and never negative-caches
+  transient git failures; pending observation drain
+  re-reads the registry on the archive lane and JSONL
+  first append fsyncs the parent dir; OpenCode
+  announcement read is pinned across liveness ticks so
+  split writes survive; retained size is charged per
+  node in the timeline mirror, event ring, and turn
+  channel; host-link exempts list reads and agent
+  create/archive/delete from the 30s call deadline;
+  plugin manifests deny fetch-shape/partial-clone git
+  keys and proxy/agent/tool env; forge treats null
+  optional RPC fields as absent and normalizes the
+  pinned GitHub host; docs honesty corrections
+  (provider-key, hub prompt, plugin ls, daemon-client
+  claims).
+- Late loop 58 (merged PR #778-#782): skills sync
+  refuses a symlinked skill directory; plugin error
+  redaction, metadata measure, and config patch size are
+  bounded; refreshing list RPCs spawn, external refresh
+  is single-flight, and the forge origin is cached; git
+  limiter heads are per-lane with targeted wakeups and
+  skills status hashes are cached; OpenCode serve spawns
+  on `--port 0` and the announced endpoint is verified
+  before auth.
 - Loop 59 (2026-12-20/21, merged to main `a9e3d55`
   through PR #760-#774, 15 PRs + docs): fairness/bounds
   completion plus protocol timeline, folding in the
@@ -1246,8 +1343,14 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **1543 passed / 0 failed / 2 ignored** measured loop 47
-  (`cargo test --workspace` on the stacked loop-47 units). Kernel
+- Tests: **2141 passed / 0 failed / 2 ignored**
+  measured loop 62 stack head `a6b7485`
+  (`cargo test --workspace --locked`, full workspace, before
+  the loop-62 docs unit; main `391cbe9` carries loops 58-61).
+  Real 4-provider gate NOT proven loops 45-62 (loops 58-61
+  shipped under the owner's waiver scoped to that held stack;
+  OpenRouter free models rate-limited, no provider key in the
+  coordinator env). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -1658,20 +1761,28 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Loop 59 is merged to main `a9e3d55` (above); the loop-58
-  backlog (timeline batch append, projection global
-  budget, run-result clone — loop 58; receipt retention
-  TTL and connection-fairness thresholds — loop 59 owner
-  defaults) is closed. Remaining: the stretch items
-  (forge `glab`/`tea` explicit-host pinning for facts/PR
-  ops, Gitea `actions_runs` wire, `wss://` private-CA/
-  SPKI, `log.file` sink + rotation, grandfathered queue
-  row pagination), the unit-0 audit residuals L4/L5, the
-  owner-review numbers and open
-  scope questions in the Loop 59 state bullet, and the
-  owner/design list below. Real-agent E2E per unit via
-  OpenRouter free models; no 4-provider dogfood claim
-  beyond the Codex-provider path used.
+- Main is `391cbe9`: loops 58-61 (late loop 58 #778-#782,
+  late loop 59 #783-#791, loop 60 #792-#795, loop 61 #796,
+  #797, #799, #800; authored 2026-12-19, merged
+  2026-12-23/24) shipped under the owner's waiver scoped to
+  that held stack, and loop 62 (8 units, head `a6b7485`,
+  2141 passed / 0 failed / 2 ignored
+  measured full workspace) is stacked on it. Real
+  4-provider gate NOT proven loops 45-62; OpenRouter free
+  models were rate-limited and no provider key was present
+  in the coordinator env. Audit residual L4 is closed
+  (loop 62 ignored-frame budget) and L5 is narrowed
+  (latent unbounded helpers deprecated, no production
+  caller; deletion waits on contract vectors). Remaining:
+  the stretch items (forge `glab`/`tea` explicit-host
+  pinning for facts/PR ops, Gitea `actions_runs` wire,
+  `wss://` private-CA/SPKI, `log.file` sink + rotation,
+  grandfathered queue row pagination), L5 helper deletion,
+  the host-link deadline-exemption ceiling (owner number),
+  finish-notification 'following' (owner fork), the
+  owner-review numbers and open scope questions in the
+  Loop 59 state bullet, and the owner/design list below
+  (unchanged).
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
