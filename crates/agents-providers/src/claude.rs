@@ -999,9 +999,14 @@ impl ClaudeLineMapper {
                 if skip {
                     return out;
                 }
+                // Cap like the alias/owner keys: an oversize id
+                // is not retained in TaskInfo (or re-emitted in
+                // every descriptor) just because the alias
+                // insert refused it.
                 let tool_use_id = frame
                     .get("tool_use_id")
                     .and_then(|v| v.as_str())
+                    .filter(|id| id.len() <= MAX_TASK_ID_BYTES)
                     .map(str::to_string);
                 // Resumed task re-announced: alias the new tool id
                 // to the existing descriptor, keep the first.
@@ -4013,6 +4018,46 @@ fi
         );
         assert!(mapper.tasks.tasks.contains_key("fresh"));
         assert!(!mapper.tasks.tasks.contains_key("t0"));
+    }
+
+    #[test]
+    fn task_tool_call_id_capped_like_alias() {
+        // A 1 MiB tool_use_id was refused as an alias key
+        // but retained verbatim in TaskInfo and re-emitted
+        // in every descriptor frame.
+        let mut mapper = ClaudeLineMapper::new(None);
+        let line = format!(
+            r#"{{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"{}","task_type":"local_agent","description":"work"}}"#,
+            "x".repeat(1024 * 1024)
+        );
+        let events = mapper.feed(&line, "claude", "turn-1");
+        assert_eq!(mapper.tasks.tasks["t1"].tool_call_id, None);
+        assert!(mapper.tasks.aliases.is_empty());
+        let descriptor = events.iter().find_map(|event| match event {
+            AgentStreamEvent::ProviderSubagent { event, .. } if event["kind"] == "descriptor" => {
+                Some(event)
+            }
+            _ => None,
+        });
+        let descriptor = descriptor.expect("descriptor emitted");
+        assert!(
+            descriptor["descriptor"]["toolCallId"].is_null(),
+            "{descriptor}"
+        );
+        // At-cap ids still route and report.
+        let at_cap = "y".repeat(MAX_TASK_ID_BYTES);
+        let line = format!(
+            r#"{{"type":"system","subtype":"task_started","task_id":"t2","tool_use_id":"{at_cap}","task_type":"local_agent","description":"work"}}"#
+        );
+        mapper.feed(&line, "claude", "turn-1");
+        assert_eq!(
+            mapper.tasks.tasks["t2"].tool_call_id.as_deref(),
+            Some(at_cap.as_str())
+        );
+        assert_eq!(
+            mapper.tasks.aliases.get(&at_cap).map(String::as_str),
+            Some("t2")
+        );
     }
 
     #[tokio::test]

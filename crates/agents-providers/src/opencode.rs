@@ -1855,6 +1855,17 @@ pub struct OpenCodeServer {
     /// behind (or resurrect after) shutdown, and shutdown must
     /// not queue behind an in-flight spawn holding `server`.
     shutdown: std::sync::atomic::AtomicBool,
+    /// Install counter: bumped under `server` each time a
+    /// serve child is installed, so a deferred kill can name
+    /// the generation it targeted.
+    generation: AtomicU64,
+    /// Generation a timed-out `kill_child` still owes a kill
+    /// for (0 = none). `ensure_http` honors it before
+    /// returning that generation's child for reuse; a latch
+    /// naming an older generation is stale (that child is
+    /// already gone) and clears without killing its fresh
+    /// replacement.
+    kill_pending_generation: AtomicU64,
 }
 
 impl OpenCodeServer {
@@ -1866,13 +1877,60 @@ impl OpenCodeServer {
             ));
         }
         let mut guard = self.server.lock().await;
+        let generation = self.generation.load(Ordering::SeqCst);
+        let kill_pending = self.kill_pending_generation.load(Ordering::SeqCst);
+        let mut clear_slot = false;
+        let mut honor_kill = false;
         if let Some((http, child, _stderr_tail)) = guard.as_mut() {
             if child.try_wait().ok().flatten().is_none() {
-                let mut http = http.clone();
-                http.directory = Some(cwd.to_string());
-                return Ok(http);
+                if kill_pending != 0 && kill_pending == generation {
+                    // A kill_child that timed out on this lock
+                    // latched this generation: kill it here
+                    // instead of handing the wedged serve back
+                    // out as if the kill had landed.
+                    clear_slot = true;
+                    honor_kill = true;
+                } else {
+                    if kill_pending != 0 {
+                        // Stale latch for an already-replaced
+                        // generation; never kill the fresh
+                        // child for it.
+                        let _ = self.kill_pending_generation.compare_exchange(
+                            kill_pending,
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                    let mut http = http.clone();
+                    http.directory = Some(cwd.to_string());
+                    return Ok(http);
+                }
+            } else {
+                clear_slot = true; // server died; respawn below
+                if kill_pending != 0 {
+                    let _ = self.kill_pending_generation.compare_exchange(
+                        kill_pending,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
             }
-            *guard = None; // server died; respawn below
+        }
+        if clear_slot {
+            if let Some((_http, mut child, _stderr_tail)) = guard.take() {
+                if honor_kill {
+                    crate::process::kill_child_group(&mut child);
+                    let _ = timeout(Duration::from_secs(5), child.wait()).await;
+                    let _ = self.kill_pending_generation.compare_exchange(
+                        kill_pending,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+            }
         }
         // Re-resolve the binary when it was missing at
         // registration (installed since; a bare-name miss is
@@ -1934,6 +1992,19 @@ impl OpenCodeServer {
         http.provider = self.id.clone();
         let mut scoped = http.clone();
         scoped.directory = Some(cwd.to_string());
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let kill_pending = self.kill_pending_generation.load(Ordering::SeqCst);
+        if kill_pending != 0 && kill_pending != generation {
+            // Latched against the previous generation while
+            // this spawn held the lock: that child is gone,
+            // so the latch must not kill this fresh one.
+            let _ = self.kill_pending_generation.compare_exchange(
+                kill_pending,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         *guard = Some((http, child, stderr_tail));
         Ok(scoped)
     }
@@ -1941,13 +2012,47 @@ impl OpenCodeServer {
     /// Kill + reap the serve child without latching shutdown:
     /// a wedged serve (abort unanswered, first-progress
     /// timeout) must not linger unreaped, and the next
-    /// `ensure_http` respawns a fresh one.
-    async fn kill_child(&self) {
-        let guard = tokio::time::timeout(Duration::from_secs(5), self.server.lock()).await;
-        if let Ok(mut guard) = guard {
-            if let Some((_http, mut child, _stderr_tail)) = guard.take() {
-                crate::process::kill_child_group(&mut child);
-                let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    /// `ensure_http` respawns a fresh one. Returns false when
+    /// the server lock stayed held past the timeout (a spawn
+    /// or another kill in flight): the kill is then latched
+    /// against the current generation and honored by
+    /// `ensure_http` before that child is reused, instead of
+    /// silently abandoning the wedged child while callers
+    /// believe it dead.
+    async fn kill_child(&self) -> bool {
+        self.kill_child_with_timeout(Duration::from_secs(5)).await
+    }
+
+    async fn kill_child_with_timeout(&self, lock_timeout: Duration) -> bool {
+        let generation = self.generation.load(Ordering::SeqCst);
+        match tokio::time::timeout(lock_timeout, self.server.lock()).await {
+            Ok(mut guard) => {
+                if let Some((_http, mut child, _stderr_tail)) = guard.take() {
+                    crate::process::kill_child_group(&mut child);
+                    let _ = timeout(Duration::from_secs(5), child.wait()).await;
+                }
+                if generation != 0 {
+                    let _ = self.kill_pending_generation.compare_exchange(
+                        generation,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+                true
+            }
+            Err(_) => {
+                if generation != 0 {
+                    self.kill_pending_generation
+                        .store(generation, Ordering::SeqCst);
+                }
+                eprintln!(
+                    "warning: OpenCode provider '{}' serve kill deferred: \
+                     server lock held past {lock_timeout:?}; kill latched \
+                     for generation {generation} and honored before reuse",
+                    self.id
+                );
+                false
             }
         }
     }
@@ -1955,6 +2060,7 @@ impl OpenCodeServer {
     async fn shutdown(&self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.kill_pending_generation.store(0, Ordering::SeqCst);
         // Never queue behind an in-flight spawn (it holds the
         // lock for the whole startup wait): if the lock is
         // contended, the spawning ensure_http observes the flag
@@ -2039,6 +2145,8 @@ impl OpenCodeClient {
                 missing_env: Mutex::new(Vec::new()),
                 server: tokio::sync::Mutex::new(None),
                 shutdown: std::sync::atomic::AtomicBool::new(false),
+                generation: AtomicU64::new(0),
+                kill_pending_generation: AtomicU64::new(0),
             })),
         }
     }
@@ -6072,6 +6180,8 @@ server.serve_forever()
             missing_env: Mutex::new(vec!["LOOP56_UNSET_KEY".to_string()]),
             server: tokio::sync::Mutex::new(None),
             shutdown: std::sync::atomic::AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            kill_pending_generation: AtomicU64::new(0),
         }));
         let (tx, _rx) = agents_core::agent_event_channel();
         let err = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
@@ -6619,5 +6729,70 @@ server.serve_forever()
             err.contains("could not be resolved") && err.contains("lookup failed"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn kill_child_lock_timeout_latches_and_ensure_honors_it() {
+        // kill_child timing out on the server lock used to
+        // return silently, leaving the wedged serve installed
+        // for the next ensure_http to hand back out. Now it
+        // reports false and latches the generation; ensure
+        // kills that child instead of reusing it, while a
+        // stale latch never kills a fresh replacement.
+        fn spawn_sleep() -> tokio::process::Child {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            crate::process::configure_provider_child(&mut cmd);
+            cmd.spawn().unwrap()
+        }
+        let server = OpenCodeServer {
+            id: "opencode".into(),
+            binary: crate::common::BinarySlot::default(),
+            binary_name: "/nonexistent/opencode-loop64".into(),
+            extra_args: Vec::new(),
+            env: HashMap::new(),
+            env_pass_through: Vec::new(),
+            missing_env: Mutex::new(Vec::new()),
+            server: tokio::sync::Mutex::new(None),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            kill_pending_generation: AtomicU64::new(0),
+        };
+        *server.server.lock().await = Some((
+            OpenCodeHttp::new("127.0.0.1", 1),
+            spawn_sleep(),
+            Arc::new(Mutex::new(String::new())),
+        ));
+        // Lock held (spawn/kill in flight): bounded refusal,
+        // latch set for the installed generation.
+        let held = server.server.lock().await;
+        assert!(
+            !server
+                .kill_child_with_timeout(Duration::from_millis(50))
+                .await
+        );
+        assert_eq!(server.kill_pending_generation.load(Ordering::SeqCst), 1);
+        drop(held);
+        // Next ensure honors the latch: wedged child killed
+        // and slot cleared, then respawn fails on the missing
+        // binary instead of returning the wedged http.
+        let err = server.ensure_http("/tmp").await.unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(server.server.lock().await.is_none());
+        assert_eq!(server.kill_pending_generation.load(Ordering::SeqCst), 0);
+        // A stale latch (older generation) clears without
+        // killing the fresh child.
+        server.generation.store(2, Ordering::SeqCst);
+        server.kill_pending_generation.store(1, Ordering::SeqCst);
+        *server.server.lock().await = Some((
+            OpenCodeHttp::new("127.0.0.1", 1),
+            spawn_sleep(),
+            Arc::new(Mutex::new(String::new())),
+        ));
+        server.ensure_http("/tmp").await.unwrap();
+        assert!(server.server.lock().await.is_some());
+        assert_eq!(server.kill_pending_generation.load(Ordering::SeqCst), 0);
+        assert!(server.kill_child().await);
+        assert!(server.server.lock().await.is_none());
     }
 }
