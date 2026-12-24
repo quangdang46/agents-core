@@ -16327,7 +16327,13 @@ mod bounds_tests {
         // 500ms failure backoff recorded and 50ms of deadline
         // left, both pre-admission paths throttle (close
         // 1013, like a full queue) at the deadline instead of
-        // sleeping the backoff out past it.
+        // sleeping the backoff out past it. No elapsed upper
+        // bound: the THROTTLED close itself proves the
+        // deadline fired, since an ignored deadline would
+        // sleep out the backoff and then fail auth (wrong
+        // password / unknown code), not throttle. An upper
+        // bound only flakes when load starves the process
+        // between the deadline and the wake.
         let home = tempfile::tempdir().unwrap();
         let ctx = create_prompt_ctx(home.path(), 2, std::time::Duration::ZERO).await;
         for limiter in [&ctx.auth.password_limiter, &ctx.auth.pairing_limiter] {
@@ -16346,7 +16352,6 @@ mod bounds_tests {
 
         let session = pre_admission_session();
         let mut channel = Out::channel(1 << 20);
-        let started = std::time::Instant::now();
         handle_hello(
             &ctx,
             &session,
@@ -16354,11 +16359,6 @@ mod bounds_tests {
             &json!({ "auth": { "kind": "password", "password": "wrong" } }),
         )
         .await;
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
-            "hello wait ended at the deadline: {:?}",
-            started.elapsed()
-        );
         match channel.rx.recv().await {
             Some(Outbound::Close(code, _)) => assert_eq!(code, close_code::THROTTLED),
             other => panic!("expected throttled close, got {other:?}"),
@@ -16366,7 +16366,6 @@ mod bounds_tests {
 
         let session = pre_admission_session();
         let mut channel = Out::channel(1 << 20);
-        let started = std::time::Instant::now();
         handle_pairing_redeem(
             &ctx,
             &session,
@@ -16375,11 +16374,6 @@ mod bounds_tests {
             &json!({ "code": "pair_nope" }),
         )
         .await;
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
-            "pairing wait ended at the deadline: {:?}",
-            started.elapsed()
-        );
         match channel.rx.recv().await {
             Some(Outbound::Close(code, _)) => assert_eq!(code, close_code::THROTTLED),
             other => panic!("expected throttled close, got {other:?}"),

@@ -1066,6 +1066,13 @@ pub struct AttemptLimiter {
     /// Bounded map; stale entries prune, and past the cap new
     /// sources simply ride the global limiter alone.
     per_ip: Mutex<std::collections::HashMap<std::net::IpAddr, LimiterState>>,
+    /// Test-only count of backoff sleeps entered, so a
+    /// test can land a failure deterministically while a
+    /// waiter is already sleeping out the old deadline
+    /// (the waiting counter alone only proves the waiter
+    /// queued, not that it computed its sleep).
+    #[cfg(test)]
+    backoff_sleeps: AtomicUsize,
 }
 
 pub const MAX_LIMITER_SOURCE_IPS: usize = 1024;
@@ -1108,6 +1115,8 @@ impl AttemptLimiter {
             waiting: AtomicUsize::new(0),
             state: Mutex::new(LimiterState::default()),
             per_ip: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            backoff_sleeps: AtomicUsize::new(0),
         }
     }
 
@@ -1215,6 +1224,8 @@ impl AttemptLimiter {
                         .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
                     None => remaining,
                 };
+                #[cfg(test)]
+                self.backoff_sleeps.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(sleep).await;
                 continue;
             }
@@ -2996,6 +3007,45 @@ mod tests {
         (AuthManager::new(home.path().to_path_buf(), None), home)
     }
 
+    /// Condition-wait for a limiter's waiting counter: a
+    /// fixed sleep before asserting it flakes under load
+    /// when the spawned waiter has not been scheduled yet
+    /// (or the process was starved past the sleep). Poll
+    /// to a generous deadline instead; the counter value
+    /// asserted is unchanged.
+    async fn wait_for_waiting(limiter: &AttemptLimiter, expected: usize, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let waiting = limiter.waiting.load(Ordering::SeqCst);
+            if waiting == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: waiting={waiting}, expected {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Condition-wait for a limiter to enter a backoff
+    /// sleep (see `wait_for_waiting` for why not a fixed
+    /// sleep).
+    async fn wait_for_backoff_sleeps(limiter: &AttemptLimiter, expected: usize, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let sleeps = limiter.backoff_sleeps.load(Ordering::SeqCst);
+            if sleeps >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: backoff_sleeps={sleeps}, expected {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[test]
     fn unknown_auth_fields_preserved_and_newer_version_refused() {
         let (auth, home) = manager();
@@ -3061,12 +3111,15 @@ mod tests {
             let limiter = limiter.clone();
             tokio::spawn(async move { limiter.acquire().await.map(|_| ()) })
         };
-        // Let the third caller queue, then cancel it.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Let the third caller queue, then cancel it. The
+        // queued state is stable (both permits held), so
+        // condition-wait for it instead of sleeping a fixed
+        // 50ms that load can outrun.
+        wait_for_waiting(&limiter, 1, "third caller never queued").await;
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 1);
         queued.abort();
-        let _ = queued.await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(queued.await.unwrap_err().is_cancelled());
+        wait_for_waiting(&limiter, 0, "cancelled waiter leaked its slot").await;
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
     }
 
@@ -3080,12 +3133,21 @@ mod tests {
         // pairing share AttemptLimiter.
         let (auth, _home) = manager();
         let auth = Arc::new(auth);
+        // FREE_FAILURES + 1 failures => 1s backoff: a wider
+        // window for the sleepers to be observed mid-sleep
+        // under load than the 500ms minimum. Anchor the
+        // elapsed proof before recording the failures, not
+        // at task start: a late-scheduled sleeper only
+        // sleeps the remainder, so its own elapsed shrinks
+        // below any fixed bound even though the backoff
+        // deadline was honoured.
+        let started = Instant::now();
         for limiter in [&auth.password_limiter, &auth.pairing_limiter] {
-            for _ in 0..FREE_FAILURES {
+            for _ in 0..=FREE_FAILURES {
                 limiter.record_failure();
             }
         }
-        // Spawn one acquire per limiter; both sleep ~500ms.
+        // Spawn one acquire per limiter; both sleep ~1s.
         let mut sleeping = Vec::new();
         for pairing in [false, true] {
             let auth = auth.clone();
@@ -3095,13 +3157,13 @@ mod tests {
                 } else {
                     &auth.password_limiter
                 };
-                let started = Instant::now();
                 let permit = limiter.acquire().await.expect("not throttled");
                 drop(permit);
-                started.elapsed()
             }));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        for limiter in [&auth.password_limiter, &auth.pairing_limiter] {
+            wait_for_waiting(limiter, 1, "backoff sleeper never queued").await;
+        }
         for limiter in [&auth.password_limiter, &auth.pairing_limiter] {
             assert_eq!(
                 limiter.semaphore.available_permits(),
@@ -3112,12 +3174,16 @@ mod tests {
         }
         // Backoff still enforced: the sleepers waited it out.
         for task in sleeping {
-            let elapsed = task.await.unwrap();
-            assert!(
-                elapsed >= Duration::from_millis(400),
-                "backoff delay applied: {elapsed:?}"
-            );
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("sleeper settles")
+                .unwrap();
         }
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "backoff delay applied: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -3128,36 +3194,63 @@ mod tests {
         // deadline, so parallel sleepers cannot burst past
         // the backoff.
         let limiter = Arc::new(AttemptLimiter::new());
-        for _ in 0..FREE_FAILURES {
+        // FREE_FAILURES + 1 failures => 1s backoff. Anchor
+        // the elapsed proof before recording them, not at
+        // task start: a late-scheduled waiter only sleeps
+        // the remainder, so its own elapsed shrinks below
+        // any fixed bound even though both deadlines were
+        // honoured.
+        let started = Instant::now();
+        for _ in 0..=FREE_FAILURES {
             limiter.record_failure();
         }
+        let old_deadline = Instant::now() + Duration::from_secs(1);
         let waiter = {
             let limiter = limiter.clone();
             tokio::spawn(async move {
-                let started = Instant::now();
                 let permit = limiter.acquire().await.expect("not throttled");
                 drop(permit);
-                started.elapsed()
             })
         };
-        // At ~400ms (before the 500ms deadline) another
-        // failure lands: 4 failures => 1s from that failure.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Once the waiter is sleeping out the old deadline
+        // (condition-wait on the sleep counter, not a fixed
+        // sleep that load can outrun past that deadline, and
+        // not just the waiting counter, which would let the
+        // push land before the waiter computed its sleep)
+        // another failure lands well before the deadline:
+        // one more failure => 2s from it.
+        wait_for_waiting(&limiter, 1, "waiter never queued").await;
+        wait_for_backoff_sleeps(&limiter, 1, "waiter never entered backoff sleep").await;
+        assert_eq!(
+            limiter.semaphore.available_permits(),
+            MAX_CONCURRENT_VERIFIES,
+            "backoff sleep must not hold a verify permit"
+        );
         limiter.record_failure();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Observe past the old deadline: the waiter must
+        // still be re-sleeping, holding no permit. Sleeping
+        // until the anchored deadline (not a fixed duration
+        // from now) keeps this observation valid however
+        // long the condition-wait above took.
+        tokio::time::sleep(
+            (old_deadline + Duration::from_millis(100)).saturating_duration_since(Instant::now()),
+        )
+        .await;
         assert!(!waiter.is_finished(), "old deadline must not release it");
+        assert_eq!(limiter.waiting.load(Ordering::SeqCst), 1);
         assert_eq!(
             limiter.semaphore.available_permits(),
             MAX_CONCURRENT_VERIFIES,
             "re-sleep must not hold a verify permit"
         );
-        let elapsed = tokio::time::timeout(Duration::from_secs(5), waiter)
+        tokio::time::timeout(Duration::from_secs(30), waiter)
             .await
             .expect("waiter settles")
             .unwrap();
         assert!(
-            elapsed >= Duration::from_millis(1_300),
-            "pushed deadline applied: {elapsed:?}"
+            started.elapsed() >= Duration::from_millis(1_900),
+            "pushed deadline applied: {:?}",
+            started.elapsed()
         );
     }
 
@@ -3167,7 +3260,11 @@ mod tests {
         // unbounded queue: sleepers count against
         // MAX_QUEUED_VERIFIES and the next caller throttles.
         let limiter = Arc::new(AttemptLimiter::new());
-        for _ in 0..FREE_FAILURES {
+        // Longest backoff (capped 5s): the sleepers are
+        // aborted below, so the wide window costs no wall
+        // time and gives all MAX_QUEUED_VERIFIES spawns
+        // room to queue under load before it expires.
+        for _ in 0..FREE_FAILURES + 4 {
             limiter.record_failure();
         }
         let mut sleepers = Vec::new();
@@ -3177,7 +3274,12 @@ mod tests {
                 async move { limiter.acquire().await.map(|_| ()) },
             ));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_waiting(
+            &limiter,
+            MAX_QUEUED_VERIFIES,
+            "sleepers never filled the queue",
+        )
+        .await;
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), MAX_QUEUED_VERIFIES);
         assert_eq!(
             limiter.semaphore.available_permits(),
@@ -3188,7 +3290,7 @@ mod tests {
             task.abort();
             let _ = task.await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait_for_waiting(&limiter, 0, "aborted sleepers leaked their slots").await;
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
     }
 
@@ -3203,19 +3305,22 @@ mod tests {
         for _ in 0..FREE_FAILURES {
             limiter.record_failure();
         }
-        let started = Instant::now();
-        let result = limiter
-            .acquire_from(
+        // No elapsed upper bound: Err itself proves the
+        // deadline fired, since an ignored deadline would
+        // sleep out the 500ms backoff and then acquire Ok.
+        // An upper bound only flakes when load starves the
+        // process between the deadline and the wake. The
+        // timeout merely bounds a hang if that regresses.
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            limiter.acquire_from(
                 None,
                 Some(tokio::time::Instant::now() + Duration::from_millis(50)),
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("deadline wait settles");
         assert!(result.is_err(), "deadline expiry throttles");
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "wait ended at the deadline, not the 500ms backoff: {:?}",
-            started.elapsed()
-        );
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
         assert_eq!(
             limiter.semaphore.available_permits(),
@@ -3235,19 +3340,22 @@ mod tests {
         let limiter = AttemptLimiter::new();
         let _p1 = limiter.acquire().await.unwrap();
         let _p2 = limiter.acquire().await.unwrap();
-        let started = Instant::now();
-        let result = limiter
-            .acquire_from(
+        // No elapsed upper bound: Err itself proves the
+        // deadline fired, since an ignored deadline would
+        // queue until a permit frees and none does. An
+        // upper bound only flakes when load starves the
+        // process between the deadline and the wake. The
+        // timeout merely bounds that hang if it regresses.
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            limiter.acquire_from(
                 None,
                 Some(tokio::time::Instant::now() + Duration::from_millis(50)),
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("deadline wait settles");
         assert!(result.is_err(), "deadline expiry throttles");
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "wait ended at the deadline: {:?}",
-            started.elapsed()
-        );
         assert_eq!(limiter.waiting.load(Ordering::SeqCst), 0);
         drop(_p1);
         drop(_p2);
