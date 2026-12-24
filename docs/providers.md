@@ -256,8 +256,15 @@ Notes:
   `workspace-write`, OpenCode `build`, Pi ignoring the
   selection) while runtime info stamps the requested typo; a
   legacy record carrying a bad mode fails the same way at its
-  next session create/resume. Before the first ACP session
-  advertises its mode select, the catalog publishes `modes: []`
+  next session create/resume. A `set_mode` whose catalog fetch
+  fails refuses with that fetch error instead of treating the
+  failure as an empty catalog that validates nothing, and a
+  session replaced (or a record switched to another provider)
+  while the catalog fetch or the live apply is in flight is
+  never applied to or stamped with the predecessor's selection
+  — the call refuses, explicitly as a live/persisted divergence
+  when the predecessor session already took the mode. Before
+  the first ACP session advertises its mode select, the catalog publishes `modes: []`
   with no `defaultModeId` and `incomplete: true` — including
   with configured models — so a real advertised mode is not
   blocked pre-spawn and no synthetic `default` mode claims a
