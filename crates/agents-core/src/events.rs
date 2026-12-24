@@ -1,7 +1,6 @@
 //! Event bus: the core's fan-out for agent state and stream events.
 //!
-//! Ports the `AgentManager.subscribe` → `AgentManagerEvent` surface from
-//! `docs/paseo-core-boundary.md`:
+//! Ports the `AgentManager.subscribe` → `AgentManagerEvent` surface:
 //! `agent_state`, `agent_removed`, `agent_stream`, `timeline_retirement`,
 //! `provider_subagent`, `background_work`.
 //! Subscribers receive from a byte-weighted broadcast ring; slow

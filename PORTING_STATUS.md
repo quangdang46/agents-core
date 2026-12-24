@@ -6,8 +6,41 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 63 (2026-12-24, 10 units stacked on main `78bf81f`,
-  head `398b8ff`, not yet merged): ACP catalog retained
+- Loop 64 (2026-12-25, 9 units + this docs unit, stacked on
+  main `8cb5ea0`): CI deflakes first — mirror-budget row
+  timestamps are pinned so retained-byte totals stop depending
+  on `Utc::now()` fractional-zero trimming, the CLI contract
+  tests discover their daemon via `daemon-listen.json`, auth
+  limiter counter asserts condition-wait instead of fixed
+  sleeps, and the CLI flock worker tests release on a signal
+  instead of an elapsed bound; then the auth store fails
+  closed when its legacy fallback is unreadable instead of
+  falling through, `set_mode`/`set_model` recheck
+  session/provider and fail closed on catalog errors, plugin
+  settings are charged before the pretty render and serialize
+  errors propagate, the plugin hook queue is bounded by
+  retained bytes and drops stale-epoch jobs, and the Claude
+  task tool id is capped while a deferred OpenCode kill is
+  latched. This docs unit drops the dead
+  `docs/paseo-core-boundary.md` reference, makes config-patch
+  tool-policy error paths echo the spelling used
+  (`agentsTools` canonical, `paseoTools` legacy alias), fixes
+  the PORTING.md crate arithmetic (8 runtime + 27 domain
+  leaves + `agents-protocol` shim = 36, drift-tested), and
+  refreshes these status files. The skills managed-files
+  manifest keeps its `.paseo-managed-files.json` name: renaming
+  it is a separate migration (existing installs must keep
+  being read), recorded in the backlog below, not done here.
+  Real 4-provider gate NOT proven for loop 64 and no waiver
+  is claimed for this batch; the loop 58-61 waiver does not
+  cover it. Backlog remaining: host-link deadline-exemption
+  ceiling (owner number), finish-notification 'following'
+  (owner fork), L5 helper deletion (waits on contract
+  vectors), `.paseo-managed-files.json` rename migration,
+  and the stretch items below; owner/design/external list
+  otherwise unchanged.
+- Loop 63 (2026-12-24, 10 units + docs, merged
+  2026-12-24/25 to main `8cb5ea0`, PR #810-#820): ACP catalog retained
   bytes are aggregate-capped at parse (2 MiB) and catalog
   construction (4 MiB, thinking bundle whole-or-not-at-all,
   dropped entries flag incomplete) instead of multiplying
@@ -47,11 +80,11 @@ this file keeps only facts that are still load-bearing.
   `supportsNativePaseoTools` read as alias. Tests 2165 passed / 0 failed /
   2 ignored measured full workspace
   (`cargo test --workspace --locked`) at stack head
-  `398b8ff` before this docs unit; fmt (CI 35-crate list)
+  `398b8ff` before the loop-63 docs unit; fmt (CI 35-crate list)
   and clippy workspace `-D warnings` verified on every
   loop-63 branch with this unit. Real 4-provider gate
-  NOT proven for loop 63 and no waiver is claimed for
-  this batch; the loop 58-61 waiver does not cover it.
+  NOT proven for loop 63 and no waiver was claimed for
+  that batch; the loop 58-61 waiver does not cover it.
   Backlog unchanged: host-link deadline-exemption
   ceiling (owner number), finish-notification
   'following' (owner fork), L5 helper deletion;
@@ -1395,11 +1428,12 @@ this file keeps only facts that are still load-bearing.
 - Tests: **2165 passed / 0 failed / 2 ignored**
   measured loop 63 stack head `398b8ff`
   (`cargo test --workspace --locked`, full workspace, before
-  the loop-63 docs unit; main `78bf81f` carries loop 62,
-  PR #801-#809). Real 4-provider gate NOT proven loops
-  45-63 (loops 58-61 shipped under the owner's waiver
+  the loop-63 docs unit; loop 63 then merged to main
+  `8cb5ea0`, PR #810-#820, and loop 64 — 9 units + docs —
+  is stacked on it). Real 4-provider gate NOT proven loops
+  45-64 (loops 58-61 shipped under the owner's waiver
   scoped to that held stack; no waiver claimed for loops
-  62-63). Kernel
+  62-64). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -1810,15 +1844,14 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Main is `78bf81f`: loop 62 merged PR #801-#809, loops
-  58-61 (late loop 58 #778-#782, late loop 59 #783-#791,
-  loop 60 #792-#795, loop 61 #796, #797, #799, #800;
-  authored 2026-12-19, merged 2026-12-23/24) shipped
-  under the owner's waiver scoped to that held stack,
-  and loop 63 (10 units, head `398b8ff`, tests 2165
-  passed / 0 failed / 2 ignored measured full workspace) is stacked on it. Real
-  4-provider gate NOT proven loops 45-63; no waiver is
-  claimed for loops 62-63. Audit residual L4 is closed
+- Main is `8cb5ea0`: loop 63 merged PR #810-#820, loop 62
+  merged PR #801-#809, loops 58-61 (late loop 58
+  #778-#782, late loop 59 #783-#791, loop 60 #792-#795,
+  loop 61 #796, #797, #799, #800; authored 2026-12-19,
+  merged 2026-12-23/24) shipped under the owner's waiver
+  scoped to that held stack, and loop 64 (9 units + docs)
+  is stacked on it. Real 4-provider gate NOT proven loops
+  45-64; no waiver is claimed for loops 62-64. Audit residual L4 is closed
   (loop 62 ignored-frame budget) and L5 is narrowed
   (latent unbounded helpers deprecated, no production
   caller; deletion waits on contract vectors). Remaining:
@@ -1826,6 +1859,8 @@ this file keeps only facts that are still load-bearing.
   pinning for facts/PR ops, Gitea `actions_runs` wire,
   `wss://` private-CA/SPKI, `log.file` sink + rotation,
   grandfathered queue row pagination), L5 helper deletion,
+  the `.paseo-managed-files.json` rename migration
+  (separate unit; existing manifests must keep being read),
   the host-link deadline-exemption ceiling (owner number),
   finish-notification 'following' (owner fork), the
   owner-review numbers and open scope questions in the
