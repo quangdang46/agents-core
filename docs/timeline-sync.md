@@ -220,8 +220,13 @@ any entry is parsed), `agentId` and `epoch` are 1–256 bytes,
 `seq` and `retirementCount` are non-negative integers, and the session's subscriptions
 (existing plus new) stay within 1024 — so one malformed entry rejects the request with
 `invalid_request` and attaches nothing. Duplicate `agentId` entries each get their own
-result row; the snapshot/head reads behind them run once per distinct agent. It then
+result row; the head read behind them runs once per distinct agent, and the agent row is
+read only when an entry for that agent could answer `current`. It then
 attaches before it compares, so an entry committed in between arrives live or counts as behind.
+This response, `agent.list`, and `schedule.list` build rows one at a time, charged against
+the socket's remaining outbound budget and the daemon's shared materialization budget: a
+response that cannot fit the outbound budget closes the socket like any oversize frame, and
+a busy shared budget answers retryable `resource_limit` instead of building the full list.
 
 Deviation from the name: attaching is additive only. `set_subscription` never removes a
 subscription and never touches the all-agents (`agentId`-less) subscription from

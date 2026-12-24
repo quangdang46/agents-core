@@ -783,6 +783,77 @@ impl AgentRegistry {
         out
     }
 
+    /// Listing order and child counts without cloning any
+    /// record: the filtered ids in [`Self::list`] order plus
+    /// non-archived child counts keyed by parent id (only
+    /// parents present in the registry are counted — a count
+    /// is only ever read back for a listed agent). A caller
+    /// materializing a bounded response fetches one record at
+    /// a time with [`Self::get`] and can stop early instead
+    /// of cloning every record (each up to the state-file
+    /// cap) before it knows whether the response fits.
+    pub fn listing_entries(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+    ) -> (Vec<String>, HashMap<String, usize>) {
+        let shards: Vec<(String, Arc<Mutex<Shard>>)> = {
+            let state = self
+                .state
+                .read()
+                .expect("agent registry state lock poisoned");
+            state
+                .shards
+                .iter()
+                .map(|(id, shard)| (id.clone(), shard.clone()))
+                .collect()
+        };
+        let known: HashSet<&str> = shards.iter().map(|(id, _)| id.as_str()).collect();
+        let mut entries: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+        let mut child_counts: HashMap<String, usize> = HashMap::new();
+        for (id, shard) in &shards {
+            let shard = shard.lock().expect("agent shard lock poisoned");
+            let record = &shard.record;
+            if !record.is_archived() {
+                if let Some(parent) = record.parent_agent_id() {
+                    if known.contains(parent) {
+                        *child_counts.entry(parent.to_string()).or_default() += 1;
+                    }
+                }
+            }
+            if (include_archived || !record.is_archived())
+                && (include_background || record.background != Some(true))
+            {
+                entries.push((record.updated_at, id.clone()));
+            }
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        (
+            entries.into_iter().map(|(_, id)| id).collect(),
+            child_counts,
+        )
+    }
+
+    /// Non-archived child count for one parent, scanned
+    /// without cloning records ([`Self::children_of`] clones
+    /// every record in the registry to answer this).
+    pub fn children_count(&self, parent_id: &str) -> usize {
+        let shards: Vec<Arc<Mutex<Shard>>> = {
+            let state = self
+                .state
+                .read()
+                .expect("agent registry state lock poisoned");
+            state.shards.values().cloned().collect()
+        };
+        shards
+            .iter()
+            .filter(|shard| {
+                let shard = shard.lock().expect("agent shard lock poisoned");
+                !shard.record.is_archived() && shard.record.parent_agent_id() == Some(parent_id)
+            })
+            .count()
+    }
+
     pub fn list_for_workspace(&self, workspace_id: &str) -> Vec<AgentRecord> {
         let mut out: Vec<AgentRecord> = self
             .all_records()

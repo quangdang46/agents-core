@@ -1726,6 +1726,161 @@ fn send(out: &Out, value: Value) {
     }
 }
 
+/// Outcome of offering one row to [`BoundedRows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowPush {
+    Accepted,
+    /// The row cannot fit the remaining outbound capacity:
+    /// the response could never queue, so the caller trips
+    /// overflow exactly as `send`'s capped serialization of
+    /// the full response would have.
+    OverCapacity,
+    /// The row's retained charge does not fit the shared
+    /// parse/materialization budget right now: the caller
+    /// answers retryable `resource_limit` instead of closing
+    /// the connection for other sockets' work.
+    OverBudget,
+}
+
+/// Charge one materialized value's retained-size estimate
+/// against the shared budget, walking no further than the
+/// budget currently has free. `None` past the budget:
+/// nothing is charged.
+fn charge_retained(budget: &Arc<GlobalInbound>, value: &Value) -> Option<InboundGuard> {
+    let available = budget.budget_bytes().saturating_sub(budget.used_bytes());
+    let retained = agents_core::retained_len_capped(value, available);
+    if retained > available {
+        return None;
+    }
+    budget.try_acquire(retained.max(1))
+}
+
+/// Row-by-row builder for the list-shaped responses
+/// (`agent.list`, `schedule.list`,
+/// `agent.timeline.set_subscription`) whose full
+/// materialization used to dwarf the frame that could ever
+/// queue: up to 10,000 agent rows or 1,024 schedule rows
+/// (each record up to the 4 MiB state-file cap), or 1,024
+/// duplicate subscription results each embedding a full
+/// agent row — GiB of `Value` tree built before `send`'s
+/// capped writer refused it at the 64 MiB outbound budget,
+/// in parallel across connections. Rows are now charged as
+/// they are built, on two accounts:
+///
+/// - serialized bytes against the connection's remaining
+///   outbound capacity (envelope included), so building
+///   stops as soon as the response provably cannot queue;
+/// - retained bytes against the shared parse budget
+///   (`global_inbound`), held until the response has been
+///   serialized by `send`, so parallel list responses
+///   across sockets are bounded in aggregate, not per
+///   socket.
+///
+/// Capacity is a snapshot like `send`'s: a race that shrinks
+/// it is still refused by `send`/`Out::send`, and one that
+/// grows it can overflow a response that would now fit —
+/// the same close the capped writer would have produced a
+/// moment earlier.
+struct BoundedRows {
+    rows: Vec<Value>,
+    guards: Vec<InboundGuard>,
+    budget: Arc<GlobalInbound>,
+    /// Serialized bytes available to the rows and their
+    /// separators: remaining outbound capacity minus the
+    /// empty-rows response envelope.
+    capacity: usize,
+    serialized_used: usize,
+}
+
+impl BoundedRows {
+    fn new(
+        out: &Out,
+        budget: Arc<GlobalInbound>,
+        rpc_name: &str,
+        request_id: Option<&str>,
+        rows_key: &str,
+    ) -> Self {
+        let remaining = out.remaining_capacity();
+        let mut payload = serde_json::Map::new();
+        payload.insert(rows_key.to_string(), Value::Array(Vec::new()));
+        let envelope = agents_core::serialized_len_capped(
+            &rpc_response(rpc_name, request_id, Value::Object(payload)),
+            remaining,
+        );
+        BoundedRows {
+            rows: Vec::new(),
+            guards: Vec::new(),
+            budget,
+            capacity: remaining.saturating_sub(envelope),
+            serialized_used: 0,
+        }
+    }
+
+    /// Serialized row capacity (see `capacity`): a single
+    /// embedded row larger than this can never be part of a
+    /// queueable response.
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn push(&mut self, row: Value) -> RowPush {
+        let separator = usize::from(!self.rows.is_empty());
+        let remaining = self
+            .capacity
+            .saturating_sub(self.serialized_used.saturating_add(separator));
+        let serialized = agents_core::serialized_len_capped(&row, remaining);
+        if serialized > remaining {
+            return RowPush::OverCapacity;
+        }
+        let Some(guard) = charge_retained(&self.budget, &row) else {
+            return RowPush::OverBudget;
+        };
+        self.serialized_used += separator + serialized;
+        self.guards.push(guard);
+        self.rows.push(row);
+        RowPush::Accepted
+    }
+
+    /// Serialize and queue the built response, holding the
+    /// retained charges until `send` has copied the rows
+    /// into the frame text.
+    fn finish(self, out: &Out, rpc_name: &str, request_id: Option<&str>, rows_key: &str) {
+        let BoundedRows { rows, guards, .. } = self;
+        let mut payload = serde_json::Map::new();
+        payload.insert(rows_key.to_string(), Value::Array(rows));
+        send(
+            out,
+            rpc_response(rpc_name, request_id, Value::Object(payload)),
+        );
+        drop(guards);
+    }
+}
+
+/// Settle a [`BoundedRows`] build: queue it, trip overflow
+/// for a response that cannot fit the outbound budget (the
+/// pre-existing outcome for an oversize list), or answer
+/// retryable `resource_limit` when the shared
+/// materialization budget is busy elsewhere.
+fn settle_bounded_rows(
+    rows: BoundedRows,
+    outcome: RowPush,
+    out: &Out,
+    rpc_name: &str,
+    request_id: Option<&str>,
+    rows_key: &str,
+) {
+    match outcome {
+        RowPush::Accepted => rows.finish(out, rpc_name, request_id, rows_key),
+        RowPush::OverCapacity => out.mark_overflowed(),
+        RowPush::OverBudget => err(
+            out,
+            request_id,
+            "resource_limit",
+            "daemon inbound budget exceeded; retry",
+        ),
+    }
+}
+
 fn close(out: &Out, code: u16, reason: &str) {
     let _ = out.send(Outbound::Close(code, reason.to_string()));
 }
@@ -1931,6 +2086,17 @@ fn forge_rpc_gate(msg_type: &str, body: &Value) -> Result<(), String> {
 struct FreshnessSubscription {
     agent_id: String,
     cursor: Option<(String, i64, Option<i64>)>, // (epoch, seq, retirementCount)
+}
+
+/// Per-distinct-agent facts for one
+/// `agent.timeline.set_subscription` answer: the timeline
+/// head, the agent wire row when an entry could answer
+/// `current`, and the row's retained-materialization charge
+/// held until the response is built.
+struct FreshnessFact {
+    head: Option<agents_core::TimelineHeadInfo>,
+    agent_row: Option<Value>,
+    _guard: Option<InboundGuard>,
 }
 
 /// Entry cap for one `agent.timeline.set_subscription` request,
@@ -6520,17 +6686,29 @@ async fn dispatch_admitted_inner(
             let include_background =
                 include_background && session.lock().await.has_capability("background_agents");
             ctx.core.refresh_external_state().await;
-            let agents: Vec<Value> = ctx
-                .core
-                .list_snapshots_async(include_archived, include_background)
-                .await
-                .iter()
-                .map(agent_json)
-                .collect();
-            send(
+            if out.is_dead_or_overflowed() {
+                return;
+            }
+            // Rows are built and charged one at a time
+            // (BoundedRows): cloning every record plus the
+            // full response first let a large registry
+            // materialize GiB before capped serialization
+            // refused the frame at the outbound budget.
+            let mut rows = BoundedRows::new(
                 out,
-                rpc_response("agent.list", request_id, json!({ "agents": agents })),
+                ctx.global_inbound.clone(),
+                "agent.list",
+                request_id,
+                "agents",
             );
+            let mut outcome = RowPush::Accepted;
+            ctx.core
+                .visit_agent_wire_rows(include_archived, include_background, |row| {
+                    outcome = rows.push(row);
+                    outcome == RowPush::Accepted
+                })
+                .await;
+            settle_bounded_rows(rows, outcome, out, "agent.list", request_id, "agents");
         }
         "agent.create.request" => {
             let Some(epoch) = capture_epoch_snapshot(
@@ -8455,39 +8633,106 @@ async fn dispatch_admitted_inner(
                     s.subscriptions.insert(Some(sub.agent_id.clone()));
                 }
             }
-            // Duplicate agentIds each keep their own result row
-            // (cursors may differ), but the snapshot/head reads
-            // behind them run once per distinct agent.
-            let mut facts: HashMap<
-                String,
-                (
-                    Option<agents_core::AgentSnapshot>,
-                    Option<agents_core::TimelineHeadInfo>,
-                ),
-            > = HashMap::new();
-            for sub in &subscriptions {
-                if !facts.contains_key(&sub.agent_id) {
-                    let snapshot = ctx.core.snapshot_async(&sub.agent_id).await;
-                    let head = ctx.core.timeline_head(&sub.agent_id).await;
-                    facts.insert(sub.agent_id.clone(), (snapshot, head));
-                }
+            if out.is_dead_or_overflowed() {
+                return;
             }
-            let mut results = Vec::with_capacity(subscriptions.len());
+            // Duplicate agentIds each keep their own result row
+            // (cursors may differ), but the head/row reads
+            // behind them run once per distinct agent. Rows
+            // are charged as they materialize (BoundedRows):
+            // 1,024 duplicates of one agent used to embed
+            // 1,024 full agent rows — and the facts map held a
+            // full snapshot clone per distinct agent — before
+            // capped serialization refused the frame at the
+            // outbound budget.
+            let mut rows = BoundedRows::new(
+                out,
+                ctx.global_inbound.clone(),
+                "agent.timeline.set_subscription",
+                request_id,
+                "results",
+            );
+            let cursor_matches =
+                |head: &agents_core::TimelineHeadInfo,
+                 cursor: &Option<(String, i64, Option<i64>)>| {
+                    matches!(cursor, Some((epoch, seq, retirement_count))
+                    if head.live_session_loaded
+                        && *epoch == head.epoch
+                        && *seq == head.seq
+                        && retirement_count
+                            .map(|count| count == head.retirement_count)
+                            .unwrap_or(true))
+                };
+            // Per distinct agent: timeline head, plus the
+            // agent wire row and its retained charge when some
+            // entry for the agent could answer `current`
+            // (the only case the row is sent). A `behind`
+            // answer never clones the record.
+            let mut facts: HashMap<String, FreshnessFact> = HashMap::new();
+            // Serialized bytes of distinct agent rows held in
+            // `facts`: each is embedded at least once in the
+            // response, so past the row capacity the response
+            // provably cannot queue.
+            let mut distinct_row_bytes = 0usize;
             for sub in &subscriptions {
-                let (snapshot, head) = facts
+                if facts.contains_key(&sub.agent_id) {
+                    continue;
+                }
+                let head = ctx.core.timeline_head(&sub.agent_id).await;
+                let could_be_current = head.as_ref().is_some_and(|head| {
+                    subscriptions
+                        .iter()
+                        .filter(|entry| entry.agent_id == sub.agent_id)
+                        .any(|entry| cursor_matches(head, &entry.cursor))
+                });
+                let (agent_row, guard) = if could_be_current {
+                    match ctx.core.agent_wire_row_async(&sub.agent_id).await {
+                        Some(row) => {
+                            let remaining = rows.capacity().saturating_sub(distinct_row_bytes);
+                            let serialized = agents_core::serialized_len_capped(&row, remaining);
+                            if serialized > remaining {
+                                out.mark_overflowed();
+                                return;
+                            }
+                            distinct_row_bytes += serialized;
+                            match charge_retained(&ctx.global_inbound, &row) {
+                                Some(guard) => (Some(row), Some(guard)),
+                                None => {
+                                    err(
+                                        out,
+                                        request_id,
+                                        "resource_limit",
+                                        "daemon inbound budget exceeded; retry",
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                facts.insert(
+                    sub.agent_id.clone(),
+                    FreshnessFact {
+                        head,
+                        agent_row,
+                        _guard: guard,
+                    },
+                );
+            }
+            let mut outcome = RowPush::Accepted;
+            for sub in &subscriptions {
+                let FreshnessFact {
+                    head, agent_row, ..
+                } = facts
                     .get(&sub.agent_id)
                     .expect("facts fetched for every subscription");
-                let current = match (snapshot, head, &sub.cursor) {
-                    (Some(_), Some(head), Some((epoch, seq, retirement_count))) => {
-                        head.live_session_loaded
-                            && *epoch == head.epoch
-                            && *seq == head.seq
-                            && retirement_count
-                                .map(|count| count == head.retirement_count)
-                                .unwrap_or(true)
-                    }
-                    _ => false,
-                };
+                let current = agent_row.is_some()
+                    && head
+                        .as_ref()
+                        .is_some_and(|head| cursor_matches(head, &sub.cursor));
                 let mut result = json!({
                     "agentId": sub.agent_id,
                     "status": if current { "current" } else { "behind" },
@@ -8499,19 +8744,22 @@ async fn dispatch_admitted_inner(
                     obj.insert("retirementCount".to_string(), json!(head.retirement_count));
                 }
                 if current {
-                    if let Some(snapshot) = snapshot {
-                        obj.insert("agent".to_string(), agent_json(snapshot));
+                    if let Some(agent_row) = agent_row {
+                        obj.insert("agent".to_string(), agent_row.clone());
                     }
                 }
-                results.push(result);
+                outcome = rows.push(result);
+                if outcome != RowPush::Accepted {
+                    break;
+                }
             }
-            send(
+            settle_bounded_rows(
+                rows,
+                outcome,
                 out,
-                rpc_response(
-                    "agent.timeline.set_subscription",
-                    request_id,
-                    json!({ "results": results }),
-                ),
+                "agent.timeline.set_subscription",
+                request_id,
+                "results",
             );
         }
         "agent.unsubscribe.request" => {
@@ -9793,15 +10041,29 @@ async fn dispatch_admitted_inner(
             // delete lists now instead of at the next tick's
             // fingerprint reload (up to a tick interval stale).
             ctx.core.refresh_external_schedules().await;
-            let schedules = ctx.core.list_schedules().await;
-            send(
+            if out.is_dead_or_overflowed() {
+                return;
+            }
+            // Rows are built and charged one at a time
+            // (BoundedRows), like agent.list: cloning every
+            // schedule plus the full response first let a
+            // large schedule set materialize GiB before
+            // capped serialization refused the frame.
+            let mut rows = BoundedRows::new(
                 out,
-                rpc_response(
-                    "schedule.list",
-                    request_id,
-                    json!({ "schedules": schedules.iter().map(agents_core::schedule_wire_json).collect::<Vec<_>>() }),
-                ),
+                ctx.global_inbound.clone(),
+                "schedule.list",
+                request_id,
+                "schedules",
             );
+            let mut outcome = RowPush::Accepted;
+            ctx.core
+                .visit_schedule_wire_rows(|row| {
+                    outcome = rows.push(row);
+                    outcome == RowPush::Accepted
+                })
+                .await;
+            settle_bounded_rows(rows, outcome, out, "schedule.list", request_id, "schedules");
         }
         "schedule.create.request" => {
             let Some(epoch) = capture_epoch_snapshot(
@@ -12207,6 +12469,75 @@ mod bounds_tests {
         assert!(writer.buf.len() <= 1024, "{}", writer.buf.len());
     }
 
+    #[test]
+    fn bounded_rows_stop_at_capacity_and_charge_budget() {
+        // Regression: agent.list / schedule.list /
+        // set_subscription materialized the full response
+        // (GiB worst case) before capped serialization
+        // refused it. Rows now stop at the remaining
+        // outbound capacity and charge retained bytes
+        // against the shared budget while held.
+        let channel = Out::channel(4096);
+        let budget = GlobalInbound::new(1 << 20);
+        let mut rows = BoundedRows::new(
+            &channel.out,
+            budget.clone(),
+            "agent.list",
+            Some("req-1"),
+            "agents",
+        );
+        let row = json!({ "blob": "x".repeat(1024) });
+        let mut accepted = 0usize;
+        loop {
+            match rows.push(row.clone()) {
+                RowPush::Accepted => accepted += 1,
+                RowPush::OverCapacity => break,
+                RowPush::OverBudget => panic!("roomy budget must not refuse"),
+            }
+            assert!(accepted < 16, "capacity must stop the build");
+        }
+        assert!((1..4).contains(&accepted), "accepted={accepted}");
+        assert_eq!(rows.rows.len(), accepted);
+        assert!(
+            rows.serialized_used <= rows.capacity(),
+            "serialized rows fit the envelope-adjusted capacity"
+        );
+        // Retained charges are held while rows are held and
+        // released with the builder.
+        assert!(budget.used_bytes() > 0);
+        drop(rows);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // A busy shared budget refuses with OverBudget (the
+        // handler answers retryable resource_limit) and
+        // charges nothing for the refused row; duplicate
+        // rows each pay their own charge.
+        let channel = Out::channel(1 << 20);
+        let budget = GlobalInbound::new(8192);
+        let mut rows = BoundedRows::new(
+            &channel.out,
+            budget.clone(),
+            "agent.timeline.set_subscription",
+            Some("req-2"),
+            "results",
+        );
+        let duplicate = json!({ "agentId": "a", "agent": { "blob": "x".repeat(2048) } });
+        assert_eq!(rows.push(duplicate.clone()), RowPush::Accepted);
+        let charged_after_one = budget.used_bytes();
+        assert!(charged_after_one > 2048);
+        let mut outcome = RowPush::Accepted;
+        for _ in 0..8 {
+            outcome = rows.push(duplicate.clone());
+            if outcome != RowPush::Accepted {
+                break;
+            }
+        }
+        assert_eq!(outcome, RowPush::OverBudget);
+        assert!(budget.used_bytes() <= 8192);
+        drop(rows);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
     #[tokio::test]
     async fn rehello_attenuation_intersects_never_widens() {
         let mut session = SessionState {
@@ -14363,6 +14694,200 @@ mod bounds_tests {
         assert_eq!(reply["error"]["code"], "agent_not_found", "{reply}");
         assert_eq!(ctx.global_inbound.used_bytes(), 0);
         assert_eq!(roomy_physical.used_bytes(), 0);
+        let _ = ctx.core.stop().await;
+    }
+
+    #[tokio::test]
+    async fn list_responses_bound_materialization_before_serialization() {
+        // Regression: agent.list, schedule.list, and
+        // agent.timeline.set_subscription materialized the
+        // full response before `send`'s capped writer refused
+        // it at the outbound budget. An oversize list now
+        // trips overflow while building (no frame queued,
+        // charges released), and a busy shared budget
+        // answers retryable resource_limit instead.
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = create_prompt_ctx(home.path(), 64, std::time::Duration::ZERO).await;
+        let session = Arc::new(Mutex::new(SessionState {
+            authenticated: true,
+            permissions: [
+                PERM_WORKSPACE_READ.to_string(),
+                PERM_WORKSPACE_WRITE.to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }));
+
+        async fn dispatch_reply(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            channel: &mut OutChannel,
+            msg_type: &str,
+            body: &Value,
+        ) -> Value {
+            dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), body).await;
+            match tokio::time::timeout(std::time::Duration::from_secs(10), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected {msg_type} reply, got {other:?}"),
+            }
+        }
+        async fn dispatch_overflow(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            channel: &mut OutChannel,
+            msg_type: &str,
+            body: &Value,
+        ) {
+            dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), body).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !*channel.overflow_rx.borrow() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{msg_type} never tripped overflow"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            while let Ok(frame) = channel.rx.try_recv() {
+                assert!(
+                    !matches!(frame, Outbound::Text(_)),
+                    "oversize {msg_type} must not queue a frame: {frame:?}"
+                );
+            }
+        }
+
+        // Two agents with near-cap metadata and three
+        // schedules with large prompts: each list response
+        // is far past an 8 KiB outbound budget.
+        let mut agent_id = String::new();
+        for _ in 0..2 {
+            let mut channel = Out::channel(1 << 20);
+            let created = dispatch_reply(
+                &ctx,
+                &session,
+                &mut channel,
+                "agent.create.request",
+                &json!({
+                    "provider": "mock",
+                    "cwd": home.path().to_string_lossy(),
+                }),
+            )
+            .await;
+            agent_id = created["payload"]["agent"]["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("agent created: {created}"))
+                .to_string();
+            let mut channel = Out::channel(1 << 20);
+            let updated = dispatch_reply(
+                &ctx,
+                &session,
+                &mut channel,
+                "agent.metadata.update.request",
+                &json!({
+                    "agentId": agent_id,
+                    "metadata": { "blob": "x".repeat(60 * 1024) },
+                }),
+            )
+            .await;
+            assert!(
+                updated["payload"]["agent"]["metadata"]["blob"]
+                    .as_str()
+                    .is_some_and(|blob| blob.len() == 60 * 1024),
+                "metadata stored: {updated}"
+            );
+        }
+        for _ in 0..3 {
+            ctx.core
+                .create_schedule(
+                    "x".repeat(64 * 1024),
+                    agents_core::ScheduleCadence::Every { every_ms: 60_000 },
+                    agents_core::ScheduleTarget::Agent {
+                        agent_id: agent_id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut channel = Out::channel(8192);
+        dispatch_overflow(
+            &ctx,
+            &session,
+            &mut channel,
+            "agent.list.request",
+            &json!({}),
+        )
+        .await;
+        let mut channel = Out::channel(8192);
+        dispatch_overflow(
+            &ctx,
+            &session,
+            &mut channel,
+            "schedule.list.request",
+            &json!({}),
+        )
+        .await;
+        // Duplicate subscription entries each keep a result
+        // row; 512 of them overflow an 8 KiB budget while
+        // building, not after materializing all of them.
+        let subscriptions: Vec<Value> = (0..512).map(|_| json!({ "agentId": agent_id })).collect();
+        let mut channel = Out::channel(8192);
+        dispatch_overflow(
+            &ctx,
+            &session,
+            &mut channel,
+            "agent.timeline.set_subscription.request",
+            &json!({ "subscriptions": subscriptions }),
+        )
+        .await;
+
+        // Roomy outbound, tiny shared budget: schedule.list
+        // refuses retryable instead of closing, and the
+        // refused build charges nothing.
+        ctx.global_inbound = GlobalInbound::new(4096);
+        let mut channel = Out::channel(1 << 20);
+        let refused = dispatch_reply(
+            &ctx,
+            &session,
+            &mut channel,
+            "schedule.list.request",
+            &json!({}),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], "resource_limit", "{refused}");
+        assert!(!*channel.overflow_rx.borrow());
+        ctx.global_inbound = GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES);
+
+        // The same lists still answer whole when they fit.
+        let mut channel = Out::channel(1 << 20);
+        let listed = dispatch_reply(
+            &ctx,
+            &session,
+            &mut channel,
+            "schedule.list.request",
+            &json!({}),
+        )
+        .await;
+        assert_eq!(
+            listed["payload"]["schedules"].as_array().map(Vec::len),
+            Some(3),
+            "{listed}"
+        );
+        let mut channel = Out::channel(1 << 20);
+        let listed = dispatch_reply(
+            &ctx,
+            &session,
+            &mut channel,
+            "agent.list.request",
+            &json!({}),
+        )
+        .await;
+        assert_eq!(
+            listed["payload"]["agents"].as_array().map(Vec::len),
+            Some(2),
+            "{listed}"
+        );
         let _ = ctx.core.stop().await;
     }
 
