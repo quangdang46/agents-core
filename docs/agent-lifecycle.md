@@ -120,7 +120,11 @@ into that contract; lifecycle callers do not interpret provider-specific errors.
 
 After an acknowledged interrupt, the manager settles the captured run even when no terminal event
 arrives or the run was still waiting for its provider turn id. The captured run token prevents an
-older cancellation from settling a newer turn. If interruption is rejected or times out, the agent
+older cancellation from settling a newer turn. A Stop captures the session and machine turn it
+aims at and rechecks both after persisting the queue hold and after the provider interrupt: if
+that turn settled and a newer one started during either wait, the Stop reports nothing interrupted
+(or, once the provider cut landed, leaves the newer turn's machine and record alone) instead of
+cancelling the newer turn. If interruption is rejected or times out, the agent
 keeps its active foreground turn and replacement, reload, rewind, and Stop report the failure.
 Accepting new work after an ambiguous interruption would create a split-brain session.
 
@@ -241,8 +245,11 @@ handle before the record or timeline rows move; startup completes a `provider_do
 handle is still valid). Fork journals the new id in the receipt journal (`agent.fork`, scope =
 forked id) before copying the timeline under it with strict appends, and deletes the journal
 after the forked record is published, so a crash or copy failure never exposes a partial
-history. Primary startup reconciles leftover fork journals: no record means the copy never
-published, so the orphan timeline and journal are deleted; a record means only the journal is
+history. The forked record is built from the source record re-read under the source operation
+lock, so a provider switch that lands while the fork queues there forks the post-switch record
+with the post-switch session's handle, never a mix of the two. Primary startup reconciles leftover
+fork journals: no record means the copy never published, so the orphan timeline and journal are
+deleted; a record means only the journal is
 deleted. Secondary/read-only starts never reconcile, because journal-without-record is also
 what a fork still copying in the primary looks like.
 
