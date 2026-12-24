@@ -6,8 +6,58 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 62 (2026-12-23, 8 units stacked on main `391cbe9`,
-  head `a6b7485`, not yet merged): spawned-RPC body clones
+- Loop 63 (2026-12-24, 10 units stacked on main `78bf81f`,
+  head `398b8ff`, not yet merged): ACP catalog retained
+  bytes are aggregate-capped at parse (2 MiB) and catalog
+  construction (4 MiB, thinking bundle whole-or-not-at-all,
+  dropped entries flag incomplete) instead of multiplying
+  per-field caps into ~800 MiB; the plugin response clone
+  pays its retained-size estimate against the shared parse
+  budget before cloning and the guard travels to every
+  issuing surface's cap check; a turn queued at the turn
+  gate rechecks generation/session/machine while queued
+  and after the permit (stop abandons without settle,
+  interrupt/eviction settles canceled, provider never
+  spawns on a closed session); create/fork admission
+  holds the workspace archive lane across the archived
+  recheck and insert, so no active agent strands in an
+  archived workspace; interrupt rechecks its captured
+  session+machine target after the hold persist and the
+  provider await, and fork rereads the source record
+  under the op lock (and again after ensure) instead of
+  building from a pre-lock snapshot; daemon
+  list/subscription responses are built row-by-row,
+  charging serialized bytes against the connection's
+  remaining outbound capacity and retained bytes against
+  the shared budget; host.call charges the params clone
+  against both inbound budgets, moves (never clones) the
+  payload tree into the forwarded frame, and reserves
+  the transport budget before admission/eviction/
+  serialization; MCP agent config inputs retained
+  durably are capped at core admission and MCP
+  validation (256 KiB serialized per field, 1 MiB
+  retained backstop, 64-entry counts); permission and
+  provider session/native ids are byte-capped at 8 KiB
+  (`MAX_PROVIDER_ID_BYTES`, never truncation) across
+  ACP/Codex/OpenCode/Claude/Pi/MSP and core
+  defense-in-depth; dead legacy plugin boundary types
+  (the only `paseo_frame`/`paseo_close` spelling) are
+  deleted and the native-tools wire key serializes as
+  `supportsNativeAgentsTools` with
+  `supportsNativePaseoTools` read as alias. Tests 2165 passed / 0 failed /
+  2 ignored measured full workspace
+  (`cargo test --workspace --locked`) at stack head
+  `398b8ff` before this docs unit; fmt (CI 35-crate list)
+  and clippy workspace `-D warnings` verified on every
+  loop-63 branch with this unit. Real 4-provider gate
+  NOT proven for loop 63 and no waiver is claimed for
+  this batch; the loop 58-61 waiver does not cover it.
+  Backlog unchanged: host-link deadline-exemption
+  ceiling (owner number), finish-notification
+  'following' (owner fork), L5 helper deletion;
+  owner/design/external list otherwise unchanged.
+- Loop 62 (2026-12-23, 8 units + status docs, merged
+  2026-12-24 to main `78bf81f`, PR #801-#809): spawned-RPC body clones
   in the daemon charge retained size against the global
   and per-physical inbound budgets before cloning
   (`resource_limit` past either, handler does not run);
@@ -32,9 +82,8 @@ this file keeps only facts that are still load-bearing.
   as oracles. Tests 2141 passed / 0 failed /
   2 ignored measured full workspace
   (`cargo test --workspace --locked`) at stack head
-  `a6b7485` before this docs unit; fmt (CI 35-crate list)
-  and clippy workspace `-D warnings` verified with this
-  unit. Real 4-provider gate NOT proven for loop 62:
+  `a6b7485` before its docs unit. Real 4-provider gate
+  NOT proven for loop 62:
   OpenRouter free models hit severe rate limits and no
   provider key was present in the coordinator env, so
   this stack ships on unit tests only until the real
@@ -1343,14 +1392,14 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **2141 passed / 0 failed / 2 ignored**
-  measured loop 62 stack head `a6b7485`
+- Tests: **2165 passed / 0 failed / 2 ignored**
+  measured loop 63 stack head `398b8ff`
   (`cargo test --workspace --locked`, full workspace, before
-  the loop-62 docs unit; main `391cbe9` carries loops 58-61).
-  Real 4-provider gate NOT proven loops 45-62 (loops 58-61
-  shipped under the owner's waiver scoped to that held stack;
-  OpenRouter free models rate-limited, no provider key in the
-  coordinator env). Kernel
+  the loop-63 docs unit; main `78bf81f` carries loop 62,
+  PR #801-#809). Real 4-provider gate NOT proven loops
+  45-63 (loops 58-61 shipped under the owner's waiver
+  scoped to that held stack; no waiver claimed for loops
+  62-63). Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -1761,16 +1810,15 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Main is `391cbe9`: loops 58-61 (late loop 58 #778-#782,
-  late loop 59 #783-#791, loop 60 #792-#795, loop 61 #796,
-  #797, #799, #800; authored 2026-12-19, merged
-  2026-12-23/24) shipped under the owner's waiver scoped to
-  that held stack, and loop 62 (8 units, head `a6b7485`,
-  2141 passed / 0 failed / 2 ignored
-  measured full workspace) is stacked on it. Real
-  4-provider gate NOT proven loops 45-62; OpenRouter free
-  models were rate-limited and no provider key was present
-  in the coordinator env. Audit residual L4 is closed
+- Main is `78bf81f`: loop 62 merged PR #801-#809, loops
+  58-61 (late loop 58 #778-#782, late loop 59 #783-#791,
+  loop 60 #792-#795, loop 61 #796, #797, #799, #800;
+  authored 2026-12-19, merged 2026-12-23/24) shipped
+  under the owner's waiver scoped to that held stack,
+  and loop 63 (10 units, head `398b8ff`, tests 2165
+  passed / 0 failed / 2 ignored measured full workspace) is stacked on it. Real
+  4-provider gate NOT proven loops 45-63; no waiver is
+  claimed for loops 62-63. Audit residual L4 is closed
   (loop 62 ignored-frame budget) and L5 is narrowed
   (latent unbounded helpers deprecated, no production
   caller; deletion waits on contract vectors). Remaining:

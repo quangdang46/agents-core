@@ -1,18 +1,68 @@
 # Remaining work
 
-Updated 2026-12-24; main is `391cbe9` (loops 58-61 held
-stack merged PR #778-#800 under the owner's scoped waiver,
-real gate NOT proven loops 45-61) and loop 62 is stacked
-on it (8 units, head `a6b7485`, tests 2141 passed /
-0 failed / 2 ignored measured full
-workspace; see Current state).
+Updated 2026-12-24; main is `78bf81f` (loop 62 merged
+PR #801-#809; loops 58-61 held stack merged PR #778-#800
+under the owner's scoped waiver; real gate NOT proven
+loops 45-62) and loop 63 is stacked on it (10 units,
+head `398b8ff`, tests 2165 passed / 0 failed /
+2 ignored measured full workspace; see Current state).
 Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
-- Loop 62 (2026-12-23, 8 units stacked on main `391cbe9`,
-  head `a6b7485`, not yet merged): spawned-RPC body clones
+- Loop 63 (2026-12-24, 10 units stacked on main `78bf81f`,
+  head `398b8ff`, not yet merged): ACP catalog retained
+  bytes are aggregate-capped at parse (2 MiB) and catalog
+  construction (4 MiB, thinking bundle whole-or-not-at-all,
+  dropped entries flag incomplete) instead of multiplying
+  per-field caps into ~800 MiB; the plugin response clone
+  pays its retained-size estimate against the shared parse
+  budget before cloning and the guard travels to every
+  issuing surface's cap check; a turn queued at the turn
+  gate rechecks generation/session/machine while queued
+  and after the permit (stop abandons without settle,
+  interrupt/eviction settles canceled, provider never
+  spawns on a closed session); create/fork admission
+  holds the workspace archive lane across the archived
+  recheck and insert, so no active agent strands in an
+  archived workspace; interrupt rechecks its captured
+  session+machine target after the hold persist and the
+  provider await, and fork rereads the source record
+  under the op lock (and again after ensure) instead of
+  building from a pre-lock snapshot; daemon
+  list/subscription responses are built row-by-row,
+  charging serialized bytes against the connection's
+  remaining outbound capacity and retained bytes against
+  the shared budget; host.call charges the params clone
+  against both inbound budgets, moves (never clones) the
+  payload tree into the forwarded frame, and reserves
+  the transport budget before admission/eviction/
+  serialization; MCP agent config inputs retained
+  durably are capped at core admission and MCP
+  validation (256 KiB serialized per field, 1 MiB
+  retained backstop, 64-entry counts); permission and
+  provider session/native ids are byte-capped at 8 KiB
+  (`MAX_PROVIDER_ID_BYTES`, never truncation) across
+  ACP/Codex/OpenCode/Claude/Pi/MSP and core
+  defense-in-depth; dead legacy plugin boundary types
+  (the only `paseo_frame`/`paseo_close` spelling) are
+  deleted and the native-tools wire key serializes as
+  `supportsNativeAgentsTools` with
+  `supportsNativePaseoTools` read as alias. Tests 2165 passed / 0 failed /
+  2 ignored measured full workspace
+  (`cargo test --workspace --locked`) at stack head
+  `398b8ff` before this docs unit; fmt (CI 35-crate list)
+  and clippy workspace `-D warnings` verified on every
+  loop-63 branch with this unit. Real 4-provider gate
+  NOT proven for loop 63 and no waiver is claimed for
+  this batch; the loop 58-61 waiver does not cover it.
+  Backlog unchanged: host-link deadline-exemption
+  ceiling (owner number), finish-notification
+  'following' (owner fork), L5 helper deletion;
+  owner/design/external list otherwise unchanged.
+- Loop 62 (2026-12-23, 8 units + status docs, merged
+  2026-12-24 to main `78bf81f`, PR #801-#809): spawned-RPC body clones
   in the daemon charge retained size against the global
   and per-physical inbound budgets before cloning
   (`resource_limit` past either, handler does not run);
@@ -37,9 +87,8 @@ from scratch.
   as oracles. Tests 2141 passed / 0 failed /
   2 ignored measured full workspace
   (`cargo test --workspace --locked`) at stack head
-  `a6b7485` before this docs unit; fmt (CI 35-crate list)
-  and clippy workspace `-D warnings` verified with this
-  unit. Real 4-provider gate NOT proven for loop 62:
+  `a6b7485` before its docs unit. Real 4-provider gate
+  NOT proven for loop 62:
   OpenRouter free models hit severe rate limits and no
   provider key was present in the coordinator env, so
   this stack ships on unit tests only until the real
@@ -1208,19 +1257,18 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Main is `391cbe9` (loops 58-61 held stack, PR #778-#800,
-   shipped under the owner's waiver scoped to that stack;
-   real 4-provider gate NOT proven loops 45-61) and loop 62
-   is stacked on it (8 units, head `a6b7485`, 2141 tests
-   passed / 0 failed / 2 ignored measured
-   full workspace; real gate also not proven for loop 62 —
-   OpenRouter free rate limits, no provider key in the
-   coordinator env). Audit residual L4 is closed (CLI
+   Main is `78bf81f` (loop 62 merged PR #801-#809; loops
+   58-61 held stack PR #778-#800 shipped under the
+   owner's waiver scoped to that stack; real 4-provider
+   gate NOT proven loops 45-62) and loop 63 is stacked
+   on it (10 units, head `398b8ff`, tests 2165 passed /
+   0 failed / 2 ignored measured full workspace; real gate also not proven
+   for loop 63 and no waiver claimed for it). Audit residual L4 is closed (CLI
    ignored-frame budget, loop 62) and L5 is narrowed (latent
    unbounded helpers deprecated, no production caller;
    deletion waits on contract vectors). See Current state
    for the owner-review numbers and open scope questions.
-   Owner items added by loops 60-62: the host-link
+   Owner items added by loops 60-63: the host-link
    deadline-exemption ceiling (owner number) and
    finish-notification 'following' (owner fork); the rest
    of the owner/design/external list is unchanged.
