@@ -286,7 +286,14 @@ host stamps (`pluginId`, `sourceId`, `providerId`, `exposureId`,
 `sessionId`) included: tool, hook, usage report, tunnel
 status/open/close, worktree create/remove/restore, and provider
 status/catalog/session results past the cap fail with `-32000`
-and are not returned to the caller.
+and are not returned to the caller. Hook results retained by a
+direct dispatch also share a 4 MiB aggregate retained-size
+budget (charged per result as invocations complete, in
+completion order, node-dense results charged by retained size
+rather than serialized length): a result that no longer fits
+fails with `-32000` in its slot instead of growing the
+dispatch past the budget. Queued lifecycle delivery retains no
+hook results, so that budget never drops a delivery.
 
 `initialize` result:
 
@@ -736,9 +743,10 @@ typed `plugins_disabled` error (CLI exit `2`), never
   1000th, with the running total. Dispatch during or after
   daemon shutdown refuses instead of respawning the hook worker
   past the shutdown; it works again once a plugin next starts
-  or restarts. Plugins are invoked
-  concurrently within one event, and one plugin's hook failure
-  or slowness does not affect other plugins or client delivery.
+  or restarts. Within one event at most 8 plugins are invoked
+  at a time and the rest queue, so a hook may start after
+  earlier plugins answer; one plugin's hook failure does not
+  affect other plugins or client delivery.
 - `plugin.reload.request` (`agents plugin reload <id>`,
   `daemon.manage`) reloads one plugin: the daemon re-reads
   config.json, refuses a missing/disabled entry, a typo'd

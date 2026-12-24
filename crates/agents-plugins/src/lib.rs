@@ -112,6 +112,23 @@ pub const MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES: usize = MAX_PLUGIN_CONTRIBUT
 /// small and uncharged — one entry per source is the
 /// listing's shape.
 pub const MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+/// Aggregate retained-size budget for one hook dispatch
+/// whose results a caller retains
+/// ([`PluginManager::emit_hook`]): the per-result 1 MiB
+/// serialized cap alone let one dispatch retain one such
+/// result per plugin, and a node-dense result retains many
+/// times its serialized length. Successful results are
+/// charged their retained-size estimate
+/// (`agents_core::retained_len_capped`) as each invocation
+/// completes, in completion order; a result that no longer
+/// fits becomes an error entry in its ordered slot and is
+/// dropped at once. The queued hook worker retains no
+/// results, so it drops each successful value on
+/// completion instead of charging it — delivery itself is
+/// never refused by this budget. Error entries are small
+/// and uncharged — one entry per target plugin is the
+/// dispatch's shape.
+pub const MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Refuse `value` when its serialized form exceeds `cap`
 /// (counted with the capped writer, never allocated to
@@ -1577,25 +1594,33 @@ const MAX_TUNNEL_EXPOSURES: usize = 64;
 /// would instead let every declared source across every
 /// plugin respawn/write at once.
 const MAX_CONCURRENT_USAGE_CHECKS: usize = 8;
+/// Hook invocations in flight at once during one dispatch
+/// (`emit_hook_to_plugins`). Spawning every target at once
+/// cloned the payload per plugin and let every plugin
+/// answer — and retain its result — simultaneously; queued
+/// invocations clone the shared payload and write only
+/// once a slot frees.
+const MAX_CONCURRENT_HOOK_INVOCATIONS: usize = 8;
 
 /// Run `futures` with at most `concurrency` polled at a time
-/// until all finish or `deadline` passes, returning one slot
-/// per input in input order (`None` = unfinished at the
-/// deadline; its future is dropped, never polled again).
-/// Futures are only polled once a slot frees, so a queued
-/// future's side effects (respawn, request write) do not
-/// start early. Polling in place — rather than spawning —
-/// keeps the futures free to borrow the manager.
-/// `on_complete(slot, value)` transforms each value in
-/// completion order before it is retained in its slot, so
-/// a caller with an aggregate retained budget (the usage
-/// listing) drops an over-budget value the moment it
-/// lands instead of accumulating every result first and
-/// trimming afterwards.
+/// until all finish or `deadline` (when given) passes,
+/// returning one slot per input in input order (`None` =
+/// unfinished at the deadline; its future is dropped,
+/// never polled again). Futures are only polled once a
+/// slot frees, so a queued future's side effects (respawn,
+/// request write) do not start early. Polling in place —
+/// rather than spawning — keeps the futures free to borrow
+/// the manager. `on_complete(slot, value)` transforms each
+/// value in completion order before it is retained in its
+/// slot, so a caller with an aggregate retained budget
+/// (the usage listing, a hook dispatch) drops an
+/// over-budget value the moment it lands instead of
+/// accumulating every result first and trimming
+/// afterwards.
 async fn run_bounded_until<Fut, T>(
     futures: Vec<Fut>,
     concurrency: usize,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
     mut on_complete: impl FnMut(usize, T) -> T,
 ) -> Vec<Option<T>>
 where
@@ -1638,7 +1663,12 @@ where
             }
         }
     });
-    let _ = tokio::time::timeout_at(deadline, run).await;
+    match deadline {
+        Some(deadline) => {
+            let _ = tokio::time::timeout_at(deadline, run).await;
+        }
+        None => run.await,
+    }
     results
 }
 
@@ -3526,7 +3556,7 @@ impl PluginManager {
         let results = run_bounded_until(
             checks,
             MAX_CONCURRENT_USAGE_CHECKS,
-            deadline,
+            Some(deadline),
             move |slot, (value, is_report)| {
                 if !is_report {
                     return (value, false);
@@ -4706,8 +4736,15 @@ impl PluginManager {
 
     /// Invoke a lifecycle hook on every running plugin that
     /// declared it and holds the `workspace.read` grant,
-    /// concurrently. Returns per-plugin results; one plugin
-    /// failing or running slow does not stop or delay others.
+    /// with bounded concurrency (8 at a time, the rest
+    /// queued). Returns per-plugin results sorted by
+    /// plugin id; one plugin failing does not stop the
+    /// others. Each result is capped at 1 MiB serialized
+    /// and retained results share one aggregate budget
+    /// ([`MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES`], charged in
+    /// completion order as invocations land): a result that
+    /// no longer fits becomes an error entry in its slot
+    /// instead of growing the dispatch past the budget.
     /// Callers on an event fan-out path must use
     /// [`Self::dispatch_hook`] instead of awaiting this.
     pub async fn emit_hook(&self, hook: &str, payload: Value) -> Vec<(String, Result<Value>)> {
@@ -4717,6 +4754,7 @@ impl PluginManager {
             payload,
             self.request_timeout,
             self.write_timeout,
+            true,
         )
         .await
     }
@@ -6727,15 +6765,29 @@ struct HookJob {
 }
 
 /// Invoke `hook` on every running plugin that declared it and
-/// holds the `workspace.read` grant, concurrently: one slow
-/// plugin does not delay the others. Results are sorted by
-/// plugin id. Ungranted plugins are skipped, not errored.
+/// holds the `workspace.read` grant, with bounded
+/// concurrency ([`MAX_CONCURRENT_HOOK_INVOCATIONS`] at a
+/// time, the rest queued — spawning every target at once
+/// cloned the payload per plugin and retained one result
+/// per plugin). Results are sorted by plugin id. Ungranted
+/// plugins are skipped, not errored. With `retain_results`
+/// the caller keeps the successful values, so they share
+/// the aggregate retained budget
+/// ([`MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES`], charged in
+/// completion order; an over-budget result becomes an
+/// error entry in its slot and is dropped at once).
+/// Without it (the queued worker, which only logs
+/// failures) each successful value is dropped on
+/// completion and replaced by `Null`, so a dispatch never
+/// accumulates results nobody reads and delivery is never
+/// refused by the retained budget.
 async fn emit_hook_to_plugins(
     plugins: &Mutex<BTreeMap<String, Arc<PluginProcess>>>,
     hook: &str,
     payload: Value,
     request_timeout: Duration,
     write_timeout: Duration,
+    retain_results: bool,
 ) -> Vec<(String, Result<Value>)> {
     let processes: Vec<_> = plugins.lock().await.values().cloned().collect();
     let mut targets = Vec::new();
@@ -6752,46 +6804,93 @@ async fn emit_hook_to_plugins(
             targets.push(process);
         }
     }
-    let mut set = JoinSet::new();
-    for process in targets {
-        let hook = hook.to_string();
-        let payload = payload.clone();
-        set.spawn(async move {
-            let result = request_process(
-                &process,
-                "plugin.hook.invoke",
-                json!({ "name": hook, "payload": payload }),
-                request_timeout,
-                write_timeout,
-                None,
-                None,
-            )
-            .await
-            .and_then(|result| {
-                check_serialized_cap(
-                    &process.id,
-                    &result,
-                    MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
-                    -32000,
-                    "hook result exceeds the 1 MiB serialized cap",
-                )?;
-                Ok(result)
-            });
-            (process.id.clone(), result)
-        });
-    }
-    let mut out = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(entry) = joined {
-            out.push(entry);
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    targets.sort_by(|a, b| a.id.cmp(&b.id));
+    // Queued invocations hold only the shared payload; the
+    // per-plugin clone happens inside the future, so it is
+    // made only once a concurrency slot frees and at most
+    // `MAX_CONCURRENT_HOOK_INVOCATIONS` clones (and
+    // in-flight results) exist at once.
+    let hook: Arc<str> = Arc::from(hook);
+    let payload = Arc::new(payload);
+    let invocations: Vec<_> = targets
+        .into_iter()
+        .map(|process| {
+            let hook = hook.clone();
+            let payload = payload.clone();
+            async move {
+                let result = request_process(
+                    &process,
+                    "plugin.hook.invoke",
+                    json!({ "name": &*hook, "payload": (*payload).clone() }),
+                    request_timeout,
+                    write_timeout,
+                    None,
+                    None,
+                )
+                .await
+                .and_then(|result| {
+                    check_serialized_cap(
+                        &process.id,
+                        &result,
+                        MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES,
+                        -32000,
+                        "hook result exceeds the 1 MiB serialized cap",
+                    )?;
+                    Ok(result)
+                });
+                (process.id.clone(), result)
+            }
+        })
+        .collect();
+    // Aggregate retained budget, charged in completion
+    // order as each invocation lands (see
+    // `MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES`): an
+    // over-budget result is replaced by its error entry
+    // and dropped before a queued invocation starts, so
+    // the dispatch accumulates at most the budget plus
+    // the bounded in-flight results — never one near-cap
+    // (and, node-dense, many-times-larger retained)
+    // result per plugin. No total deadline: a queued
+    // invocation still gets its own request timeout once
+    // it starts, as every target did when all ran at once.
+    let mut retained_bytes = 0usize;
+    let results = run_bounded_until(
+        invocations,
+        MAX_CONCURRENT_HOOK_INVOCATIONS,
+        None,
+        move |_slot, (plugin_id, result)| match result {
+            Err(e) => (plugin_id, Err(e)),
+            Ok(_value) if !retain_results => (plugin_id, Ok(Value::Null)),
+            Ok(value) => {
+                let remaining = MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES - retained_bytes;
+                let charged = agents_core::retained_len_capped(&value, remaining);
+                if charged > remaining {
+                    return (
+                        plugin_id.clone(),
+                        Err(PluginError::Rpc {
+                            plugin: plugin_id,
+                            code: -32000,
+                            message: "hook result dropped: dispatch exceeds the 4 MiB \
+                                      aggregate retained cap"
+                                .to_string(),
+                        }),
+                    );
+                }
+                retained_bytes += charged;
+                (plugin_id, Ok(value))
+            }
+        },
+    )
+    .await;
+    results
+        .into_iter()
+        .map(|entry| entry.expect("hook dispatch has no total deadline"))
+        .collect()
 }
 
 /// Bounded hook worker: jobs run one at a time (hook order is
-/// preserved), plugins within a job run concurrently. Failures
+/// preserved), plugins within a job run with bounded
+/// concurrency. Results are not retained — only failures
 /// are logged, never fatal.
 async fn hook_worker(
     plugins: Arc<Mutex<BTreeMap<String, Arc<PluginProcess>>>>,
@@ -6804,6 +6903,7 @@ async fn hook_worker(
             job.payload,
             job.request_timeout,
             job.write_timeout,
+            false,
         )
         .await
         {
@@ -7444,7 +7544,7 @@ mod tests {
     }
 
     const PLUGIN_PY: &str = r#"
-import json, os, subprocess, sys, time
+import fcntl, json, os, subprocess, sys, time
 mode = os.environ.get("PLUGIN_MODE", "echo")
 init_settings = {}
 def send(obj):
@@ -7623,6 +7723,44 @@ for line in sys.stdin:
             open("hook-done", "w").write("1")
         if mode == "big-hook-result":
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"blob":"x"*(1024*1024)}})
+        elif mode == "dense-hook-result":
+            # Shared concurrency counter (its directory rides
+            # the hook payload): record current/peak overlap,
+            # hold the invocation open, then answer a
+            # node-dense result (~40 KiB serialized, ~1.25 MiB
+            # retained-charged).
+            shared = msg["params"]["payload"]["sharedDir"]
+            def read_counter(name):
+                try:
+                    return int(open(os.path.join(shared, name)).read() or 0)
+                except (FileNotFoundError, ValueError):
+                    return 0
+            def bump(delta):
+                with open(os.path.join(shared, "lock"), "a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    current = read_counter("current") + delta
+                    # Compute before opening for write: opening
+                    # truncates, so reading inside the write
+                    # argument would see an empty file.
+                    updates = {"current": current}
+                    if delta > 0:
+                        updates["started"] = read_counter("started") + 1
+                        updates["peak"] = max(read_counter("peak"), current)
+                    for name, value in updates.items():
+                        with open(os.path.join(shared, name), "w") as f:
+                            f.write(str(value))
+            bump(1)
+            # Barrier: hold until 8 invocations have started
+            # (later waves see the total already reached), so
+            # peak overlap is recorded deterministically
+            # instead of depending on process wake-up stagger.
+            deadline = time.time() + 3
+            while read_counter("started") < 8 and time.time() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.8)
+            bump(-1)
+            open("hook-done", "w").write("1")
+            send({"jsonrpc":"2.0","id":msg["id"],"result":[0]*20000})
         else:
             send({"jsonrpc":"2.0","id":msg["id"],"result":{"hook":msg["params"]["name"],"payload":msg["params"]["payload"]}})
     elif method == "plugin.tunnel.status":
@@ -8493,7 +8631,7 @@ for line in sys.stdin:
         let results = run_bounded_until(
             futures,
             MAX_CONCURRENT_USAGE_CHECKS,
-            tokio::time::Instant::now() + Duration::from_secs(10),
+            Some(tokio::time::Instant::now() + Duration::from_secs(10)),
             |_slot, value| value,
         )
         .await;
@@ -8525,7 +8663,7 @@ for line in sys.stdin:
         let results = run_bounded_until(
             futures,
             2,
-            tokio::time::Instant::now() + Duration::from_millis(150),
+            Some(tokio::time::Instant::now() + Duration::from_millis(150)),
             |_slot, value| value,
         )
         .await;
@@ -10217,6 +10355,107 @@ for line in sys.stdin:
             started.elapsed() < Duration::from_millis(1700),
             "hooks ran sequentially: {:?}",
             started.elapsed()
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn emit_hook_bounds_concurrency_and_aggregate_retained_results() {
+        // Twelve plugins each answer a node-dense result
+        // (~40 KiB serialized — far under the per-result
+        // 1 MiB cap — but ~1.25 MiB retained-charged):
+        // spawning/retaining all at once would pin ~15 MiB
+        // charged. At most 8 invocations overlap, retained
+        // results stay within the aggregate budget, and the
+        // excess become aggregate error entries in their
+        // sorted slots.
+        let shared = tempfile::tempdir().unwrap();
+        let payload = json!({"sharedDir": shared.path().display().to_string()});
+        let read_counter = |name: &str| -> usize {
+            std::fs::read_to_string(shared.path().join(name))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let dirs: Vec<_> = (0..12)
+            .map(|i| {
+                write_plugin_with_id(
+                    "dense-hook-result",
+                    &["workspace.read"],
+                    &format!("dense-{i:02}"),
+                )
+            })
+            .collect();
+        let manager = PluginManager::new(None, None);
+        for dir in &dirs {
+            manager.start_plugin(dir.path(), None).await.unwrap();
+        }
+        let results = manager.emit_hook("agent.state", payload.clone()).await;
+        assert_eq!(results.len(), 12);
+        let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+        let expected: Vec<String> = (0..12).map(|i| format!("dense-{i:02}")).collect();
+        assert_eq!(ids, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            read_counter("peak"),
+            MAX_CONCURRENT_HOOK_INVOCATIONS,
+            "hook concurrency was not bounded at the cap"
+        );
+        assert_eq!(read_counter("current"), 0);
+        let retained: Vec<&Value> = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok())
+            .collect();
+        let dropped: Vec<&PluginError> = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().err())
+            .collect();
+        // Each result charges ~1.25 MiB retained, so exactly
+        // three fit the 4 MiB budget — serialized charging
+        // (~40 KiB each) would have retained all twelve.
+        assert_eq!(retained.len(), 3, "{results:?}");
+        assert_eq!(dropped.len(), 9, "{results:?}");
+        assert!(retained.iter().all(|value| {
+            value.as_array().is_some_and(|items| items.len() == 20_000)
+                && agents_core::serialized_len_capped(value, MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES)
+                    < 64 * 1024
+        }));
+        let retained_charged: usize = retained
+            .iter()
+            .map(|value| {
+                agents_core::retained_len_capped(value, MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES)
+            })
+            .sum();
+        assert!(
+            retained_charged <= MAX_PLUGIN_HOOK_LIST_RETAINED_BYTES,
+            "retained {retained_charged} over aggregate cap"
+        );
+        assert!(dropped.iter().all(|err| {
+            matches!(err, PluginError::Rpc { code: -32000, .. })
+                && err.to_string().contains("aggregate retained cap")
+        }));
+
+        // The queued worker retains no results, so the same
+        // dispatch delivers to every plugin instead of
+        // erroring the excess — still at bounded
+        // concurrency.
+        for dir in &dirs {
+            let _ = std::fs::remove_file(dir.path().join("hook-done"));
+        }
+        std::fs::write(shared.path().join("peak"), "0").unwrap();
+        std::fs::write(shared.path().join("started"), "0").unwrap();
+        assert!(manager.dispatch_hook("agent.state", payload));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dirs.iter().all(|dir| dir.path().join("hook-done").exists()) {
+            assert!(
+                Instant::now() < deadline,
+                "queued hook dispatch never reached every plugin"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            read_counter("peak") <= MAX_CONCURRENT_HOOK_INVOCATIONS,
+            "queued hook concurrency exceeded the cap: {}",
+            read_counter("peak")
         );
         manager.shutdown_all().await;
     }
