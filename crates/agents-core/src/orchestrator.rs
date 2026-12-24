@@ -585,7 +585,23 @@ pub fn agent_status_wire(status: AgentStatus) -> &'static str {
 /// keys stay visible. All fields are optional on read for old
 /// clients; new fields may be added here as optional.
 pub fn agent_wire_json(snapshot: &AgentSnapshot) -> serde_json::Value {
-    let r = &snapshot.record;
+    agent_wire_json_parts(
+        &snapshot.record,
+        snapshot.runtime_info.as_ref(),
+        snapshot.pending_permissions,
+        snapshot.children,
+    )
+}
+
+/// [`agent_wire_json`] from borrowed parts, so a listing can
+/// project one cloned record at a time without also cloning
+/// its runtime info into a snapshot first.
+fn agent_wire_json_parts(
+    r: &AgentRecord,
+    runtime_info: Option<&RuntimeInfo>,
+    pending_permissions: usize,
+    children: usize,
+) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "id": r.id,
         "provider": r.provider,
@@ -605,15 +621,15 @@ pub fn agent_wire_json(snapshot: &AgentSnapshot) -> serde_json::Value {
         "archivedAt": r.archived_at,
         "autoArchive": r.auto_archive,
         "background": r.background.unwrap_or(false),
-        "model": snapshot.runtime_info.as_ref().and_then(|i| i.model.clone())
+        "model": runtime_info.and_then(|i| i.model.clone())
             .or_else(|| r.config.as_ref().and_then(|c| c.model.clone())),
         "modeId": r.last_mode_id.clone()
-            .or_else(|| snapshot.runtime_info.as_ref().and_then(|i| i.mode_id.clone()))
+            .or_else(|| runtime_info.and_then(|i| i.mode_id.clone()))
             .or_else(|| r.config.as_ref().and_then(|c| c.mode_id.clone())),
         "parentAgentId": r.parent_agent_id(),
         "providerOptions": r.config.as_ref().and_then(|c| c.feature_values.clone()),
-        "pendingPermissions": snapshot.pending_permissions,
-        "children": snapshot.children,
+        "pendingPermissions": pending_permissions,
+        "children": children,
     });
     crate::redact::redact_secret_values(&mut payload);
     payload
@@ -623,12 +639,7 @@ pub fn agent_wire_json(snapshot: &AgentSnapshot) -> serde_json::Value {
 /// fork results): live counts are zero, runtime info comes from
 /// the record itself.
 pub fn agent_record_wire_json(record: &AgentRecord) -> serde_json::Value {
-    agent_wire_json(&AgentSnapshot {
-        runtime_info: record.runtime_info.clone(),
-        record: record.clone(),
-        pending_permissions: 0,
-        children: 0,
-    })
+    agent_wire_json_parts(record, record.runtime_info.as_ref(), 0, 0)
 }
 
 /// SQLite timeline head plus live-session state, for the daemon's
@@ -7005,6 +7016,76 @@ impl AgentsCore {
             Self::snapshots_from(registry, &pending, include_archived, include_background)
         })
         .await
+    }
+
+    /// Visit agent wire rows ([`agent_wire_json`]) in
+    /// [`AgentsCore::list_snapshots_async`] order, one record
+    /// cloned at a time, until `visit` returns `false`.
+    /// Returns whether every row was visited. The daemon's
+    /// `agent.list` bounds response materialization with
+    /// this: rows are charged as they are built and the visit
+    /// stops at the outbound/budget bound, instead of cloning
+    /// every record (up to [`MAX_AGENTS`], each up to the
+    /// state-file cap) plus the full `Value` response before
+    /// capped serialization refuses it. A record deleted
+    /// mid-visit is skipped and one whose archived/background
+    /// flags flip mid-visit is re-filtered, so the listing is
+    /// per-record current rather than one atomic snapshot —
+    /// the cloned listing had the same property shard by
+    /// shard, over a shorter window.
+    pub async fn visit_agent_wire_rows<F>(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+        mut visit: F,
+    ) -> bool
+    where
+        F: FnMut(serde_json::Value) -> bool + Send,
+    {
+        let pending = self.pending_permission_counts();
+        // Inline like `registry_read` (brief per-shard locks,
+        // no IO); not routed through it because the visitor
+        // borrows the caller's bounded-row builder.
+        let registry = &self.inner.registry;
+        let (ids, child_counts) = registry.listing_entries(include_archived, include_background);
+        for id in ids {
+            let Some(record) = registry.get(&id) else {
+                continue;
+            };
+            if (!include_archived && record.is_archived())
+                || (!include_background && record.background == Some(true))
+            {
+                continue;
+            }
+            let row = agent_wire_json_parts(
+                &record,
+                record.runtime_info.as_ref(),
+                pending.get(&id).copied().unwrap_or(0),
+                child_counts.get(&id).copied().unwrap_or(0),
+            );
+            if !visit(row) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// One agent's wire row ([`agent_wire_json`]), cloning
+    /// only that record: the timeline freshness check used to
+    /// clone a full snapshot per distinct agent (and
+    /// `snapshot_from` cloned every record in the registry
+    /// for the child count) before knowing whether the row
+    /// would even be sent.
+    pub async fn agent_wire_row_async(&self, id: &str) -> Option<serde_json::Value> {
+        let pending = self.pending_permission_counts();
+        let registry = &self.inner.registry;
+        let record = registry.get(id)?;
+        Some(agent_wire_json_parts(
+            &record,
+            record.runtime_info.as_ref(),
+            pending.get(id).copied().unwrap_or(0),
+            registry.children_count(id),
+        ))
     }
 
     /// Per-session MCP servers: operator-configured servers from
@@ -18468,6 +18549,44 @@ impl AgentsCore {
         schedules
     }
 
+    /// Visit schedule wire rows
+    /// ([`crate::schedule::schedule_wire_json`]) in
+    /// [`AgentsCore::list_schedules`] order, one schedule
+    /// cloned at a time, until `visit` returns `false`.
+    /// Returns whether every row was visited. The daemon's
+    /// `schedule.list` bounds response materialization with
+    /// this: rows are charged as they are built and the visit
+    /// stops at the outbound/budget bound, instead of cloning
+    /// every schedule (up to [`MAX_SCHEDULES`], each up to
+    /// the state-file cap) plus the full `Value` response
+    /// before capped serialization refuses it. A schedule
+    /// deleted mid-visit is skipped and one created mid-visit
+    /// is not listed (ids are snapshotted first); an edited
+    /// schedule shows its newer row.
+    pub async fn visit_schedule_wire_rows<F>(&self, mut visit: F) -> bool
+    where
+        F: FnMut(serde_json::Value) -> bool + Send,
+    {
+        let mut keys: Vec<(DateTime<Utc>, String)> = self
+            .inner
+            .schedules
+            .lock()
+            .await
+            .values()
+            .map(|schedule| (schedule.created_at, schedule.id.clone()))
+            .collect();
+        keys.sort();
+        for (_, id) in keys {
+            let Some(schedule) = self.get_schedule(&id).await else {
+                continue;
+            };
+            if !visit(crate::schedule::schedule_wire_json(&schedule)) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub async fn get_schedule(&self, id: &str) -> Option<Schedule> {
         self.inner.schedules.lock().await.get(id).cloned()
     }
@@ -24179,6 +24298,119 @@ mod schedule_safety_tests {
             .map(|s| s.id.clone())
             .collect();
         assert_eq!(listed, ids);
+    }
+
+    #[tokio::test]
+    async fn visit_wire_rows_match_listings_and_stop_early() {
+        // Regression: daemon list responses materialized every
+        // record plus the full `Value` response before capped
+        // serialization refused an oversize frame. The visitors
+        // must yield exactly the listing rows (order, filters,
+        // child counts) one at a time and stop when the
+        // caller's bound refuses a row.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        let base = Utc::now();
+        let seed = |id: &str, updated_secs: i64| {
+            let mut record = AgentRecord::new(
+                id.to_string(),
+                "mock".into(),
+                home.path().to_string_lossy().into_owned(),
+            );
+            record.updated_at = base + chrono::Duration::seconds(updated_secs);
+            record
+        };
+        let parent = seed("parent", 30);
+        let mut child = seed("child", 20);
+        child
+            .labels
+            .insert("agents.parent-agent-id".to_string(), "parent".to_string());
+        let mut archived = seed("archived", 40);
+        archived.archived_at = Some(base);
+        let mut background = seed("background", 50);
+        background.background = Some(true);
+        for record in [parent, child, archived, background] {
+            core.inner.registry.insert(record).unwrap();
+        }
+
+        for (include_archived, include_background) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let expected: Vec<serde_json::Value> = core
+                .list_snapshots_async(include_archived, include_background)
+                .await
+                .iter()
+                .map(agent_wire_json)
+                .collect();
+            let mut visited = Vec::new();
+            let complete = core
+                .visit_agent_wire_rows(include_archived, include_background, |row| {
+                    visited.push(row);
+                    true
+                })
+                .await;
+            assert!(complete);
+            assert_eq!(
+                visited, expected,
+                "include_archived={include_archived} include_background={include_background}"
+            );
+        }
+        // Child count rides the parent row; the single-row
+        // read agrees and misses cleanly.
+        let parent_row = core.agent_wire_row_async("parent").await.unwrap();
+        assert_eq!(parent_row["children"], 1);
+        assert!(core.agent_wire_row_async("no-such-agent").await.is_none());
+
+        // Early stop: the visitor is not called again after
+        // refusing a row, so unvisited records are never
+        // cloned or projected.
+        let mut seen = 0usize;
+        let complete = core
+            .visit_agent_wire_rows(true, true, |_row| {
+                seen += 1;
+                seen < 2
+            })
+            .await;
+        assert!(!complete);
+        assert_eq!(seen, 2);
+
+        // Schedules: same parity and early stop.
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let schedule = core
+                .create_schedule(
+                    "hi".into(),
+                    ScheduleCadence::Every { every_ms: 60_000 },
+                    target(),
+                )
+                .await
+                .unwrap();
+            ids.push(schedule.id);
+        }
+        let expected: Vec<serde_json::Value> = core
+            .list_schedules()
+            .await
+            .iter()
+            .map(crate::schedule::schedule_wire_json)
+            .collect();
+        let mut visited = Vec::new();
+        let complete = core
+            .visit_schedule_wire_rows(|row| {
+                visited.push(row);
+                true
+            })
+            .await;
+        assert!(complete);
+        assert_eq!(visited, expected);
+        let mut seen = 0usize;
+        let complete = core
+            .visit_schedule_wire_rows(|_row| {
+                seen += 1;
+                false
+            })
+            .await;
+        assert!(!complete);
+        assert_eq!(seen, 1);
     }
 
     #[tokio::test]
