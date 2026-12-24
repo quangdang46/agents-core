@@ -667,10 +667,11 @@ fn detach_unknown_or_archived_and_blank_model_or_thinking_rejected() {
         String::from_utf8_lossy(&out.stdout)
     );
     let pid_file = home.path().join(format!("workers/{id}.pid"));
-    for _ in 0..100 {
-        if !pid_file.exists() {
-            break;
-        }
+    // Generous deadline for loaded CI: the worker releases
+    // the pid file on exit, which can lag the settled wait
+    // above when the machine is saturated.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while pid_file.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(!pid_file.exists(), "worker pid file released");
@@ -778,51 +779,26 @@ fn run_turn_error_exits_nonzero_secondary_and_routed() {
     );
 
     // Routed (daemon holds the home): same contract.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = Command::new(env!("CARGO_BIN_EXE_agents"))
         .arg("--home")
         .arg(home.path())
-        .args(["daemon", "start", "--port", &port.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .arg("--daemon-url")
+        .arg(&url)
+        .args([
+            "--json",
+            "run",
+            "write a file",
+            "--provider",
+            "fakeclaude",
+            "--cwd",
+            &cwd,
+        ])
+        .output()
         .unwrap();
-    let url = format!("ws://127.0.0.1:{port}");
-    let mut routed = None;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        // Only once the daemon accepts connections (and holds
-        // the home flock) is `run` the routed path under test.
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            routed = Some(
-                Command::new(env!("CARGO_BIN_EXE_agents"))
-                    .arg("--home")
-                    .arg(home.path())
-                    .arg("--daemon-url")
-                    .arg(&url)
-                    .args([
-                        "--json",
-                        "run",
-                        "write a file",
-                        "--provider",
-                        "fakeclaude",
-                        "--cwd",
-                        &cwd,
-                    ])
-                    .output()
-                    .unwrap(),
-            );
-            break;
-        }
-    }
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let out = routed.expect("daemon came up");
+    let out = routed;
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -847,50 +823,27 @@ fn run_turn_error_exits_nonzero_secondary_and_routed() {
 fn daemon_detach_relays_admission_guidance() {
     let home = TempHome::new();
     let cwd = home.path().to_str().unwrap().to_string();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let routed = Command::new(env!("CARGO_BIN_EXE_agents"))
         .arg("--home")
         .arg(home.path())
-        .args(["daemon", "start", "--port", &port.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .arg("--daemon-url")
+        .arg(&url)
+        .args([
+            "--json",
+            "run",
+            "hi",
+            "--provider",
+            "mock",
+            "--cwd",
+            &cwd,
+            "--detach",
+        ])
+        .output()
         .unwrap();
-    let url = format!("ws://127.0.0.1:{port}");
-    let mut routed = None;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            routed = Some(
-                Command::new(env!("CARGO_BIN_EXE_agents"))
-                    .arg("--home")
-                    .arg(home.path())
-                    .arg("--daemon-url")
-                    .arg(&url)
-                    .args([
-                        "--json",
-                        "run",
-                        "hi",
-                        "--provider",
-                        "mock",
-                        "--cwd",
-                        &cwd,
-                        "--detach",
-                    ])
-                    .output()
-                    .unwrap(),
-            );
-            break;
-        }
-    }
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let out = routed.expect("daemon came up");
+    let out = routed;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -970,20 +923,7 @@ fn run_session_open_failure_settles_turn_failed_local_and_routed() {
     assert_eq!(doc["code"], "turn_failed", "{doc}");
 
     // Routed (daemon holds the home).
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
-        .arg("--home")
-        .arg(home.path())
-        .args(["daemon", "start", "--port", &port.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("ws://127.0.0.1:{port}");
+    let (mut daemon, url) = spawn_daemon(home.path());
     let routed = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_agents"))
             .arg("--home")
@@ -994,26 +934,9 @@ fn run_session_open_failure_settles_turn_failed_local_and_routed() {
             .output()
             .unwrap()
     };
-    let mut bad = None;
-    let mut good = None;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            bad = Some(routed(&bad_args));
-            good = Some(routed(&[
-                "--json",
-                "run",
-                "hi",
-                "--provider",
-                "mock",
-                "--cwd",
-                &cwd,
-            ]));
-            break;
-        }
-    }
-    let out = bad.expect("daemon came up");
+    let bad = routed(&bad_args);
+    let good = routed(&["--json", "run", "hi", "--provider", "mock", "--cwd", &cwd]);
+    let out = bad;
     // The routed agent settled in error too (wait reads the
     // record the daemon persisted). Collect before killing the
     // daemon so a failed assert cannot leak it.
@@ -1044,7 +967,7 @@ fn run_session_open_failure_settles_turn_failed_local_and_routed() {
     assert_eq!(doc["status"], "error", "{doc}");
     assert_eq!(doc["code"], "turn_failed", "{doc}");
     // Good mock routed run still passes.
-    let out = good.expect("daemon came up");
+    let out = good;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1498,72 +1421,49 @@ fn switch_settled_error_and_wait_error_code() {
 
     // Routed switch (daemon holds home): same contract, plus
     // queue-promote of an unknown message is exit 3.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
-        .arg("--home")
-        .arg(home.path())
-        .args(["daemon", "start", "--port", &port.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("ws://127.0.0.1:{port}");
-    let mut results = None;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let run_routed = |args: &[&str]| {
-                Command::new(env!("CARGO_BIN_EXE_agents"))
-                    .arg("--home")
-                    .arg(home.path())
-                    .arg("--daemon-url")
-                    .arg(&url)
-                    .args(args)
-                    .output()
-                    .unwrap()
-            };
-            // Switch back to mock first (settles ok), then to
-            // fakeclaude (settles in error) so the routed switch
-            // is a real cross-provider dispatch.
-            let back = run_routed(&["--json", "switch", &id, "mock", "--prompt", "hi"]);
-            let routed = run_routed(&[
-                "--json",
-                "switch",
-                &id,
-                "fakeclaude",
-                "--prompt",
-                "write a file",
-            ]);
-            let promote = run_routed(&["--json", "queue", "promote", &id, "no-such-message"]);
-            // Routed not-found parity: archive/delete/
-            // workspace/host/plugin unknown ids are exit 3
-            // with the entity code, same as local.
-            let not_found: Vec<(&[&str], &str)> = vec![
-                (&["--json", "archive", "nope"], "agent_not_found"),
-                (&["--json", "delete", "nope"], "agent_not_found"),
-                (
-                    &["--json", "workspace", "archive", "nope"],
-                    "workspace_not_found",
-                ),
-                (&["--json", "host", "probe", "nope"], "host_not_found"),
-                (&["--json", "plugin", "logs", "nope"], "plugin_not_found"),
-            ];
-            let not_found: Vec<(Output, &str)> = not_found
-                .into_iter()
-                .map(|(args, code)| (run_routed(args), code))
-                .collect();
-            results = Some((back, routed, promote, not_found));
-            break;
-        }
-    }
+    let (mut daemon, url) = spawn_daemon(home.path());
+    let run_routed = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agents"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("--daemon-url")
+            .arg(&url)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Switch back to mock first (settles ok), then to
+    // fakeclaude (settles in error) so the routed switch
+    // is a real cross-provider dispatch.
+    let back = run_routed(&["--json", "switch", &id, "mock", "--prompt", "hi"]);
+    let routed = run_routed(&[
+        "--json",
+        "switch",
+        &id,
+        "fakeclaude",
+        "--prompt",
+        "write a file",
+    ]);
+    let promote = run_routed(&["--json", "queue", "promote", &id, "no-such-message"]);
+    // Routed not-found parity: archive/delete/
+    // workspace/host/plugin unknown ids are exit 3
+    // with the entity code, same as local.
+    let not_found: Vec<(&[&str], &str)> = vec![
+        (&["--json", "archive", "nope"], "agent_not_found"),
+        (&["--json", "delete", "nope"], "agent_not_found"),
+        (
+            &["--json", "workspace", "archive", "nope"],
+            "workspace_not_found",
+        ),
+        (&["--json", "host", "probe", "nope"], "host_not_found"),
+        (&["--json", "plugin", "logs", "nope"], "plugin_not_found"),
+    ];
+    let not_found: Vec<(Output, &str)> = not_found
+        .into_iter()
+        .map(|(args, code)| (run_routed(args), code))
+        .collect();
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let (back, routed, promote, not_found) = results.expect("daemon came up");
     assert_eq!(
         back.status.code(),
         Some(0),
@@ -2412,32 +2312,62 @@ fn provider_broken_builtin_and_muse_runnable_json() {
     assert!(doc[0]["error"].as_str().unwrap().contains("'enable'"));
 }
 
+/// Spawn a real daemon on an ephemeral port and wait until
+/// it is discoverable. `--port 0` lets the OS pick the port
+/// at bind time, so parallel tests cannot race over a
+/// probed-then-released free port; the daemon records the
+/// bound address in `daemon-listen.json` at bind (after
+/// taking the home flock and writing the local credential),
+/// so a record naming this child means routed calls reach
+/// this daemon. A stale record from an earlier daemon in
+/// the same home names a different pid and is ignored.
+/// The deadline is generous for loaded CI; a daemon that
+/// exits early fails fast instead of polling to the
+/// deadline. Either failure panics with the daemon's
+/// stderr, captured to a file (a pipe could fill and block
+/// the daemon before it ever binds).
 fn spawn_daemon(home: &std::path::Path) -> (std::process::Child, String) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let stderr_path = home.join("daemon-stderr.log");
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
         .arg("--home")
         .arg(home)
-        .args(["daemon", "start", "--port", &port.to_string()])
+        .args(["daemon", "start", "--port", "0"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap();
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            // Let the daemon finish taking the home flock and
-            // starting plugins before routed calls race it.
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            return (daemon, format!("ws://127.0.0.1:{port}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "daemon exited early ({status}); stderr:\n{}",
+                std::fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
         }
+        if let Ok(text) = std::fs::read_to_string(home.join("daemon-listen.json")) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                if doc["pid"].as_u64() == Some(u64::from(daemon.id())) {
+                    if let Some(listen) = doc["listen"]
+                        .as_str()
+                        .and_then(|listen| listen.parse::<std::net::SocketAddr>().ok())
+                        .filter(|listen| listen.port() != 0)
+                    {
+                        return (daemon, format!("ws://{listen}"));
+                    }
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!(
+                "daemon did not write daemon-listen.json within 120s; stderr:\n{}",
+                std::fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let _ = daemon.kill();
-    let _ = daemon.wait();
-    panic!("daemon did not come up on port {port}");
 }
 
 /// Routed `host add --update` / `host remove` against a real
@@ -5042,20 +4972,7 @@ fn config_and_settings_route_through_daemon_and_fail_closed() {
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let ws = doc["workspaceId"].as_str().unwrap().to_string();
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_agents"))
-        .arg("--home")
-        .arg(home.path())
-        .args(["daemon", "start", "--port", &port.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let url = format!("ws://127.0.0.1:{port}");
+    let (mut daemon, url) = spawn_daemon(home.path());
     let routed = |args: &[&str]| -> Output {
         Command::new(env!("CARGO_BIN_EXE_agents"))
             .arg("--home")
@@ -5066,16 +4983,6 @@ fn config_and_settings_route_through_daemon_and_fail_closed() {
             .output()
             .unwrap()
     };
-    let mut up = false;
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            up = true;
-            break;
-        }
-    }
-    assert!(up, "daemon came up");
     let outputs: Vec<(Vec<String>, Output)> = [
         vec!["--json", "mode", &id, "plan"],
         vec!["--json", "model", &id, "mock-9"],
