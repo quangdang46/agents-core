@@ -286,7 +286,12 @@ host stamps (`pluginId`, `sourceId`, `providerId`, `exposureId`,
 `sessionId`) included: tool, hook, usage report, tunnel
 status/open/close, worktree create/remove/restore, and provider
 status/catalog/session results past the cap fail with `-32000`
-and are not returned to the caller. Hook results retained by a
+and are not returned to the caller. Before that check runs, the
+response clone handed to the requesting surface is charged its
+retained size against the shared parse budget, so pending
+requests cannot accumulate uncharged oversize results; a clone
+that does not fit fails the request with `-32000` and is never
+made. Hook results retained by a
 direct dispatch also share a 4 MiB aggregate retained-size
 budget (charged per result as invocations complete, in
 completion order, node-dense results charged by retained size

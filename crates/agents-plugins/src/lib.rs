@@ -327,6 +327,32 @@ fn charge_plugin_line_parse(
     budget.try_acquire_json(line.as_bytes())
 }
 
+/// A plugin response result cloned out of the reader's parsed
+/// tree, with the retained-byte charge that clone carries.
+/// The reader's parse guard releases when the line is done,
+/// but the clone lives on in the requester's oneshot — and
+/// up to `MAX_PENDING_REQUESTS` such clones can sit there
+/// while their requesters wait to be polled, each holding a
+/// result whose 1 MiB serialized cap is only checked by the
+/// surface that issued the request. Charging the clone's
+/// retained estimate (node-priced, so a dense result under
+/// the serialized cap still pays its expansion) against the
+/// shared parse budget before cloning, and travelling the
+/// guard with the value until the issuing surface has run
+/// its cap check, bounds that retention in total instead of
+/// per pending request. `None` = refused: no clone is made
+/// and the request settles with an error.
+type ChargedPluginResult = (Value, agents_core::parse_budget::ParseGuard);
+
+fn charge_plugin_response_clone(
+    budget: &Arc<agents_core::parse_budget::ParseBudget>,
+    result: &Value,
+) -> Option<ChargedPluginResult> {
+    let charge = agents_core::retained_len_capped(result, budget.budget_bytes());
+    let guard = budget.try_acquire(charge.max(1))?;
+    Some((result.clone(), guard))
+}
+
 #[derive(Clone)]
 struct TokenBucket {
     tokens: f64,
@@ -1864,7 +1890,7 @@ struct TunnelExposure {
 }
 
 struct Pending {
-    tx: oneshot::Sender<std::result::Result<Value, (i64, String)>>,
+    tx: oneshot::Sender<std::result::Result<ChargedPluginResult, (i64, String)>>,
     /// Spawn generation that owns this request; a reader from
     /// an older generation must never resolve it.
     generation: u64,
@@ -2882,8 +2908,12 @@ impl PluginManager {
                             if admitted {
                                 match p.host_callback_slots.clone().try_acquire_owned() {
                                     Ok(permit) => {
-                                        let (p, host, settings) =
-                                            (p.clone(), host.clone(), settings.clone());
+                                        let (p, host, settings, parse_budget) = (
+                                            p.clone(),
+                                            host.clone(),
+                                            settings.clone(),
+                                            parse_budget.clone(),
+                                        );
                                         tokio::spawn(async move {
                                             let _permit = permit;
                                             // The spawned task retains
@@ -2892,7 +2922,13 @@ impl PluginManager {
                                             // charge too.
                                             let _parse_guard = parse_guard;
                                             handle_plugin_line(
-                                                &p, generation, host, settings, &line, parsed,
+                                                &p,
+                                                generation,
+                                                host,
+                                                settings,
+                                                &parse_budget,
+                                                &line,
+                                                parsed,
                                             )
                                             .await;
                                         });
@@ -2951,6 +2987,7 @@ impl PluginManager {
                                 generation,
                                 host.clone(),
                                 settings.clone(),
+                                &parse_budget,
                                 &line,
                                 parsed,
                             )
@@ -2992,8 +3029,11 @@ impl PluginManager {
             process.mark_failed(&error.to_string()).await;
             error
         };
-        let value = match result {
-            Ok(value) => value,
+        // Hold the response charge until declarations are
+        // parsed and capped below; the retained declarations
+        // are bounded by their own 1 MiB total.
+        let (value, _result_guard) = match result {
+            Ok(pair) => pair,
             Err(e) => return Err(fail(e).await),
         };
         if let Err(message) = validate_protocol_version(&process.id, &value) {
@@ -3055,7 +3095,7 @@ impl PluginManager {
         params: Value,
         timeout: Duration,
         authority: Option<&agents_core::AuthorityEpochSnapshot>,
-    ) -> Result<Value> {
+    ) -> Result<ChargedPluginResult> {
         request_process(
             process,
             method,
@@ -3385,7 +3425,7 @@ impl PluginManager {
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         authorize(&Self::current_declarations(&process).await)?;
-        let result = self
+        let (result, _result_guard) = self
             .request(
                 &process,
                 "plugin.tool.call",
@@ -3454,7 +3494,7 @@ impl PluginManager {
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
         authorize(&Self::current_declarations(&process).await)?;
-        let report = self
+        let (report, _result_guard) = self
             .request(
                 &process,
                 "plugin.usage.check",
@@ -3860,7 +3900,7 @@ impl PluginManager {
         let (process, _provider) = self
             .tunnel_provider(plugin_id, provider_id, caller_permissions, authority)
             .await?;
-        let result = self
+        let (result, _result_guard) = self
             .request(
                 &process,
                 "plugin.tunnel.status",
@@ -3962,7 +4002,7 @@ impl PluginManager {
                 armed: true,
             }
         };
-        let result = match self
+        let (result, _result_guard) = match self
             .request(
                 &process,
                 "plugin.tunnel.open",
@@ -3976,7 +4016,7 @@ impl PluginManager {
             )
             .await
         {
-            Ok(result) => result,
+            Ok(pair) => pair,
             Err(error) => {
                 // An epoch refusal is the one error that
                 // proves the open frame was never written:
@@ -4124,9 +4164,11 @@ impl PluginManager {
             )
             .await;
         match result {
-            Ok(result) => {
+            Ok((result, _result_guard)) => {
                 // Closed plugin-side even if stamping the
                 // result then fails: remove before stamping.
+                // The charge holds through the stamp's cap
+                // check, then releases with this arm.
                 claim.settle_remove();
                 Self::stamp_tunnel_result(plugin_id, provider_id, Some(exposure_id), result)
             }
@@ -4244,7 +4286,7 @@ impl PluginManager {
         } else {
             self.request_timeout
         };
-        let result = self
+        let (result, _result_guard) = self
             .request(&process, method, params, timeout, authority)
             .await?;
         let mut result = match result {
@@ -4592,7 +4634,7 @@ impl PluginManager {
         // Worktree create/remove/restore does filesystem/git
         // work that routinely outlives the prompt deadline;
         // the CLI already allows these calls 600s routed.
-        let result = self
+        let (result, _result_guard) = self
             .request(
                 &process,
                 method,
@@ -5915,6 +5957,12 @@ fn check_authority(
     Ok(())
 }
 
+/// Issue one host->plugin request and await its response.
+/// The returned guard charges the result clone's retained
+/// bytes (see `charge_plugin_response_clone`): the caller
+/// holds it until its surface's serialized cap check has
+/// run, so an oversize result is charged for exactly as
+/// long as it is retained.
 async fn request_process(
     process: &Arc<PluginProcess>,
     method: &str,
@@ -5923,7 +5971,7 @@ async fn request_process(
     write_timeout: Duration,
     generation: Option<u64>,
     authority: Option<&agents_core::AuthorityEpochSnapshot>,
-) -> Result<Value> {
+) -> Result<ChargedPluginResult> {
     let stdin_present = process
         .stdin
         .lock()
@@ -6970,7 +7018,10 @@ async fn emit_hook_to_plugins(
                     None,
                 )
                 .await
-                .and_then(|result| {
+                .and_then(|(result, _result_guard)| {
+                    // Charge holds through the cap check; the
+                    // dispatch's aggregate retained budget
+                    // accounts the result from here.
                     check_serialized_cap(
                         &process.id,
                         &result,
@@ -7395,6 +7446,7 @@ async fn handle_plugin_line(
     generation: u64,
     host: Option<Arc<dyn PluginHost>>,
     settings: Option<PluginSettingsStore>,
+    parse_budget: &Arc<agents_core::parse_budget::ParseBudget>,
     line: &str,
     parsed: Option<Value>,
 ) {
@@ -7643,9 +7695,27 @@ async fn handle_plugin_line(
                 );
                 let _ = pending.tx.send(Err((code, message)));
             } else {
-                let _ = pending
-                    .tx
-                    .send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));
+                // Charge the clone's retained bytes before
+                // cloning it out of the parsed tree: past
+                // this send the result sits in the
+                // requester's oneshot, outside the reader's
+                // parse guard, until that surface runs its
+                // 1 MiB cap check (see
+                // `charge_plugin_response_clone`). Refusal
+                // settles the request with an error and
+                // clones nothing.
+                let result = value.get("result").unwrap_or(&Value::Null);
+                match charge_plugin_response_clone(parse_budget, result) {
+                    Some(pair) => {
+                        let _ = pending.tx.send(Ok(pair));
+                    }
+                    None => {
+                        let _ = pending.tx.send(Err((
+                            -32000,
+                            "plugin response retained bytes exceeded shared budget".to_string(),
+                        )));
+                    }
+                }
             }
         }
     }
@@ -7682,6 +7752,70 @@ mod tests {
         assert!(text_guard.charged_bytes() < text.len() * 3);
         drop(text_guard);
         drop(first);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn plugin_response_clone_is_charged_before_retention() {
+        // The result clone sent to a pending requester used
+        // to leave the reader uncharged: up to
+        // MAX_PENDING_REQUESTS oversize clones could sit in
+        // oneshots awaiting their surface's 1 MiB cap check.
+        // Now the clone pays its retained estimate against
+        // the shared budget before it is made, the guard
+        // travels with it, and a clone that does not fit
+        // settles the request with an error instead.
+        async fn respond(
+            process: &Arc<PluginProcess>,
+            budget: &Arc<agents_core::parse_budget::ParseBudget>,
+            id: u64,
+            result: Value,
+        ) -> std::result::Result<ChargedPluginResult, (i64, String)> {
+            let (tx, rx) = oneshot::channel();
+            process
+                .lock_pending()
+                .insert(id, Pending { tx, generation: 1 });
+            let envelope = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            handle_plugin_line(process, 1, None, None, budget, "", Some(envelope)).await;
+            rx.await.expect("response settles the pending request")
+        }
+
+        let process = test_process();
+        let budget = agents_core::parse_budget::ParseBudget::new(6 * 1024 * 1024);
+        let big = json!({ "blob": "x".repeat(4 * 1024 * 1024) });
+        let (value, guard) = respond(&process, &budget, 7, big.clone())
+            .await
+            .expect("first oversize clone fits the budget");
+        // The reader's tree is gone; the charge is the
+        // retained clone's alone, held by the requester.
+        assert!(budget.used_bytes() > 4 * 1024 * 1024);
+        let charged = budget.used_bytes();
+        let err = respond(&process, &budget, 8, big)
+            .await
+            .expect_err("second retained clone exceeds the budget");
+        assert_eq!(err.0, -32000);
+        assert!(err.1.contains("retained bytes"), "{}", err.1);
+        assert_eq!(
+            budget.used_bytes(),
+            charged,
+            "refusal cloned/charged nothing"
+        );
+        drop(guard);
+        drop(value);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Node-dense but under the 1 MiB serialized cap: the
+        // retained charge prices the expansion, so it is
+        // refused where a serialized check would pass it.
+        let dense = Value::Array(vec![json!(0); 100_000]);
+        assert!(
+            agents_core::serialized_len_capped(&dense, MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES)
+                <= MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES
+        );
+        let err = respond(&process, &budget, 9, dense)
+            .await
+            .expect_err("dense clone exceeds the retained budget");
+        assert_eq!(err.0, -32000);
         assert_eq!(budget.used_bytes(), 0);
     }
 
