@@ -711,6 +711,7 @@ impl<S> ForgeRegistry<S> {
 }
 
 /// A minimal service handle used by the registry tests below.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DummyForgeService {
     pub forge: &'static str,
