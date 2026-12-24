@@ -229,7 +229,11 @@ impl Transaction {
         // Atomic: a torn manifest reads as foreign/corrupt in
         // recovery, which would strand the transaction dir and
         // its stale backup for the next begin to trip over.
-        let text = serde_json::to_string_pretty(&self.manifest).unwrap_or_default();
+        // Propagate a serialize failure instead of writing
+        // an empty manifest as success: recovery reads an
+        // empty/corrupt manifest as foreign and strands the
+        // transaction dir (see above).
+        let text = serde_json::to_string_pretty(&self.manifest)?;
         agents_fs::atomic_file::write_file_atomic_private(
             &self.dir.join("transaction.json"),
             text.as_bytes(),

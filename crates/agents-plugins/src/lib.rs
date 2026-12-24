@@ -629,6 +629,74 @@ pub struct PluginInfo {
 
 pub const MAX_PLUGIN_SETTINGS_BYTES: usize = 64 * 1024;
 
+/// Why rendering a capped pretty document failed: the
+/// document is over its byte cap, or serialization itself
+/// failed. The two must not collapse — an over-cap refusal
+/// is the caller's `-32602`, a serialize failure is an
+/// internal error, and neither may become an empty string
+/// written as success (the old `unwrap_or_default`).
+#[derive(Debug)]
+enum PrettyRenderError {
+    OverCap,
+    Serialize(serde_json::Error),
+}
+
+/// Pretty-render `value` into a string of at most `cap`
+/// bytes, aborting the render as soon as the cap is passed
+/// instead of allocating the whole document and measuring
+/// it afterwards. The compact charge in
+/// [`PluginSettingsStore::set`] bounds the input, but pretty
+/// indentation expands nested values far past their compact
+/// length (indent grows with depth), so the render itself
+/// needs the cap too: the writer refuses any chunk that
+/// would pass `cap` without copying it, so allocation stays
+/// within the cap plus `Vec` growth slack.
+fn to_string_pretty_capped<T: Serialize>(
+    value: &T,
+    cap: usize,
+) -> std::result::Result<String, PrettyRenderError> {
+    struct CappedWriter {
+        buf: Vec<u8>,
+        cap: usize,
+        over_cap: bool,
+    }
+    impl std::io::Write for CappedWriter {
+        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+            // Invariant: `buf.len() <= cap`, so this never
+            // underflows, and an over-cap chunk is refused
+            // whole rather than copied then measured.
+            if chunk.len() > self.cap - self.buf.len() {
+                self.over_cap = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pretty document over cap",
+                ));
+            }
+            self.buf.extend_from_slice(chunk);
+            Ok(chunk.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = CappedWriter {
+        buf: Vec::with_capacity(cap.min(8192)),
+        cap,
+        over_cap: false,
+    };
+    match serde_json::to_writer_pretty(&mut writer, value) {
+        Ok(()) => String::from_utf8(writer.buf).map_err(|e| {
+            // serde_json only emits UTF-8; if that ever
+            // changed, fail rather than write lossy bytes.
+            PrettyRenderError::Serialize(<serde_json::Error as serde::ser::Error>::custom(
+                e.to_string(),
+            ))
+        }),
+        Err(_) if writer.over_cap => Err(PrettyRenderError::OverCap),
+        Err(e) => Err(PrettyRenderError::Serialize(e)),
+    }
+}
+
 /// Per-plugin persisted settings: one JSON object per plugin at
 /// `<core-home>/plugin-settings/<plugin-id>.json`, written
 /// atomically with mode 0600. A plugin can only ever reach its own
@@ -705,14 +773,34 @@ impl PluginSettingsStore {
                 message: "settings must be a JSON object".to_string(),
             });
         }
-        let text = serde_json::to_string_pretty(settings).unwrap_or_default();
-        if text.len() > MAX_PLUGIN_SETTINGS_BYTES {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32602,
-                message: format!("settings exceed {MAX_PLUGIN_SETTINGS_BYTES} byte limit"),
-            });
+        // Charge the compact serialized length (counting
+        // writer, traversal aborted past the cap) before any
+        // pretty render allocates: a settings object already
+        // over the cap in compact form can never fit pretty,
+        // and measuring it by rendering first allocated the
+        // unbounded document the cap exists to refuse. The
+        // pretty render is capped too (indentation expands
+        // nested values past their compact length), and a
+        // serialize failure propagates instead of writing an
+        // empty file as success.
+        let over_cap = || PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: format!("settings exceed {MAX_PLUGIN_SETTINGS_BYTES} byte limit"),
+        };
+        if agents_core::serialized_len_capped(settings, MAX_PLUGIN_SETTINGS_BYTES)
+            > MAX_PLUGIN_SETTINGS_BYTES
+        {
+            return Err(over_cap());
         }
+        let text =
+            to_string_pretty_capped(settings, MAX_PLUGIN_SETTINGS_BYTES).map_err(|e| match e {
+                PrettyRenderError::OverCap => over_cap(),
+                PrettyRenderError::Serialize(e) => PluginError::Io {
+                    plugin: plugin_id.to_string(),
+                    message: format!("serialize settings: {e}"),
+                },
+            })?;
         let path = self.path_for(plugin_id)?;
         agents_fs::ensure_private_dir(&self.dir).map_err(|e| PluginError::Io {
             plugin: plugin_id.to_string(),
@@ -8495,6 +8583,97 @@ for line in sys.stdin:
         assert!(!first.is_current(), "predecessor revived by successor");
         manager.shutdown_all().await;
         assert!(!second.is_current(), "generation current past shutdown");
+    }
+
+    #[test]
+    fn settings_set_refuses_oversize_nested_and_compact_leaving_file_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let store = PluginSettingsStore::new(home.path());
+        store
+            .set("test-plugin", &json!({ "theme": "dark" }))
+            .unwrap();
+        let path = home.path().join("plugin-settings/test-plugin.json");
+        let before = std::fs::read(&path).unwrap();
+
+        // Nested: compact form is ~1.5 KiB (the charge
+        // passes), but pretty indentation expands it past
+        // the 64 KiB cap. Refused as over-cap, file intact —
+        // the cap is on the stored document, not only on
+        // the compact charge.
+        let mut nested = json!(1);
+        for _ in 0..256 {
+            nested = json!({ "a": nested });
+        }
+        assert!(
+            agents_core::serialized_len_capped(&nested, MAX_PLUGIN_SETTINGS_BYTES)
+                <= MAX_PLUGIN_SETTINGS_BYTES,
+            "compact nested form must fit, so the pretty cap is what refuses"
+        );
+        let err = store.set("test-plugin", &nested).unwrap_err();
+        match err {
+            PluginError::Rpc { code, message, .. } => {
+                assert_eq!(code, -32602);
+                assert!(message.contains("exceed"), "{message}");
+            }
+            other => panic!("expected over-cap Rpc refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file intact");
+        assert_eq!(
+            store.get("test-plugin").unwrap(),
+            json!({ "theme": "dark" })
+        );
+
+        // Compact-oversize: refused by the charge before any
+        // pretty render, file still intact.
+        let big = json!({ "blob": "x".repeat(MAX_PLUGIN_SETTINGS_BYTES) });
+        assert!(store.set("test-plugin", &big).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file intact");
+    }
+
+    #[test]
+    fn pretty_render_propagates_serialize_failure_and_caps_output() {
+        // A serializer that emits partial output and then
+        // fails: the render must surface that failure, never
+        // an empty/partial string a caller could write as
+        // success. (`Value` and the manifest structs cannot
+        // fail serialization, so this is exercised at the
+        // generic render the settings write goes through;
+        // `set` writes only after an `Ok` render.)
+        struct PartialThenFail;
+        impl Serialize for PartialThenFail {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(None)?;
+                seq.serialize_element(&"x".repeat(1024))?;
+                Err(serde::ser::Error::custom("boom after partial output"))
+            }
+        }
+        match to_string_pretty_capped(&PartialThenFail, MAX_PLUGIN_SETTINGS_BYTES) {
+            Err(PrettyRenderError::Serialize(e)) => {
+                assert!(e.to_string().contains("boom"), "{e}");
+            }
+            other => panic!("expected serialize failure, got {other:?}"),
+        }
+
+        // Over-cap pretty output is its own refusal, and an
+        // exact-fit document still renders.
+        let value = json!({ "a": "x".repeat(100) });
+        assert!(matches!(
+            to_string_pretty_capped(&value, 16),
+            Err(PrettyRenderError::OverCap)
+        ));
+        let rendered = to_string_pretty_capped(&value, usize::MAX).unwrap();
+        assert_eq!(
+            to_string_pretty_capped(&value, rendered.len()).unwrap(),
+            rendered
+        );
+        assert!(matches!(
+            to_string_pretty_capped(&value, rendered.len() - 1),
+            Err(PrettyRenderError::OverCap)
+        ));
     }
 
     #[tokio::test]

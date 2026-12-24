@@ -170,10 +170,13 @@ pub fn parse_managed_files_manifest(raw: &str) -> Option<ManagedFilesManifest> {
 }
 
 /// Render a manifest in the canonical TS form (2-space JSON + trailing newline).
-pub fn render_managed_files_manifest(manifest: &ManagedFilesManifest) -> String {
-    let mut rendered = serde_json::to_string_pretty(manifest).unwrap_or_default();
+/// A serialize failure propagates: rendering it as a bare
+/// newline and writing that as success would make the next
+/// sync treat every managed file as user-owned.
+pub fn render_managed_files_manifest(manifest: &ManagedFilesManifest) -> crate::Result<String> {
+    let mut rendered = serde_json::to_string_pretty(manifest)?;
     rendered.push('\n');
-    rendered
+    Ok(rendered)
 }
 
 /// True when `rel` is a relative path that stays inside the skill directory.
@@ -524,7 +527,7 @@ fn write_manifest_if_changed(
         version: 1,
         files: files.clone(),
     };
-    let next = render_managed_files_manifest(&manifest);
+    let next = render_managed_files_manifest(&manifest)?;
     let path = dst_dir.join(MANAGED_FILES_MANIFEST);
     if crate::read_to_string_capped(&path, next.len() as u64)
         .ok()
@@ -1440,7 +1443,7 @@ mod tests {
             parsed.files.get("SKILL.md").map(String::as_str),
             Some("abc123")
         );
-        assert_eq!(render_managed_files_manifest(&parsed), raw);
+        assert_eq!(render_managed_files_manifest(&parsed).unwrap(), raw);
         assert!(parse_managed_files_manifest("not json").is_none());
         assert!(parse_managed_files_manifest(r#"{"version":2,"files":{}}"#).is_none());
         assert!(parse_managed_files_manifest(r#"{"version":1,"files":[]}"#).is_none());
@@ -1625,7 +1628,8 @@ mod tests {
                 "stale.md".to_string(),
                 hash_file(&victim.join("stale.md")).unwrap(),
             )]),
-        });
+        })
+        .unwrap();
         write(&victim.join(MANAGED_FILES_MANIFEST), &manifest);
         std::fs::create_dir_all(&install).unwrap();
         std::os::unix::fs::symlink(&victim, install.join("alpha")).unwrap();
