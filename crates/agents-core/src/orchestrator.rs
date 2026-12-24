@@ -37714,8 +37714,19 @@ mod mirror_global_budget_tests {
     use super::*;
 
     /// One appended row: 1000 text bytes + 618 overhead in
-    /// the mirror's retained-size accounting.
+    /// the mirror's retained-size accounting. The overhead
+    /// assumes a 30-char timestamp
+    /// (`2026-01-01T00:00:00.123456789Z`): `Utc::now()`
+    /// serializes with a variable-length fractional part
+    /// (trailing zeros are trimmed), so every row below
+    /// pins its timestamp via `pinned_timestamp` — an
+    /// unpinned row can charge fewer bytes and flake the
+    /// exact totals and budget boundaries asserted here.
     const ROW_BYTES: usize = 1618;
+
+    fn pinned_timestamp() -> DateTime<Utc> {
+        "2026-01-01T00:00:00.123456789Z".parse().unwrap()
+    }
 
     async fn started_core_with_budget(budget: usize) -> (AgentsCore, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
@@ -37735,17 +37746,15 @@ mod mirror_global_budget_tests {
 
     async fn append_rows(core: &AgentsCore, agent: &str, count: usize) {
         for i in 0..count {
-            core.append_timeline_item(
-                agent,
-                TimelineItem::new(
-                    Some("t1".into()),
-                    TimelineKind::AssistantMessage {
-                        message_id: format!("{agent}-m{i}"),
-                        text: row_text(agent, i),
-                    },
-                ),
-            )
-            .await;
+            let mut item = TimelineItem::new(
+                Some("t1".into()),
+                TimelineKind::AssistantMessage {
+                    message_id: format!("{agent}-m{i}"),
+                    text: row_text(agent, i),
+                },
+            );
+            item.timestamp = pinned_timestamp();
+            core.append_timeline_item(agent, item).await;
         }
     }
 
@@ -37812,6 +37821,7 @@ mod mirror_global_budget_tests {
                     },
                 );
                 item.seq = (i + 1) as u64;
+                item.timestamp = pinned_timestamp();
                 item
             })
             .collect();
@@ -37877,17 +37887,15 @@ mod mirror_global_budget_tests {
         let fetched = core.fetch_timeline("agent-a", 0, 100).await;
         assert_eq!(fetched.len(), 4, "durable rows survive mirror eviction");
         assert_eq!(core.timeline_count("agent-a").await, 4);
-        core.append_timeline_item(
-            "agent-a",
-            TimelineItem::new(
-                Some("t1".into()),
-                TimelineKind::AssistantMessage {
-                    message_id: "agent-a-m4".into(),
-                    text: row_text("agent-a", 4),
-                },
-            ),
-        )
-        .await;
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::AssistantMessage {
+                message_id: "agent-a-m4".into(),
+                text: row_text("agent-a", 4),
+            },
+        );
+        item.timestamp = pinned_timestamp();
+        core.append_timeline_item("agent-a", item).await;
         assert_eq!(kept_indices(&core, "agent-a").await, vec![3, 4]);
         assert_eq!(core.fetch_timeline("agent-a", 0, 100).await.len(), 5);
         assert_eq!(core.timeline_count("agent-a").await, 5);
@@ -37903,29 +37911,25 @@ mod mirror_global_budget_tests {
     async fn fold_growth_triggers_global_eviction() {
         let (core, _home) = started_core_with_budget(4500).await;
         append_rows(&core, "agent-a", 2).await;
-        core.append_timeline_item(
-            "agent-b",
-            TimelineItem::new(
-                Some("t1".into()),
-                TimelineKind::AssistantMessage {
-                    message_id: "agent-b-m0".into(),
-                    text: "y".repeat(100),
-                },
-            ),
-        )
-        .await;
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::AssistantMessage {
+                message_id: "agent-b-m0".into(),
+                text: "y".repeat(100),
+            },
+        );
+        item.timestamp = pinned_timestamp();
+        core.append_timeline_item("agent-b", item).await;
         assert_eq!(total_retained(&core).await, 2 * ROW_BYTES + 718);
-        core.append_timeline_item(
-            "agent-b",
-            TimelineItem::new(
-                Some("t1".into()),
-                TimelineKind::AssistantMessage {
-                    message_id: "agent-b-m0".into(),
-                    text: "y".repeat(2000),
-                },
-            ),
-        )
-        .await;
+        let mut item = TimelineItem::new(
+            Some("t1".into()),
+            TimelineKind::AssistantMessage {
+                message_id: "agent-b-m0".into(),
+                text: "y".repeat(2000),
+            },
+        );
+        item.timestamp = pinned_timestamp();
+        core.append_timeline_item("agent-b", item).await;
         // agent-a lost its oldest row; both agents sit at
         // the one-row floor with the total over budget.
         assert_eq!(kept_indices(&core, "agent-a").await, vec![1]);
