@@ -1789,6 +1789,7 @@ fn charge_retained(budget: &Arc<GlobalInbound>, value: &Value) -> Option<Inbound
 /// moment earlier.
 struct BoundedRows {
     rows: Vec<Value>,
+    extra: serde_json::Map<String, Value>,
     guards: Vec<InboundGuard>,
     budget: Arc<GlobalInbound>,
     /// Serialized bytes available to the rows and their
@@ -1806,8 +1807,30 @@ impl BoundedRows {
         request_id: Option<&str>,
         rows_key: &str,
     ) -> Self {
+        Self::new_with_extra(
+            out,
+            budget,
+            rpc_name,
+            request_id,
+            rows_key,
+            serde_json::Map::new(),
+        )
+    }
+
+    /// [`Self::new`] with sibling payload fields (labels
+    /// `colors`, host.list `selfServerId`): the envelope
+    /// capacity accounts for them, and `finish` inserts
+    /// the rows beside them.
+    fn new_with_extra(
+        out: &Out,
+        budget: Arc<GlobalInbound>,
+        rpc_name: &str,
+        request_id: Option<&str>,
+        rows_key: &str,
+        extra: serde_json::Map<String, Value>,
+    ) -> Self {
         let remaining = out.remaining_capacity();
-        let mut payload = serde_json::Map::new();
+        let mut payload = extra.clone();
         payload.insert(rows_key.to_string(), Value::Array(Vec::new()));
         let envelope = agents_core::serialized_len_capped(
             &rpc_response(rpc_name, request_id, Value::Object(payload)),
@@ -1815,6 +1838,7 @@ impl BoundedRows {
         );
         BoundedRows {
             rows: Vec::new(),
+            extra,
             guards: Vec::new(),
             budget,
             capacity: remaining.saturating_sub(envelope),
@@ -1851,8 +1875,13 @@ impl BoundedRows {
     /// retained charges until `send` has copied the rows
     /// into the frame text.
     fn finish(self, out: &Out, rpc_name: &str, request_id: Option<&str>, rows_key: &str) {
-        let BoundedRows { rows, guards, .. } = self;
-        let mut payload = serde_json::Map::new();
+        let BoundedRows {
+            rows,
+            extra,
+            guards,
+            ..
+        } = self;
+        let mut payload = extra;
         payload.insert(rows_key.to_string(), Value::Array(rows));
         send(
             out,
@@ -9252,16 +9281,33 @@ async fn dispatch_admitted_inner(
             // list happens to refresh: the fingerprint covers
             // the label catalog files.
             ctx.core.refresh_external_state().await;
-            send(
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                "colors".to_string(),
+                json!(agents_core::workspace_label_colors()),
+            );
+            let mut rows = BoundedRows::new_with_extra(
                 out,
-                rpc_response(
-                    "workspace.labels.list",
-                    request_id,
-                    json!({
-                        "labels": ctx.core.list_workspace_labels().await,
-                        "colors": agents_core::workspace_label_colors(),
-                    }),
-                ),
+                ctx.global_inbound.clone(),
+                "workspace.labels.list",
+                request_id,
+                "labels",
+                extra,
+            );
+            let mut outcome = RowPush::Accepted;
+            ctx.core
+                .visit_workspace_labels(|label| {
+                    outcome = rows.push(serde_json::to_value(label).unwrap_or(Value::Null));
+                    outcome == RowPush::Accepted
+                })
+                .await;
+            settle_bounded_rows(
+                rows,
+                outcome,
+                out,
+                "workspace.labels.list",
+                request_id,
+                "labels",
             );
         }
         "workspace.labels.create.request" => {
@@ -10571,14 +10617,26 @@ async fn dispatch_admitted_inner(
                 return;
             }
             match ctx.hosts.list_async().await {
-                Ok(hosts) => send(
-                    out,
-                    rpc_response(
+                Ok(hosts) => {
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("selfServerId".to_string(), json!(ctx.server_id));
+                    let mut rows = BoundedRows::new_with_extra(
+                        out,
+                        ctx.global_inbound.clone(),
                         "host.list",
                         request_id,
-                        json!({ "hosts": hosts, "selfServerId": ctx.server_id }),
-                    ),
-                ),
+                        "hosts",
+                        extra,
+                    );
+                    let mut outcome = RowPush::Accepted;
+                    for host in hosts {
+                        outcome = rows.push(serde_json::to_value(host).unwrap_or(Value::Null));
+                        if outcome != RowPush::Accepted {
+                            break;
+                        }
+                    }
+                    settle_bounded_rows(rows, outcome, out, "host.list", request_id, "hosts");
+                }
                 Err(e) => err(
                     out,
                     request_id,
