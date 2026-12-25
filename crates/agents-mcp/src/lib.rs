@@ -3550,12 +3550,30 @@ impl ToolExecutor for CoreToolExecutor {
                     options.remove("agentId");
                     options.remove("subagentId");
                 }
+                let whole_turns = options
+                    .get("wholeTurns")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let mut page = self
                     .core
                     .fetch_timeline_wire_scoped(&agent_id, subagent_id.as_deref(), options)
                     .await;
                 if let Some(subagent_id) = &subagent_id {
                     page["subagentId"] = json!(subagent_id);
+                }
+                // Daemon agent.logs parity (loop 70): a
+                // non-wholeTurns page over budget refuses
+                // resource_limit before the projection clones
+                // items+rows; wholeTurns keeps its documented
+                // never-split exemption.
+                if !whole_turns
+                    && agents_core::serialized_len_capped(&page, self.list_byte_budget)
+                        > self.list_byte_budget
+                {
+                    return Err(ToolCallError(format!(
+                        "resource_limit: agent_logs response exceeds {} byte budget; retry with a smaller limit",
+                        self.list_byte_budget
+                    )));
                 }
                 Ok(agent_logs_result(&agent_id, &page))
             }
@@ -4212,10 +4230,15 @@ impl ToolExecutor for CoreToolExecutor {
                 let registry = Arc::new(agents_core::HostRegistry::new(self.core.home()));
                 let hosts = registry.list_async().await.map_err(ToolCallError::from)?;
                 let self_id = self.self_server_id().await?;
-                Ok(json!({
-                    "self": { "serverId": self_id },
-                    "hosts": serde_json::to_value(hosts).unwrap_or_default(),
-                }))
+                let mut rows = ListByteBudget::new(self.list_byte_budget, "hosts");
+                for host in hosts {
+                    if !rows.push(serde_json::to_value(host).unwrap_or_default()) {
+                        break;
+                    }
+                }
+                let mut payload = rows.finish("list_hosts", "hosts")?;
+                payload["self"] = json!({ "serverId": self_id });
+                Ok(payload)
             }
             "workspace_status" => {
                 // Exactly one subject (validator one-of):
@@ -9318,6 +9341,11 @@ mod tests {
             .await
             .unwrap();
         let executor = CoreToolExecutor::new(secondary);
+        let hosts = executor.call("list_hosts", json!({})).await.unwrap();
+        assert!(
+            hosts["hosts"].is_array() && hosts["self"]["serverId"].is_string(),
+            "{hosts}"
+        );
         let listed = executor.call("list_agents", json!({})).await.unwrap();
         let ids: Vec<&str> = listed["agents"]
             .as_array()
@@ -10905,6 +10933,30 @@ mod tests {
             let err = small.call(tool, json!({})).await.unwrap_err();
             assert!(err.0.starts_with("resource_limit: "), "{tool}: {}", err.0);
         }
+        let hosts = executor.call("list_hosts", json!({})).await.unwrap();
+        assert!(
+            hosts["hosts"].is_array() && hosts["self"]["serverId"].is_string(),
+            "{hosts}"
+        );
+        let listed = executor.call("list_agents", json!({})).await.unwrap();
+        let agent_id = listed["agents"][0]["id"].as_str().unwrap().to_string();
+        let err = small
+            .call("agent_logs", json!({ "agentId": agent_id }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.starts_with("resource_limit: "),
+            "agent_logs: {}",
+            err.0
+        );
+        // wholeTurns keeps the never-split exemption.
+        small
+            .call(
+                "agent_logs",
+                json!({ "agentId": agent_id, "wholeTurns": true }),
+            )
+            .await
+            .unwrap();
         core.stop().await.unwrap();
     }
 
@@ -11607,6 +11659,11 @@ mod tests {
         assert!(err.0.contains("no connected host"), "{}", err.0);
 
         // Enriched local list rows carry the routed key sets.
+        let hosts = executor.call("list_hosts", json!({})).await.unwrap();
+        assert!(
+            hosts["hosts"].is_array() && hosts["self"]["serverId"].is_string(),
+            "{hosts}"
+        );
         let listed = executor.call("list_agents", json!({})).await.unwrap();
         let row = &listed["agents"][0];
         let mut row_keys: Vec<&str> = row
