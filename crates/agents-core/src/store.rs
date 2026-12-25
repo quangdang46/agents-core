@@ -1361,6 +1361,23 @@ impl SqliteTimeline {
             .map_err(store_error)
     }
 
+    /// One keyset page of distinct scope ids in a receipt
+    /// namespace (see
+    /// `ReceiptStore::list_namespace_scopes_batch`): fork
+    /// journal reconciliation pages through scopes instead of
+    /// loading every journal row at startup.
+    pub fn list_receipt_namespace_scopes_batch(
+        &self,
+        namespace: &str,
+        after_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.store
+            .receipts()
+            .list_namespace_scopes_batch(namespace, after_scope, limit)
+            .map_err(store_error)
+    }
+
     /// Delete every receipt in one `(namespace, scope_id)`
     /// scope (agent deletion drops the agent's prompt
     /// receipts; see `ReceiptStore::delete_scope`).
