@@ -1468,6 +1468,29 @@ pub struct HostLinkManager {
     insert_snapshot_gate: StdMutex<Option<Arc<ConnectRegistrationGate>>>,
 }
 
+/// The ssh child (and any ProxyCommand it runs) must not
+/// inherit daemon/operator secrets. Named keys are removed
+/// unconditionally so the strip is recorded on the command
+/// whether or not the parent carries them (testable without
+/// mutating process-global env); pattern keys enumerate the
+/// inherited set.
+fn strip_ssh_child_env(command: &mut tokio::process::Command) {
+    for key in agents_core::SECRET_ENV_KEYS
+        .iter()
+        .chain(agents_core::PROVIDER_API_KEY_ENV_KEYS)
+    {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if agents_core::is_secret_env_key(&key)
+            || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&key.as_ref())
+        {
+            command.env_remove(key.as_ref());
+        }
+    }
+}
+
 impl HostLinkManager {
     pub fn new(registry: Arc<HostRegistry>, self_server_id: String) -> Self {
         Self::with_policy(registry, self_server_id, ReconnectPolicy::default())
@@ -1627,16 +1650,7 @@ impl HostLinkManager {
                     let mut command = tokio::process::Command::new(&ssh_program);
                     command.args(&args);
                     command.env("PATH", agents_core::subprocess::sanitized_path());
-                    // The ssh child (and any ProxyCommand it runs) must
-                    // not inherit daemon/operator secrets.
-                    for (key, _) in std::env::vars_os() {
-                        let key = key.to_string_lossy();
-                        if agents_core::is_secret_env_key(&key)
-                            || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&key.as_ref())
-                        {
-                            command.env_remove(key.as_ref());
-                        }
-                    }
+                    strip_ssh_child_env(&mut command);
                     command
                         .stdin(std::process::Stdio::piped())
                         .stdout(std::process::Stdio::piped())
@@ -2973,6 +2987,21 @@ impl HostLinkManager {
 mod tests {
     use super::*;
     use agents_core::{HostRegistry, HostTarget};
+
+    #[test]
+    fn ssh_child_env_strip_records_removals() {
+        let mut command = tokio::process::Command::new("ssh");
+        strip_ssh_child_env(&mut command);
+        for key in ["PASEO_PASSWORD", "GH_TOKEN", "OPENAI_API_KEY"] {
+            assert!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_none()),
+                "{key} removal not recorded"
+            );
+        }
+    }
 
     fn manager(home: &std::path::Path) -> HostLinkManager {
         HostLinkManager::new(Arc::new(HostRegistry::new(home)), "self-server".to_string())
@@ -4448,11 +4477,10 @@ pump(sock, sys.stdout.buffer)
         std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
         let links = HostLinkManager::with_policy(registry, "self-server".to_string(), policy)
             .with_ssh_program(wrapper.display().to_string());
-        std::env::set_var("PASEO_PASSWORD", "should-not-leak");
-        std::env::set_var("GH_TOKEN", "should-not-leak");
+        // No process-global set_var: the strip records
+        // unconditional removals (unit-asserted below), and
+        // the fake ssh reports both secrets absent either way.
         let probe = links.probe(&view.registration_id).await.unwrap();
-        std::env::remove_var("PASEO_PASSWORD");
-        std::env::remove_var("GH_TOKEN");
         assert_eq!(probe["serverId"], "dest-server");
         let argv = std::fs::read_to_string(&argv_path).unwrap();
         assert!(argv.contains("-W\n127.0.0.1:7000"), "argv: {argv}");

@@ -52,6 +52,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1 branch (action hardcodes toolchain 1.100.1)
         with:
           components: rustfmt
+      - name: No process-global env mutation in tests
+        # set_var/remove_var in parallel tests share one env:
+        # plants leak, siblings remove each other's, and the
+        # assert can pass empty. Inject lookups / assert the
+        # recorded env_remove instead.
+        run: |
+          if grep -rn 'env::set_var' crates/; then
+            echo 'env::set_var is banned; inject the lookup instead' >&2
+            exit 1
+          fi
       - name: Check formatting
         run: cargo fmt -p agents-core -p agents-providers -p agents-cli -p agents-store -p agents-daemon -p agents-mcp -p agents-plugins -p agents-host-link -p agents-activity -p agents-agent-model -p agents-checkout -p agents-cli-format -p agents-collection -p agents-compat -p agents-config -p agents-forge -p agents-frame -p agents-fs -p agents-highlight -p agents-host -p agents-hub -p agents-identity -p agents-js -p agents-media -p agents-provider-model -p agents-schedule -p agents-session -p agents-tasks -p agents-terminal -p agents-text -p agents-tools -p agents-workspace -p agents-git -p agents-plugin-contract -p agents-timeline -- --check
 
