@@ -2068,9 +2068,11 @@ mod tests {
 
     #[test]
     fn secret_env_stripped_unless_kept() {
-        std::env::set_var("PASEO_PASSWORD", "should-not-leak");
-        let out = run_bounded(sh("printenv PASEO_PASSWORD || echo absent")).unwrap();
+        // env_set plant, never process-global set_var (see
+        // the note above): strip runs after env_set.
+        let mut cmd = sh("printenv PASEO_PASSWORD || echo absent");
+        cmd.env_set = vec![("PASEO_PASSWORD".to_string(), "planted".to_string())];
+        let out = run_bounded(cmd).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "absent");
-        std::env::remove_var("PASEO_PASSWORD");
     }
 }

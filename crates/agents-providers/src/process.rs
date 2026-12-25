@@ -369,6 +369,13 @@ fn trim_stderr_tail(tail: &mut String) {
 
 /// Strip inherited secret keys from a provider child command.
 pub fn strip_child_secret_env(cmd: &mut Command) {
+    // Unconditional for the named keys: removal is recorded
+    // on the command whether or not the parent currently
+    // carries them, so the strip is observable (and testable)
+    // without mutating process-global env.
+    for key in agents_core::SECRET_ENV_KEYS {
+        cmd.env_remove(key);
+    }
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy();
         // Provider API keys are the provider child's own auth.
@@ -1722,8 +1729,20 @@ mod tests {
         let sh = find_binary("sh").expect("sh on PATH");
         // Inherited daemon/operator secrets must not reach the
         // child; an explicitly configured entry still wins.
-        std::env::set_var("PASEO_PASSWORD", "inherited-secret");
-        std::env::set_var("GH_TOKEN", "inherited-secret");
+        // No process-global set_var (parallel tests share the
+        // env and remove each other's plants): the strip
+        // records unconditional removals on the command.
+        let mut probe = Command::new(&sh);
+        strip_child_secret_env(&mut probe);
+        for key in ["PASEO_PASSWORD", "GH_TOKEN"] {
+            assert!(
+                probe
+                    .as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_none()),
+                "{key} removal not recorded"
+            );
+        }
         let script = "echo \"paseo=${PASEO_PASSWORD:-absent} gh=${GH_TOKEN:-absent}\"";
         let mut inherited = Vec::new();
         let inherited_result = run_one_shot(
@@ -1749,8 +1768,6 @@ mod tests {
             |line| explicit.push(line),
         )
         .await;
-        std::env::remove_var("PASEO_PASSWORD");
-        std::env::remove_var("GH_TOKEN");
         inherited_result.unwrap();
         explicit_result.unwrap();
         assert_eq!(inherited, vec!["paseo=absent gh=absent"]);
