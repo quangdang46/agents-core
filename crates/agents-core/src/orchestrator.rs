@@ -278,8 +278,9 @@ impl ProviderRegistry {
     /// entry shows up with its `error` instead of vanishing.
     pub fn listing_ids(&self) -> Vec<String> {
         let mut ids = self.providers();
+        let mut seen: std::collections::HashSet<String> = ids.iter().cloned().collect();
         for diagnostic in &self.diagnostics {
-            if !ids.contains(&diagnostic.provider) {
+            if seen.insert(diagnostic.provider.clone()) {
                 ids.push(diagnostic.provider.clone());
             }
         }

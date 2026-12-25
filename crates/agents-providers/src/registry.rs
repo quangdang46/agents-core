@@ -17,7 +17,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub const MAX_PROVIDER_OVERRIDES: usize = 256;
+pub const MAX_PROVIDER_ID_CHARS: usize = 64;
+
 fn valid_custom_id(id: &str) -> bool {
+    if id.chars().count() > MAX_PROVIDER_ID_CHARS {
+        return false;
+    }
     let mut chars = id.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && id
@@ -146,7 +152,7 @@ fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride
     let existing = registry.metadata(id).cloned();
     registry.unregister(id);
     registry.add_diagnostic(ProviderDiagnostic {
-        provider: id.to_string(),
+        provider: id.chars().take(64).collect(),
         error,
         label: over
             .label
@@ -263,7 +269,7 @@ fn configured_models(id: &str, over: &ProviderOverride) -> Vec<AgentModelDefinit
         .iter()
         .enumerate()
         .map(|(i, m)| AgentModelDefinition {
-            provider: id.to_string(),
+            provider: id.chars().take(64).collect(),
             id: m.id().to_string(),
             aliases: None,
             is_selectable: Some(true),
@@ -297,7 +303,7 @@ fn merged_models(
         .collect();
     for extra in &over.additional_models {
         let definition = AgentModelDefinition {
-            provider: id.to_string(),
+            provider: id.chars().take(64).collect(),
             id: extra.id().to_string(),
             aliases: None,
             is_selectable: Some(true),
@@ -565,6 +571,13 @@ fn registry_with_discovered_claude_models(
     }
     let mut ids: Vec<&String> = overrides.keys().collect();
     ids.sort();
+    if ids.len() > MAX_PROVIDER_OVERRIDES {
+        eprintln!(
+            "provider overrides exceed {MAX_PROVIDER_OVERRIDES} entries ({} configured); excess entries are not registered",
+            ids.len()
+        );
+        ids.truncate(MAX_PROVIDER_OVERRIDES);
+    }
     for id in ids {
         let over = &overrides[id];
         if !valid_custom_id(id) {
@@ -573,8 +586,9 @@ fn registry_with_discovered_claude_models(
                 id,
                 over,
                 format!(
-                    "invalid provider id '{id}': ids must match /^[a-z][a-z0-9-]*$/ \
-                     (docs/custom-providers.md)"
+                    "invalid provider id '{}': ids must match /^[a-z][a-z0-9-]{{0,63}}$/ \
+                     (docs/custom-providers.md)",
+                    id.chars().take(64).collect::<String>()
                 ),
             );
             continue;
@@ -1229,7 +1243,7 @@ mod tests {
                 .get(id)
                 .unwrap_or_else(|| panic!("{id} registered"));
             let config = agents_core::AgentSessionConfig {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 cwd: "/tmp".into(),
                 system_prompt: Some("be terse".into()),
                 ..Default::default()
@@ -1245,7 +1259,7 @@ mod tests {
                 "{id} create: {err}"
             );
             let handle = agents_core::PersistenceHandle {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 session_id: "sess-1".into(),
                 native_handle: None,
                 metadata: None,
@@ -1344,7 +1358,7 @@ mod tests {
                 .get(id)
                 .unwrap_or_else(|| panic!("{id} registered"));
             let config = agents_core::AgentSessionConfig {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 cwd: "/tmp".into(),
                 thinking_option_id: Some("high".into()),
                 ..Default::default()
@@ -1357,7 +1371,7 @@ mod tests {
                 "{id} create: {err:?}"
             );
             let handle = agents_core::PersistenceHandle {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 session_id: "sess-1".into(),
                 native_handle: None,
                 metadata: None,
@@ -1499,7 +1513,7 @@ mod tests {
                 .get(id)
                 .unwrap_or_else(|| panic!("{id} registered"));
             let config = agents_core::AgentSessionConfig {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 cwd: "/tmp".into(),
                 provider_options: Some(HashMap::from([(
                     "fast".to_string(),
@@ -1515,7 +1529,7 @@ mod tests {
                 "{id} create: {err:?}"
             );
             let handle = agents_core::PersistenceHandle {
-                provider: id.to_string(),
+                provider: id.chars().take(64).collect(),
                 session_id: "sess-1".into(),
                 native_handle: None,
                 metadata: None,
@@ -1611,7 +1625,7 @@ mod tests {
                 // Session create/resume reject the same way,
                 // before any spawn/server contact.
                 let config = agents_core::AgentSessionConfig {
-                    provider: id.to_string(),
+                    provider: id.chars().take(64).collect(),
                     cwd: "/tmp".into(),
                     mcp_servers: Some(servers.clone()),
                     ..Default::default()
@@ -1623,7 +1637,7 @@ mod tests {
                     "{id} create: {err:?}"
                 );
                 let handle = agents_core::PersistenceHandle {
-                    provider: id.to_string(),
+                    provider: id.chars().take(64).collect(),
                     session_id: "sess-1".into(),
                     native_handle: None,
                     metadata: None,
@@ -2777,5 +2791,15 @@ mod tests {
             .find(|m| m.is_default == Some(true))
             .expect("a default model");
         assert_eq!(default.id, "xxx");
+    }
+    #[test]
+    fn provider_override_cap_and_id_length() {
+        assert!(!valid_custom_id(&"a".repeat(65)));
+        assert!(valid_custom_id(&"a".repeat(64)));
+        let overrides: HashMap<String, ProviderOverride> = (0..300)
+            .map(|i| (format!("p{i:03}"), ProviderOverride::default()))
+            .collect();
+        let registry = registry_with_overrides(&overrides);
+        assert!(registry.listing_ids().len() <= MAX_PROVIDER_OVERRIDES + 32);
     }
 }
