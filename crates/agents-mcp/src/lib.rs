@@ -1490,11 +1490,20 @@ fn project_row(row: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn agent_row_json(row: &Value) -> Value {
-    let mut out = project_row(row, AGENT_ROW_KEYS);
-    // Typed defaults the local wire always carries; an older
-    // destination omitting them reads as the empty value,
-    // not null.
+fn project_row_owned(mut row: Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        let value = match &mut row {
+            Value::Object(map) => map.remove(*key).unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        out.insert((*key).to_string(), value);
+    }
+    Value::Object(out)
+}
+
+fn agent_row_json_owned(row: Value) -> Value {
+    let mut out = project_row_owned(row, AGENT_ROW_KEYS);
     for (key, default) in [
         ("labels", json!({})),
         ("metadata", json!({})),
@@ -1504,6 +1513,44 @@ fn agent_row_json(row: &Value) -> Value {
     ] {
         if out[key].is_null() {
             out[key] = default;
+        }
+    }
+    out
+}
+
+fn workspace_row_json_owned(row: Value) -> Value {
+    let mut out = project_row_owned(row, WORKSPACE_ROW_KEYS);
+    let id = out["workspaceId"]
+        .as_str()
+        .or_else(|| out["id"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    out["id"] = json!(id);
+    out["workspaceId"] = json!(id);
+    if out["metadata"].is_null() {
+        out["metadata"] = json!({});
+    }
+    if out["isAgentsOwnedWorktree"].is_null() {
+        out["isAgentsOwnedWorktree"] = json!(false);
+    }
+    out
+}
+
+fn schedule_row_json_owned(row: Value) -> Value {
+    project_row_owned(row, SCHEDULE_ROW_KEYS)
+}
+
+fn provider_row_json_owned(row: Value) -> Value {
+    let mut out = project_row_owned(row, PROVIDER_ROW_KEYS);
+    if out["available"].is_null() {
+        out["available"] = json!(false);
+    }
+    if out["runnable"].is_null() {
+        out["runnable"] = json!(true);
+    }
+    for key in ["models", "modes"] {
+        if !out[key].is_array() {
+            out[key] = json!([]);
         }
     }
     out
@@ -1681,6 +1728,23 @@ const AGENT_LOGS_KEYS: &[&str] = &[
     "retirementCount",
 ];
 
+fn agent_logs_result_owned(agent_id: &str, page: Value) -> Value {
+    let page_agent = page["agentId"].as_str().map(str::to_string);
+    let mut out = project_row_owned(page, AGENT_LOGS_KEYS);
+    out["agentId"] = json!(page_agent.as_deref().unwrap_or(agent_id));
+    for key in ["items", "rows", "retirements"] {
+        if !out[key].is_array() {
+            out[key] = json!([]);
+        }
+    }
+    for key in ["reset", "staleCursor", "gap", "hasOlder", "hasNewer"] {
+        if !out[key].is_boolean() {
+            out[key] = json!(false);
+        }
+    }
+    out
+}
+
 fn agent_logs_result(agent_id: &str, page: &Value) -> Value {
     let mut out = project_row(page, AGENT_LOGS_KEYS);
     out["agentId"] = json!(page["agentId"].as_str().unwrap_or(agent_id));
@@ -1708,10 +1772,10 @@ fn agent_logs_result(agent_id: &str, page: &Value) -> Value {
 /// upper bound for present fields; `push` re-checks the
 /// exact projected row.
 fn routed_list_result(
-    payload: &Value,
+    mut payload: Value,
     rows_key: &str,
     keys: &[&str],
-    project: &dyn Fn(&Value) -> Value,
+    project_owned: &dyn Fn(Value) -> Value,
     tool: &str,
     server_id: &str,
     budget: usize,
@@ -1721,8 +1785,15 @@ fn routed_list_result(
         rows_key,
         Some(("serverId".to_string(), json!(server_id))),
     );
-    let skeleton = agents_core::serialized_len_capped(&project(&json!({})), budget);
-    if let Some(items) = payload[rows_key].as_array() {
+    let skeleton = agents_core::serialized_len_capped(&project_owned(json!({})), budget);
+    let items = match &mut payload {
+        Value::Object(map) => match map.remove(rows_key) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    {
         for row in items {
             let remaining = rows.remaining();
             let mut estimate = skeleton;
@@ -1740,7 +1811,7 @@ fn routed_list_result(
                 rows.over_budget = true;
                 break;
             }
-            if !rows.push(project(row)) {
+            if !rows.push(project_owned(row)) {
                 break;
             }
         }
@@ -1759,7 +1830,7 @@ fn routed_list_result(
 /// its raw payload through.
 fn normalize_routed_result(
     tool: RoutedTool,
-    payload: Value,
+    mut payload: Value,
     server_id: &str,
     finish_subscription_id: Option<&str>,
     args: &Value,
@@ -1810,13 +1881,26 @@ fn normalize_routed_result(
             }));
         }
     }
+    fn obj(pairs: Vec<(&str, Value)>) -> Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in pairs {
+            map.insert(k.to_string(), v);
+        }
+        Value::Object(map)
+    }
+    fn take(payload: &mut Value, key: &str) -> Value {
+        match payload {
+            Value::Object(map) => map.remove(key).unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
     let out = match tool {
         RoutedTool::ListAgents => {
             return routed_list_result(
-                &payload,
+                payload,
                 "agents",
                 AGENT_ROW_KEYS,
-                &agent_row_json,
+                &agent_row_json_owned,
                 "list_agents",
                 server_id,
                 list_budget,
@@ -1828,31 +1912,39 @@ fn normalize_routed_result(
         // refuses agent_not_found before normalizing when
         // the destination list has no such row, so the
         // fallback here is unreachable in production.
-        RoutedTool::InspectAgent => json!({
-            "agent": payload["agents"]
-                .as_array()
-                .and_then(|agents| {
-                    agents
-                        .iter()
-                        .find(|row| row["id"].as_str() == arg(args, "agentId"))
-                })
-                .map(agent_row_json)
-                .unwrap_or_else(|| agent_row_json(&json!({}))),
-            "serverId": server_id,
-        }),
+        RoutedTool::InspectAgent => {
+            let want = arg(args, "agentId").map(str::to_string);
+            let agents = match &mut payload {
+                Value::Object(map) => match map.remove("agents") {
+                    Some(Value::Array(items)) => items,
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let row = agents
+                .into_iter()
+                .find(|row| row["id"].as_str() == want.as_deref())
+                .map(agent_row_json_owned)
+                .unwrap_or_else(|| agent_row_json_owned(json!({})));
+            let mut out = serde_json::Map::new();
+            out.insert("agent".to_string(), row);
+            out.insert("serverId".to_string(), json!(server_id));
+            Value::Object(out)
+        }
         RoutedTool::ListProviders => {
             return routed_list_result(
-                &payload,
+                payload,
                 "providers",
                 PROVIDER_ROW_KEYS,
-                &provider_row_json,
+                &provider_row_json_owned,
                 "list_providers",
                 server_id,
                 list_budget,
             )
         }
         RoutedTool::AgentLogs => {
-            let mut out = agent_logs_result(&agent_id(), &payload);
+            let aid = agent_id();
+            let mut out = agent_logs_result_owned(&aid, payload);
             out["serverId"] = json!(server_id);
             out
         }
@@ -1885,99 +1977,136 @@ fn normalize_routed_result(
             "serverId": server_id,
         }),
         RoutedTool::SendAgentMessage => {
-            let mut out = json!({
-                "agentId": agent_id(),
-                "sent": true,
-                "messageId": payload["messageId"],
-                "status": payload["status"],
-                "behavior": payload["behavior"],
-                // Destination admission guidance; null when an
-                // older daemon does not send it (local key parity).
-                "guidance": payload["guidance"].as_str(),
-                "serverId": server_id,
-            });
+            let aid = agent_id();
+            let guidance = payload["guidance"].as_str().map(str::to_string);
+            let mut out = obj(vec![
+                ("agentId", json!(aid)),
+                ("sent", json!(true)),
+                ("messageId", take(&mut payload, "messageId")),
+                ("status", take(&mut payload, "status")),
+                ("behavior", take(&mut payload, "behavior")),
+                ("guidance", json!(guidance)),
+                ("serverId", json!(server_id)),
+            ]);
             if let Some(id) = finish_subscription_id {
                 out["finishSubscriptionId"] = json!(id);
             }
             out
         }
-        RoutedTool::SwitchProvider => json!({
-            "agentId": agent_id(),
-            "accepted": payload["accepted"].as_bool().unwrap_or(false),
-            "queued": payload["queued"].as_bool().unwrap_or(false),
-            "messageId": text(&payload["messageId"]),
-            "provider": payload["provider"]
+        RoutedTool::SwitchProvider => {
+            let aid = agent_id();
+            let accepted = payload["accepted"].as_bool().unwrap_or(false);
+            let queued = payload["queued"].as_bool().unwrap_or(false);
+            let message_id = text(&payload["messageId"]);
+            let provider = payload["provider"]
                 .as_str()
                 .or_else(|| arg(args, "provider"))
-                .unwrap_or_default(),
-            "finalText": payload["finalText"],
-            "error": payload["error"],
-            "code": payload["code"],
-            "canceled": payload["canceled"].as_bool().unwrap_or(false),
-            "serverId": server_id,
-        }),
-        RoutedTool::ListAgentQueue => json!({
-            "agentId": agent_id(),
-            "held": payload["held"].as_bool().unwrap_or(false),
-            "messages": payload["messages"].as_array().cloned().unwrap_or_default(),
-            "cursor": payload["cursor"],
-            "unchanged": payload["unchanged"].as_bool().unwrap_or(false),
-            "invalidated": payload["invalidated"].as_bool().unwrap_or(false),
-            "serverId": server_id,
-        }),
-        RoutedTool::WithdrawQueuedMessage => json!({
-            "agentId": agent_id(),
-            "messageId": payload["messageId"]
+                .unwrap_or_default()
+                .to_string();
+            let canceled = payload["canceled"].as_bool().unwrap_or(false);
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("accepted", json!(accepted)),
+                ("queued", json!(queued)),
+                ("messageId", json!(message_id)),
+                ("provider", json!(provider)),
+                ("finalText", take(&mut payload, "finalText")),
+                ("error", take(&mut payload, "error")),
+                ("code", take(&mut payload, "code")),
+                ("canceled", json!(canceled)),
+                ("serverId", json!(server_id)),
+            ])
+        }
+        RoutedTool::ListAgentQueue => {
+            let aid = agent_id();
+            let held = payload["held"].as_bool().unwrap_or(false);
+            let unchanged = payload["unchanged"].as_bool().unwrap_or(false);
+            let invalidated = payload["invalidated"].as_bool().unwrap_or(false);
+            let messages = match take(&mut payload, "messages") {
+                Value::Array(items) => Value::Array(items),
+                _ => json!([]),
+            };
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("held", json!(held)),
+                ("messages", messages),
+                ("cursor", take(&mut payload, "cursor")),
+                ("unchanged", json!(unchanged)),
+                ("invalidated", json!(invalidated)),
+                ("serverId", json!(server_id)),
+            ])
+        }
+        RoutedTool::WithdrawQueuedMessage => {
+            let aid = agent_id();
+            let message_id = payload["messageId"]
                 .as_str()
                 .or_else(|| arg(args, "messageId"))
-                .unwrap_or_default(),
-            "withdrawn": true,
-            "message": payload["message"],
-            "serverId": server_id,
-        }),
-        RoutedTool::PromoteQueuedMessage => json!({
-            "agentId": agent_id(),
-            "accepted": payload["accepted"].as_bool().unwrap_or(false),
-            "messageId": payload["messageId"]
+                .unwrap_or_default()
+                .to_string();
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("messageId", json!(message_id)),
+                ("withdrawn", json!(true)),
+                ("message", take(&mut payload, "message")),
+                ("serverId", json!(server_id)),
+            ])
+        }
+        RoutedTool::PromoteQueuedMessage => {
+            let aid = agent_id();
+            let accepted = payload["accepted"].as_bool().unwrap_or(false);
+            let queued = payload["queued"].as_bool().unwrap_or(false);
+            let canceled = payload["canceled"].as_bool().unwrap_or(false);
+            let message_id = payload["messageId"]
                 .as_str()
                 .or_else(|| arg(args, "messageId"))
-                .unwrap_or_default(),
-            "behavior": payload["behavior"],
-            "queued": payload["queued"].as_bool().unwrap_or(false),
-            "status": payload["status"],
-            "finalText": payload["finalText"],
-            "error": payload["error"],
-            "code": payload["code"],
-            "canceled": payload["canceled"].as_bool().unwrap_or(false),
-            "serverId": server_id,
-        }),
+                .unwrap_or_default()
+                .to_string();
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("accepted", json!(accepted)),
+                ("messageId", json!(message_id)),
+                ("behavior", take(&mut payload, "behavior")),
+                ("queued", json!(queued)),
+                ("status", take(&mut payload, "status")),
+                ("finalText", take(&mut payload, "finalText")),
+                ("error", take(&mut payload, "error")),
+                ("code", take(&mut payload, "code")),
+                ("canceled", json!(canceled)),
+                ("serverId", json!(server_id)),
+            ])
+        }
         RoutedTool::RewindAgent => json!({
             "agentId": agent_id(),
             "retired": payload["retired"].as_u64().unwrap_or(0),
             "serverId": server_id,
         }),
-        RoutedTool::ForkAgent => json!({
-            "agentId": agent_id(),
-            "sourceAgentId": payload["sourceAgentId"]
+        RoutedTool::ForkAgent => {
+            let aid = agent_id();
+            let source = payload["sourceAgentId"]
                 .as_str()
                 .or_else(|| arg(args, "agentId"))
-                .unwrap_or_default(),
-            "agent": payload["agent"],
-            "serverId": server_id,
-        }),
+                .unwrap_or_default()
+                .to_string();
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("sourceAgentId", json!(source)),
+                ("agent", take(&mut payload, "agent")),
+                ("serverId", json!(server_id)),
+            ])
+        }
         RoutedTool::ListWorkspaces => {
             return routed_list_result(
-                &payload,
+                payload,
                 "workspaces",
                 WORKSPACE_ROW_KEYS,
-                &workspace_row_json,
+                &workspace_row_json_owned,
                 "list_workspaces",
                 server_id,
                 list_budget,
             )
         }
         RoutedTool::WorkspaceStatus => {
-            let mut out = match payload["status"].clone() {
+            let mut out = match take(&mut payload, "status") {
                 Value::Object(mut status) => {
                     status.remove("requestId");
                     Value::Object(status)
@@ -1987,59 +2116,83 @@ fn normalize_routed_result(
             out["serverId"] = json!(server_id);
             out
         }
-        RoutedTool::CreateWorkspace => json!({
-            "workspaceId": payload["workspace"]["workspaceId"]
+        RoutedTool::CreateWorkspace => {
+            let workspace_id = payload["workspace"]["workspaceId"]
                 .as_str()
                 .or_else(|| payload["workspace"]["id"].as_str())
                 .or_else(|| payload["workspaceId"].as_str())
-                .unwrap_or_default(),
-            "background": payload["workspace"]["background"],
-            "parentWorkspaceId": payload["workspace"]["parentWorkspaceId"],
-            "serverId": server_id,
-        }),
-        RoutedTool::RunScript => json!({
-            // Local key set plus serverId: the destination
-            // payload's workspaceId/requestId never leak, and
-            // fields an older destination omits fill from the
-            // request / typed defaults.
-            "script": payload["script"]
+                .unwrap_or_default()
+                .to_string();
+            let mut workspace = take(&mut payload, "workspace");
+            obj(vec![
+                ("workspaceId", json!(workspace_id)),
+                ("background", take(&mut workspace, "background")),
+                (
+                    "parentWorkspaceId",
+                    take(&mut workspace, "parentWorkspaceId"),
+                ),
+                ("serverId", json!(server_id)),
+            ])
+        }
+        RoutedTool::RunScript => {
+            let script = payload["script"]
                 .as_str()
                 .or_else(|| arg(args, "script"))
-                .unwrap_or_default(),
-            "command": payload["command"].as_str().unwrap_or_default(),
-            "exitCode": payload["exitCode"],
-            "success": payload["success"].as_bool().unwrap_or(false),
-            "stdout": payload["stdout"].as_str().unwrap_or_default(),
-            "stderr": payload["stderr"].as_str().unwrap_or_default(),
-            "serverId": server_id,
-        }),
+                .unwrap_or_default()
+                .to_string();
+            let command = payload["command"].as_str().unwrap_or_default().to_string();
+            let success = payload["success"].as_bool().unwrap_or(false);
+            obj(vec![
+                ("script", json!(script)),
+                ("command", json!(command)),
+                ("exitCode", take(&mut payload, "exitCode")),
+                ("success", json!(success)),
+                (
+                    "stdout",
+                    match take(&mut payload, "stdout") {
+                        v @ Value::String(_) => v,
+                        _ => json!(""),
+                    },
+                ),
+                (
+                    "stderr",
+                    match take(&mut payload, "stderr") {
+                        v @ Value::String(_) => v,
+                        _ => json!(""),
+                    },
+                ),
+                ("serverId", json!(server_id)),
+            ])
+        }
         RoutedTool::ScheduleList => {
             return routed_list_result(
-                &payload,
+                payload,
                 "schedules",
                 SCHEDULE_ROW_KEYS,
-                &schedule_row_json,
+                &schedule_row_json_owned,
                 "schedule_list",
                 server_id,
                 list_budget,
             )
         }
-        RoutedTool::ScheduleCreate => json!({
-            "scheduleId": payload["schedule"]["id"]
+        RoutedTool::ScheduleCreate => {
+            let schedule_id = payload["schedule"]["id"]
                 .as_str()
                 .or_else(|| payload["scheduleId"].as_str())
-                .unwrap_or_default(),
-            "schedule": payload["schedule"],
-            "serverId": server_id,
-        }),
-        RoutedTool::SchedulePause => json!({
-            "schedule": payload["schedule"],
-            "serverId": server_id,
-        }),
-        RoutedTool::ScheduleResume => json!({
-            "schedule": payload["schedule"],
-            "serverId": server_id,
-        }),
+                .unwrap_or_default()
+                .to_string();
+            obj(vec![
+                ("scheduleId", json!(schedule_id)),
+                ("schedule", take(&mut payload, "schedule")),
+                ("serverId", json!(server_id)),
+            ])
+        }
+        RoutedTool::SchedulePause | RoutedTool::ScheduleResume | RoutedTool::ScheduleUpdate => {
+            obj(vec![
+                ("schedule", take(&mut payload, "schedule")),
+                ("serverId", json!(server_id)),
+            ])
+        }
         RoutedTool::ScheduleDelete => json!({
             "scheduleId": payload["scheduleId"]
                 .as_str()
@@ -2047,26 +2200,28 @@ fn normalize_routed_result(
                 .unwrap_or_default(),
             "serverId": server_id,
         }),
-        RoutedTool::ScheduleUpdate => json!({
-            "schedule": payload["schedule"],
-            "serverId": server_id,
-        }),
-        // Local shape {agentId, requestId, followUp} plus
-        // serverId. The destination names the permission id
-        // `permissionRequestId` (and adds `responded`); the
-        // payload `requestId` is transport correlation and
-        // must never fill the local field. `followUp` is the
-        // local Option<String>: null when the destination
-        // omits it.
-        RoutedTool::RespondToPermission => json!({
-            "agentId": agent_id(),
-            "requestId": payload["permissionRequestId"]
+        RoutedTool::RespondToPermission => {
+            let aid = agent_id();
+            let request_id = payload["permissionRequestId"]
                 .as_str()
                 .or_else(|| arg(args, "requestId"))
-                .unwrap_or_default(),
-            "followUp": payload["followUp"].as_str(),
-            "serverId": server_id,
-        }),
+                .unwrap_or_default()
+                .to_string();
+            let follow_up = take(&mut payload, "followUp");
+            obj(vec![
+                ("agentId", json!(aid)),
+                ("requestId", json!(request_id)),
+                (
+                    "followUp",
+                    if follow_up.is_string() {
+                        follow_up
+                    } else {
+                        Value::Null
+                    },
+                ),
+                ("serverId", json!(server_id)),
+            ])
+        }
     };
     // Single-object routed results carrying a destination
     // subtree (fork agent, workspace status, schedule
@@ -12528,6 +12683,35 @@ mod tests {
             assert_eq!(out[key].as_array().unwrap().len(), 1);
             assert_eq!(out["serverId"], "dest");
         }
+    }
+
+    #[test]
+    fn routed_normalize_moves_allocations() {
+        let big = "x".repeat(8192);
+        let payload = json!({ "agents": [{ "id": "a1", "title": big }] });
+        let ptr = payload["agents"][0]["title"].as_str().unwrap().as_ptr();
+        let out = normalize_routed_result(
+            RoutedTool::ListAgents,
+            payload,
+            "srv",
+            None,
+            &json!({}),
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(out["agents"][0]["title"].as_str().unwrap().as_ptr(), ptr);
+        let payload = json!({ "finalText": big, "accepted": true });
+        let ptr = payload["finalText"].as_str().unwrap().as_ptr();
+        let out = normalize_routed_result(
+            RoutedTool::SwitchProvider,
+            payload,
+            "srv",
+            None,
+            &json!({}),
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(out["finalText"].as_str().unwrap().as_ptr(), ptr);
     }
 
     #[test]
