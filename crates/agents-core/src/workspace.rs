@@ -60,7 +60,7 @@ pub enum ProjectKind {
 }
 
 /// One project record (`$HOME/projects/projects.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub project_id: String,
@@ -124,7 +124,7 @@ pub enum WorkspaceKind {
 }
 
 /// One workspace record (`$HOME/projects/workspaces.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
     pub workspace_id: String,
@@ -1927,22 +1927,21 @@ impl WorkspaceRegistry {
 /// baseline fields on [`WorkspaceRegistry`]). Identity is
 /// `key`; change detection compares serialized form, so no
 /// `PartialEq` is needed on the record types.
-fn merge_entries<T: Clone + Serialize>(
+fn merge_entries<T: Clone + PartialEq>(
     memory: &[T],
     baseline: &[T],
     disk: &[T],
     key: impl Fn(&T) -> String,
 ) -> Vec<T> {
-    let json = |entry: &T| serde_json::to_value(entry).unwrap_or(serde_json::Value::Null);
-    let baseline_by_key: std::collections::HashMap<String, serde_json::Value> =
-        baseline.iter().map(|e| (key(e), json(e))).collect();
+    // Direct struct equality instead of serializing baseline
+    // and memory entries to Value trees per write: every
+    // field (including preserved extras) is Eq-comparable,
+    // and alias spellings/timestamp formats already collapse
+    // to the same value at parse time.
+    let baseline_by_key: std::collections::HashMap<String, &T> =
+        baseline.iter().map(|e| (key(e), e)).collect();
     let memory_by_key: std::collections::HashMap<String, &T> =
         memory.iter().map(|e| (key(e), e)).collect();
-    // Serialize each memory entry once and index disk keys:
-    // json(local) was recomputed per comparison and the disk
-    // membership test rescanned disk per local entry (O(n^2)).
-    let memory_json_by_key: std::collections::HashMap<String, serde_json::Value> =
-        memory.iter().map(|e| (key(e), json(e))).collect();
     let disk_keys: std::collections::HashSet<String> = disk.iter().map(&key).collect();
     let mut out = Vec::new();
     for disk_entry in disk {
@@ -1951,7 +1950,7 @@ fn merge_entries<T: Clone + Serialize>(
             // Deleted here since baseline: stays deleted.
             None if baseline_by_key.contains_key(&k) => {}
             // Changed here since baseline: local edit wins.
-            Some(local) if baseline_by_key.get(&k) != memory_json_by_key.get(&k) => {
+            Some(local) if baseline_by_key.get(&k) != Some(local) => {
                 out.push((*local).clone());
             }
             // Unchanged here (or unknown locally): disk wins.
@@ -1966,8 +1965,7 @@ fn merge_entries<T: Clone + Serialize>(
         // New here, or changed here while deleted on disk:
         // keep. Unchanged here and deleted on disk: deletion
         // by the other process wins.
-        let changed = baseline_by_key.get(&k) != memory_json_by_key.get(&k);
-        if changed {
+        if baseline_by_key.get(&k) != Some(&local) {
             out.push(local.clone());
         }
     }
@@ -2036,6 +2034,20 @@ pub fn slugify_branch(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_entries_struct_equality_matrix() {
+        // (id, value) rows: local-changed wins, disk wins when
+        // unchanged, deleted-here stays deleted, new-local
+        // kept, unchanged deleted-on-disk drops, duplicate
+        // disk keys of a deleted-here id both stay deleted.
+        let row = |id: &str, v: i64| (id.to_string(), v);
+        let baseline = vec![row("a", 1), row("b", 1), row("c", 1), row("d", 1)];
+        let memory = vec![row("a", 2), row("b", 1), row("e", 1)];
+        let disk = vec![row("a", 1), row("b", 9), row("c", 1), row("c", 1)];
+        let merged = merge_entries(&memory, &baseline, &disk, |r| r.0.clone());
+        assert_eq!(merged, vec![row("a", 2), row("b", 9), row("e", 1)]);
+    }
 
     #[test]
     fn git_remote_parses_both_shapes() {
