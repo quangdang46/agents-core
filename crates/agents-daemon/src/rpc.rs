@@ -6071,13 +6071,16 @@ fn validate_plugin_reload_config(
     let Some(entry) = config.plugins.get(plugin_id).cloned() else {
         return Err((
             "plugin_not_found",
-            format!("no plugin '{plugin_id}' in config.json"),
+            format!("no plugin '{}' in config.json", echo_id_capped(plugin_id)),
         ));
     };
     if !entry.enabled {
         return Err((
             "plugins_disabled",
-            format!("plugin '{plugin_id}' is disabled in config.json"),
+            format!(
+                "plugin '{}' is disabled in config.json",
+                echo_id_capped(plugin_id)
+            ),
         ));
     }
     let typos = entry.typo_keys();
@@ -6846,7 +6849,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     e.wire_code(),
-                    &format!("no provider '{id}'"),
+                    &format!("no provider '{}'", echo_id_capped(id)),
                 ),
                 Err(e) => err(
                     out,

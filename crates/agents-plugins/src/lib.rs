@@ -6287,6 +6287,18 @@ fn kill_process_group(pid: Option<u32>) {
 /// (string, float, null, negative) are distinguished from an
 /// integer this host does not speak, so a plugin author can tell a
 /// malformed result from a version skew.
+/// Bound a plugin-supplied name echoed into an error.
+fn echo_capped(value: &str) -> &str {
+    if value.len() <= 256 {
+        return value;
+    }
+    let mut end = 256;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn validate_protocol_version(plugin_id: &str, value: &Value) -> std::result::Result<(), String> {
     match value.get("protocolVersion") {
         None => Err(format!(
@@ -6298,7 +6310,15 @@ fn validate_protocol_version(plugin_id: &str, value: &Value) -> std::result::Res
                 "plugin '{plugin_id}' protocolVersion {version} unsupported (host speaks {PLUGIN_PROTOCOL_VERSION})"
             )),
             None => Err(format!(
-                "plugin '{plugin_id}' protocolVersion must be the integer {PLUGIN_PROTOCOL_VERSION}, got {raw}"
+                "plugin '{plugin_id}' protocolVersion must be the integer {PLUGIN_PROTOCOL_VERSION}, got {}",
+                match raw {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a boolean",
+                    Value::Number(_) => "a non-integer number",
+                    Value::String(_) => "a string",
+                    Value::Array(_) => "an array",
+                    Value::Object(_) => "an object",
+                }
             )),
         },
     }
@@ -6912,7 +6932,10 @@ fn parse_initialize_declarations(
         ) {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("unknown top-level key '{key}' in initialize result"),
+                format!(
+                    "unknown top-level key '{}' in initialize result",
+                    echo_capped(key)
+                ),
             ));
         }
     }
@@ -7880,7 +7903,7 @@ async fn handle_plugin_line(
         // there and never reach this handler.
         let response = match host_method_permission(method) {
             None => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unknown host method '{method}'")}})
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("unknown host method '{}'", echo_capped(method))}})
             }
             Some(permission) if !process.granted.contains(permission) => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32003,"message":format!("permission denied: plugin was not granted '{permission}'")}})
