@@ -1921,6 +1921,13 @@ fn normalize_routed_result(
         }
         Value::Object(map)
     }
+    fn str_or_null(value: Value) -> Value {
+        if value.is_string() {
+            value
+        } else {
+            Value::Null
+        }
+    }
     fn take(payload: &mut Value, key: &str) -> Value {
         match payload {
             Value::Object(map) => map.remove(key).unwrap_or(Value::Null),
@@ -2015,9 +2022,9 @@ fn normalize_routed_result(
             let mut out = obj(vec![
                 ("agentId", json!(aid)),
                 ("sent", json!(true)),
-                ("messageId", take(&mut payload, "messageId")),
-                ("status", take(&mut payload, "status")),
-                ("behavior", take(&mut payload, "behavior")),
+                ("messageId", str_or_null(take(&mut payload, "messageId"))),
+                ("status", str_or_null(take(&mut payload, "status"))),
+                ("behavior", str_or_null(take(&mut payload, "behavior"))),
                 ("guidance", json!(guidance)),
                 ("serverId", json!(server_id)),
             ]);
@@ -2043,9 +2050,9 @@ fn normalize_routed_result(
                 ("queued", json!(queued)),
                 ("messageId", json!(message_id)),
                 ("provider", json!(provider)),
-                ("finalText", take(&mut payload, "finalText")),
-                ("error", take(&mut payload, "error")),
-                ("code", take(&mut payload, "code")),
+                ("finalText", str_or_null(take(&mut payload, "finalText"))),
+                ("error", str_or_null(take(&mut payload, "error"))),
+                ("code", str_or_null(take(&mut payload, "code"))),
                 ("canceled", json!(canceled)),
                 ("serverId", json!(server_id)),
             ])
@@ -2063,7 +2070,7 @@ fn normalize_routed_result(
                 ("agentId", json!(aid)),
                 ("held", json!(held)),
                 ("messages", messages),
-                ("cursor", take(&mut payload, "cursor")),
+                ("cursor", str_or_null(take(&mut payload, "cursor"))),
                 ("unchanged", json!(unchanged)),
                 ("invalidated", json!(invalidated)),
                 ("serverId", json!(server_id)),
@@ -2098,12 +2105,12 @@ fn normalize_routed_result(
                 ("agentId", json!(aid)),
                 ("accepted", json!(accepted)),
                 ("messageId", json!(message_id)),
-                ("behavior", take(&mut payload, "behavior")),
+                ("behavior", str_or_null(take(&mut payload, "behavior"))),
                 ("queued", json!(queued)),
-                ("status", take(&mut payload, "status")),
-                ("finalText", take(&mut payload, "finalText")),
-                ("error", take(&mut payload, "error")),
-                ("code", take(&mut payload, "code")),
+                ("status", str_or_null(take(&mut payload, "status"))),
+                ("finalText", str_or_null(take(&mut payload, "finalText"))),
+                ("error", str_or_null(take(&mut payload, "error"))),
+                ("code", str_or_null(take(&mut payload, "code"))),
                 ("canceled", json!(canceled)),
                 ("serverId", json!(server_id)),
             ])
@@ -2159,10 +2166,16 @@ fn normalize_routed_result(
             let mut workspace = take(&mut payload, "workspace");
             obj(vec![
                 ("workspaceId", json!(workspace_id)),
-                ("background", take(&mut workspace, "background")),
+                (
+                    "background",
+                    match take(&mut workspace, "background") {
+                        v @ Value::Bool(_) => v,
+                        _ => Value::Null,
+                    },
+                ),
                 (
                     "parentWorkspaceId",
-                    take(&mut workspace, "parentWorkspaceId"),
+                    str_or_null(take(&mut workspace, "parentWorkspaceId")),
                 ),
                 ("serverId", json!(server_id)),
             ])
@@ -2178,7 +2191,13 @@ fn normalize_routed_result(
             obj(vec![
                 ("script", json!(script)),
                 ("command", json!(command)),
-                ("exitCode", take(&mut payload, "exitCode")),
+                (
+                    "exitCode",
+                    match take(&mut payload, "exitCode") {
+                        v @ Value::Number(_) => v,
+                        _ => Value::Null,
+                    },
+                ),
                 ("success", json!(success)),
                 (
                     "stdout",
@@ -2260,15 +2279,13 @@ fn normalize_routed_result(
     // subtree (fork agent, workspace status, schedule
     // record, inspected row) get the same serialized cap
     // instead of only the stdio wrap cap after cloning.
-    if matches!(
+    if !matches!(
         tool,
-        RoutedTool::InspectAgent
-            | RoutedTool::ForkAgent
-            | RoutedTool::WorkspaceStatus
-            | RoutedTool::ScheduleCreate
-            | RoutedTool::SchedulePause
-            | RoutedTool::ScheduleResume
-            | RoutedTool::ScheduleUpdate
+        RoutedTool::ListAgents
+            | RoutedTool::ListProviders
+            | RoutedTool::ListWorkspaces
+            | RoutedTool::ScheduleList
+            | RoutedTool::AgentLogs
     ) && agents_core::serialized_len_capped(&out, list_budget) > list_budget
     {
         return Err(ToolCallError(format!(
@@ -12775,6 +12792,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["finalText"].as_str().unwrap().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn routed_scalar_fields_coerce_and_cap() {
+        let out = normalize_routed_result(
+            RoutedTool::SendAgentMessage,
+            json!({ "messageId": {"x": [1,2,3]}, "status": [1], "behavior": 3 }),
+            "srv",
+            None,
+            &json!({}),
+            1 << 20,
+        )
+        .unwrap();
+        assert!(out["messageId"].is_null() && out["status"].is_null() && out["behavior"].is_null());
+        let big = "x".repeat(8192);
+        let err = normalize_routed_result(
+            RoutedTool::WithdrawQueuedMessage,
+            json!({ "message": { "text": big } }),
+            "srv",
+            None,
+            &json!({}),
+            1024,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("resource_limit"), "{}", err.0);
     }
 
     #[test]
