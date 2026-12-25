@@ -270,7 +270,7 @@ pub fn render_prompt_attachment_as_text(attachment: &Value) -> Result<String, St
             let mode = as_str_field(attachment, "mode").unwrap_or("");
             let cwd = as_str_field(attachment, "cwd").unwrap_or("");
             let mut lines: Vec<String> = Vec::new();
-            lines.push(format!("Paseo review attachment ({})", mode));
+            lines.push(format!("agents-core review attachment ({})", mode));
             lines.push(format!("CWD: {}", cwd));
             if let Some(base_ref) = as_str_field(attachment, "baseRef") {
                 lines.push(format!("Base: {}", base_ref));

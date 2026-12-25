@@ -91,7 +91,7 @@ pub fn format_finish_notification_body(params: &Value) -> String {
     }
     if params.get("followLimit").and_then(Value::as_bool) == Some(true) {
         sections.push(
-            "Paseo stopped following it while it still had pending work. Check the agent with `get_agent_status`."
+            "agents-core stopped following it while it still had pending work. Check the agent with `get_agent_status`."
                 .to_string(),
         );
     }

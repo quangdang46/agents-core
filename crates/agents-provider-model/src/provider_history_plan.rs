@@ -165,7 +165,7 @@ pub fn plan_provider_history(
         return serde_json::json!({"kind":"diverged","reason":"A prompt has no provider id"});
     }
     if owned.len() > provider_prompts_list.len() {
-        return serde_json::json!({"kind":"diverged","reason":"The provider history is missing turns Paseo shows"});
+        return serde_json::json!({"kind":"diverged","reason":"The provider history is missing turns agents-core shows"});
     }
     if provider_prompts_list
         .iter()
