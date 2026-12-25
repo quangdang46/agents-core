@@ -116,7 +116,7 @@ pub use redact::{redact_secret_text, redact_secret_values, redacted_json};
 pub use schedule::{
     schedule_wire_json, Schedule, ScheduleCadence, ScheduleRun, ScheduleRunStatus, ScheduleStatus,
     ScheduleTarget, ScheduleUpdate, MAX_EVERY_MS, MAX_SCHEDULE_PROMPT_BYTES,
-    MAX_SCHEDULE_RUNS_KEPT,
+    MAX_SCHEDULE_RECORD_BYTES, MAX_SCHEDULE_RUNS_KEPT,
 };
 pub use skills::{SkillSelection, SkillSyncOptions, SkillSyncResult};
 pub use skills_controller::{SkillsController, SkillsSnapshot};

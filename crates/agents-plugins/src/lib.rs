@@ -97,6 +97,10 @@ pub const MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES: usize = 1024 * 1024;
 pub const MAX_PLUGIN_TOOL_RESULT_BYTES: usize = MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES;
 pub const MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_PLUGIN_PROVIDER_SESSION_RESULT_BYTES: usize = MAX_PLUGIN_CONTRIBUTION_RESULT_BYTES;
+/// Serialized cap for one plugin worktree request
+/// (create/remove/restore), checked borrowed by the daemon
+/// before cloning the request out of the RPC body.
+pub const MAX_PLUGIN_WORKTREE_REQUEST_BYTES: usize = 64 * 1024;
 /// Aggregate retained-size budget for one usage listing
 /// ([`PluginManager::list_usage_reports`]): the per-report
 /// 1 MiB cap alone let a listing retain one such report
@@ -3867,7 +3871,12 @@ impl PluginManager {
     /// control-free; `host` is a hostname/IP literal, never a
     /// URL or authority with userinfo. Returns the sanitized
     /// target (allowlisted fields only) to forward.
-    fn validate_tunnel_target(plugin_id: &str, target: &Value) -> Result<Value> {
+    /// Validate/sanitize a tunnel target on the borrowed
+    /// value: the daemon runs this before cloning the
+    /// target out of the RPC body, so a huge extra field is
+    /// refused with the same error without being copied.
+    /// The sanitized result is small and bounded.
+    pub fn validate_tunnel_target(plugin_id: &str, target: &Value) -> Result<Value> {
         let invalid = |message: &str| PluginError::Rpc {
             plugin: plugin_id.to_string(),
             code: -32602,
@@ -4581,14 +4590,12 @@ impl PluginManager {
 
     /// [`Self::provider_session_run`] behind the issuing
     /// session's authority epoch (see `check_authority`).
-    pub async fn provider_session_run_gated(
-        &self,
-        plugin_id: &str,
-        provider_id: &str,
-        request: Value,
-        caller_permissions: &HashSet<String>,
-        authority: Option<agents_core::AuthorityEpochSnapshot>,
-    ) -> Result<Value> {
+    /// Validate a provider session request on the borrowed
+    /// value (shape, then serialized cap): the daemon runs
+    /// this before cloning the request out of the RPC body,
+    /// so an oversize request is refused with the same
+    /// error without being copied.
+    pub fn validate_provider_session_request(plugin_id: &str, request: &Value) -> Result<()> {
         let obj = request.as_object().ok_or_else(|| PluginError::Rpc {
             plugin: plugin_id.to_string(),
             code: -32602,
@@ -4618,11 +4625,22 @@ impl PluginManager {
         }
         check_serialized_cap(
             plugin_id,
-            &request,
+            request,
             MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES,
             -32602,
             "provider session request must be an object of at most 256 KiB",
-        )?;
+        )
+    }
+
+    pub async fn provider_session_run_gated(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        request: Value,
+        caller_permissions: &HashSet<String>,
+        authority: Option<agents_core::AuthorityEpochSnapshot>,
+    ) -> Result<Value> {
+        Self::validate_provider_session_request(plugin_id, &request)?;
         static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
         let session_id = format!(
             "plugin-session-{}-{}",
@@ -4732,7 +4750,8 @@ impl PluginManager {
             message: message.to_string(),
         };
         if !request.is_object()
-            || agents_core::serialized_len_capped(&request, 64 * 1024) > 64 * 1024
+            || agents_core::serialized_len_capped(&request, MAX_PLUGIN_WORKTREE_REQUEST_BYTES)
+                > MAX_PLUGIN_WORKTREE_REQUEST_BYTES
         {
             return Err(invalid(
                 "worktree request must be an object of at most 64 KiB",
