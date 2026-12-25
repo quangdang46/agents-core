@@ -1078,11 +1078,12 @@ mod tests {
         // in-process mutex), matching cross-process contention.
         let lock_path = agents_fs::file_lock::lock_path_for(&store_path(&home_path));
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _lock = agents_fs::file_lock::FileLock::acquire(&lock_path, Duration::from_secs(5))
                 .unwrap();
             held_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(600));
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });
         held_rx.recv().unwrap();
 
@@ -1108,12 +1109,15 @@ mod tests {
             sibling_order.lock().unwrap().push("sibling");
         });
 
-        // The sibling must finish promptly, while the op is
-        // still waiting for the flock (released at ~600ms).
-        tokio::time::timeout(Duration::from_millis(300), sibling)
+        // The sibling must finish while the op is still
+        // waiting for the flock (held until signalled below);
+        // the timeout is only a hang guard.
+        tokio::time::timeout(Duration::from_secs(5), sibling)
             .await
             .expect("sibling task stalled behind the subscription op")
             .unwrap();
+        assert!(!op.is_finished(), "op completed while flock held");
+        release_tx.send(()).unwrap();
         let result = op.await.unwrap();
         holder.join().unwrap();
         assert!(result.is_ok(), "{result:?}");

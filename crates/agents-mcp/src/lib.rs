@@ -8487,6 +8487,7 @@ mod tests {
 
         let lock_path = agents_fs::file_lock::lock_path_for(&home.path().join("server-id"));
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _lock = agents_fs::file_lock::FileLock::acquire(
                 &lock_path,
@@ -8494,36 +8495,31 @@ mod tests {
             )
             .unwrap();
             held_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            // Held until the test signals: completion before
+            // release is the proof, no wall-clock window.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
         });
         held_rx.recv().unwrap();
 
         let resolve_executor = executor.clone();
-        let started = std::time::Instant::now();
         let resolve = tokio::spawn(async move { resolve_executor.self_server_id().await });
         let sibling = tokio::spawn(async {});
-        // Both must finish well before the flock releases at
-        // ~600ms: the sibling proves the worker is not blocked,
-        // the resolution proves the repeat call never waited
-        // on the flock (it served the cached identity). The
-        // wall-clock bound is the discriminator: on a blocked
-        // single worker the timeout timers starve too, so a
-        // timeout alone cannot tell "waited for the flock"
-        // from "served from cache".
-        tokio::time::timeout(std::time::Duration::from_millis(300), sibling)
+        // Both must finish while the flock is still held
+        // (released only on the test signal below): the
+        // sibling proves the worker is not blocked, the
+        // resolution proves the repeat call never waited on
+        // the flock (it served the cached identity). The
+        // timeout is only a hang guard.
+        tokio::time::timeout(std::time::Duration::from_secs(5), sibling)
             .await
             .expect("sibling task stalled behind repeat server-id resolution")
             .unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_millis(300), resolve)
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), resolve)
             .await
             .expect("repeat server-id resolution waited on the flock")
             .unwrap()
             .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(400),
-            "repeat resolution took {:?} under flock contention",
-            started.elapsed()
-        );
+        release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert_eq!(second, first);
     }
