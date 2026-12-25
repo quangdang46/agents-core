@@ -2049,51 +2049,118 @@ pub fn reject_nonempty_attachments(body: &Value) -> std::result::Result<(), Stri
 /// prompt fields (an MCP server env var may be named
 /// `images`).
 pub fn reject_nonempty_attachments_recursive(body: &Value) -> std::result::Result<(), String> {
-    fn walk(value: &Value, path: &str) -> std::result::Result<(), String> {
+    // Iterative walk over borrowed path segments: the
+    // recursive form allocated a fresh path `String` per node
+    // (quadratic bytes on a deep body) and recursed to body
+    // depth. Segments borrow the body's keys; the path is
+    // materialized — truncated in the middle, head and tail
+    // kept — only when an error names it, so a hostile deep
+    // or dense body costs one stack entry per node and the
+    // error echo stays bounded however long the keys are.
+    // Error precedence matches the recursive walk: an
+    // object's own `images`/`attachments` fields (in that
+    // order) before its children in map order, array items
+    // in index order.
+    #[derive(Clone, Copy)]
+    enum Segment<'a> {
+        Key(&'a str),
+        Index(usize),
+    }
+    enum Step<'a> {
+        /// Enter a child: push its segment, then visit it.
+        Enter(Segment<'a>, &'a Value),
+        /// Visit a value whose segment is already pushed
+        /// (the root carries none).
+        Visit(&'a Value),
+        Exit,
+    }
+    const MAX_ERROR_PATH_BYTES: usize = 512;
+    fn materialize(path: &[Segment<'_>], field: &str) -> String {
+        let mut out = String::new();
+        for segment in path {
+            match segment {
+                Segment::Key(key) => {
+                    if !out.is_empty() {
+                        out.push('.');
+                    }
+                    out.push_str(key);
+                }
+                Segment::Index(index) => {
+                    out.push_str(&format!("[{index}]"));
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(field);
+        if out.len() > MAX_ERROR_PATH_BYTES {
+            let half = MAX_ERROR_PATH_BYTES / 2;
+            let mut head_end = half;
+            while !out.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let mut tail_start = out.len() - half;
+            while !out.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            out = format!("{}…{}", &out[..head_end], &out[tail_start..]);
+        }
+        out
+    }
+
+    let mut path: Vec<Segment<'_>> = Vec::new();
+    let mut stack: Vec<Step<'_>> = vec![Step::Visit(body)];
+    while let Some(step) = stack.pop() {
+        let value = match step {
+            Step::Exit => {
+                path.pop();
+                continue;
+            }
+            Step::Enter(segment, value) => {
+                path.push(segment);
+                value
+            }
+            Step::Visit(value) => value,
+        };
         match value {
             Value::Object(map) => {
                 for field in ["images", "attachments"] {
-                    let field_path = if path.is_empty() {
-                        field.to_string()
-                    } else {
-                        format!("{path}.{field}")
-                    };
                     match map.get(field) {
                         None | Some(Value::Null) => {}
                         Some(Value::Array(items)) if items.is_empty() => {}
                         Some(Value::Array(_)) => {
                             return Err(format!(
-                                "'{field_path}' attachments are not supported by this host yet; send a text-only prompt"
+                                "'{}' attachments are not supported by this host yet; send a text-only prompt",
+                                materialize(&path, field)
                             ));
                         }
                         Some(_) => {
-                            return Err(format!("'{field_path}' must be an array"));
+                            return Err(format!(
+                                "'{}' must be an array",
+                                materialize(&path, field)
+                            ));
                         }
                     }
                 }
-                for (key, child) in map {
+                for (key, child) in map.iter().rev() {
                     if matches!(key.as_str(), "env" | "headers") {
                         continue;
                     }
-                    let child_path = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    walk(child, &child_path)?;
+                    stack.push(Step::Exit);
+                    stack.push(Step::Enter(Segment::Key(key.as_str()), child));
                 }
-                Ok(())
             }
             Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    walk(item, &format!("{path}[{index}]"))?;
+                for (index, item) in items.iter().enumerate().rev() {
+                    stack.push(Step::Exit);
+                    stack.push(Step::Enter(Segment::Index(index), item));
                 }
-                Ok(())
             }
-            _ => Ok(()),
+            _ => {}
         }
     }
-    walk(body, "")
+    Ok(())
 }
 
 /// Serialized length without allocating the document: a
@@ -3141,6 +3208,58 @@ mod tests {
             }}
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn attachment_walk_is_iterative_on_deep_and_dense_bodies() {
+        // Deep: 5,000 nested objects, empty images at the
+        // bottom. The recursive walk recursed to body depth
+        // and cloned the path per level.
+        // Built by hand: json! would serialize the nested
+        // value recursively.
+        let mut deep = serde_json::json!({"images": []});
+        for _ in 0..5_000 {
+            let mut map = serde_json::Map::new();
+            map.insert("level".to_string(), deep);
+            deep = Value::Object(map);
+        }
+        assert!(reject_nonempty_attachments_recursive(&deep).is_ok());
+        // Value drop is itself recursive; leak the fixture
+        // instead of overflowing the test thread on drop.
+        std::mem::forget(deep);
+
+        // Dense: 100k sibling objects, none carrying a field.
+        let dense = Value::Array(
+            (0..100_000)
+                .map(|i| serde_json::json!({"n": i, "images": []}))
+                .collect(),
+        );
+        assert!(reject_nonempty_attachments_recursive(&dense).is_ok());
+
+        // Error path on a deep body: materialized once,
+        // truncated in the middle — head and the offending
+        // tail field both survive, echo stays bounded.
+        let mut deep_err = serde_json::json!({"images": [{"data": "x"}]});
+        for _ in 0..200 {
+            let mut map = serde_json::Map::new();
+            map.insert("level".to_string(), deep_err);
+            deep_err = Value::Object(map);
+        }
+        let err = reject_nonempty_attachments_recursive(&deep_err).unwrap_err();
+        assert!(err.starts_with("'level.level.level"), "{err}");
+        assert!(err.contains('…'), "{err}");
+        assert!(err.contains("level.images' attachments"), "{err}");
+        assert!(err.len() < 700, "error echo bounded: {} bytes", err.len());
+        std::mem::forget(deep_err);
+
+        // Precedence: an object's own bad field beats a bad
+        // field nested in an earlier child, as before.
+        let err = reject_nonempty_attachments_recursive(&serde_json::json!({
+            "a": {"images": [{}]},
+            "attachments": "x"
+        }))
+        .unwrap_err();
+        assert!(err.contains("'attachments' must be an array"), "{err}");
     }
 
     fn timeline_text(text: String) -> AgentStreamEvent {
