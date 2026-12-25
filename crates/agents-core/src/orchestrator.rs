@@ -14852,66 +14852,92 @@ impl AgentsCore {
     async fn reconcile_fork_journals(&self) {
         #[cfg(feature = "sqlite")]
         {
-            let Some(journals) = self
-                .sqlite_blocking(|sqlite| sqlite.list_receipt_namespace(FORK_JOURNAL_NAMESPACE))
-                .await
-            else {
-                return;
-            };
-            let journals = match journals {
-                Ok(journals) => journals,
-                Err(e) => {
+            // Page through journal scopes in bounded keyset
+            // batches (scope ids only) instead of loading every
+            // journal row at startup: a crashed-out or hostile
+            // namespace cannot force an unbounded allocation,
+            // and the registry refresh repeats per batch so a
+            // record another process publishes mid-reconcile is
+            // seen before its journal is judged unpublished.
+            let mut cursor: Option<String> = None;
+            loop {
+                let after = cursor.clone();
+                let Some(batch) = self
+                    .sqlite_blocking(move |sqlite| {
+                        sqlite.list_receipt_namespace_scopes_batch(
+                            FORK_JOURNAL_NAMESPACE,
+                            after.as_deref(),
+                            agents_store::RECEIPT_SWEEP_BATCH,
+                        )
+                    })
+                    .await
+                else {
+                    return;
+                };
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: fork journals could not be listed: {e}; \
+                             kept for next start"
+                        );
+                        return;
+                    }
+                };
+                if batch.is_empty() {
+                    return;
+                }
+                let full = batch.len() >= agents_store::RECEIPT_SWEEP_BATCH;
+                // Another process may have inserted a forked
+                // record after this start loaded the registry
+                // (only its journal delete was left). Refresh
+                // before deciding any journal in this batch is
+                // unpublished; if the refresh fails, record
+                // existence is unproven and the remaining
+                // journals stay for the next start.
+                if let Err(e) = self.registry_merge_blocking(&HashSet::new()).await {
                     eprintln!(
-                        "warning: fork journals could not be listed: {e}; \
-                         kept for next start"
+                        "warning: registry refresh before fork journal reconciliation \
+                         failed: {e}; journals kept for next start"
                     );
                     return;
                 }
-            };
-            if journals.is_empty() {
-                return;
-            }
-            // Another process may have inserted a forked record
-            // after this start loaded the registry (only its
-            // journal delete was left). Refresh before deciding
-            // any journal is unpublished; if the refresh fails,
-            // record existence is unproven and every journal
-            // stays for the next start.
-            if let Err(e) = self.registry_merge_blocking(&HashSet::new()).await {
-                eprintln!(
-                    "warning: registry refresh before fork journal reconciliation \
-                     failed: {e}; journals kept for next start"
-                );
-                return;
-            }
-            for journal in journals {
-                let forked_id = journal.scope_id;
-                let owned_id = forked_id.clone();
-                let has_record = self
-                    .registry_read(move |registry| registry.get(&owned_id).is_some())
-                    .await;
-                if has_record {
-                    self.clear_fork_journal(&forked_id).await;
-                    continue;
-                }
-                let owned_id = forked_id.clone();
-                match self
-                    .sqlite_blocking(move |sqlite| sqlite.delete_timeline(&owned_id))
-                    .await
-                {
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        eprintln!(
-                            "warning: orphan fork timeline for agent {forked_id} \
-                             could not be deleted: {e}; journal kept for next start"
-                        );
+                for forked_id in batch {
+                    // Advance the cursor before any clear/delete
+                    // attempt: a journal whose clear fails stays
+                    // for the next start, but must not be
+                    // re-listed forever within this one.
+                    cursor = Some(forked_id.clone());
+                    let owned_id = forked_id.clone();
+                    let has_record = self
+                        .registry_read(move |registry| registry.get(&owned_id).is_some())
+                        .await;
+                    if has_record {
+                        self.clear_fork_journal(&forked_id).await;
                         continue;
                     }
-                    None => return,
+                    let owned_id = forked_id.clone();
+                    match self
+                        .sqlite_blocking(move |sqlite| sqlite.delete_timeline(&owned_id))
+                        .await
+                    {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            eprintln!(
+                                "warning: orphan fork timeline for agent {forked_id} \
+                                 could not be deleted: {e}; journal kept for next start"
+                            );
+                            continue;
+                        }
+                        None => return,
+                    }
+                    let _ = self.inner.timelines.clear(&forked_id);
+                    self.inner.projections.lock().await.remove(&forked_id);
+                    self.clear_fork_journal(&forked_id).await;
                 }
-                let _ = self.inner.timelines.clear(&forked_id);
-                self.inner.projections.lock().await.remove(&forked_id);
-                self.clear_fork_journal(&forked_id).await;
+                if !full {
+                    return;
+                }
             }
         }
     }

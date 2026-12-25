@@ -506,6 +506,47 @@ impl ReceiptStore {
         Ok(records)
     }
 
+    /// One keyset page of distinct `scope_id`s in `namespace`,
+    /// ordered ascending, strictly after `after_scope` (`None`
+    /// starts at the beginning), at most `limit` entries.
+    /// Selects `scope_id` only: startup fork-journal
+    /// reconciliation needs just the forked ids, and a hostile
+    /// or crashed-out journal namespace must not force loading
+    /// every row (hashes, result JSON) into memory at once.
+    /// Keyset (not OFFSET) so rows deleted while paging —
+    /// journals cleared as they reconcile — never shift the
+    /// window, and a scope whose clear failed is still passed
+    /// by the cursor instead of looping forever.
+    pub fn list_namespace_scopes_batch(
+        &self,
+        namespace: &str,
+        after_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT scope_id FROM agent_request_receipts \
+             WHERE namespace = ?1 AND (?2 IS NULL OR scope_id > ?2) \
+             ORDER BY scope_id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                namespace,
+                after_scope,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut scopes = Vec::new();
+        for row in rows {
+            scopes.push(row?);
+        }
+        Ok(scopes)
+    }
+
     /// Delete every receipt in one `(namespace, scope_id)`
     /// scope, whatever its state, returning the row count.
     /// For agent deletion: prompt receipts are scoped to the
@@ -1126,6 +1167,51 @@ mod tests {
         seed_completed(&store, "agent.prompt", "agt-1", "m9", OLD);
         assert_eq!(store.sweep_completed_batch(&[], CUTOFF, 2).unwrap(), 0);
         assert!(store.get("agent.prompt", "agt-1", "m9").unwrap().is_some());
+    }
+
+    #[test]
+    fn namespace_scopes_batch_pages_by_keyset_cursor() {
+        let store = ReceiptStore::open_in_memory().unwrap();
+        // Out-of-order scopes, one scope with two keys (listed
+        // once), and a foreign namespace that never appears.
+        for (scope, key) in [
+            ("agt-c", "k1"),
+            ("agt-a", "k1"),
+            ("agt-b", "k1"),
+            ("agt-b", "k2"),
+            ("agt-d", "k1"),
+        ] {
+            seed_completed(&store, "agent.fork", scope, key, NOW);
+        }
+        seed_completed(&store, "agent.prompt", "agt-a", "k1", NOW);
+
+        let page1 = store
+            .list_namespace_scopes_batch("agent.fork", None, 2)
+            .unwrap();
+        assert_eq!(page1, ["agt-a", "agt-b"]);
+        // Deleting a listed scope mid-paging does not shift the
+        // keyset window (OFFSET would skip agt-c here).
+        store.delete_scope("agent.fork", "agt-a").unwrap();
+        let page2 = store
+            .list_namespace_scopes_batch("agent.fork", page1.last().map(String::as_str), 2)
+            .unwrap();
+        assert_eq!(page2, ["agt-c", "agt-d"]);
+        // Cursor past the end and a zero limit both page empty;
+        // a cursor naming a since-deleted scope still advances.
+        assert!(store
+            .list_namespace_scopes_batch("agent.fork", Some("agt-d"), 2)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_namespace_scopes_batch("agent.fork", None, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .list_namespace_scopes_batch("agent.fork", Some("agt-a"), 10)
+                .unwrap(),
+            ["agt-b", "agt-c", "agt-d"]
+        );
     }
 
     #[test]
