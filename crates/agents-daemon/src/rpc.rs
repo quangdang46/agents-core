@@ -109,6 +109,29 @@ pub enum Outbound {
 pub const MAX_OUTBOUND_QUEUED_BYTES: usize =
     agents_config::physical_socket::MAX_PHYSICAL_SOCKET_BUFFERED_BYTES as usize;
 
+/// Serialized ceiling for one non-`wholeTurns` `agent.logs`
+/// response: the 64 MiB outbound frame budget. A plain page
+/// (limit up to 1000 rows, `items` duplicating `rows`) could
+/// serialize past what one frame can queue, and `send`'s
+/// capped writer then overflow-closed the connection instead
+/// of answering. Past this ceiling the handler refuses
+/// retryable `resource_limit` (retry with a smaller `limit`)
+/// and the connection stays alive. `wholeTurns` pages are
+/// unchanged: the store already sheds whole turns at its own
+/// 64 MiB safety ceiling (`MAX_WHOLE_TURN_PAGE_BYTES`), and a
+/// single turn larger than that still returns alone.
+pub const MAX_AGENT_LOGS_PAGE_BYTES: usize = MAX_OUTBOUND_QUEUED_BYTES;
+
+/// Whether a built `agent.logs` response passes
+/// [`MAX_AGENT_LOGS_PAGE_BYTES`] (ceiling injectable for
+/// tests). `whole_turns` never trips it (see the constant).
+/// Serialized length is measured with the capped counting
+/// writer, so an over-ceiling page costs a bounded prefix
+/// walk, not a second full serialization.
+fn agent_logs_page_over_ceiling(response: &Value, whole_turns: bool, ceiling: usize) -> bool {
+    !whole_turns && agents_core::serialized_len_capped(response, ceiling) > ceiling
+}
+
 /// Minimum bytes charged per outbound frame against the queued
 /// budget, whatever the payload: a queued frame costs queue
 /// slots, allocation, and writer work even when empty, so a
@@ -8488,10 +8511,30 @@ async fn dispatch_admitted_inner(
             obj.entry("items".to_string()).or_insert_with(|| json!([]));
             obj.entry("retirements".to_string())
                 .or_insert_with(|| json!([]));
+            let response = rpc_response("agent.logs", request_id, payload);
+            // Non-wholeTurns page ceiling (see
+            // MAX_AGENT_LOGS_PAGE_BYTES): refuse retryable
+            // instead of overflow-closing the connection in
+            // send's capped writer. Checked before the
+            // retained charge so an over-ceiling page neither
+            // consumes shared budget nor masks as a budget
+            // refusal. wholeTurns is unchanged.
+            if agent_logs_page_over_ceiling(&response, whole_turns, MAX_AGENT_LOGS_PAGE_BYTES) {
+                err(
+                    out,
+                    request_id,
+                    "resource_limit",
+                    &format!(
+                        "agent.logs page exceeds {MAX_AGENT_LOGS_PAGE_BYTES} byte ceiling; \
+                         retry with a smaller limit"
+                    ),
+                );
+                return;
+            }
             // Charge the page's retained size against the
             // shared budget while it serializes, so parallel
             // agent.logs pages are bounded in aggregate.
-            let Some(_guard) = charge_retained(&ctx.global_inbound, &payload) else {
+            let Some(_guard) = charge_retained(&ctx.global_inbound, &response) else {
                 err(
                     out,
                     request_id,
@@ -8500,7 +8543,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            send(out, rpc_response("agent.logs", request_id, payload));
+            send(out, response);
         }
         "agent.stop.request" => {
             if !require_any(
@@ -13222,6 +13265,28 @@ mod bounds_tests {
             project_agent_logs_cursor(cursor.as_object().unwrap()),
             json!({ "seq": 0, "epoch": null })
         );
+    }
+
+    #[test]
+    fn agent_logs_page_ceiling_refuses_non_whole_turns_only() {
+        assert_eq!(MAX_AGENT_LOGS_PAGE_BYTES, 64 * 1024 * 1024);
+        // `{"items":["..."]}`: 14 bytes of framing.
+        let ceiling = 1024;
+        let at_cap = json!({ "items": ["x".repeat(ceiling - 14)] });
+        assert_eq!(
+            agents_core::serialized_len_capped(&at_cap, ceiling),
+            ceiling
+        );
+        assert!(!agent_logs_page_over_ceiling(&at_cap, false, ceiling));
+        let over = json!({ "items": ["x".repeat(ceiling - 13)] });
+        assert!(agent_logs_page_over_ceiling(&over, false, ceiling));
+        // wholeTurns unchanged: the store sheds whole turns
+        // at its own ceiling and a single oversize turn
+        // returns alone, so the daemon ceiling never trips.
+        assert!(!agent_logs_page_over_ceiling(&over, true, ceiling));
+        let huge = json!({ "items": ["x".repeat(8 * 1024 * 1024)] });
+        assert!(agent_logs_page_over_ceiling(&huge, false, ceiling));
+        assert!(!agent_logs_page_over_ceiling(&huge, true, ceiling));
     }
 
     #[test]
