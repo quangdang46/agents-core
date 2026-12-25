@@ -826,6 +826,10 @@ pub fn provider_override_no_consumer_fields(
 const PROVIDER_MODEL_KEYS: &[&str] =
     &["id", "label", "description", "isDefault", "thinkingOptions"];
 
+/// Cap on reported typo keys: diagnostics join these into
+/// logs/errors, and a planted config can carry thousands.
+const MAX_TYPO_KEYS: usize = 32;
+
 fn normalize_config_key(key: &str) -> String {
     key.chars()
         .filter(|c| *c != '_' && *c != '-')
@@ -861,6 +865,20 @@ pub fn near_miss_config_key<'a>(key: &str, known: &[&'a str]) -> Option<&'a str>
     if known.contains(&key) {
         return None;
     }
+    // Length pre-check without allocating: a near miss's
+    // normalized length is within edit distance 2 of some
+    // candidate, so a key with far more significant chars
+    // (config keys can be MiB-sized) cannot match and must
+    // not pay normalize + edit-distance over its full length.
+    let max_candidate = known
+        .iter()
+        .map(|c| c.chars().filter(|ch| *ch != '_' && *ch != '-').count())
+        .max()
+        .unwrap_or(0);
+    let significant = key.chars().filter(|c| *c != '_' && *c != '-').count();
+    if significant > max_candidate + 2 {
+        return None;
+    }
     let normalized = normalize_config_key(key);
     known
         .iter()
@@ -894,6 +912,7 @@ impl ProviderOverride {
                 near_miss_config_key(key, PROVIDER_OVERRIDE_KEYS)
                     .map(|suggested| (key.clone(), suggested.to_string()))
             })
+            .take(MAX_TYPO_KEYS)
             .collect();
         for (field, models) in [
             ("models", &self.models),
@@ -904,12 +923,18 @@ impl ProviderOverride {
                     continue;
                 };
                 for key in detailed.extra.keys() {
+                    if out.len() >= MAX_TYPO_KEYS {
+                        return out;
+                    }
                     if let Some(suggested) = near_miss_config_key(key, PROVIDER_MODEL_KEYS) {
                         out.push((format!("{field}[].{key}"), suggested.to_string()));
                     }
                 }
                 for option in &detailed.thinking_options {
                     for key in option.extra.keys() {
+                        if out.len() >= MAX_TYPO_KEYS {
+                            return out;
+                        }
                         if let Some(suggested) = near_miss_config_key(key, PROVIDER_MODEL_KEYS) {
                             out.push((
                                 format!("{field}[].thinkingOptions[].{key}"),
@@ -1035,6 +1060,7 @@ impl PluginSourceConfig {
                 near_miss_config_key(key, PLUGIN_SOURCE_KEYS)
                     .map(|suggested| (key.clone(), suggested.to_string()))
             })
+            .take(MAX_TYPO_KEYS)
             .collect()
     }
 }
@@ -1752,6 +1778,28 @@ mod tests {
             over.effective_options().unwrap()["disallowedTools"],
             serde_json::json!(["Bash"])
         );
+    }
+
+    #[test]
+    fn near_miss_huge_key_and_typo_cap() {
+        let huge = "x".repeat(1024 * 1024);
+        assert_eq!(near_miss_config_key(&huge, PROVIDER_OVERRIDE_KEYS), None);
+        assert_eq!(
+            near_miss_config_key("extend", PROVIDER_OVERRIDE_KEYS),
+            Some("extends")
+        );
+        assert_eq!(
+            near_miss_config_key("envPassthrough", PROVIDER_OVERRIDE_KEYS),
+            Some("envPassThrough")
+        );
+        let mut entry = ProviderOverride::default();
+        for i in 0..100 {
+            entry
+                .extra
+                .insert(format!("extend{i}"), serde_json::json!(1));
+        }
+        // "extend0".."extend9" are distance 1; cap bounds output.
+        assert!(entry.typo_keys().len() <= MAX_TYPO_KEYS);
     }
 
     #[test]
