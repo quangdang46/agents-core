@@ -6996,7 +6996,7 @@ impl AgentsCore {
         Some(AgentSnapshot {
             runtime_info: record.runtime_info.clone(),
             pending_permissions: pending.get(id).copied().unwrap_or(0),
-            children: registry.children_of(id).len(),
+            children: registry.children_count(id),
             record,
         })
     }
@@ -7007,25 +7007,19 @@ impl AgentsCore {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<AgentSnapshot> {
-        // Precompute child counts once: children_of per agent
-        // was an O(n^2) registry scan+sort.
-        let mut child_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for record in registry.list(true, true) {
-            if !record.is_archived() {
-                if let Some(parent) = record.parent_agent_id() {
-                    *child_counts.entry(parent.to_string()).or_default() += 1;
-                }
-            }
-        }
-        registry
-            .list(include_archived, include_background)
-            .iter()
-            .map(|r| AgentSnapshot {
-                runtime_info: r.runtime_info.clone(),
-                record: r.clone(),
-                pending_permissions: pending.get(&r.id).copied().unwrap_or(0),
-                children: child_counts.get(&r.id).copied().unwrap_or(0),
+        // Borrowed scan for order + child counts, then one
+        // clone per listed record: list(true, true) plus a
+        // second filtered list cloned every record twice
+        // (archived/background ones included) to build a
+        // listing that keeps each record once.
+        let (ids, child_counts) = registry.listing_entries(include_archived, include_background);
+        ids.iter()
+            .filter_map(|id| registry.get(id))
+            .map(|record| AgentSnapshot {
+                runtime_info: record.runtime_info.clone(),
+                pending_permissions: pending.get(&record.id).copied().unwrap_or(0),
+                children: child_counts.get(&record.id).copied().unwrap_or(0),
+                record,
             })
             .collect()
     }
@@ -7133,10 +7127,8 @@ impl AgentsCore {
 
     /// One agent's wire row ([`agent_wire_json`]), cloning
     /// only that record: the timeline freshness check used to
-    /// clone a full snapshot per distinct agent (and
-    /// `snapshot_from` cloned every record in the registry
-    /// for the child count) before knowing whether the row
-    /// would even be sent.
+    /// clone a full snapshot per distinct agent before
+    /// knowing whether the row would even be sent.
     pub async fn agent_wire_row_async(&self, id: &str) -> Option<serde_json::Value> {
         let pending = self.pending_permission_counts();
         let registry = &self.inner.registry;
@@ -25744,6 +25736,96 @@ mod start_mode_tests {
         let rows = ensured.store.queue_store().list_all().unwrap();
         assert_eq!(rows.len(), 2, "persisted rows preserved: {rows:?}");
         assert!(rows.iter().any(|r| r.id == "corrupt-row"));
+    }
+
+    #[test]
+    fn snapshots_match_clone_all_listing_and_child_counts() {
+        // Equivalence with the old clone-all algorithm:
+        // child counts from list(true, true), rows from the
+        // filtered list, snapshot children from children_of.
+        let home = tempfile::tempdir().unwrap();
+        let registry = AgentRegistry::new(home.path().to_path_buf());
+        let base = Utc::now();
+        let insert =
+            |id: &str, parent: Option<&str>, archived: bool, background: bool, age_secs: i64| {
+                let mut record = AgentRecord::new(
+                    id.into(),
+                    "mock".into(),
+                    home.path().to_string_lossy().into_owned(),
+                );
+                if let Some(parent) = parent {
+                    record.labels.insert(
+                        agents_tools::agent_labels::PARENT_AGENT_ID_LABEL.to_string(),
+                        parent.to_string(),
+                    );
+                }
+                if archived {
+                    record.archived_at = Some(base);
+                }
+                record.background = background.then_some(true);
+                record.updated_at = base - chrono::Duration::seconds(age_secs);
+                registry.insert(record).unwrap();
+            };
+        insert("parent", None, false, false, 50);
+        insert("child-a", Some("parent"), false, false, 10);
+        insert("child-archived", Some("parent"), true, false, 20);
+        insert("child-background", Some("parent"), false, true, 30);
+        insert("orphan", Some("ghost"), false, false, 40);
+        insert("archived-parent", None, true, false, 60);
+        insert(
+            "child-of-archived",
+            Some("archived-parent"),
+            false,
+            false,
+            5,
+        );
+
+        let pending: std::collections::HashMap<String, usize> =
+            [("parent".to_string(), 3)].into_iter().collect();
+        for include_archived in [false, true] {
+            for include_background in [false, true] {
+                let mut counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for record in registry.list(true, true) {
+                    if !record.is_archived() {
+                        if let Some(parent) = record.parent_agent_id() {
+                            *counts.entry(parent.to_string()).or_default() += 1;
+                        }
+                    }
+                }
+                let expected: Vec<(String, usize, usize)> = registry
+                    .list(include_archived, include_background)
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.id.clone(),
+                            counts.get(&r.id).copied().unwrap_or(0),
+                            pending.get(&r.id).copied().unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                let actual: Vec<(String, usize, usize)> = AgentsCore::snapshots_from(
+                    &registry,
+                    &pending,
+                    include_archived,
+                    include_background,
+                )
+                .iter()
+                .map(|s| (s.record.id.clone(), s.children, s.pending_permissions))
+                .collect();
+                assert_eq!(
+                    actual, expected,
+                    "archived={include_archived} background={include_background}"
+                );
+            }
+        }
+        // Single snapshot: archived child excluded, background
+        // child counted; unknown id is None.
+        let snapshot = AgentsCore::snapshot_from(&registry, &pending, "parent").unwrap();
+        assert_eq!(snapshot.children, registry.children_of("parent").len());
+        assert_eq!(snapshot.children, 2);
+        assert_eq!(snapshot.pending_permissions, 3);
+        assert!(AgentsCore::snapshot_from(&registry, &pending, "ghost").is_none());
     }
 
     #[cfg(feature = "sqlite")]
