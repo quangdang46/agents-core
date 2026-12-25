@@ -2336,10 +2336,19 @@ fn validate_plugin_dir(
                 "permissions",
                 "env",
             ];
-            for key in obj.keys() {
-                if !KNOWN.contains(&key.as_str()) {
-                    warnings.push(format!("unknown manifest key ignored: {key}"));
-                }
+            let unknown: Vec<&String> = obj
+                .keys()
+                .filter(|key| !KNOWN.contains(&key.as_str()))
+                .collect();
+            for key in unknown.iter().take(16) {
+                let shown: String = key.chars().take(128).collect();
+                warnings.push(format!("unknown manifest key ignored: {shown}"));
+            }
+            if unknown.len() > 16 {
+                warnings.push(format!(
+                    "and {} more unknown manifest keys ignored",
+                    unknown.len() - 16
+                ));
             }
         }
     }

@@ -3607,7 +3607,7 @@ fn provider_history_plan_contract() {
     assert_eq!(plan2["kind"], "diverged");
     assert_eq!(
         plan2["reason"],
-        "The provider history is missing turns Paseo shows"
+        "The provider history is missing turns agents-core shows"
     );
     // append: provider has extra turn
     let provider3 = vec![
@@ -5896,7 +5896,7 @@ fn prompt_attachments_vectors() {
                 }
             }]
         })).unwrap(),
-        "Paseo review attachment (base)\nCWD: /tmp/repo\nBase: main\n\nComment 1: src/index.ts:new:42\nPlease guard this nullable value.\n@@ -40,3 +40,4 @@\n  41 41  const before = true;\n>  - 42 +const value = maybeNull.name;"
+        "agents-core review attachment (base)\nCWD: /tmp/repo\nBase: main\n\nComment 1: src/index.ts:new:42\nPlease guard this nullable value.\n@@ -40,3 +40,4 @@\n  41 41  const before = true;\n>  - 42 +const value = maybeNull.name;"
     );
 
     // review without baseRef; remove marker; padded numbers; null -> "-".
@@ -5919,7 +5919,7 @@ fn prompt_attachments_vectors() {
                 }
             }]
         })).unwrap(),
-        "Paseo review attachment (all)\nCWD: /repo\n\nComment 1: a.ts:old:1\nB\n@@ @@\n>  1  - -gone"
+        "agents-core review attachment (all)\nCWD: /repo\n\nComment 1: a.ts:old:1\nB\n@@ @@\n>  1  - -gone"
     );
 
     // text passthrough.
