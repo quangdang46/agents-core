@@ -339,8 +339,8 @@ as `finalText`/`error`/`code`/`canceled` (null/false while
 queued; `finalText` is a convenience copy capped at 1 MiB with a
 `[final text truncated]` marker — the timeline keeps the full
 text), and `list_agent_queue` carries `invalidated` on
-both (routed snapshots can be size-invalidated with rows
-withheld; local ones cannot).
+both (local and routed snapshots alike are size-invalidated
+with rows withheld past 48 MiB; see agent-lifecycle.md).
 
 Notes on individual tools:
 
