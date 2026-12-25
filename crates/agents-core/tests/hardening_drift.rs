@@ -541,3 +541,41 @@ fn build() -> Gate {
     assert_eq!(counts.get("FAKE_CAP"), Some(&2));
     assert_eq!(counts.get("Gate"), Some(&3));
 }
+
+#[test]
+fn porting_crate_arithmetic_matches_crates_dir() {
+    // Drift guard (loop 64): PORTING.md once read as
+    // 8 runtime + "the other 27" = 35 of 36 crates, silently
+    // dropping the `agents-protocol` shim from the sum. The
+    // stated arithmetic must match the directories on disk.
+    let root = workspace_root();
+    let runtime = [
+        "agents-core",
+        "agents-providers",
+        "agents-cli",
+        "agents-store",
+        "agents-daemon",
+        "agents-mcp",
+        "agents-host-link",
+        "agents-plugins",
+    ];
+    let mut total = 0usize;
+    for entry in std::fs::read_dir(root.join("crates")).expect("crates dir") {
+        if entry.expect("crate entry").path().is_dir() {
+            total += 1;
+        }
+    }
+    for name in runtime.iter().chain(["agents-protocol"].iter()) {
+        assert!(root.join("crates").join(name).is_dir(), "missing {name}");
+    }
+    let leaves = total - runtime.len() - 1; // minus the protocol shim
+    let porting = std::fs::read_to_string(root.join("PORTING.md")).expect("PORTING.md");
+    let arithmetic = format!(
+        "({total} crates: {} runtime +\n  {leaves} domain leaves + the `agents-protocol` shim)",
+        runtime.len()
+    );
+    assert!(
+        porting.contains(&arithmetic),
+        "PORTING.md crate arithmetic drifted; expected {arithmetic:?}"
+    );
+}

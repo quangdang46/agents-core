@@ -16,12 +16,13 @@ was dropped because the TS tree no longer exists here.
 
 ## Layout
 
-- All Rust lives in root `crates/` (36 crates). Runtime crates:
-  `agents-core` (orchestration), `agents-providers`,
+- All Rust lives in root `crates/` (36 crates: 8 runtime +
+  27 domain leaves + the `agents-protocol` shim). Runtime
+  crates: `agents-core` (orchestration), `agents-providers`,
   `agents-cli`, `agents-store` (SQLite `agents-core.db`),
   `agents-daemon` (WebSocket RPC), `agents-mcp`,
   `agents-host-link`, `agents-plugins`.
-- The other 27 crates are pure domain leaves split out of the
+- The 27 domain leaves are pure crates split out of the
   original 183-module kernel, named `agents-<domain>`
   (collisions: `agents-cli-format`, `agents-timeline`,
   `agents-plugin-contract`, `agents-provider-model`,

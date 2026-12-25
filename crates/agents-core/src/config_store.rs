@@ -1614,19 +1614,22 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
                 }
             }
             "paseoTools" | "agentsTools" => {
-                if let Some(tools) = check_object(value, &format!("{base}.paseoTools"))? {
-                    for key in tools.keys() {
+                // Error paths echo the spelling the caller used
+                // (`agentsTools` canonical, `paseoTools` legacy
+                // alias), not always the legacy name.
+                if let Some(tools) = check_object(value, &format!("{base}.{key}"))? {
+                    for tool_key in tools.keys() {
                         reject_near_miss(
-                            key,
+                            tool_key,
                             &["enabled", "disabledTools"],
-                            &format!("{base}.paseoTools.{key}"),
+                            &format!("{base}.{key}.{tool_key}"),
                         )?;
                     }
                     if let Some(enabled) = tools.get("enabled") {
-                        check_bool(enabled, &format!("{base}.paseoTools.enabled"))?;
+                        check_bool(enabled, &format!("{base}.{key}.enabled"))?;
                     }
                     if let Some(disabled) = tools.get("disabledTools") {
-                        check_string_list(disabled, &format!("{base}.paseoTools.disabledTools"))?;
+                        check_string_list(disabled, &format!("{base}.{key}.disabledTools"))?;
                     }
                 }
             }
@@ -2714,5 +2717,27 @@ mod tests {
         let file = stored(home.path());
         assert_eq!(file["pluginsEnabled"], false);
         assert!(file.get("plugins_enabled").is_none(), "{file}");
+    }
+
+    #[test]
+    fn provider_tools_error_paths_echo_the_spelling_used() {
+        // Drift guard: `agentsTools` is canonical and
+        // `paseoTools` the legacy alias; validation errors must
+        // name the key the caller actually wrote.
+        for spelling in ["agentsTools", "paseoTools"] {
+            let patch = json!({ spelling: { "enabled": "yes" } });
+            let err = validate_provider_patch("claude", &patch).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("agents.providers.claude.{spelling}.enabled")),
+                "{spelling}: {msg}"
+            );
+            let other = if spelling == "agentsTools" {
+                "paseoTools"
+            } else {
+                "agentsTools"
+            };
+            assert!(!msg.contains(other), "{spelling}: {msg}");
+        }
     }
 }
