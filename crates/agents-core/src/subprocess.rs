@@ -1191,10 +1191,6 @@ pub fn run_cli_text_with_cancel(
 mod tests {
     use super::*;
 
-    fn acquire(priority: GitPriority) -> GitPermit {
-        acquire_git_permit(priority, Instant::now() + Duration::from_secs(10), None).unwrap()
-    }
-
     fn sh(script: &str) -> BoundedCommand {
         BoundedCommand::new("sh", &["-c".to_string(), script.to_string()])
     }
@@ -1525,45 +1521,101 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("done"));
     }
 
+    fn wait_live_waiters(limiter: &GitLimiter, want: usize) {
+        for _ in 0..400 {
+            if limiter.state.lock().unwrap().live_waiters == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(limiter.state.lock().unwrap().live_waiters, want);
+    }
+
     #[test]
     fn git_limiter_rate_concurrency_and_lane_order() {
-        // Concurrency 1: a normal-lane waiter overtakes a queued
-        // background waiter when the running permit releases.
-        configure_git_limits(64, 1);
-        let held = acquire(GitPriority::Normal);
+        use std::sync::Arc;
+        // Isolated limiter (never the process-global one):
+        // sibling tests running real git commands share the
+        // global limits, so configuring them here both raced
+        // those tests and let their starts fill this test's
+        // rate window. Concurrency 1: a normal-lane waiter
+        // overtakes a queued background waiter when the
+        // running permit releases. Queue order is proven by
+        // live_waiters, not fixed sleeps.
+        let limiter = Arc::new(GitLimiter::new((64, 1), 16));
+        let held = limiter
+            .acquire(
+                GitPriority::Normal,
+                Instant::now() + Duration::from_secs(5),
+                None,
+            )
+            .unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
-        let bg_tx = tx.clone();
-        let bg = std::thread::spawn(move || {
-            let _permit = acquire(GitPriority::Background);
-            bg_tx.send("background").unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        let normal = std::thread::spawn(move || {
-            let _permit = acquire(GitPriority::Normal);
-            tx.send("normal").unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        let bg = {
+            let limiter = limiter.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _permit = limiter
+                    .acquire(
+                        GitPriority::Background,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                tx.send("background").unwrap();
+            })
+        };
+        wait_live_waiters(&limiter, 1);
+        let normal = {
+            let limiter = limiter.clone();
+            std::thread::spawn(move || {
+                let _permit = limiter
+                    .acquire(
+                        GitPriority::Normal,
+                        Instant::now() + Duration::from_secs(5),
+                        None,
+                    )
+                    .unwrap();
+                tx.send("normal").unwrap();
+            })
+        };
+        wait_live_waiters(&limiter, 2);
         drop(held);
-        assert_eq!(rx.recv().unwrap(), "normal");
-        assert_eq!(rx.recv().unwrap(), "background");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "normal");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "background"
+        );
         bg.join().unwrap();
         normal.join().unwrap();
+    }
 
-        // Rate 2/s: the third start waits for the window even
-        // though concurrency is free (burst allowance, then wait).
-        configure_git_limits(2, 8);
-        // Let starts from the lane phase leave the window.
-        std::thread::sleep(Duration::from_millis(1100));
+    #[test]
+    fn git_limiter_rate_window_waits_for_third_start() {
+        use std::sync::Arc;
+        // Rate 2/s on its own isolated limiter: the third
+        // start waits for the window even though concurrency
+        // is free (burst allowance, then wait). No global
+        // configure, no draining sleep for a prior phase.
+        let limiter = Arc::new(GitLimiter::new((2, 8), 16));
+        let acquire = |limiter: &Arc<GitLimiter>| {
+            limiter
+                .acquire(
+                    GitPriority::Normal,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                )
+                .unwrap()
+        };
         let started = Instant::now();
-        drop(acquire(GitPriority::Normal));
-        drop(acquire(GitPriority::Normal));
-        drop(acquire(GitPriority::Normal));
+        drop(acquire(&limiter));
+        drop(acquire(&limiter));
+        drop(acquire(&limiter));
         assert!(
             started.elapsed() >= Duration::from_millis(800),
             "third start inside one second: {:?}",
             started.elapsed()
         );
-        configure_git_limits(64, 8);
     }
 
     #[test]
@@ -1637,16 +1689,6 @@ mod tests {
         );
         drop(held);
         drop(queued.join().unwrap().unwrap());
-    }
-
-    fn wait_live_waiters(limiter: &GitLimiter, want: usize) {
-        for _ in 0..400 {
-            if limiter.state.lock().unwrap().live_waiters == want {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(limiter.state.lock().unwrap().live_waiters, want);
     }
 
     #[test]
