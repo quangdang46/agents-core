@@ -6060,10 +6060,26 @@ impl McpServer {
                     return (notifications, Some(error_response(id, -32602, &e.0)));
                 }
                 match self.executor.call(&name, args).await {
-                    Ok(value) => Ok(json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string(&value).unwrap_or_default() }],
-                        "structuredContent": value,
-                    })),
+                    Ok(value) => {
+                        // Pre-cap the wrap: the text copy plus
+                        // structuredContent duplicates the
+                        // value, so a result under the writer
+                        // cap alone could wrap past it and be
+                        // replaced by a null-id error after
+                        // allocating ~2x. Refuse here with the
+                        // id preserved, before allocating.
+                        if wrapped_tools_call_len(&id, &value, MAX_STDIO_RESPONSE_BYTES).is_none() {
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": format!("resource_limit: tool result exceeds the {MAX_STDIO_RESPONSE_BYTES} byte stdio response cap when wrapped; narrow the request") }],
+                                "isError": true,
+                            }))
+                        } else {
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string(&value).unwrap_or_default() }],
+                                "structuredContent": value,
+                            }))
+                        }
+                    }
                     Err(e) => Ok(json!({
                         "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
                         "isError": true,
@@ -6480,6 +6496,57 @@ impl McpServer {
         let _ = writer.await;
         Ok(())
     }
+}
+
+/// Exact serialized length of a wrapped tools/call success
+/// response for `value`, or `None` past `cap`, counted
+/// without allocating: the value appears twice, once as
+/// structuredContent (serialized length S) and once as a
+/// JSON string holding its serialization (S plus one escape
+/// byte per quote/backslash in S; control characters are
+/// already escaped inside S and non-ASCII passes through).
+fn wrapped_tools_call_len(id: &Option<Value>, value: &Value, cap: usize) -> Option<usize> {
+    struct Counter {
+        count: usize,
+        escapes: usize,
+        cap: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            self.escapes = self
+                .escapes
+                .saturating_add(buf.iter().filter(|b| matches!(b, b'"' | b'\\')).count());
+            if self.count.saturating_mul(2).saturating_add(self.escapes) > self.cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "wrapped length over cap",
+                ));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter {
+        count: 0,
+        escapes: 0,
+        cap,
+    };
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return None;
+    }
+    let id_len = agents_core::serialized_len_capped(id, cap);
+    // Envelope around the two copies, with the id and both
+    // copies removed:
+    // {"jsonrpc":"2.0","id":,"result":{"content":[{"type":"text","text":""}],"structuredContent":}}
+    const ENVELOPE: usize = 93;
+    let total = ENVELOPE
+        .saturating_add(id_len)
+        .saturating_add(counter.count.saturating_mul(2))
+        .saturating_add(counter.escapes);
+    (total <= cap).then_some(total)
 }
 
 fn success_response(id: Option<Value>, result: Value) -> String {
@@ -8092,6 +8159,31 @@ mod tests {
         assert_eq!(ids.len(), 8, "{ids:?}");
         assert_eq!(ids[0], "req-00");
         assert_eq!(ids[7], "req-07");
+    }
+
+    #[test]
+    fn wrapped_tools_call_len_matches_actual_and_caps() {
+        for value in [
+            json!({"pad": "x".repeat(100)}),
+            json!({"q": "\"\\\\\n\u{1}é"}),
+            json!([1, "two", null, true]),
+        ] {
+            let id = Some(json!("req-1"));
+            let actual = success_response(
+                id.clone(),
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string(&value).unwrap() }],
+                    "structuredContent": value.clone(),
+                }),
+            )
+            .len();
+            assert_eq!(
+                wrapped_tools_call_len(&id, &value, usize::MAX),
+                Some(actual)
+            );
+            assert_eq!(wrapped_tools_call_len(&id, &value, actual), Some(actual));
+            assert_eq!(wrapped_tools_call_len(&id, &value, actual - 1), None);
+        }
     }
 
     #[tokio::test]
