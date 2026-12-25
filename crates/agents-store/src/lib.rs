@@ -223,6 +223,7 @@ pub use crate::queue_store::{
     assert_valid_recipient_id, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
     PromoteStoreResult, QueueRecipientSummary, QueueStoreError, QueuedMessageState,
     QueuedMessageUrgency, SqliteAgentMessageQueueStore, WithdrawStoreResult, MAX_AGENT_QUEUE_DEPTH,
+    MAX_RESTORE_QUEUE_ROWS, MAX_RESTORE_QUEUE_STORED_BYTES,
 };
 pub use crate::timeline_backend::{
     AppendResult, CommitProviderSwitchResult, RetireLightResult, RetireResult, RewindCut,
