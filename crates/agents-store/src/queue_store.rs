@@ -536,16 +536,60 @@ impl SqliteAgentMessageQueueStore {
 
     /// Every recipient with persisted rows, light columns only
     /// (see [`QueueRecipientSummary`]), ordered by recipient.
-    /// Startup restore enumerates this first, then loads and
+    /// Startup restore enumerates this in keyset batches
+    /// ([`Self::list_recipients_batch`]), then loads and
     /// processes one recipient at a time, so peak restore
-    /// memory is the largest single queue — which stays in
-    /// memory anyway — instead of every queue at once.
-    /// Recipients whose counter row exists but holds no items
-    /// are omitted: there is nothing to restore or clear.
+    /// memory is one batch of summaries plus the largest
+    /// single queue — which stays in memory anyway — instead
+    /// of every queue at once. Recipients whose counter row
+    /// exists but holds no items are omitted: there is
+    /// nothing to restore or clear. This collecting form
+    /// stays for tests/diagnostics; production restore pages.
     pub fn list_recipients(&self) -> Result<Vec<QueueRecipientSummary>, QueueStoreError> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let batch = self.list_recipients_batch(after.as_deref(), 1000)?;
+            let full = batch.len() == 1000;
+            after = batch.last().map(|summary| summary.recipient_id.clone());
+            out.extend(batch);
+            if !full {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// One keyset batch of [`Self::list_recipients`]:
+    /// recipients with persisted rows whose id sorts after
+    /// `after` (`None` starts at the first), at most `limit`
+    /// of them, ordered by recipient. The batch ids are
+    /// selected in a subquery first (the items primary key
+    /// leads with `recipient_id`, so the keyset walk is an
+    /// index range, not a scan of every queue), and the
+    /// light summary aggregates join only those recipients —
+    /// a hostile store with millions of recipients pages in
+    /// bounded batches instead of materializing every
+    /// summary before restore processes the first queue.
+    /// A short batch (fewer than `limit`) is the last one;
+    /// `limit == 0` is an empty batch.
+    pub fn list_recipients_batch(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QueueRecipientSummary>, QueueStoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.reader();
         let mut stmt = conn.prepare(
-            "SELECT items.recipient_id, COUNT(*), \
+            "WITH batch AS ( \
+               SELECT recipient_id FROM agent_message_queue_items \
+               WHERE (?1 IS NULL OR recipient_id > ?1) \
+               GROUP BY recipient_id \
+               ORDER BY recipient_id ASC \
+               LIMIT ?2) \
+             SELECT items.recipient_id, COUNT(*), \
                     COALESCE(SUM( \
                       length(CAST(items.id_json AS BLOB)) \
                       + length(CAST(items.enqueued_at AS BLOB)) \
@@ -562,13 +606,15 @@ impl SqliteAgentMessageQueueStore {
                          THEN MAX(items.seq) END, \
                     CASE WHEN typeof(recipients.next_seq) = 'integer' \
                          THEN recipients.next_seq END \
-             FROM agent_message_queue_items items \
+             FROM batch \
+             JOIN agent_message_queue_items items \
+               ON items.recipient_id = batch.recipient_id \
              LEFT JOIN agent_message_queue_recipients recipients \
                ON recipients.recipient_id = items.recipient_id \
              GROUP BY items.recipient_id \
              ORDER BY items.recipient_id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![after, limit], |row| {
             Ok(QueueRecipientSummary {
                 recipient_id: row.get(0)?,
                 row_count: row.get(1)?,
@@ -1635,6 +1681,60 @@ mod corrupt_row_tests {
         // SQL: two same-shaped rows cost exactly twice one.
         assert!(summaries[0].stored_bytes > 0, "{summaries:?}");
         assert_eq!(summaries[1].stored_bytes, 2 * summaries[0].stored_bytes);
+    }
+
+    #[test]
+    fn list_recipients_batch_pages_by_keyset() {
+        // Keyset batches concatenate to the full listing,
+        // in order, with no repeats or skips; the cursor is
+        // exclusive, a short batch ends the walk, and
+        // limit 0 / a cursor past the end are empty.
+        let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+        for id in ["agent-a", "agent-b", "agent-c", "agent-d", "agent-e"] {
+            let mut input = input("m1");
+            input.recipient_id = id.into();
+            store.enqueue(input).unwrap();
+        }
+        // Counter-only recipient stays omitted from batches.
+        store
+            .connection()
+            .execute(
+                "INSERT INTO agent_message_queue_recipients VALUES ('agent-empty', 7)",
+                [],
+            )
+            .unwrap();
+        let mut paged = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let batch = store.list_recipients_batch(after.as_deref(), 2).unwrap();
+            let full = batch.len() == 2;
+            after = batch.last().map(|s| s.recipient_id.clone());
+            paged.extend(batch);
+            if !full {
+                break;
+            }
+        }
+        assert_eq!(paged, store.list_recipients().unwrap());
+        assert_eq!(
+            paged
+                .iter()
+                .map(|s| s.recipient_id.as_str())
+                .collect::<Vec<_>>(),
+            ["agent-a", "agent-b", "agent-c", "agent-d", "agent-e"]
+        );
+        assert!(store.list_recipients_batch(None, 0).unwrap().is_empty());
+        assert!(store
+            .list_recipients_batch(Some("agent-e"), 2)
+            .unwrap()
+            .is_empty());
+        let batch = store.list_recipients_batch(Some("agent-b"), 2).unwrap();
+        assert_eq!(
+            batch
+                .iter()
+                .map(|s| s.recipient_id.as_str())
+                .collect::<Vec<_>>(),
+            ["agent-c", "agent-d"]
+        );
     }
 
     #[test]
