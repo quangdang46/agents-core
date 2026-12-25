@@ -6,8 +6,31 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 65 (2026-12-25, 7 units + docs, stacked on main
-  `e669d72` PR #830; loop 64 merged PR #821-#830, real
+- Loop 66 (2026-12-25, 7 units + docs, stacked on main
+  `409e9fb` PR #838; loop 65 merged PR #831-#838, real
+  4-provider gate PASS on its head): external-state
+  fingerprint streams a commutative combine instead of
+  collect+sort per list; JSONL migration (stream + staged
+  re-parse) charges the shared parse budget, moved to the
+  `agents-js` leaf crate and re-exported from agents-core;
+  SSH Include glob matching is memoized (no exponential
+  `*a*a*...b`) with scanned-entry/arg/pattern caps
+  fail-closed; config typo diagnostics length-precheck
+  huge keys and cap reported pairs at 32; plugin-startup
+  tests gate on markers with a daemon
+  `plugin_initialize_timeout` override instead of
+  7s/8s/10s wall-clock races; RPC test hang guards widen
+  to 30s; remaining user-visible Paseo strings go
+  agents-primary (contract expectations updated, no
+  parser matched them) and plugin validate warnings cap.
+  Tests 2185 passed / 0 failed / 2 ignored measured full
+  workspace at stack head before docs. Backlog: RPC abort
+  sleep-cluster counters, registry scan cap (owner
+  over-cap call), queue-restore/fork-journal caps,
+  grandchild-kill test deflake, plus the unchanged
+  owner/design/external list.
+- Loop 65 (2026-12-25, 7 units + docs, merged PR #831-#838
+  to main `409e9fb`; loop 64 merged PR #821-#830, real
   4-provider gate PASS on its head via OpenRouter
   `recursive/flint-v1.1:free` before the remainder shipped):
   plugin declared sets are Arc-shared instead of deep-cloned
