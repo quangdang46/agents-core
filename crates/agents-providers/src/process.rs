@@ -1138,6 +1138,65 @@ pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Grandchild deflake helpers: the grandchild writes its
+    /// pid to a pidfile before sleeping, the test waits for
+    /// that file before triggering the kill (no fixed sleep
+    /// hoping it spawned), then polls the pid dead — a zombie
+    /// counts as dead, since its parent is gone and init may
+    /// reap lazily — instead of sleeping past a marker touch
+    /// and asserting the marker absent. The disarm positive
+    /// control waits for its marker the same way.
+    async fn wait_pidfile(path: &Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild pidfile never appeared"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn pid_dead(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X']))
+            })
+            .unwrap_or(false)
+    }
+
+    async fn assert_pid_dead(pid: i32, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pid_dead(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {pid} survived {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_marker(path: &Path, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "marker never appeared: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn write_progress_deadline_trips_on_stalled_reader_only() {
         // Nobody reads: a frame larger than the pipe buffer
@@ -1313,8 +1372,8 @@ mod tests {
         // the leader kill_on_drop would reach.
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
-        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
+        let pidfile = dir.path().join("grandchild.pid");
+        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
         let mut cmd = Command::new(&sh);
         cmd.args(["-c", &script])
             .stdin(std::process::Stdio::null())
@@ -1322,10 +1381,9 @@ mod tests {
             .stderr(std::process::Stdio::null());
         configure_provider_child(&mut cmd);
         let guard = SpawnGuard::new(cmd.spawn().unwrap());
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let grandchild = wait_pidfile(&pidfile).await;
         drop(guard);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived spawn guard drop");
+        assert_pid_dead(grandchild, "spawn guard drop").await;
     }
 
     #[tokio::test]
@@ -1336,8 +1394,8 @@ mod tests {
         // group-kill so the grandchild never runs.
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
-        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
+        let pidfile = dir.path().join("grandchild.pid");
+        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
         let task = tokio::spawn(async move {
             run_one_shot(
                 &sh,
@@ -1350,11 +1408,10 @@ mod tests {
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let grandchild = wait_pidfile(&pidfile).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived one-shot abort");
+        assert_pid_dead(grandchild, "one-shot abort").await;
     }
 
     #[tokio::test]
@@ -1388,8 +1445,7 @@ mod tests {
         assert!(guard.child_mut().wait().await.unwrap().success());
         guard.disarm_kill();
         drop(guard);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(marker.exists(), "disarmed guard still group-killed");
+        wait_marker(&marker, "disarmed guard still group-killed").await;
     }
 
     #[test]
@@ -1425,12 +1481,12 @@ mod tests {
         // oversize line, grandchild included.
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let budget = agents_core::parse_budget::ParseBudget::new(256 * 1024);
         let mut lines = Vec::new();
         let script = format!(
-            "python3 -c 'import json,sys; print(json.dumps([0]*8000), flush=True)'; (sleep 1; touch {}) & sleep 30",
-            marker.display()
+            "(echo $$ > {}; sleep 30) & python3 -c 'import json,sys; print(json.dumps([0]*8000), flush=True)'; sleep 30",
+            pidfile.display()
         );
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1452,8 +1508,8 @@ mod tests {
         assert!(err.to_string().contains("parse expansion"), "{err}");
         assert!(lines.is_empty(), "refused line reached on_line");
         assert_eq!(budget.used_bytes(), 0);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived refusal kill");
+        let grandchild = wait_pidfile(&pidfile).await;
+        assert_pid_dead(grandchild, "refusal kill").await;
         // A string-heavy line of larger raw size fits the same
         // budget and reaches on_line (guard held across the
         // callback, released after).
@@ -1622,31 +1678,33 @@ mod tests {
     async fn one_shot_interrupt_kills_child_and_grandchild() {
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let script = format!("(sleep 1; touch {}) & sleep 30", marker.display());
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run_one_shot(
-                &sh,
-                &["-c".to_string(), script],
-                Path::new("/tmp"),
-                &HashMap::new(),
-                "",
-                &cancelled,
-                |_| {},
-            ),
-        )
-        .await
-        .expect("interrupt did not stop the child");
+        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
+        let task = {
+            let sh = sh.clone();
+            let cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                run_one_shot(
+                    &sh,
+                    &["-c".to_string(), script],
+                    Path::new("/tmp"),
+                    &HashMap::new(),
+                    "",
+                    &cancelled,
+                    |_| {},
+                )
+                .await
+            })
+        };
+        let grandchild = wait_pidfile(&pidfile).await;
+        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("interrupt did not stop the child")
+            .unwrap();
         assert!(result.is_err());
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived group kill");
+        assert_pid_dead(grandchild, "interrupt group kill").await;
     }
 
     #[tokio::test]
@@ -1759,9 +1817,11 @@ mod tests {
         // backlog being dropped behind a fake success.
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
         let marker = dir.path().join("grandchild-survived");
         let script = format!(
-            "(python3 -c \"for i in range(1000000): print('x'*100, flush=True)\"; touch {}) & exit 0",
+            "(echo $$ > {}; python3 -c \"for i in range(1000000): print('x'*100, flush=True)\"; touch {}) & exit 0",
+            pidfile.display(),
             marker.display()
         );
         let err = tokio::time::timeout(
@@ -1784,7 +1844,8 @@ mod tests {
         .expect("post-exit flood hung")
         .unwrap_err();
         assert!(err.to_string().contains("bounded drain"), "{err}");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let grandchild = wait_pidfile(&pidfile).await;
+        assert_pid_dead(grandchild, "drain kill").await;
         assert!(!marker.exists(), "flooding grandchild survived drain kill");
     }
 
