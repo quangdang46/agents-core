@@ -83,6 +83,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+  # Split from `test` (loop 71): the no-sqlite check recompiles
+  # agents-core under different features and smoke rebuilds the
+  # binaries; serializing them behind the full test suite made
+  # the 45m job timeout cancel otherwise-green runs. Parallel
+  # job, same steps, own timeout.
+  examples:
+    name: examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1 branch (action hardcodes toolchain 1.100.1)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Core builds without the sqlite feature
         run: cargo check -p agents-core --no-default-features --locked
       # Runnable examples, end to end: the embedded example's exact
