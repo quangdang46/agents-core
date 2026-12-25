@@ -55,6 +55,9 @@ pub const MAX_MANIFEST_DESCRIPTION_CHARS: usize = 1024;
 pub const MAX_MANIFEST_MEDIA_ENTRIES: usize = 32;
 /// Cap on one manifest `media` entry, in bytes.
 pub const MAX_MANIFEST_MEDIA_ENTRY_BYTES: usize = 2048;
+pub const MAX_MANIFEST_PERMISSION_ENTRIES: usize = 64;
+pub const MAX_MANIFEST_PERMISSION_ENTRY_BYTES: usize = 128;
+pub const MAX_MANIFEST_ICON_BYTES: usize = 2048;
 /// Cap on manifest `build` commands.
 pub const MAX_MANIFEST_BUILD_COMMANDS: usize = 16;
 
@@ -470,10 +473,16 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         let icon = icon
             .as_str()
             .ok_or_else(|| "plugin manifest: field 'icon' must be a string".to_string())?;
-        if !is_valid_asset_path(icon) || !icon.to_ascii_lowercase().ends_with(".png") {
+        if icon.len() > MAX_MANIFEST_ICON_BYTES {
             return Err(format!(
-                "plugin manifest: field 'icon' must be a relative path to a PNG, got '{icon}'"
+                "plugin manifest: field 'icon' is {} bytes, cap is {MAX_MANIFEST_ICON_BYTES} bytes",
+                icon.len()
             ));
+        }
+        if !is_valid_asset_path(icon) || !icon.to_ascii_lowercase().ends_with(".png") {
+            return Err(
+                "plugin manifest: field 'icon' must be a relative path to a PNG".to_string(),
+            );
         }
         manifest.icon = Some(icon.to_string());
     }
@@ -501,9 +510,10 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
                 ));
             }
             if !is_valid_asset_path(text) && !is_https_url(text) {
-                return Err(format!(
-                    "plugin manifest: media entry '{text}' is neither a relative asset path nor an https URL"
-                ));
+                return Err(
+                    "plugin manifest: media entry is neither a relative asset path nor an https URL"
+                        .to_string(),
+                );
             }
             out.push(text.to_string());
         }
@@ -611,15 +621,27 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
         let list = permissions.as_array().ok_or_else(|| {
             "plugin manifest: 'permissions' must be an array of strings".to_string()
         })?;
-        let mut parsed = Vec::new();
+        if list.len() > MAX_MANIFEST_PERMISSION_ENTRIES {
+            return Err(format!(
+                "plugin manifest: 'permissions' has {} entries, cap is {MAX_MANIFEST_PERMISSION_ENTRIES}",
+                list.len()
+            ));
+        }
+        let mut parsed: Vec<String> = Vec::new();
         for part in list {
             let text = part.as_str().ok_or_else(|| {
                 "plugin manifest: 'permissions' entries must be strings".to_string()
             })?;
+            if text.len() > MAX_MANIFEST_PERMISSION_ENTRY_BYTES {
+                return Err(format!(
+                    "plugin manifest: permission entry is {} bytes, cap is {MAX_MANIFEST_PERMISSION_ENTRY_BYTES} bytes",
+                    text.len()
+                ));
+            }
             if !agents_host::session_authorization::is_daemon_permission(text) {
                 return Err(format!("plugin manifest: unknown permission '{text}'"));
             }
-            if !parsed.contains(&text.to_string()) {
+            if !parsed.iter().any(|p| p == text) {
                 parsed.push(text.to_string());
             }
         }
