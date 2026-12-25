@@ -1,10 +1,34 @@
 # Remaining work
 
-Updated 2026-12-26; main is `e51116d` (loop 70 merged PR #871-#879) and loop 71 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `6833b91` (loop 71 merged PR #880-#887) and loop 72 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 72 (2026-12-26, 7 units + docs, stacked on main
+  `6833b91` PR #887; loop 71 merged PR #880-#887, real
+  4-provider gate PASS on its head): principal.list
+  settles through BoundedRows over a borrowed-credential
+  visit; MCP tools/call wrap is pre-capped by exact
+  counted length before duplicating the result;
+  registry projected/any scans replace clone-all at
+  startup/reload/visible/workspace-reference/schedule
+  retention; schedule load enforces its cap before
+  read+parse with one coalesced warning; small daemon
+  RPC string fields cap borrowed before clone
+  (workspace.script.run, host.add/update); log fields
+  cap at 512B and unknown timeline rows warn once +
+  summary with sanitized type; manifest permissions/icon
+  caps; docs honesty (OMP target contract, testing,
+  plugin timeouts, reload guidance, smoke pin).
+  Tests 2222 passed / 0 failed / 2 ignored measured full
+  workspace at stack head before docs; fmt CI 35-crate
+  list and clippy `--workspace --all-targets -D warnings`
+  clean. Backlog: JSONL wholeTurns window (gap+wholeTurns
+  behavior needs owner confirmation), daemon post-claim
+  abort / RPC abort counters, registry scan clone-drain,
+  MCP routed list budget, registry scan cap (owner),
+  owner list unchanged.
 - Loop 71 (2026-12-26, 7 units + docs, stacked on main
   `e51116d` PR #879; loop 70 merged PR #871-#879, real
   4-provider gate PASS on its head): config path lists
