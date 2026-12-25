@@ -531,7 +531,7 @@ Plugin → host requests (permission in parentheses):
 | Method | Permission | Result |
 | --- | --- | --- |
 | `host.daemon.info` | `daemon.read` | `serverId`, `version`, `protocolVersion` |
-| `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`); params `{includeArchived?: boolean}` (default `false`; a present non-boolean is `-32602`; background agents are never included) |
+| `host.agent.list` | `workspace.read` | `agents` (same shape as `agent.list`); params `{includeArchived?: boolean}` (default `false`; a present non-boolean is `-32602`; background agents are never included; the serialized response is capped at a 64 MiB byte budget — rows are charged as they are built and the listing stops at the bound with a `-32000` `resource_limit` error, never a partial list) |
 | `host.notification.send` | `daemon.manage` | `{status, notificationId?, delivered?}` |
 | `host.settings.get` | `daemon.read` | `{settings}` — the plugin's own settings object |
 | `host.settings.set` | `daemon.manage` | `{settings}` — replaces the whole object |

@@ -64,6 +64,69 @@ impl From<agents_core::AgentsError> for ToolCallError {
     }
 }
 
+/// Serialized byte budget for one local list-tool response
+/// (`list_agents` / `list_workspaces` / `schedule_list`,
+/// docs/mcp.md): rows are charged as the core visit builds
+/// them (envelope included) and the visit stops at the
+/// budget, answering `resource_limit` instead of
+/// materializing a listing no MCP frame should carry.
+/// 64 MiB matches the daemon outbound frame budget.
+pub const MAX_LIST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Row-by-row builder for the local list tools, charging
+/// each projected row's serialized bytes against
+/// [`MAX_LIST_RESPONSE_BYTES`] (or a test-injected budget).
+struct ListByteBudget {
+    rows: Vec<Value>,
+    used: usize,
+    budget: usize,
+    over_budget: bool,
+}
+
+impl ListByteBudget {
+    fn new(budget: usize, rows_key: &str) -> Self {
+        let mut payload = serde_json::Map::new();
+        payload.insert(rows_key.to_string(), Value::Array(Vec::new()));
+        let used = agents_core::serialized_len_capped(&Value::Object(payload), budget);
+        ListByteBudget {
+            rows: Vec::new(),
+            used,
+            budget,
+            over_budget: used > budget,
+        }
+    }
+
+    /// Offer one row; `false` stops the visit (the row did
+    /// not fit and was dropped, never retained).
+    fn push(&mut self, row: Value) -> bool {
+        if self.over_budget {
+            return false;
+        }
+        let separator = usize::from(!self.rows.is_empty());
+        let remaining = self.budget.saturating_sub(self.used + separator);
+        let serialized = agents_core::serialized_len_capped(&row, remaining);
+        if serialized > remaining {
+            self.over_budget = true;
+            return false;
+        }
+        self.used += separator + serialized;
+        self.rows.push(row);
+        true
+    }
+
+    fn finish(self, tool: &str, rows_key: &str) -> Result<Value, ToolCallError> {
+        if self.over_budget {
+            return Err(ToolCallError(format!(
+                "resource_limit: {tool} response exceeds {} byte budget",
+                self.budget
+            )));
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert(rows_key.to_string(), Value::Array(self.rows));
+        Ok(Value::Object(payload))
+    }
+}
+
 /// Executes one catalog tool. Implementations return the JSON result
 /// (serialized as the tool's text content plus `structuredContent`).
 #[async_trait]
@@ -235,6 +298,10 @@ pub struct CoreToolExecutor {
     /// its own initial turn under its long-RPC caps.
     detached_initial_turns: Arc<tokio::sync::Semaphore>,
     detached_parse_budget: Arc<agents_core::parse_budget::ParseBudget>,
+    /// Local list-tool byte budget (see
+    /// [`MAX_LIST_RESPONSE_BYTES`]); tests inject a small
+    /// one to prove the early stop.
+    list_byte_budget: usize,
     /// Live `config.json` reload (injected/secondary server):
     /// provider registry + tool policy follow daemon config
     /// patches instead of the startup snapshot. `None` is the
@@ -605,6 +672,7 @@ impl CoreToolExecutor {
                 MAX_DETACHED_INITIAL_TURNS,
             )),
             detached_parse_budget: agents_core::parse_budget::shared_parse_budget(),
+            list_byte_budget: MAX_LIST_RESPONSE_BYTES,
             live_config: None,
         }
     }
@@ -636,6 +704,14 @@ impl CoreToolExecutor {
 
     pub fn with_caller_agent(mut self, caller_agent_id: Option<String>) -> Self {
         self.caller_agent_id = caller_agent_id.filter(|id| !id.trim().is_empty());
+        self
+    }
+
+    /// Override the local list-tool byte budget (tests
+    /// inject a small budget to prove the early stop
+    /// without a 64 MiB listing).
+    pub fn with_list_byte_budget(mut self, budget: usize) -> Self {
+        self.list_byte_budget = budget;
         self
     }
 
@@ -3301,21 +3377,19 @@ impl ToolExecutor for CoreToolExecutor {
         }
         match name {
             "list_agents" => {
-                let agents: Vec<Value> = self
-                    .core
-                    .list_snapshots_async(
+                let mut rows = ListByteBudget::new(self.list_byte_budget, "agents");
+                self.core
+                    .visit_agent_wire_rows(
                         args.get("includeArchived")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                         args.get("includeBackground")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
+                        |row| rows.push(row),
                     )
-                    .await
-                    .iter()
-                    .map(agents_core::agent_wire_json)
-                    .collect();
-                Ok(json!({ "agents": agents }))
+                    .await;
+                rows.finish("list_agents", "agents")
             }
             "inspect_agent" => {
                 // One agent, the list_agents row shape (CLI
@@ -3891,14 +3965,22 @@ impl ToolExecutor for CoreToolExecutor {
                     .get("includeArchived")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let workspaces: Vec<Value> = self
+                // Plain wire rows (no forgeWeb derivation:
+                // a local list never shells out to git per
+                // workspace), projected and charged per row.
+                let mut rows = ListByteBudget::new(self.list_byte_budget, "workspaces");
+                let complete = self
                     .core
-                    .list_workspaces_filtered(include_archived, include_background)
-                    .await
-                    .iter()
-                    .map(|w| workspace_row_json(&agents_core::workspace_wire_json(w)))
-                    .collect();
-                Ok(json!({ "workspaces": workspaces }))
+                    .visit_workspace_wire_rows_filtered(
+                        include_archived,
+                        include_background,
+                        |row| rows.push(workspace_row_json(&row)),
+                    )
+                    .await;
+                if !complete && !rows.over_budget {
+                    rows.over_budget = true;
+                }
+                rows.finish("list_workspaces", "workspaces")
             }
             "schedule_create" => {
                 let prompt = required_arg(&args, "prompt")?.to_string();
@@ -3921,21 +4003,15 @@ impl ToolExecutor for CoreToolExecutor {
                 )
             }
             "schedule_list" => {
-                let schedules: Vec<Value> = self
-                    .core
-                    .list_schedules()
-                    .await
-                    .iter()
-                    .map(|s| {
-                        let mut wire = agents_core::schedule_wire_json(s);
-                        // Effective count (legacy records seed
-                        // from retained history), not the raw
-                        // stored counter.
-                        wire["totalRuns"] = json!(s.run_count());
-                        schedule_row_json(&wire)
-                    })
-                    .collect();
-                Ok(json!({ "schedules": schedules }))
+                // Visit rows carry the effective totalRuns
+                // (legacy records seed from retained
+                // history); projection and the byte charge
+                // run per row.
+                let mut rows = ListByteBudget::new(self.list_byte_budget, "schedules");
+                self.core
+                    .visit_schedule_wire_rows(|row| rows.push(schedule_row_json(&row)))
+                    .await;
+                rows.finish("schedule_list", "schedules")
             }
             "schedule_pause" | "schedule_resume" | "schedule_delete" => {
                 let id = required_arg(&args, "scheduleId")?.to_string();
@@ -10574,6 +10650,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.0.contains("at least one field"), "{}", err.0);
+    }
+
+    #[tokio::test]
+    async fn local_list_tools_byte_budget_parity_and_resource_limit() {
+        // Parity: visit-built rows keep the established
+        // shapes. Budget: a small injected budget stops each
+        // list tool with resource_limit instead of returning
+        // a partial listing.
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let executor = CoreToolExecutor::new(core.clone());
+        executor
+            .call("create_agent", json!({ "provider": "mock", "cwd": cwd }))
+            .await
+            .unwrap();
+        executor
+            .call("create_workspace", json!({ "cwd": cwd }))
+            .await
+            .unwrap();
+        executor
+            .call(
+                "schedule_create",
+                json!({ "prompt": "ping", "everyMs": 60000,
+                        "provider": "mock", "cwd": cwd }),
+            )
+            .await
+            .unwrap();
+        for (tool, key) in [
+            ("list_agents", "agents"),
+            ("list_workspaces", "workspaces"),
+            ("schedule_list", "schedules"),
+        ] {
+            let listed = executor.call(tool, json!({})).await.unwrap();
+            assert_eq!(listed[key].as_array().unwrap().len(), 1, "{tool}: {listed}");
+        }
+        let schedules = executor.call("schedule_list", json!({})).await.unwrap();
+        assert_eq!(schedules["schedules"][0]["totalRuns"], 0);
+        let workspaces = executor.call("list_workspaces", json!({})).await.unwrap();
+        assert!(
+            workspaces["workspaces"][0].get("forgeWeb").is_none(),
+            "local list never derives forgeWeb: {workspaces}"
+        );
+        let small = CoreToolExecutor::new(core.clone()).with_list_byte_budget(64);
+        for tool in ["list_agents", "list_workspaces", "schedule_list"] {
+            let err = small.call(tool, json!({})).await.unwrap_err();
+            assert!(err.0.starts_with("resource_limit: "), "{tool}: {}", err.0);
+        }
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
