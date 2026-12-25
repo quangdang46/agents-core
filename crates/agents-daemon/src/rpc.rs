@@ -2045,6 +2045,16 @@ fn req_str(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+/// [`req_str`] with a borrowed length cap: an oversize
+/// value reads as missing (the caller's requires-error),
+/// never cloned frame-sized first.
+fn req_str_capped(body: &Value, field: &str, max_bytes: usize) -> Option<String> {
+    body.get(field)
+        .and_then(|v| v.as_str())
+        .filter(|v| v.len() <= max_bytes)
+        .map(str::to_string)
+}
+
 /// Checkout `cwd` gate for every forge provider
 /// (`forge.<provider>.*.checkout.request`): when present it
 /// must be a string, non-empty, at most
@@ -9287,7 +9297,7 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", 256) else {
                 err(
                     out,
                     request_id,
@@ -9842,7 +9852,7 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let Some(script) = req_str(body, "script") else {
+            let Some(script) = req_str_capped(body, "script", 256) else {
                 err(
                     out,
                     request_id,
@@ -10859,8 +10869,10 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
-            let (Some(source_key), Some(url)) = (req_str(body, "sourceKey"), req_str(body, "url"))
-            else {
+            let (Some(source_key), Some(url)) = (
+                req_str_capped(body, "sourceKey", 256),
+                req_str_capped(body, "url", 2048),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -10883,16 +10895,18 @@ async fn dispatch_admitted_inner(
             // Strict optionals: a wrong-typed `credential`/
             // `authKind`/`kind` must not register a
             // credential-less or differently-authed host.
-            let Some(kind) = opt_str_or_err(body, "kind", out, request_id) else {
+            let Some(kind) = opt_str_capped_or_err(body, "kind", 64, out, request_id) else {
                 return;
             };
-            let Some(credential) = opt_str_or_err(body, "credential", out, request_id) else {
+            let Some(credential) = opt_str_capped_or_err(body, "credential", 4096, out, request_id)
+            else {
                 return;
             };
-            let Some(auth_kind) = opt_str_or_err(body, "authKind", out, request_id) else {
+            let Some(auth_kind) = opt_str_capped_or_err(body, "authKind", 64, out, request_id)
+            else {
                 return;
             };
-            let Some(label) = opt_str_or_err(body, "label", out, request_id) else {
+            let Some(label) = opt_str_capped_or_err(body, "label", 256, out, request_id) else {
                 return;
             };
             let Some(update) = opt_bool_or_err(body, "update", false, out, request_id) else {
@@ -10952,7 +10966,7 @@ async fn dispatch_admitted_inner(
             else {
                 return;
             };
-            let Some(registration_id) = req_str(body, "registrationId") else {
+            let Some(registration_id) = req_str_capped(body, "registrationId", 256) else {
                 err(
                     out,
                     request_id,
@@ -10968,7 +10982,11 @@ async fn dispatch_admitted_inner(
             let label = match body.get("label") {
                 None => None,
                 Some(Value::Null) => Some(None),
-                Some(Value::String(value)) => Some(Some(value.clone())),
+                Some(Value::String(value)) if value.len() <= 256 => Some(Some(value.clone())),
+                Some(Value::String(_)) => {
+                    err(out, request_id, "invalid_request", "label too long");
+                    return;
+                }
                 Some(_) => {
                     err(
                         out,
