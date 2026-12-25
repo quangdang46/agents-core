@@ -142,7 +142,11 @@ bound as a usage error. The response keeps legacy `items`/`retirements`
 and adds the store fetch page (`rows`, `epoch`, `reset`, `staleCursor`,
 `gap`, `window`, `hasOlder`/`hasNewer`, `startSeq`/`endSeq`,
 `retirementCount`); a stale or gapped cursor answers `reset: true` with a
-tail page. Legacy `afterSeq`-only requests still page forward (0 = tail).
+tail page. Legacy `afterSeq`-only requests still page forward (0 = tail). A non-`wholeTurns`
+page whose serialized response passes the 64 MiB outbound frame budget is refused with
+retryable `resource_limit` (retry with a smaller `limit`) instead of overflow-closing the
+connection; `wholeTurns` pages keep the store's whole-turn shedding at the same 64 MiB
+ceiling, and a single turn larger than it still returns alone.
 
 `wholeTurns` is a preference negotiated once at the client fetch boundary. Hosts advertising
 `features.wholeTurnTimeline` receive it; other hosts receive the existing item-based request.
