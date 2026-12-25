@@ -5588,14 +5588,35 @@ async fn handle_principal_list(
     if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
         return;
     }
-    match auth_store_blocking(ctx, |auth| auth.list_principals()).await {
-        Ok(principals) => send(
+    // Rows charged one at a time (BoundedRows) inside the
+    // blocking store read: cloning every principal view
+    // plus its Value tree first let parallel access.manage
+    // callers clone the whole store uncharged.
+    let rows = BoundedRows::new(
+        out,
+        ctx.global_inbound.clone(),
+        "daemon.auth.principal.list",
+        request_id,
+        "principals",
+    );
+    match auth_store_blocking(ctx, move |auth| {
+        let mut rows = rows;
+        let mut outcome = RowPush::Accepted;
+        auth.visit_principal_views(|view| {
+            outcome = rows.push(serde_json::to_value(view).unwrap_or(Value::Null));
+            outcome == RowPush::Accepted
+        })?;
+        Ok((rows, outcome))
+    })
+    .await
+    {
+        Ok((rows, outcome)) => settle_bounded_rows(
+            rows,
+            outcome,
             out,
-            rpc_response(
-                "daemon.auth.principal.list",
-                request_id,
-                json!({ "principals": principals }),
-            ),
+            "daemon.auth.principal.list",
+            request_id,
+            "principals",
         ),
         Err(e) => err(out, request_id, e.code(), &e.to_string()),
     }
