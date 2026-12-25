@@ -7942,7 +7942,7 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
     // entry. Fixed initialize sleeps raced CI load against
     // the elapsed assertions this replaces.
     let home = tempfile::tempdir().expect("temp home");
-    let dirs = seed_gated_plugins(home.path(), 3, 8);
+    let dirs = seed_gated_plugins(home.path(), 3, 3600);
     let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
     core.register_provider(Arc::new(MockClient::new())).await;
     core.start().await.expect("core starts");
@@ -7952,13 +7952,13 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
             host: "127.0.0.1".to_string(),
             port: 0,
             server_id: "test-server".to_string(),
+            plugin_initialize_timeout: Some(TIMEOUT),
             ..Default::default()
         },
     );
     let listener = daemon.bind().await.expect("bind");
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let started = Instant::now();
     let serve = tokio::spawn(async move {
         daemon.serve(listener, shutdown_rx).await.expect("serve");
     });
@@ -7968,13 +7968,13 @@ async fn plugin_startup_is_concurrent_and_accepts_while_starting() {
     // not a load allowance: a sequential startup's second
     // plugin cannot start before the first auto-releases
     // at 8s (or times out at 10s).
-    while !dirs.iter().all(|dir| dir.join("started").exists()) {
-        assert!(
-            started.elapsed() < Duration::from_secs(7),
-            "plugin startup was sequential: {:?}",
-            started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    // Gate never auto-releases and initialize timeout is
+    // TIMEOUT: sequential startup hangs here into the
+    // wait_for_file deadline with markers naming the plugin
+    // that never started, instead of racing a 7s/8s/10s
+    // wall-clock window under CI load.
+    for dir in &dirs {
+        wait_for_file(&dir.join("started"), "concurrent plugin initialize").await;
     }
     // Accept/handshake completes while startup is still
     // gate-held: no plugin has finished initialize.
@@ -8039,6 +8039,7 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
             host: "127.0.0.1".to_string(),
             port: 0,
             server_id: "test-server".to_string(),
+            plugin_initialize_timeout: Some(TIMEOUT),
             ..Default::default()
         },
     );
@@ -8062,7 +8063,6 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
             "auth": { "kind": "localCredential", "token": local_credential(&home) },
         }))
         .await;
-    let started = Instant::now();
     let _ = shutdown_tx.send(());
     tokio::time::timeout(TIMEOUT, serve)
         .await
@@ -8073,9 +8073,8 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
     // never released, so waiting for initialize itself
     // could only end via that timeout.)
     assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "shutdown waited out plugin startup: {:?}",
-        started.elapsed()
+        !dirs[0].join("finished").exists(),
+        "shutdown waited for gated initialize to finish"
     );
     expect_socket_closed(&mut client, "gated connection on shutdown").await;
     assert!(!home.path().join("local-credential").exists());

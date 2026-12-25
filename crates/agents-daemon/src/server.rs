@@ -668,6 +668,9 @@ pub struct DaemonConfig {
     /// Browser-origin allowlist override. Merged with
     /// `daemon.cors.allowedOrigins` and `PASEO_CORS_ORIGINS`.
     pub allowed_origins: Option<Vec<String>>,
+    /// Plugin initialize timeout override (embedders/tests).
+    /// Default: the plugin manager's 10s.
+    pub plugin_initialize_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -682,6 +685,7 @@ impl std::fmt::Debug for DaemonConfig {
             .field("skills_user_home", &self.skills_user_home)
             .field("hostnames", &self.hostnames)
             .field("allowed_origins", &self.allowed_origins)
+            .field("plugin_initialize_timeout", &self.plugin_initialize_timeout)
             .finish()
     }
 }
@@ -698,6 +702,7 @@ impl Default for DaemonConfig {
             skills_user_home: None,
             hostnames: None,
             allowed_origins: None,
+            plugin_initialize_timeout: None,
         }
     }
 }
@@ -1066,7 +1071,7 @@ impl Daemon {
             eprintln!("daemon: warning: could not write discovery file: {e}");
         }
         let registry: SessionRegistry = Arc::new(Mutex::new(HashMap::new()));
-        let plugins = Arc::new(agents_plugins::PluginManager::new(
+        let mut plugin_manager = agents_plugins::PluginManager::new(
             Some(Arc::new(DaemonPluginHost {
                 core: self.core.clone(),
                 server_id: self.server_id.clone(),
@@ -1074,7 +1079,11 @@ impl Daemon {
                 notifications: Mutex::new(NotificationState::default()),
             })),
             Some(self.core.home().clone()),
-        ));
+        );
+        if let Some(timeout) = self.config.plugin_initialize_timeout {
+            plugin_manager.initialize_timeout = timeout;
+        }
+        let plugins = Arc::new(plugin_manager);
         let hosts = Arc::new(agents_core::HostRegistry::new(self.core.home()));
         let host_links = Arc::new(crate::host_link::HostLinkManager::new(
             hosts.clone(),
