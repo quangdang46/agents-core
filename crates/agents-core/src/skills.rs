@@ -5,7 +5,7 @@
 //!   `{ mode: "custom", skills: [...] }`), `coerceSkillNames`,
 //!   `coerceSkillSelection`.
 //! * `internal/sync.ts` — `SkillSyncOptions` / `SkillSyncResult`, the
-//!   managed-files manifest (`.paseo-managed-files.json`), and the
+//!   managed-files manifest (`.agents-managed-files.json`, legacy `.paseo-managed-files.json` read), and the
 //!   stay-inside-the-skill-directory path guard.
 //!
 //! The sync engine below ports sync.ts (copy changed files, prune stale
@@ -28,7 +28,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// File name of the managed-files manifest inside each install directory.
-pub const MANAGED_FILES_MANIFEST: &str = ".paseo-managed-files.json";
+pub const MANAGED_FILES_MANIFEST: &str = ".agents-managed-files.json";
+pub const LEGACY_MANAGED_FILES_MANIFEST: &str = ".paseo-managed-files.json";
 
 /// Which orchestration skills are active for new agents.
 ///
@@ -503,7 +504,11 @@ pub(crate) fn scan_skill_tree(
 pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
     let mut out: Vec<String> = scan_skill_tree(root, SKILL_TREE_CAPS)?
         .into_iter()
-        .filter(|entry| !entry.is_dir && entry.rel != MANAGED_FILES_MANIFEST)
+        .filter(|entry| {
+            !entry.is_dir
+                && entry.rel != MANAGED_FILES_MANIFEST
+                && entry.rel != LEGACY_MANAGED_FILES_MANIFEST
+        })
         .map(|entry| entry.rel)
         .collect();
     out.sort();
@@ -511,12 +516,16 @@ pub fn list_files_recursive(root: &Path) -> crate::Result<Vec<String>> {
 }
 
 fn read_manifest(dst_dir: &Path) -> Option<ManagedFilesManifest> {
-    let raw = crate::read_to_string_capped(
-        &dst_dir.join(MANAGED_FILES_MANIFEST),
-        crate::MAX_MANIFEST_BYTES,
-    )
-    .ok()?;
-    parse_managed_files_manifest(&raw)
+    for name in [MANAGED_FILES_MANIFEST, LEGACY_MANAGED_FILES_MANIFEST] {
+        if let Ok(raw) =
+            crate::read_to_string_capped(&dst_dir.join(name), crate::MAX_MANIFEST_BYTES)
+        {
+            if let Some(manifest) = parse_managed_files_manifest(&raw) {
+                return Some(manifest);
+            }
+        }
+    }
+    None
 }
 
 fn write_manifest_if_changed(
@@ -534,6 +543,9 @@ fn write_manifest_if_changed(
         .as_deref()
         == Some(next.as_str())
     {
+        let _ = agents_fs::atomic_file::remove_file_durable(
+            &dst_dir.join(LEGACY_MANAGED_FILES_MANIFEST),
+        );
         return Ok(false);
     }
     std::fs::create_dir_all(dst_dir).map_err(|e| io_err("create skill dir", e))?;
@@ -541,6 +553,8 @@ fn write_manifest_if_changed(
     // sync treat every managed file as user-owned.
     agents_fs::atomic_file::write_file_atomic(&path, next.as_bytes())
         .map_err(|e| io_err("write manifest", e))?;
+    let _ =
+        agents_fs::atomic_file::remove_file_durable(&dst_dir.join(LEGACY_MANAGED_FILES_MANIFEST));
     Ok(true)
 }
 
@@ -632,9 +646,18 @@ fn sync_directory_files(src_dir: &Path, dst_dir: &Path) -> crate::Result<u64> {
             )
         })
         .collect();
-    assert_managed_paths_stay_inside(dst_dir, &[MANAGED_FILES_MANIFEST.to_string()])?;
+    assert_managed_paths_stay_inside(
+        dst_dir,
+        &[
+            MANAGED_FILES_MANIFEST.to_string(),
+            LEGACY_MANAGED_FILES_MANIFEST.to_string(),
+        ],
+    )?;
     let previous = read_manifest(dst_dir);
-    let mut guard: Vec<String> = vec![MANAGED_FILES_MANIFEST.to_string()];
+    let mut guard: Vec<String> = vec![
+        MANAGED_FILES_MANIFEST.to_string(),
+        LEGACY_MANAGED_FILES_MANIFEST.to_string(),
+    ];
     guard.extend(files.iter().cloned());
     if let Some(prev) = &previous {
         guard.extend(prev.files.keys().cloned());
@@ -725,7 +748,10 @@ fn retire_managed_skill(dst_dir: &Path) -> crate::Result<u64> {
     let Some(manifest) = read_manifest(dst_dir) else {
         return Ok(0);
     };
-    let mut guard: Vec<String> = vec![MANAGED_FILES_MANIFEST.to_string()];
+    let mut guard: Vec<String> = vec![
+        MANAGED_FILES_MANIFEST.to_string(),
+        LEGACY_MANAGED_FILES_MANIFEST.to_string(),
+    ];
     guard.extend(manifest.files.keys().cloned());
     assert_managed_paths_stay_inside(dst_dir, &guard)?;
     let mut removed: Vec<String> = Vec::new();
@@ -739,8 +765,13 @@ fn retire_managed_skill(dst_dir: &Path) -> crate::Result<u64> {
         removed.push(rel.clone());
     }
     prune_empty_parent_dirs(dst_dir, &removed);
-    agents_fs::atomic_file::remove_file_durable(&dst_dir.join(MANAGED_FILES_MANIFEST))
-        .map_err(|e| io_err("retire manifest", e))?;
+    for name in [MANAGED_FILES_MANIFEST, LEGACY_MANAGED_FILES_MANIFEST] {
+        match agents_fs::atomic_file::remove_file_durable(&dst_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("retire manifest", e)),
+        }
+    }
     match agents_fs::atomic_file::remove_dir_durable(dst_dir) {
         Ok(()) => {}
         Err(e)
@@ -1581,6 +1612,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(install.join("gone/SKILL.md")).unwrap(),
             "still-here"
+        );
+    }
+    #[test]
+    fn legacy_manifest_read_and_migrated_on_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, install, codex) = (
+            dir.path().join("src"),
+            dir.path().join("install"),
+            dir.path().join("codex"),
+        );
+        write(&src.join("alpha/SKILL.md"), "v2");
+        write(&install.join("alpha/SKILL.md"), "v1");
+        write(&install.join("alpha/stale.md"), "stale");
+        let manifest = render_managed_files_manifest(&ManagedFilesManifest {
+            version: 1,
+            files: BTreeMap::from([
+                (
+                    "SKILL.md".into(),
+                    hash_file(&install.join("alpha/SKILL.md")).unwrap(),
+                ),
+                (
+                    "stale.md".into(),
+                    hash_file(&install.join("alpha/stale.md")).unwrap(),
+                ),
+            ]),
+        })
+        .unwrap();
+        write(
+            &install.join("alpha").join(LEGACY_MANAGED_FILES_MANIFEST),
+            &manifest,
+        );
+        sync_skills(&opts(&src, &install, &codex, &["alpha"]), None).unwrap();
+        assert!(!install.join("alpha/stale.md").exists());
+        assert!(install.join("alpha").join(MANAGED_FILES_MANIFEST).exists());
+        assert!(!install
+            .join("alpha")
+            .join(LEGACY_MANAGED_FILES_MANIFEST)
+            .exists());
+        assert_eq!(
+            list_files_recursive(&install.join("alpha")).unwrap(),
+            vec!["SKILL.md".to_string()]
         );
     }
     #[test]
