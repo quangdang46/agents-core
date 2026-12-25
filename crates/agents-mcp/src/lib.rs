@@ -1371,7 +1371,6 @@ impl RoutedTool {
         })
     }
 
-    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             RoutedTool::ListAgents => "list_agents",
@@ -1778,6 +1777,39 @@ fn normalize_routed_result(
             from_payload.to_string()
         }
     };
+    // Routed caps the local path already enforces, checked
+    // on the borrowed payload before projection clones it:
+    // non-wholeTurns agent_logs pages over budget refuse
+    // (wholeTurns keeps its never-split exemption), and an
+    // oversize queue snapshot invalidates instead of cloning
+    // every message (the destination's own invalidated flag
+    // is not trusted to have fired).
+    if tool == RoutedTool::AgentLogs
+        && args.get("wholeTurns").and_then(Value::as_bool) != Some(true)
+        && agents_core::serialized_len_capped(&payload, list_budget) > list_budget
+    {
+        return Err(ToolCallError(format!(
+            "resource_limit: agent_logs response exceeds {list_budget} byte budget; retry with a smaller limit"
+        )));
+    }
+    if tool == RoutedTool::ListAgentQueue {
+        let cap = list_budget.min(MAX_QUEUE_SNAPSHOT_BYTES);
+        if agents_core::serialized_len_capped(&payload["messages"], cap) > cap {
+            let cursor = payload["cursor"]
+                .as_str()
+                .filter(|c| c.len() <= 4096)
+                .unwrap_or_default();
+            return Ok(json!({
+                "agentId": agent_id(),
+                "held": payload["held"].as_bool().unwrap_or(false),
+                "messages": [],
+                "cursor": cursor,
+                "unchanged": false,
+                "invalidated": true,
+                "serverId": server_id,
+            }));
+        }
+    }
     let out = match tool {
         RoutedTool::ListAgents => {
             return routed_list_result(
@@ -2036,6 +2068,26 @@ fn normalize_routed_result(
             "serverId": server_id,
         }),
     };
+    // Single-object routed results carrying a destination
+    // subtree (fork agent, workspace status, schedule
+    // record, inspected row) get the same serialized cap
+    // instead of only the stdio wrap cap after cloning.
+    if matches!(
+        tool,
+        RoutedTool::InspectAgent
+            | RoutedTool::ForkAgent
+            | RoutedTool::WorkspaceStatus
+            | RoutedTool::ScheduleCreate
+            | RoutedTool::SchedulePause
+            | RoutedTool::ScheduleResume
+            | RoutedTool::ScheduleUpdate
+    ) && agents_core::serialized_len_capped(&out, list_budget) > list_budget
+    {
+        return Err(ToolCallError(format!(
+            "resource_limit: {} response exceeds {list_budget} byte budget",
+            tool.name()
+        )));
+    }
     Ok(out)
 }
 
@@ -12476,6 +12528,61 @@ mod tests {
             assert_eq!(out[key].as_array().unwrap().len(), 1);
             assert_eq!(out["serverId"], "dest");
         }
+    }
+
+    #[test]
+    fn routed_logs_queue_and_single_object_caps() {
+        let big = "x".repeat(8192);
+        // Non-wholeTurns logs over budget refuse; wholeTurns exempt.
+        let payload = json!({ "agentId": "a1", "items": [{ "text": big }] });
+        let err = normalize_routed_result(
+            RoutedTool::AgentLogs,
+            payload.clone(),
+            "dest",
+            None,
+            &json!({ "agentId": "a1" }),
+            4096,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("resource_limit"), "{}", err.0);
+        assert!(normalize_routed_result(
+            RoutedTool::AgentLogs,
+            payload,
+            "dest",
+            None,
+            &json!({ "agentId": "a1", "wholeTurns": true }),
+            4096,
+        )
+        .is_ok());
+        // Oversize queue invalidates even when the destination
+        // claims it did not.
+        let out = normalize_routed_result(
+            RoutedTool::ListAgentQueue,
+            json!({
+                "agentId": "a1", "held": true, "cursor": "c1",
+                "invalidated": false,
+                "messages": [{ "text": "x".repeat(8192) }],
+            }),
+            "dest",
+            None,
+            &json!({ "agentId": "a1" }),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(out["invalidated"], true);
+        assert_eq!(out["messages"], json!([]));
+        assert_eq!(out["cursor"], "c1");
+        // Single-object subtree over budget refuses.
+        let err = normalize_routed_result(
+            RoutedTool::SchedulePause,
+            json!({ "schedule": { "id": "s1", "prompt": "x".repeat(8192) } }),
+            "dest",
+            None,
+            &json!({ "scheduleId": "s1" }),
+            4096,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("resource_limit"), "{}", err.0);
     }
 
     #[tokio::test]
