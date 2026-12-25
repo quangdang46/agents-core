@@ -1199,6 +1199,55 @@ mod tests {
         BoundedCommand::new("sh", &["-c".to_string(), script.to_string()])
     }
 
+    /// Grandchild deflake helpers: the grandchild writes its
+    /// pid to a pidfile before sleeping, the test waits for
+    /// that file before triggering the kill (no fixed sleep
+    /// hoping it spawned), then polls the pid dead — a zombie
+    /// counts as dead, since its parent is gone and init may
+    /// reap lazily — instead of sleeping past a marker touch
+    /// and asserting the marker absent.
+    fn wait_pidfile(path: &std::path::Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild pidfile never appeared"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn pid_dead(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        // Zombie: killed, awaiting reap by an init that may
+        // be slow; /proc state is the field after the comm.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X']))
+            })
+            .unwrap_or(false)
+    }
+
+    fn assert_pid_dead(pid: i32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_dead(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} survived {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Linux: a child armed with `die_with_parent` dies when its
     /// parent is SIGKILLed (the daemon-death orphan case).
     /// Re-executes this test binary as the intermediate parent.
@@ -1267,32 +1316,42 @@ mod tests {
 
     #[test]
     fn timeout_kills_process_group() {
-        let dir = std::env::temp_dir().join(format!("bounded-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let marker = dir.join("marker");
-        let _ = std::fs::remove_file(&marker);
-        let mut cmd = sh(&format!("(sleep 1; touch {}) & sleep 30", marker.display()));
-        cmd.timeout = Duration::from_millis(200);
-        assert!(matches!(run_bounded(cmd), Err(BoundedError::Timeout(_))));
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(!marker.exists(), "grandchild survived group kill");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let mut cmd = sh(&format!(
+            "(echo $$ > {}; sleep 30) & sleep 30",
+            pidfile.display()
+        ));
+        // Generous timeout: the pidfile wait below proves the
+        // grandchild spawned before the kill triggers, however
+        // loaded the machine is.
+        cmd.timeout = Duration::from_secs(2);
+        let runner = std::thread::spawn(move || run_bounded(cmd));
+        let grandchild = wait_pidfile(&pidfile);
+        assert!(matches!(
+            runner.join().unwrap(),
+            Err(BoundedError::Timeout(_))
+        ));
+        assert_pid_dead(grandchild, "timeout group kill");
     }
 
     #[test]
     fn cancel_mid_run_kills_process_group() {
         // Same shape as the timeout group-kill test: the
-        // backgrounded grandchild would touch the marker at 1s
-        // if only the leader were killed.
+        // backgrounded grandchild outlives the leader if only
+        // the leader were killed.
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("marker");
+        let pidfile = dir.path().join("grandchild.pid");
         let token = CancelToken::new();
-        let mut cmd = sh(&format!("(sleep 1; touch {}) & sleep 30", marker.display()));
+        let mut cmd = sh(&format!(
+            "(echo $$ > {}; sleep 30) & sleep 30",
+            pidfile.display()
+        ));
         cmd.timeout = Duration::from_secs(30);
         cmd.cancel = Some(token.clone());
         let started = Instant::now();
         let runner = std::thread::spawn(move || run_bounded(cmd));
-        std::thread::sleep(Duration::from_millis(200));
+        let grandchild = wait_pidfile(&pidfile);
         token.cancel();
         let result = runner.join().unwrap();
         assert!(
@@ -1305,8 +1364,7 @@ mod tests {
             "cancel did not stop the child promptly: {:?}",
             started.elapsed()
         );
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(!marker.exists(), "grandchild survived cancel group kill");
+        assert_pid_dead(grandchild, "cancel group kill");
     }
 
     #[test]
