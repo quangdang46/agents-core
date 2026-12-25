@@ -9856,6 +9856,18 @@ for line in sys.stdin:
         assert!(manager.lock_exposures().is_empty());
     }
 
+    async fn wait_for_spawn_count(dir: &tempfile::TempDir, expected: usize) {
+        let started = Instant::now();
+        while spawn_count(dir) != expected {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "spawn count never reached {expected} (at {})",
+                spawn_count(dir)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn wait_for_file_line(path: &std::path::Path, needle: &str) {
         let wait_started = Instant::now();
         loop {
@@ -13169,8 +13181,9 @@ for line in sys.stdin:
                     .await
             })
         };
-        // Old generation stopped, replacement initializing (0.8s).
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Replacement spawned and inside its 0.8s slow-init
+        // (spawn count is written before the init sleep).
+        wait_for_spawn_count(&dir, 2).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         let err = reload.await.unwrap().unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
@@ -13255,8 +13268,7 @@ for line in sys.stdin:
             let manager = manager.clone();
             tokio::spawn(async move { manager.restart_gated("test-plugin", Some(guard)).await })
         };
-        // Old generation stopped, fresh one initializing (0.8s).
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for_spawn_count(&dir, 2).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         let err = restart.await.unwrap().unwrap_err();
         assert!(matches!(err, PluginError::PermissionDenied { .. }), "{err}");
