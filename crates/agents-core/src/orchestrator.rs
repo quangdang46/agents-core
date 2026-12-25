@@ -13624,39 +13624,44 @@ impl AgentsCore {
     }
 
     fn descendant_veto_in(registry: &AgentRegistry, id: &str) -> (Vec<String>, bool) {
-        let records = registry.list(true, true);
-        // Children by parent label, in registry order per
-        // parent, so the walk stays linear instead of
-        // rescanning every record (with a linear `contains`)
-        // per frontier node. The stack walk and descendant
-        // order match the previous scan exactly.
-        let mut children: HashMap<&str, Vec<&AgentRecord>> = HashMap::new();
-        for record in &records {
-            if let Some(parent) = record
-                .labels
-                .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
-            {
-                children.entry(parent.as_str()).or_default().push(record);
+        // Projected tuples, not clone-all records: the idle
+        // sweep runs this per live session (twice), so cloning
+        // every record each time is O(live x N) full records.
+        // Projected order is listing order, so children order
+        // and the walk below match the clone-all version.
+        let rows = registry.projected_listing(true, true, |record| {
+            Some((
+                record.id.clone(),
+                record
+                    .labels
+                    .get(agents_tools::agent_labels::PARENT_AGENT_ID_LABEL)
+                    .cloned(),
+                record.archived_at.is_none(),
+                record.last_status,
+            ))
+        });
+        let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(parent) = &row.1 {
+                children.entry(parent.as_str()).or_default().push(index);
             }
         }
         let mut descendants: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut frontier: Vec<&str> = vec![id];
         while let Some(parent) = frontier.pop() {
-            for record in children.get(parent).into_iter().flatten() {
-                if seen.insert(record.id.as_str()) {
-                    descendants.push(record.id.clone());
-                    frontier.push(record.id.as_str());
+            for &index in children.get(parent).into_iter().flatten() {
+                let row = &rows[index];
+                if seen.insert(row.0.as_str()) {
+                    descendants.push(row.0.clone());
+                    frontier.push(row.0.as_str());
                 }
             }
         }
-        let working = records.iter().any(|record| {
-            seen.contains(record.id.as_str())
-                && record.archived_at.is_none()
-                && matches!(
-                    record.last_status,
-                    AgentStatus::Running | AgentStatus::Initializing
-                )
+        let working = rows.iter().any(|row| {
+            seen.contains(row.0.as_str())
+                && row.2
+                && matches!(row.3, AgentStatus::Running | AgentStatus::Initializing)
         });
         (descendants, working)
     }
@@ -14047,33 +14052,38 @@ impl AgentsCore {
 
     /// Build the cascade snapshot in one registry read.
     async fn archive_cascade_snapshot(&self) -> ArchiveCascade {
-        self.registry_read(move |registry| ArchiveCascade {
-            children: registry
-                .children_map()
-                .into_iter()
-                .map(|(parent, children)| {
-                    (
-                        parent,
-                        children
-                            .iter()
-                            .map(|c| {
-                                (
-                                    c.id.clone(),
-                                    c.workspace_id.clone(),
-                                    agents_tools::agent_labels::has_open_agent_tab_label_map(
-                                        &c.labels,
-                                    ),
-                                )
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-            workspaces: registry
-                .list(true, true)
-                .iter()
-                .map(|r| (r.id.clone(), r.workspace_id.clone()))
-                .collect(),
+        self.registry_read(move |registry| {
+            // One projected pass instead of clone-all twice
+            // (children_map + list): tuples only. Children
+            // keep listing order per parent and exclude
+            // archived, matching children_map exactly.
+            let rows = registry.projected_listing(true, true, |record| {
+                Some((
+                    record.id.clone(),
+                    record.workspace_id.clone(),
+                    record.is_archived(),
+                    record.parent_agent_id().map(str::to_string),
+                    agents_tools::agent_labels::has_open_agent_tab_label_map(&record.labels),
+                ))
+            });
+            let mut children: HashMap<String, Vec<(String, Option<String>, bool)>> = HashMap::new();
+            let mut workspaces: HashMap<String, Option<String>> = HashMap::new();
+            for (id, workspace_id, archived, parent, open_tab) in rows {
+                if !archived {
+                    if let Some(parent) = parent {
+                        children.entry(parent).or_default().push((
+                            id.clone(),
+                            workspace_id.clone(),
+                            open_tab,
+                        ));
+                    }
+                }
+                workspaces.insert(id, workspace_id);
+            }
+            ArchiveCascade {
+                children,
+                workspaces,
+            }
         })
         .await
     }
