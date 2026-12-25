@@ -6,6 +6,29 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 70 (2026-12-25, 7 units + docs, stacked on main
+  `581e6de` PR #870; loop 69 merged PR #863-#870, real
+  4-provider gate PASS on its head): queue-track test
+  seed settles the first turn before holding the queue
+  (root cause of the `queue_track_rpc_permissions_and_roundtrip`
+  CI flake loops 64/69); MCP local `list_agent_queue`
+  size-invalidates oversize snapshots from the descriptor
+  like the daemon instead of clone-all; workspace label
+  catalog caps name/color/extra/count and label mutation
+  responses settle through BoundedRows; residual unknown/
+  has-no error echoes cap at 256 bytes; non-wholeTurns
+  `agent.logs` pages over 64MiB refuse `resource_limit`
+  (wholeTurns contract unchanged); AgentsError Display
+  echoes cap at 2048/8192 bytes; provider grandchild-kill
+  tests pidfile-wait + poll-pid-dead instead of fixed
+  sleeps. Tests 2216 passed / 0 failed / 2 ignored measured
+  full workspace at stack head before docs; fmt CI
+  35-crate list and clippy `--workspace --all-targets
+  -D warnings` clean. Backlog: JSONL wholeTurns window,
+  plugin gated-epoch / daemon post-claim abort deflake,
+  flock wall-clock discriminators, RPC abort sleep-cluster
+  counters, registry scan cap (owner over-cap call), plus
+  the unchanged owner/design/external list.
 - Loop 69 (2026-12-25, 7 units + docs, stacked on main
   `897d2e8` PR #862; loop 68 merged PR #855-#862, real
   4-provider gate PASS on its head): the post-return
