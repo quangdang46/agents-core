@@ -73,7 +73,9 @@ grep -q 'Mock reply to' "$HOME_DIR/create.jsonl"
 grep -q ': smoke create' "$HOME_DIR/create.jsonl"
 grep -q '"type": "turn_completed"' "$HOME_DIR/create.jsonl"
 # Embedded example: in-process core + mock agent, exact reply.
-"${CARGO:-cargo}" run -q -p agents-core --example embedded | grep -qx 'Mock reply to: Say hello'
+"${CARGO:-cargo}" run -q -p agents-core --example embedded > "$HOME_DIR/embedded.out"
+grep -qx 'Mock reply to: Say hello' "$HOME_DIR/embedded.out"
+grep -qx 'stream events: 4' "$HOME_DIR/embedded.out"
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" plugin validate plugin-examples/echo-python
 AGENTS_CORE_HOME="$HOME_DIR" "$BIN" --json plugin ls
 AGENTS_CORE_HOME="$HOME_DIR" AGENTS_DAEMON_URL="ws://127.0.0.1:$PORT" "$BIN" --json run "smoke" --provider mock --cwd "$PWD" > "$HOME_DIR/run.json"

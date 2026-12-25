@@ -25,7 +25,8 @@ full-Rust core that other people can build any product on.
   client, and multiple clients can share one daemon.
 - **Ownership.** Self-hosted on your machines, with your
   environment, files, and credentials. Provider choice stays
-  open through built-in providers and plugins. No telemetry,
+  open through built-in and custom providers; plugin providers
+  are an operator surface, not agent lifecycle. No telemetry,
   tracking, or forced account. Apache-2.0 licensed: inspect it,
   modify it, build on it.
 - **Lean core.** Every addition has a lasting cost in

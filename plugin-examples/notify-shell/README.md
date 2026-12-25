@@ -36,8 +36,9 @@ Protocol: [docs/plugins.md](../../docs/plugins.md).
 ```
 
 `workspace.read` is required for hook delivery;
-`daemon.manage` for `host.notification.send`. Restart the
-daemon after editing config.
+`daemon.manage` for `host.notification.send`. With the daemon
+running, run `agents plugin reload notify-shell` after editing
+config; reload needs the daemon.
 
 ## Settings
 

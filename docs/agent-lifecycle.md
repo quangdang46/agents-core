@@ -86,17 +86,17 @@ Provider checks follow the signals their runtimes expose:
   permission is pending. PTY/shell/inbox inventories are not checked.
 - Pi checks streaming, compaction, pending replies, and adapter-owned operations. Known native
   subagent signals also protect their parent through the daemon's subagent store.
-- OMP additionally requires `get_state.isSettled: true` and `hasPendingAsyncWork: false`.
-  These protect jobs with unsuppressed completion delivery, pending deliveries, queued result
-  injection, and admitted or scheduled continuations that can re-wake the session. Older OMP
-  runtimes without either field stay resident. These signals are not an inventory of arbitrary
-  processes.
+- OMP is not wired in this Rust build yet (see
+  [custom-providers.md](custom-providers.md)); when it lands, its idle veto must additionally
+  require `get_state.isSettled: true` and `hasPendingAsyncWork: false`. That is a target
+  contract, not current behavior.
 - ACP vetoes while a foreground turn holds the session's incoming stream, or a permission /
   server request is pending. This client advertises no terminal capability, so there are no
   ACP terminals to check, and processes launched internally by the provider are not inspected.
 
 These checks do not discover arbitrary detached processes or work hidden by third-party
-extensions. A provider plugin adds its own veto through the runtime safety contract in [plugins.md](plugins.md).
+extensions. Plugin providers are an operator surface and do not join agent lifecycle
+(see [plugins.md](plugins.md)), so they add no idle veto.
 
 A provider runtime can still die on its own — crash, OOM kill, host suspend. Work the agent parked
 inside that process dies with it: Claude Code's background Bash shells, `Monitor` watches, and
@@ -108,8 +108,7 @@ not be sacrificed to the dead process: Claude checks whether its child already e
 sending, respawns it with `--resume` for the same session, and clears the dead process's
 background-task roster (a fresh process starts empty; resume reconcile frames rebuild whatever it
 still knows). The parked background work itself is still lost — respawn restores the conversation,
-not the shells/watches/workflows that lived in the old process. OMP relaunches from its session
-file on the next prompt; the unfinished turn is lost.
+not the shells/watches/workflows that lived in the old process.
 
 ### Cancellation
 
@@ -432,7 +431,9 @@ A watched child that closes before its finish event also notifies the caller so 
 
 ## Provider-managed child agents
 
-Some providers can create their own child sessions inside one provider runtime. OMP's task tool reports these with `child_session` events; `AgentManager` imports the live provider handle, stamps `agents.parent-agent-id`, and surfaces the result as a normal subagent in the parent's subagents track.
+Some providers can create their own child sessions inside one provider runtime. Claude Code task
+subagents and Codex child threads are imported as normal subagents in the parent's subagents
+track. (OMP's `child_session` import is a target contract; OMP is not wired yet.)
 
 The provider still owns the underlying runtime. The core keeps an agent record so the child can be opened, tracked, archived, and cascaded with the parent, but prompts and history hydration route through the provider adapter for that native child handle.
 

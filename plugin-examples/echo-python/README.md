@@ -33,6 +33,9 @@ In `$AGENTS_CORE_HOME/config.json`:
 `workspace.read` is what hook delivery requires; without the
 grant the plugin starts but its hook is never invoked.
 
+With the daemon running, run `agents plugin reload echo-python`
+after editing config; reload needs the daemon.
+
 ## Settings
 
 None. This plugin ignores settings.
