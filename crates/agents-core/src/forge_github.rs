@@ -47,21 +47,6 @@ impl GitHubRepository {
     }
 }
 
-/// Field caps for forge payloads: `gh` stdout is capped at
-/// 8MiB, but one field (or 10^5 tiny check rows) could still
-/// echo megabytes into every facts/view response. Truncation
-/// is char-boundary safe and marked.
-fn cap_field(value: &str, max: usize) -> String {
-    if value.len() <= max {
-        return value.to_string();
-    }
-    let mut end = max;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
-}
-
 const MAX_CHECKS: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -646,10 +631,16 @@ impl GitHubClient {
             )));
         }
         for check in &mut checks {
-            check.name = cap_field(&check.name, 256);
-            check.state = cap_field(&check.state, 64);
-            check.bucket = check.bucket.as_deref().map(|v| cap_field(v, 64));
-            check.link = check.link.as_deref().map(|v| cap_field(v, 2048));
+            check.name = crate::forge::cap_field(&check.name, 256);
+            check.state = crate::forge::cap_field(&check.state, 64);
+            check.bucket = check
+                .bucket
+                .as_deref()
+                .map(|v| crate::forge::cap_field(v, 64));
+            check.link = check
+                .link
+                .as_deref()
+                .map(|v| crate::forge::cap_field(v, 2048));
         }
         Ok(checks)
     }
@@ -669,9 +660,9 @@ impl GitHubClient {
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
         Ok(serde_json::json!({
-            "number": pr.number, "title": cap_field(&pr.title, 1024), "state": cap_field(&pr.state, 64),
-            "url": cap_field(&pr.url, 2048), "headRefName": cap_field(&pr.head_ref_name, 256),
-            "baseRefName": cap_field(&pr.base_ref_name, 256), "mergeable": pr.mergeable.as_deref().map(|v| cap_field(v, 64)),
+            "number": pr.number, "title": crate::forge::cap_field(&pr.title, 1024), "state": crate::forge::cap_field(&pr.state, 64),
+            "url": crate::forge::cap_field(&pr.url, 2048), "headRefName": crate::forge::cap_field(&pr.head_ref_name, 256),
+            "baseRefName": crate::forge::cap_field(&pr.base_ref_name, 256), "mergeable": pr.mergeable.as_deref().map(|v| crate::forge::cap_field(v, 64)),
             "checks": checks.iter().map(|ch| serde_json::json!({
                 "name": ch.name, "state": ch.state, "bucket": ch.bucket,
             })).collect::<Vec<_>>(),
@@ -695,18 +686,18 @@ impl GitHubClient {
         Ok(serde_json::json!({
             "forge": "github",
             "number": pr.number,
-            "title": cap_field(&pr.title, 1024),
-            "state": cap_field(&pr.state.to_ascii_lowercase(), 64),
-            "rawState": cap_field(&pr.state, 64),
-            "url": cap_field(&pr.url, 2048),
-            "headRefName": cap_field(&pr.head_ref_name, 256),
-            "headRefOid": pr.head_ref_oid,
-            "baseRefName": pr.base_ref_name,
+            "title": crate::forge::cap_field(&pr.title, 1024),
+            "state": crate::forge::cap_field(&pr.state.to_ascii_lowercase(), 64),
+            "rawState": crate::forge::cap_field(&pr.state, 64),
+            "url": crate::forge::cap_field(&pr.url, 2048),
+            "headRefName": crate::forge::cap_field(&pr.head_ref_name, 256),
+            "headRefOid": crate::forge::cap_opt(&pr.head_ref_oid, 128),
+            "baseRefName": crate::forge::cap_field(&pr.base_ref_name, 256),
             "isDraft": pr.is_draft,
-            "mergeable": pr.mergeable,
-            "reviewDecision": pr.review_decision,
-            "mergedAt": pr.merged_at,
-            "updatedAt": pr.updated_at,
+            "mergeable": crate::forge::cap_opt(&pr.mergeable, 64),
+            "reviewDecision": crate::forge::cap_opt(&pr.review_decision, 64),
+            "mergedAt": crate::forge::cap_opt(&pr.merged_at, 64),
+            "updatedAt": crate::forge::cap_opt(&pr.updated_at, 64),
             "checks": checks,
             "checksStatus": checks_status,
             "checksError": checks_error,
@@ -791,8 +782,8 @@ impl GitHubClient {
                     })
                     .and_then(|e| e.get("message"))
                     .and_then(|m| m.as_str())
-                    .unwrap_or("pull request not found")
-                    .to_string();
+                    .unwrap_or("pull request not found");
+                let message = crate::forge::cap_field(message, 1024);
                 results.push(serde_json::json!({
                     "repo": target.repo, "number": target.number, "error": message,
                 }));
@@ -805,18 +796,18 @@ impl GitHubClient {
                     "forgeSpecific": {
                         "forge": "github",
                         "number": pr.number,
-                        "title": pr.title,
-                        "state": pr.state.to_ascii_lowercase(),
-                        "rawState": pr.state,
-                        "url": pr.url,
-                        "headRefName": pr.head_ref_name,
-                        "headRefOid": pr.head_ref_oid,
-                        "baseRefName": pr.base_ref_name,
+                        "title": crate::forge::cap_field(&pr.title, 1024),
+                        "state": crate::forge::cap_field(&pr.state.to_ascii_lowercase(), 64),
+                        "rawState": crate::forge::cap_field(&pr.state, 64),
+                        "url": crate::forge::cap_field(&pr.url, 2048),
+                        "headRefName": crate::forge::cap_field(&pr.head_ref_name, 256),
+                        "headRefOid": crate::forge::cap_opt(&pr.head_ref_oid, 128),
+                        "baseRefName": crate::forge::cap_field(&pr.base_ref_name, 256),
                         "isDraft": pr.is_draft,
-                        "mergeable": pr.mergeable,
-                        "reviewDecision": pr.review_decision,
-                        "mergedAt": pr.merged_at,
-                        "updatedAt": pr.updated_at,
+                        "mergeable": crate::forge::cap_opt(&pr.mergeable, 64),
+                        "reviewDecision": crate::forge::cap_opt(&pr.review_decision, 64),
+                        "mergedAt": crate::forge::cap_opt(&pr.merged_at, 64),
+                        "updatedAt": crate::forge::cap_opt(&pr.updated_at, 64),
                     },
                 })),
                 Err(e) => results.push(serde_json::json!({
@@ -827,7 +818,11 @@ impl GitHubClient {
         }
         Ok(serde_json::json!({
             "results": results,
-            "rateLimit": rate,
+            "rateLimit": {
+                "remaining": rate.get("remaining").and_then(|v| v.as_u64()),
+                "resetAt": rate.get("resetAt").and_then(|v| v.as_str()).map(|v| crate::forge::cap_field(v, 64)),
+                "reserve": budget.reserve,
+            },
             "budgetExhausted": budget.exhausted(now_unix),
         }))
     }
@@ -1546,8 +1541,8 @@ mod tests {
     }
     #[test]
     fn cap_field_truncates_on_char_boundary_with_marker() {
-        assert_eq!(cap_field("short", 256), "short");
-        let capped = cap_field(&"é".repeat(200), 255);
+        assert_eq!(crate::forge::cap_field("short", 256), "short");
+        let capped = crate::forge::cap_field(&"é".repeat(200), 255);
         assert!(capped.len() <= 255 + 3 && capped.ends_with('…'), "{capped}");
     }
 }

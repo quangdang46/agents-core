@@ -387,19 +387,20 @@ impl GiteaClient {
             "api".into(),
             format!("/repos/{repo}/actions/runs?head_sha={sha}&limit=50&page=1"),
         ])?;
+        let runs_len = value
+            .get("workflow_runs")
+            .and_then(|v| v.as_array())
+            .map_or(0, |runs| runs.len());
+        if runs_len > 50 {
+            return Err(crate::AgentsError::Other(format!(
+                "gitea actions runs page exceeds requested page size 50 (got {runs_len})"
+            )));
+        }
         let runs = value
             .get("workflow_runs")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        // Loop 59 L6: same page-size distrust as the
-        // statuses walk.
-        if runs.len() > 50 {
-            return Err(crate::AgentsError::Other(format!(
-                "gitea actions runs page exceeds requested page size 50 (got {})",
-                runs.len()
-            )));
-        }
         Ok(runs
             .into_iter()
             .filter(|run| run.get("head_sha").and_then(|v| v.as_str()) == Some(sha))
@@ -449,17 +450,17 @@ impl GiteaClient {
         Ok(serde_json::json!({
             "forge": "gitea",
             "number": pr.index,
-            "title": pr.title,
-            "state": state,
-            "rawState": pr.state,
-            "url": pr.html_url,
-            "headRefName": pr.head.name,
-            "headRefOid": pr.head.sha,
-            "baseRefName": pr.base.name,
+            "title": crate::forge::cap_field(&pr.title, 1024),
+            "state": crate::forge::cap_field(state, 64),
+            "rawState": crate::forge::cap_field(&pr.state, 64),
+            "url": crate::forge::cap_field(&pr.html_url, 2048),
+            "headRefName": crate::forge::cap_field(&pr.head.name, 256),
+            "headRefOid": crate::forge::cap_opt(&pr.head.sha, 128),
+            "baseRefName": crate::forge::cap_field(&pr.base.name, 256),
             "isDraft": pr.draft,
             "mergeable": pr.mergeable,
-            "mergedAt": pr.merged_at,
-            "updatedAt": pr.updated_at,
+            "mergedAt": crate::forge::cap_opt(&pr.merged_at, 64),
+            "updatedAt": crate::forge::cap_opt(&pr.updated_at, 64),
             "checks": checks_json,
             "checksStatus": checks_status,
             "checksError": checks_error,
