@@ -23,7 +23,8 @@ Writing all tests first then all implementation produces bad tests — you end u
 
 ## Fallible user actions
 
-Every user action that can fail must expose the complete operation state in the UI:
+Every fallible operation must expose its complete state to its caller (CLI exit code and
+output, RPC/MCP error code and message — this repo is headless, there is no UI):
 
 - **Pending:** show immediate progress and prevent accidental duplicate submissions.
 - **Success:** show the requested result, or a clear success acknowledgement when the result is not otherwise visible.
@@ -39,7 +40,7 @@ Tests must produce the same result every run:
 
 - No conditional assertions or branching paths
 - No reliance on timing, randomness, or network jitter
-- No weak assertions (`toBeTruthy`, `toBeDefined`)
+- No weak assertions (bare `is_some()` / `is_ok()` where the value matters)
 - Assert the full intended behavior, not fragments
 
 ```rust
@@ -159,20 +160,13 @@ If code isn't testable, refactor it. Signs:
 Aim for deep modules: small interface, deep implementation. Fewer
 methods = fewer tests needed, simpler params = simpler setup.
 
-## Two test categories, no others
+## Test categories
 
-Every test in this repo lives in exactly one of these shapes:
+Tests in this repo are mostly:
 
-1. **Unit tests with ports and adapters** — production code receives its
-   real-world dependencies (database, HTTP, provider process, clock,
-   randomness, filesystem) through a trait. Tests wire an in-memory fake
-   colocated with the production module. No mocking frameworks, no
-   monkey-patched globals, no fake-server fixtures. If a test needs any
-   of those, the production module is missing a port — fix the seam,
-   then write the test against a fake adapter.
+1. **Unit/integration tests with fakes at the seams** — in-memory fakes,
+   stub plugin hosts, fake provider sessions, and contract tests pinning
+   wire shapes, colocated with the production module.
 2. **Real end-to-end tests** — real daemon, real socket, real database
-   file, real provider process where the provider is the subject. No
-   mocked transport.
-
-Anything in between — tests that mock the module under test, tests that
-assert on private state — is slop on its way out.
+   file, real provider process where the provider is the subject, plus
+   the real-provider dogfood gate before shipping.

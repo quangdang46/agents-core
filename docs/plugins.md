@@ -654,8 +654,9 @@ typed `plugins_disabled` error (CLI exit `2`), never
 
 ## Lifecycle
 
-- `initialize` times out after 10s; tool/hook and provider
-  status/catalog requests after 30s; provider session runs and
+- `initialize` times out after 10s; tool/hook, usage check,
+  tunnel status/open/close, and provider status/catalog
+  requests after 30s; provider session runs and
   worktree create/remove/restore after 540s (they settle when a
   turn or filesystem/git work does; with a respawn and both
   write stages the worst case is 590s, inside the CLI's 600s
