@@ -1253,7 +1253,11 @@ struct WorkspaceCreateCommit {
     ref_name: Option<String>,
     project_id: Option<String>,
     action: Option<String>,
-    body: Value,
+    /// Only the validated, 64 KiB-capped `worktreeRequest`
+    /// object rides into the detached commit — never a
+    /// clone of the whole RPC body, whose unrelated fields
+    /// could pin megabytes for the commit's lifetime.
+    worktree_request: Option<Value>,
     caller: HashSet<String>,
 }
 
@@ -1311,9 +1315,9 @@ async fn workspace_create_commit(
         // kind/daemon.manage/worktreeRequest shape and
         // manager existence were validated in the handler,
         // before any side effect.
-        let mut request = match commit.body.get("worktreeRequest") {
-            None | Some(Value::Null) => json!({ "cwd": commit.cwd, "action": "create" }),
-            Some(v) if v.is_object() => v.clone(),
+        let mut request = match commit.worktree_request {
+            None => json!({ "cwd": commit.cwd, "action": "create" }),
+            Some(v) if v.is_object() => v,
             Some(_) => {
                 return Err((
                     "invalid_request",
@@ -1326,10 +1330,12 @@ async fn workspace_create_commit(
                 .or_insert_with(|| json!(commit.cwd));
             obj.entry("action".to_string())
                 .or_insert_with(|| json!("create"));
-            for field in ["worktreeSlug", "refName"] {
-                if let Some(value) = commit.body.get(field) {
-                    obj.entry(field.to_string())
-                        .or_insert_with(|| value.clone());
+            for (field, value) in [
+                ("worktreeSlug", &commit.slug),
+                ("refName", &commit.ref_name),
+            ] {
+                if let Some(value) = value {
+                    obj.entry(field.to_string()).or_insert_with(|| json!(value));
                 }
             }
         }
@@ -2497,6 +2503,22 @@ fn schedule_subtree_over_admission(value: &Value) -> bool {
         agents_core::MAX_SCHEDULE_RECORD_BYTES,
         agents_core::MAX_SCHEDULE_RECORD_BYTES,
     )
+}
+
+/// Project an `agent.logs` cursor to the fields the fetch
+/// consumes (`seq`, `epoch`, `retirementCount`), dropping
+/// unknown keys instead of cloning the whole cursor object
+/// — a hostile cursor could otherwise pin a huge unknown
+/// subtree through the fetch. Presence (including explicit
+/// null epoch/retirementCount) is preserved.
+fn project_agent_logs_cursor(obj: &serde_json::Map<String, Value>) -> Value {
+    let mut projected = serde_json::Map::new();
+    for field in ["seq", "epoch", "retirementCount"] {
+        if let Some(value) = obj.get(field) {
+            projected.insert(field.to_string(), value.clone());
+        }
+    }
+    Value::Object(projected)
 }
 
 fn schedule_admission_cap_message() -> String {
@@ -8180,7 +8202,7 @@ async fn dispatch_admitted_inner(
             };
             let cursor = match body.get("cursor") {
                 None | Some(Value::Null) => None,
-                Some(c @ Value::Object(obj)) => {
+                Some(Value::Object(obj)) => {
                     let seq_ok = obj
                         .get("seq")
                         .and_then(Value::as_i64)
@@ -8203,7 +8225,7 @@ async fn dispatch_admitted_inner(
                         );
                         return;
                     }
-                    Some(c.clone())
+                    Some(project_agent_logs_cursor(obj))
                 }
                 _ => {
                     err(
@@ -9817,7 +9839,11 @@ async fn dispatch_admitted_inner(
                 if let Some(request) = body.get("worktreeRequest") {
                     if !request.is_null()
                         && (!request.is_object()
-                            || agents_core::serialized_len_capped(request, 64 * 1024) > 64 * 1024)
+                            || over_clone_caps(
+                                request,
+                                agents_plugins::MAX_PLUGIN_WORKTREE_REQUEST_BYTES,
+                                1024 * 1024,
+                            ))
                     {
                         err(
                             out,
@@ -10010,6 +10036,16 @@ async fn dispatch_admitted_inner(
             // a project/worktree with no workspace, and
             // eviction between commit points rolls back.
             let caller: HashSet<String> = session.lock().await.permissions.clone();
+            // Only the capped worktreeRequest object is
+            // cloned into the commit (validated above when a
+            // manager is named; refused otherwise).
+            let worktree_request = if plugin_id_field.is_some() {
+                body.get("worktreeRequest")
+                    .filter(|v| v.is_object())
+                    .cloned()
+            } else {
+                None
+            };
             let commit = WorkspaceCreateCommit {
                 cwd,
                 background,
@@ -10020,7 +10056,7 @@ async fn dispatch_admitted_inner(
                 ref_name: ref_name_field,
                 project_id: project_id_field,
                 action: action_field,
-                body: body.clone(),
+                worktree_request,
                 caller,
             };
             let detached_ctx = ctx.clone();
@@ -12988,6 +13024,28 @@ mod bounds_tests {
             256 * 1024,
             4 * 1024 * 1024
         ));
+    }
+
+    #[test]
+    fn agent_logs_cursor_projection_drops_unknown_subtrees() {
+        let cursor = json!({
+            "seq": 42,
+            "epoch": "e1",
+            "retirementCount": 3,
+            "junk": "x".repeat(1024 * 1024),
+            "nested": { "a": [1, 2, 3] }
+        });
+        let projected = project_agent_logs_cursor(cursor.as_object().unwrap());
+        assert_eq!(
+            projected,
+            json!({ "seq": 42, "epoch": "e1", "retirementCount": 3 })
+        );
+        // Explicit nulls keep their presence; absent stays absent.
+        let cursor = json!({ "seq": 0, "epoch": null });
+        assert_eq!(
+            project_agent_logs_cursor(cursor.as_object().unwrap()),
+            json!({ "seq": 0, "epoch": null })
+        );
     }
 
     #[tokio::test]
