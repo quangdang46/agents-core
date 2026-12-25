@@ -65,7 +65,8 @@ impl From<agents_core::AgentsError> for ToolCallError {
 }
 
 /// Serialized byte budget for one local list-tool response
-/// (`list_agents` / `list_workspaces` / `schedule_list`,
+/// (`list_agents` / `list_workspaces` / `schedule_list` /
+/// `list_providers`,
 /// docs/mcp.md): rows are charged as the core visit builds
 /// them (envelope included) and the visit stops at the
 /// budget, answering `resource_limit` instead of
@@ -3418,18 +3419,16 @@ impl ToolExecutor for CoreToolExecutor {
                 // the one `providerId` names — an unknown id
                 // is provider_unavailable, never an empty
                 // list. Rows project to the routed key set.
-                let entries = self
-                    .core
-                    .provider_catalogs(arg(&args, "providerId"))
+                let mut rows = ListByteBudget::new(self.list_byte_budget, "providers");
+                self.core
+                    .visit_provider_catalogs(arg(&args, "providerId"), |entry| {
+                        rows.push(provider_row_json(
+                            &serde_json::to_value(entry).unwrap_or(Value::Null),
+                        ))
+                    })
                     .await
                     .map_err(ToolCallError::from)?;
-                let providers: Vec<Value> = entries
-                    .iter()
-                    .map(|entry| {
-                        provider_row_json(&serde_json::to_value(entry).unwrap_or(Value::Null))
-                    })
-                    .collect();
-                Ok(json!({ "providers": providers }))
+                rows.finish("list_providers", "providers")
             }
             "agent_logs" => {
                 let agent_id = required_arg(&args, "agentId")?.to_string();
