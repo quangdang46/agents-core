@@ -74,6 +74,20 @@ impl From<agents_core::AgentsError> for ToolCallError {
 /// 64 MiB matches the daemon outbound frame budget.
 pub const MAX_LIST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bound a caller-supplied name echoed into an error
+/// (unknown tool, cursor field): the frame-sized original
+/// is never copied whole into the response.
+fn echo_capped(value: &str) -> &str {
+    if value.len() <= 256 {
+        return value;
+    }
+    let mut end = 256;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 /// Row-by-row builder for the local list tools, charging
 /// each projected row's serialized bytes against
 /// [`MAX_LIST_RESPONSE_BYTES`] (or a test-injected budget).
@@ -2996,9 +3010,10 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
             };
             for key in cursor.keys() {
                 if !["seq", "epoch", "retirementCount"].contains(&key.as_str()) {
-                    return Err(ToolCallError(format!(
-                        "tool 'agent_logs' argument 'cursor' does not accept field '{key}'"
-                    )));
+                    return Err(ToolCallError(
+                        "tool 'agent_logs' argument 'cursor' does not accept that field"
+                            .to_string(),
+                    ));
                 }
             }
             // seq is required and integer >= 0 (RPC cursor
@@ -3331,7 +3346,10 @@ impl ToolExecutor for CoreToolExecutor {
                 .get(name)
                 .is_some_and(|tool| policy.is_allowed(tool));
             if !allowed {
-                return Err(ToolCallError(format!("unknown tool '{name}'")));
+                return Err(ToolCallError(format!(
+                    "unknown tool '{}'",
+                    echo_capped(name)
+                )));
             }
         }
         validate_tool_args(name, &args)?;
@@ -4142,7 +4160,10 @@ impl ToolExecutor for CoreToolExecutor {
                     .map_err(ToolCallError::from)?;
                 serde_json::to_value(result).map_err(|e| ToolCallError(e.to_string()))
             }
-            _ => Err(ToolCallError(format!("unknown tool '{name}'"))),
+            _ => Err(ToolCallError(format!(
+                "unknown tool '{}'",
+                echo_capped(name)
+            ))),
         }
     }
 }
@@ -5919,7 +5940,7 @@ impl McpServer {
                         Some(error_response(
                             id,
                             -32602,
-                            &format!("unknown tool '{name}'"),
+                            &format!("unknown tool '{}'", echo_capped(&name)),
                         )),
                     );
                 }
