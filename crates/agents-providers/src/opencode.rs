@@ -974,13 +974,27 @@ fn env_templates(text: &str) -> Vec<String> {
 /// the secret-env strip keeps it (provider API keys by exact
 /// name). `OPENCODE_SERVER_PASSWORD` is set per-spawn by us.
 fn child_receives_env(name: &str, extra_env: &HashMap<String, String>) -> bool {
+    child_receives_env_with(
+        name,
+        extra_env,
+        std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+    )
+}
+
+/// [`child_receives_env`] with the inherited-presence fact
+/// injected, so tests never mutate process-global env.
+fn child_receives_env_with(
+    name: &str,
+    extra_env: &HashMap<String, String>,
+    inherited_present: bool,
+) -> bool {
     if name == "OPENCODE_SERVER_PASSWORD" {
         return true;
     }
     if extra_env.get(name).is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    inherited_present
         && (!agents_core::is_secret_env_key(name)
             || agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&name))
 }
@@ -5760,15 +5774,15 @@ server.serve_forever()
             "OPENCODE_SERVER_PASSWORD",
             &HashMap::new()
         ));
-        std::env::set_var("LOOP29_STRIPPED_API_KEY", "secret");
-        assert!(!child_receives_env(
+        assert!(!child_receives_env_with(
             "LOOP29_STRIPPED_API_KEY",
-            &HashMap::new()
+            &HashMap::new(),
+            true
         ));
-        std::env::remove_var("LOOP29_STRIPPED_API_KEY");
-        assert!(!child_receives_env(
+        assert!(!child_receives_env_with(
             "LOOP29_DEFINITELY_UNSET_XYZ",
-            &HashMap::new()
+            &HashMap::new(),
+            false
         ));
         // Warning wording: declared-but-unset must not tell the
         // operator to declare it again; undeclared distinguishes
