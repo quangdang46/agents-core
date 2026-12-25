@@ -8410,7 +8410,7 @@ async fn dispatch_admitted_inner(
             if let Some(cursor) = cursor {
                 options["cursor"] = cursor;
             }
-            let page = ctx
+            let mut page = ctx
                 .core
                 .fetch_timeline_wire_scoped(&agent_id, subagent_id.as_deref(), options)
                 .await;
@@ -8423,6 +8423,10 @@ async fn dispatch_admitted_inner(
                 payload["subagentId"] = json!(subagent_id);
             }
             let obj = payload.as_object_mut().expect("payload object");
+            // Move page fields instead of cloning them: a
+            // full page (items+rows duplicating each other)
+            // was copied whole before capped serialization.
+            let mut page_obj = page.as_object_mut();
             for key in [
                 "items",
                 "rows",
@@ -8439,13 +8443,25 @@ async fn dispatch_admitted_inner(
                 "endSeq",
                 "retirementCount",
             ] {
-                if let Some(value) = page.get(key) {
-                    obj.insert(key.to_string(), value.clone());
+                if let Some(value) = page_obj.as_mut().and_then(|o| o.remove(key)) {
+                    obj.insert(key.to_string(), value);
                 }
             }
             obj.entry("items".to_string()).or_insert_with(|| json!([]));
             obj.entry("retirements".to_string())
                 .or_insert_with(|| json!([]));
+            // Charge the page's retained size against the
+            // shared budget while it serializes, so parallel
+            // agent.logs pages are bounded in aggregate.
+            let Some(_guard) = charge_retained(&ctx.global_inbound, &payload) else {
+                err(
+                    out,
+                    request_id,
+                    "resource_limit",
+                    "daemon inbound budget exceeded; retry",
+                );
+                return;
+            };
             send(out, rpc_response("agent.logs", request_id, payload));
         }
         "agent.stop.request" => {
