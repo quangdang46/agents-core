@@ -2624,7 +2624,12 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
     if !unknown.is_empty() {
         return Err(ToolCallError(format!(
             "tool '{name}' does not accept argument(s): {}",
-            unknown.join(", ")
+            unknown
+                .iter()
+                .take(16)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
     // Required presence is a protocol-level (-32602) failure,
@@ -5820,7 +5825,7 @@ impl McpServer {
                             Some(success_response(
                                 id,
                                 json!({
-                                    "content": [{ "type": "text", "text": e.0 }],
+                                    "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
                                     "isError": true,
                                 }),
                             )),
@@ -5851,7 +5856,7 @@ impl McpServer {
                         "structuredContent": value,
                     })),
                     Err(e) => Ok(json!({
-                        "content": [{ "type": "text", "text": e.0 }],
+                        "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
                         "isError": true,
                     })),
                 }
@@ -6277,11 +6282,22 @@ fn success_response(id: Option<Value>, result: Value) -> String {
     .unwrap_or_default()
 }
 
+const MAX_MCP_ERROR_BYTES: usize = 8192;
+fn bounded_mcp_error(message: &str) -> String {
+    if message.len() <= MAX_MCP_ERROR_BYTES {
+        return message.to_string();
+    }
+    let mut cut = MAX_MCP_ERROR_BYTES;
+    while !message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &message[..cut])
+}
 fn error_response(id: Option<Value>, code: i32, message: &str) -> String {
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": code, "message": message },
+        "error": { "code": code, "message": bounded_mcp_error(message) },
     }))
     .unwrap_or_default()
 }
@@ -6366,6 +6382,14 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| ToolCallError(format!("mock has no result for '{name}'")))
         }
+    }
+
+    #[test]
+    fn error_response_caps_huge_message() {
+        let huge = "x".repeat(1_000_000);
+        let out = error_response(None, -32602, &huge);
+        assert!(out.len() < 9000, "{}", out.len());
+        assert!(out.contains('…'));
     }
 
     #[test]

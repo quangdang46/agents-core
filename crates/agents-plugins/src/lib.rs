@@ -2695,7 +2695,7 @@ impl PluginManager {
                             declarations: Arc::new(DeclaredSet::default()),
                             last_known: None,
                             auto_restarts: VecDeque::new(),
-                            last_error: Some(error.to_string()),
+                            last_error: Some(bounded_plugin_error(error)),
                             malformed_lines: 0,
                         }),
                         stdin: Mutex::new(None),
@@ -6793,14 +6793,24 @@ fn validate_tool_arguments(
                 Some(properties) if !properties.is_empty() => {
                     let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
                     names.sort_unstable();
-                    names.join(", ")
+                    names
+                        .iter()
+                        .take(16)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 }
                 _ => "none".to_string(),
             };
             return Err(invalid(format!(
                 "unknown argument(s) for tool '{}': {} (known: {known})",
                 tool.name,
-                unknown.join(", ")
+                unknown
+                    .iter()
+                    .take(16)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
     }
