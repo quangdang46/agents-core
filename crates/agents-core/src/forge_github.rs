@@ -47,6 +47,23 @@ impl GitHubRepository {
     }
 }
 
+/// Field caps for forge payloads: `gh` stdout is capped at
+/// 8MiB, but one field (or 10^5 tiny check rows) could still
+/// echo megabytes into every facts/view response. Truncation
+/// is char-boundary safe and marked.
+fn cap_field(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+const MAX_CHECKS: usize = 500;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubPullRequest {
@@ -621,7 +638,20 @@ impl GitHubClient {
             "--json",
             "name,state,bucket,link",
         ])?;
-        serde_json::from_value(value).map_err(crate::AgentsError::from)
+        let mut checks: Vec<GitHubCheck> =
+            serde_json::from_value(value).map_err(crate::AgentsError::from)?;
+        if checks.len() > MAX_CHECKS {
+            return Err(crate::AgentsError::Other(format!(
+                "pull request has more than {MAX_CHECKS} checks; refusing unbounded checks list"
+            )));
+        }
+        for check in &mut checks {
+            check.name = cap_field(&check.name, 256);
+            check.state = cap_field(&check.state, 64);
+            check.bucket = check.bucket.as_deref().map(|v| cap_field(v, 64));
+            check.link = check.link.as_deref().map(|v| cap_field(v, 2048));
+        }
+        Ok(checks)
     }
 
     /// The `forge pr view` / `forge.github.pull_request`
@@ -639,9 +669,9 @@ impl GitHubClient {
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
         Ok(serde_json::json!({
-            "number": pr.number, "title": pr.title, "state": pr.state,
-            "url": pr.url, "headRefName": pr.head_ref_name,
-            "baseRefName": pr.base_ref_name, "mergeable": pr.mergeable,
+            "number": pr.number, "title": cap_field(&pr.title, 1024), "state": cap_field(&pr.state, 64),
+            "url": cap_field(&pr.url, 2048), "headRefName": cap_field(&pr.head_ref_name, 256),
+            "baseRefName": cap_field(&pr.base_ref_name, 256), "mergeable": pr.mergeable.as_deref().map(|v| cap_field(v, 64)),
             "checks": checks.iter().map(|ch| serde_json::json!({
                 "name": ch.name, "state": ch.state, "bucket": ch.bucket,
             })).collect::<Vec<_>>(),
@@ -665,11 +695,11 @@ impl GitHubClient {
         Ok(serde_json::json!({
             "forge": "github",
             "number": pr.number,
-            "title": pr.title,
-            "state": pr.state.to_ascii_lowercase(),
-            "rawState": pr.state,
-            "url": pr.url,
-            "headRefName": pr.head_ref_name,
+            "title": cap_field(&pr.title, 1024),
+            "state": cap_field(&pr.state.to_ascii_lowercase(), 64),
+            "rawState": cap_field(&pr.state, 64),
+            "url": cap_field(&pr.url, 2048),
+            "headRefName": cap_field(&pr.head_ref_name, 256),
             "headRefOid": pr.head_ref_oid,
             "baseRefName": pr.base_ref_name,
             "isDraft": pr.is_draft,
@@ -1513,5 +1543,11 @@ mod tests {
             ["strip-cwd"]
         );
         assert_eq!(checkout_labels("git@github.com:o/r.git"), ["preserve-cwd"]);
+    }
+    #[test]
+    fn cap_field_truncates_on_char_boundary_with_marker() {
+        assert_eq!(cap_field("short", 256), "short");
+        let capped = cap_field(&"é".repeat(200), 255);
+        assert!(capped.len() <= 255 + 3 && capped.ends_with('…'), "{capped}");
     }
 }
