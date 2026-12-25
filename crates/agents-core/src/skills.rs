@@ -95,7 +95,10 @@ pub fn parse_skill_selection_strict(value: &Value) -> Result<SkillSelection, Str
         .ok_or("selection must be an object {mode: \"all\"|\"custom\", skills?: [...]}")?;
     for key in obj.keys() {
         if !matches!(key.as_str(), "mode" | "skills") {
-            return Err(format!("selection does not accept field '{key}'"));
+            return Err(format!(
+                "selection does not accept field '{}'",
+                crate::provider::bound_echo_key(key)
+            ));
         }
     }
     match obj.get("mode").and_then(Value::as_str) {
@@ -1395,6 +1398,14 @@ mod tests {
         ] {
             assert!(parse_skill_selection_strict(&bad).is_err(), "{bad}");
         }
+        // A long unknown key echoes truncated, not at length.
+        let long_key = "k".repeat(500);
+        let mut obj = serde_json::Map::new();
+        obj.insert("mode".into(), json!("all"));
+        obj.insert(long_key, json!(true));
+        let err = parse_skill_selection_strict(&Value::Object(obj)).unwrap_err();
+        assert!(err.contains("[truncated, 500 bytes total]"), "{err}");
+        assert!(err.len() < 300, "echo bounded: {} bytes", err.len());
     }
 
     #[test]

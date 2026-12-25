@@ -407,7 +407,8 @@ impl<'de> Deserialize<'de> for ScheduleTarget {
         // silently drop (`workspaceId`, `background`,
         // `autoArchive`, `notifyOnFinish` from agent creation
         // are the observed cases), so it fails the parse
-        // naming every offending field.
+        // naming the offending fields (bounded echo: at most
+        // MAX_ECHO_KEYS truncated keys, then `and N more`).
         const NEW_AGENT_FIELDS: &[&str] = &[
             "provider",
             "cwd",
@@ -441,7 +442,7 @@ impl<'de> Deserialize<'de> for ScheduleTarget {
             unknown.sort_unstable();
             Err(D::Error::custom(format!(
                 "{label} does not accept field(s): {}",
-                unknown.join(", ")
+                crate::provider::bound_echo_keys(unknown.iter().copied(), unknown.len())
             )))
         };
         match kind {
@@ -1745,6 +1746,25 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+        // Unknown-key echo is bounded: many long keys collapse
+        // to MAX_ECHO_KEYS truncated names plus `and N more`,
+        // never a megabyte error from key names alone.
+        let mut many = serde_json::Map::new();
+        many.insert("type".into(), serde_json::json!("agent"));
+        many.insert("agentId".into(), serde_json::json!("a1"));
+        for i in 0..20 {
+            many.insert(
+                format!("unknown{i:02}-{}", "x".repeat(500)),
+                serde_json::json!(1),
+            );
+        }
+        let err = serde_json::from_value::<ScheduleTarget>(serde_json::Value::Object(many))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("and 4 more"), "{err}");
+        assert!(err.contains("[truncated, 510 bytes total]"), "{err}");
+        assert!(err.len() < 3000, "echo bounded: {} bytes", err.len());
+
         // Snake_case aliases inside `config` keep parsing
         // (accepted before strictness; only unknown keys go).
         let config_snake: ScheduleTarget = serde_json::from_value(serde_json::json!({
