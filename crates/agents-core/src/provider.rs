@@ -282,14 +282,16 @@ impl<'de> Deserialize<'de> for McpServerConfig {
             "http" | "sse" => &["type", "url", "headers", "alwaysLoad", "always_load"],
             other => {
                 return Err(D::Error::custom(format!(
-                    "unknown MCP server type '{other}'"
+                    "unknown MCP server type '{}'",
+                    bound_echo_key(other)
                 )))
             }
         };
         for key in obj.keys() {
             if !allowed.contains(&key.as_str()) {
                 return Err(D::Error::custom(format!(
-                    "MCP server config does not accept field '{key}'"
+                    "MCP server config does not accept field '{}'",
+                    bound_echo_key(key)
                 )));
             }
         }
@@ -948,6 +950,39 @@ pub fn bounded_persistence_handle(handle: Option<PersistenceHandle>) -> Option<P
 /// bounded by [`MAX_PROVIDER_ID_BYTES`] instead of truncation.
 pub const MAX_PERMISSION_FIELD_BYTES: usize = 4096;
 pub const MAX_PERMISSION_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Byte bound for one caller-supplied key echoed back in an
+/// unknown-field error, and how many unknown keys one error
+/// names. Keys are unbounded caller strings: echoing every
+/// unknown key at full length let a hostile body build a
+/// megabyte error (and log line) from key names alone.
+pub const MAX_ECHO_KEY_BYTES: usize = 128;
+pub const MAX_ECHO_KEYS: usize = 16;
+
+/// One echoed key, truncated past [`MAX_ECHO_KEY_BYTES`].
+pub fn bound_echo_key(value: &str) -> String {
+    if value.len() <= MAX_ECHO_KEY_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_ECHO_KEY_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated, {} bytes total]", &value[..end], value.len())
+}
+
+/// Unknown-key list for one error: at most [`MAX_ECHO_KEYS`]
+/// keys, each truncated by [`bound_echo_key`], the rest
+/// collapsed to `and N more`. `total` is the full unknown
+/// count (the iterator may already be capped by the caller).
+pub fn bound_echo_keys<'a>(keys: impl Iterator<Item = &'a str>, total: usize) -> String {
+    let mut shown: Vec<String> = keys.take(MAX_ECHO_KEYS).map(bound_echo_key).collect();
+    let hidden = total.saturating_sub(shown.len());
+    if hidden > 0 {
+        shown.push(format!("and {hidden} more"));
+    }
+    shown.join(", ")
+}
 
 pub fn bound_permission_field(value: &str) -> String {
     if value.len() <= MAX_PERMISSION_FIELD_BYTES {
@@ -1754,7 +1789,10 @@ pub fn validate_provider_options(
 /// names the offending key (`providerOptions.<key>`) so a client
 /// can point at the exact field instead of a generic rejection.
 pub fn provider_option_error(key: &str, message: &str) -> AgentsError {
-    AgentsError::InvalidConfig(format!("providerOptions.{key}: {message}"))
+    AgentsError::InvalidConfig(format!(
+        "providerOptions.{}: {message}",
+        bound_echo_key(key)
+    ))
 }
 
 /// Reject `providerOptions` keys outside `known` for a provider
@@ -3152,6 +3190,35 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "zeta": 1, "alpha": 2 })).unwrap();
         let err = validate_known_provider_options("codex", Some(&unknown), &["known"]).unwrap_err();
         assert!(err.to_string().contains("providerOptions.alpha"), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_echoes_are_truncated_and_count_capped() {
+        assert_eq!(bound_echo_key("short"), "short");
+        let long = "x".repeat(500);
+        let echoed = bound_echo_key(&long);
+        assert!(echoed.contains("[truncated, 500 bytes total]"), "{echoed}");
+        assert!(echoed.len() < 200, "{echoed}");
+        let keys: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+        let joined = bound_echo_keys(keys.iter().map(String::as_str), keys.len());
+        assert!(joined.ends_with("and 4 more"), "{joined}");
+        assert_eq!(joined.matches(", ").count(), MAX_ECHO_KEYS);
+        // Single-key sites: MCP server config field/type and
+        // providerOptions key all echo through the bound.
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("stdio"));
+        obj.insert("command".into(), serde_json::json!("x"));
+        obj.insert(long.clone(), serde_json::json!(1));
+        let err = serde_json::from_value::<McpServerConfig>(Value::Object(obj))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 500 bytes total]"), "{err}");
+        let options: HashMap<String, Value> = [(long, serde_json::json!(1))].into_iter().collect();
+        let err = validate_known_provider_options("codex", Some(&options), &["known"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 500 bytes total]"), "{err}");
+        assert!(err.len() < 300, "echo bounded: {} bytes", err.len());
     }
 
     #[test]

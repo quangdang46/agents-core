@@ -2624,12 +2624,7 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
     if !unknown.is_empty() {
         return Err(ToolCallError(format!(
             "tool '{name}' does not accept argument(s): {}",
-            unknown
-                .iter()
-                .take(16)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ")
+            agents_core::provider::bound_echo_keys(unknown.iter().copied(), unknown.len())
         )));
     }
     // Required presence is a protocol-level (-32602) failure,
@@ -10347,6 +10342,23 @@ mod tests {
             schema["properties"]["serverId"]["type"],
             json!(["string", "null"])
         );
+    }
+
+    #[test]
+    fn unknown_tool_args_echo_is_truncated_and_count_capped() {
+        let mut args = serde_json::Map::new();
+        for i in 0..20 {
+            args.insert(
+                format!("unknown{i:02}-{}", "x".repeat(500)),
+                serde_json::json!(1),
+            );
+        }
+        let err = validate_tool_args("list_agents", &Value::Object(args))
+            .unwrap_err()
+            .0;
+        assert!(err.contains("and 4 more"), "{err}");
+        assert!(err.contains("[truncated, 510 bytes total]"), "{err}");
+        assert!(err.len() < 3000, "echo bounded: {} bytes", err.len());
     }
 
     #[tokio::test]
