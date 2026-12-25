@@ -6,9 +6,42 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 66 (2026-12-25, 7 units + docs, stacked on main
-  `409e9fb` PR #838; loop 65 merged PR #831-#838, real
-  4-provider gate PASS on its head): external-state
+- Loop 67 (2026-12-25, 7 units + docs, stacked on main
+  `030877a` PR #846; loop 66 merged PR #839-#846, real
+  4-provider gate PASS on its head): fork-journal startup
+  reconciliation pages distinct scope ids in keyset batches
+  (scope_id only) with a registry refresh per batch and a
+  cursor that advances past failed clears; queue restore
+  prechecks the light recipient summary (stored_bytes summed
+  in SQL) and freezes a recipient past 10,000 rows or
+  256MiB stored bytes before any payload loads, rows
+  preserved and siblings restoring, boundary values normal;
+  snapshot listings count children with the borrowed
+  registry scan and clone one record per listed agent
+  instead of clone-all twice; the schedule attachment walk
+  is iterative over borrowed segments, materializing a
+  middle-truncated path only on error; unknown-key error
+  echoes are bounded everywhere (128-byte keys, 16 shown,
+  then `and N more`: schedule fields, MCP tool arguments,
+  skills selection, MCP server config, providerOptions);
+  grandchild group-kill tests pidfile-wait before the kill
+  and poll the pid dead (zombie counts) instead of sleeping
+  past a marker, and the plugin usage-respawn test injects
+  a 5ms backoff and condition-waits the spawn count. Tests
+  2191 passed / 0 failed / 2 ignored measured full
+  workspace at stack head before docs (one earlier full run
+  flaked `git_limiter_rate_concurrency_and_lane_order` on
+  shared global limits; rerun clean, single-test rerun
+  clean). Real 4-provider gate NOT run for loop 67: no
+  provider key was present in the implementing agent's
+  context/environment, so no evidence is claimed and no
+  waiver recorded — gate or explicit waiver required
+  before shipping. Backlog: RPC abort sleep-cluster
+  counters, registry scan cap (owner over-cap call), plus
+  the unchanged owner/design/external list.
+- Loop 66 (2026-12-25, 7 units + docs, merged PR
+  #839-#846 to main `030877a`; loop 65 merged PR
+  #831-#838, real 4-provider gate PASS on its head): external-state
   fingerprint streams a commutative combine instead of
   collect+sort per list; JSONL migration (stream + staged
   re-parse) charges the shared parse budget, moved to the
