@@ -404,12 +404,14 @@ Notes on individual tools:
   schedule record minus run history (name, cadence, target,
   next/last/paused/expires timestamps, `maxRuns`,
   `totalRuns`).
-- Local `list_agents` / `list_workspaces` / `schedule_list`
-  responses are capped at a 64 MiB serialized byte budget:
-  rows are charged as they are built and the listing stops
-  at the bound with a `resource_limit` tool error, never a
-  partial list. (Routed lists ride the destination daemon's
-  own list bounds.)
+- `list_agents` / `list_workspaces` / `schedule_list` /
+  `list_providers` / `list_hosts` responses are capped at a
+  64 MiB serialized byte budget (envelope included): rows
+  are charged as they are built and the listing stops at
+  the bound with a `resource_limit` tool error, never a
+  partial list. Routed lists enforce the same budget at
+  the MCP server on the projected rows, so a destination
+  answering many sparse rows cannot expand past it.
 - `list_hosts` answers `{self: {serverId}, hosts: [...]}` — the
   discovery surface for `serverId` values.
 - `inspect_agent` answers `{agent: <row>}` — the

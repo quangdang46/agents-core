@@ -96,19 +96,36 @@ struct ListByteBudget {
     used: usize,
     budget: usize,
     over_budget: bool,
+    extra: Option<(String, Value)>,
 }
 
 impl ListByteBudget {
     fn new(budget: usize, rows_key: &str) -> Self {
+        Self::new_with_extra(budget, rows_key, None)
+    }
+
+    /// Envelope extra (`serverId` routed, `self` list_hosts)
+    /// charged up front, so rows cannot spend the bytes the
+    /// envelope needs.
+    fn new_with_extra(budget: usize, rows_key: &str, extra: Option<(String, Value)>) -> Self {
         let mut payload = serde_json::Map::new();
         payload.insert(rows_key.to_string(), Value::Array(Vec::new()));
+        if let Some((key, value)) = &extra {
+            payload.insert(key.clone(), value.clone());
+        }
         let used = agents_core::serialized_len_capped(&Value::Object(payload), budget);
         ListByteBudget {
             rows: Vec::new(),
             used,
             budget,
             over_budget: used > budget,
+            extra,
         }
+    }
+
+    fn remaining(&self) -> usize {
+        self.budget
+            .saturating_sub(self.used + usize::from(!self.rows.is_empty()))
     }
 
     /// Offer one row; `false` stops the visit (the row did
@@ -138,6 +155,9 @@ impl ListByteBudget {
         }
         let mut payload = serde_json::Map::new();
         payload.insert(rows_key.to_string(), Value::Array(self.rows));
+        if let Some((key, value)) = self.extra {
+            payload.insert(key, value);
+        }
         Ok(Value::Object(payload))
     }
 }
@@ -1247,7 +1267,8 @@ impl CoreToolExecutor {
                     server_id,
                     finish_subscription_id.as_deref(),
                     args,
-                );
+                    self.list_byte_budget,
+                )?;
                 drop(retained);
                 Ok(normalized)
             }
@@ -1677,6 +1698,57 @@ fn agent_logs_result(agent_id: &str, page: &Value) -> Value {
     out
 }
 
+/// Routed list rows under the same serialized byte budget
+/// as the local list tools. The projected size is estimated
+/// before projecting (skeleton with null/default fills plus
+/// each present field's serialized length), so a destination
+/// answering millions of sparse `{}` rows — small on the
+/// wire, ~24 keys each after projection — refuses
+/// `resource_limit` instead of allocating the expansion and
+/// only then hitting the stdio wrap cap. The estimate is an
+/// upper bound for present fields; `push` re-checks the
+/// exact projected row.
+fn routed_list_result(
+    payload: &Value,
+    rows_key: &str,
+    keys: &[&str],
+    project: &dyn Fn(&Value) -> Value,
+    tool: &str,
+    server_id: &str,
+    budget: usize,
+) -> Result<Value, ToolCallError> {
+    let mut rows = ListByteBudget::new_with_extra(
+        budget,
+        rows_key,
+        Some(("serverId".to_string(), json!(server_id))),
+    );
+    let skeleton = agents_core::serialized_len_capped(&project(&json!({})), budget);
+    if let Some(items) = payload[rows_key].as_array() {
+        for row in items {
+            let remaining = rows.remaining();
+            let mut estimate = skeleton;
+            for key in keys {
+                if let Some(value) = row.get(*key).filter(|v| !v.is_null()) {
+                    estimate = estimate.saturating_add(
+                        agents_core::serialized_len_capped(value, remaining).saturating_sub(4),
+                    );
+                    if estimate > remaining {
+                        break;
+                    }
+                }
+            }
+            if estimate > remaining {
+                rows.over_budget = true;
+                break;
+            }
+            if !rows.push(project(row)) {
+                break;
+            }
+        }
+    }
+    rows.finish(tool, rows_key)
+}
+
 /// Normalize a destination payload to the local tool result
 /// shape plus `serverId` — the same key set the local
 /// executor returns, with `serverId` added (and
@@ -1692,7 +1764,8 @@ fn normalize_routed_result(
     server_id: &str,
     finish_subscription_id: Option<&str>,
     args: &Value,
-) -> Value {
+    list_budget: usize,
+) -> Result<Value, ToolCallError> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let agent_id = || {
         let from_payload = payload["agent"]["id"]
@@ -1705,17 +1778,18 @@ fn normalize_routed_result(
             from_payload.to_string()
         }
     };
-    let rows = |key: &str, project: &dyn Fn(&Value) -> Value| -> Vec<Value> {
-        payload[key]
-            .as_array()
-            .map(|rows| rows.iter().map(project).collect())
-            .unwrap_or_default()
-    };
-    match tool {
-        RoutedTool::ListAgents => json!({
-            "agents": rows("agents", &agent_row_json),
-            "serverId": server_id,
-        }),
+    let out = match tool {
+        RoutedTool::ListAgents => {
+            return routed_list_result(
+                &payload,
+                "agents",
+                AGENT_ROW_KEYS,
+                &agent_row_json,
+                "list_agents",
+                server_id,
+                list_budget,
+            )
+        }
         // inspect_agent routes over agent.list (there is no
         // single-agent read RPC): the row for the requested
         // id, projected like a list_agents row. routed_call
@@ -1734,10 +1808,17 @@ fn normalize_routed_result(
                 .unwrap_or_else(|| agent_row_json(&json!({}))),
             "serverId": server_id,
         }),
-        RoutedTool::ListProviders => json!({
-            "providers": rows("providers", &provider_row_json),
-            "serverId": server_id,
-        }),
+        RoutedTool::ListProviders => {
+            return routed_list_result(
+                &payload,
+                "providers",
+                PROVIDER_ROW_KEYS,
+                &provider_row_json,
+                "list_providers",
+                server_id,
+                list_budget,
+            )
+        }
         RoutedTool::AgentLogs => {
             let mut out = agent_logs_result(&agent_id(), &payload);
             out["serverId"] = json!(server_id);
@@ -1852,10 +1933,17 @@ fn normalize_routed_result(
             "agent": payload["agent"],
             "serverId": server_id,
         }),
-        RoutedTool::ListWorkspaces => json!({
-            "workspaces": rows("workspaces", &workspace_row_json),
-            "serverId": server_id,
-        }),
+        RoutedTool::ListWorkspaces => {
+            return routed_list_result(
+                &payload,
+                "workspaces",
+                WORKSPACE_ROW_KEYS,
+                &workspace_row_json,
+                "list_workspaces",
+                server_id,
+                list_budget,
+            )
+        }
         RoutedTool::WorkspaceStatus => {
             let mut out = match payload["status"].clone() {
                 Value::Object(mut status) => {
@@ -1893,10 +1981,17 @@ fn normalize_routed_result(
             "stderr": payload["stderr"].as_str().unwrap_or_default(),
             "serverId": server_id,
         }),
-        RoutedTool::ScheduleList => json!({
-            "schedules": rows("schedules", &schedule_row_json),
-            "serverId": server_id,
-        }),
+        RoutedTool::ScheduleList => {
+            return routed_list_result(
+                &payload,
+                "schedules",
+                SCHEDULE_ROW_KEYS,
+                &schedule_row_json,
+                "schedule_list",
+                server_id,
+                list_budget,
+            )
+        }
         RoutedTool::ScheduleCreate => json!({
             "scheduleId": payload["schedule"]["id"]
                 .as_str()
@@ -1940,7 +2035,8 @@ fn normalize_routed_result(
             "followUp": payload["followUp"].as_str(),
             "serverId": server_id,
         }),
-    }
+    };
+    Ok(out)
 }
 
 /// `schedule_update` timezone-alone retime: the timezone to
@@ -4230,15 +4326,17 @@ impl ToolExecutor for CoreToolExecutor {
                 let registry = Arc::new(agents_core::HostRegistry::new(self.core.home()));
                 let hosts = registry.list_async().await.map_err(ToolCallError::from)?;
                 let self_id = self.self_server_id().await?;
-                let mut rows = ListByteBudget::new(self.list_byte_budget, "hosts");
+                let mut rows = ListByteBudget::new_with_extra(
+                    self.list_byte_budget,
+                    "hosts",
+                    Some(("self".to_string(), json!({ "serverId": self_id }))),
+                );
                 for host in hosts {
                     if !rows.push(serde_json::to_value(host).unwrap_or_default()) {
                         break;
                     }
                 }
-                let mut payload = rows.finish("list_hosts", "hosts")?;
-                payload["self"] = json!({ "serverId": self_id });
-                Ok(payload)
+                rows.finish("list_hosts", "hosts")
             }
             "workspace_status" => {
                 // Exactly one subject (validator one-of):
@@ -11441,7 +11539,9 @@ mod tests {
             "dest",
             None,
             &json!({ "agentId": "child-1", "message": "again" }),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         assert_eq!(out["guidance"], "Queued, not delivered yet.", "{out}");
         let out = normalize_routed_result(
             RoutedTool::SendAgentMessage,
@@ -11450,7 +11550,9 @@ mod tests {
             "dest",
             None,
             &json!({ "agentId": "child-1", "message": "again" }),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         assert!(out["guidance"].is_null(), "{out}");
     }
     #[test]
@@ -12139,7 +12241,15 @@ mod tests {
             assert_eq!(RoutedTool::from_name(tool.name()), Some(*tool));
             routed_params(tool.name(), args)
                 .unwrap_or_else(|e| panic!("{} must route: {e}", tool.name()));
-            let out = normalize_routed_result(*tool, payload.clone(), "dest", None, args);
+            let out = normalize_routed_result(
+                *tool,
+                payload.clone(),
+                "dest",
+                None,
+                args,
+                MAX_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
             assert_eq!(keys(&out), *expected, "{}", tool.name());
             assert_eq!(out["serverId"], "dest", "{}", tool.name());
             if *tool == RoutedTool::RespondToPermission {
@@ -12218,7 +12328,9 @@ mod tests {
             "dest",
             None,
             &json!({ "agentId": "a1", "requestId": "perm-1", "behavior": "allow" }),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         assert_eq!(
             out,
             json!({
@@ -12233,7 +12345,9 @@ mod tests {
             "dest",
             None,
             &json!({ "agentId": "a1" }),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         assert_eq!(
             cancel,
             json!({ "agentId": "a1", "interrupted": false, "serverId": "dest" })
@@ -12244,7 +12358,9 @@ mod tests {
             "dest",
             Some("sub-1"),
             &json!({ "provider": "mock", "cwd": "/tmp" }),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         assert_eq!(create["provider"], "mock");
         assert_eq!(create["cwd"], "/tmp");
         assert_eq!(create["finishSubscriptionId"], "sub-1");
@@ -12261,7 +12377,9 @@ mod tests {
             "dest",
             None,
             &json!({}),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         // Enriched row: the full agent wire projection, same
         // keys as the local list_agents row; daemon-only
         // extras dropped, omitted fields filled.
@@ -12287,7 +12405,9 @@ mod tests {
             "dest",
             None,
             &json!({}),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         let mut workspace_keys: Vec<&str> = WORKSPACE_ROW_KEYS.to_vec();
         workspace_keys.sort_unstable();
         assert_eq!(keys(&workspaces["workspaces"][0]), workspace_keys);
@@ -12310,7 +12430,9 @@ mod tests {
             "dest",
             None,
             &json!({}),
-        );
+            MAX_LIST_RESPONSE_BYTES,
+        )
+        .unwrap();
         let mut schedule_keys: Vec<&str> = SCHEDULE_ROW_KEYS.to_vec();
         schedule_keys.sort_unstable();
         assert_eq!(keys(&schedules["schedules"][0]), schedule_keys);
@@ -12319,6 +12441,41 @@ mod tests {
         assert_eq!(schedules["schedules"][0]["totalRuns"], 1);
         // Run history is not list data.
         assert!(schedules["schedules"][0].get("runs").is_none());
+    }
+
+    #[test]
+    fn routed_sparse_lists_refuse_over_budget_before_projection() {
+        // Sparse rows are tiny on the wire but expand to the
+        // full row key set when projected; the routed list
+        // budget charges the projected size, like local.
+        for (tool, key) in [
+            (RoutedTool::ListAgents, "agents"),
+            (RoutedTool::ListProviders, "providers"),
+            (RoutedTool::ListWorkspaces, "workspaces"),
+            (RoutedTool::ScheduleList, "schedules"),
+        ] {
+            let payload = json!({ key: vec![json!({}); 100] });
+            let err =
+                normalize_routed_result(tool, payload, "dest", None, &json!({}), 4096).unwrap_err();
+            assert!(
+                err.0.contains("resource_limit"),
+                "{}: {}",
+                tool.name(),
+                err.0
+            );
+            // One sparse row fits a generous budget.
+            let out = normalize_routed_result(
+                tool,
+                json!({ key: [{}] }),
+                "dest",
+                None,
+                &json!({}),
+                MAX_LIST_RESPONSE_BYTES,
+            )
+            .unwrap();
+            assert_eq!(out[key].as_array().unwrap().len(), 1);
+            assert_eq!(out["serverId"], "dest");
+        }
     }
 
     #[tokio::test]
