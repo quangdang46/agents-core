@@ -1756,7 +1756,7 @@ fn charge_retained(budget: &Arc<GlobalInbound>, value: &Value) -> Option<Inbound
 }
 
 /// Row-by-row builder for the list-shaped responses
-/// (`agent.list`, `schedule.list`,
+/// (`agent.list`, `workspace.list`, `schedule.list`,
 /// `agent.timeline.set_subscription`) whose full
 /// materialization used to dwarf the frame that could ever
 /// queue: up to 10,000 agent rows or 1,024 schedule rows
@@ -8807,17 +8807,44 @@ async fn dispatch_admitted_inner(
             // Descriptors carry the derived forgeWeb; the
             // persisted workspace record never does.
             ctx.core.refresh_external_state().await;
-            let workspaces = ctx
-                .core
-                .list_workspace_descriptors_filtered(include_archived, include_background)
-                .await;
-            send(
+            if out.is_dead_or_overflowed() {
+                return;
+            }
+            // Rows are built and charged one chunk at a time
+            // (BoundedRows), like agent.list: cloning every
+            // workspace plus the full descriptor response
+            // first let a large registry materialize far past
+            // the outbound budget before capped serialization
+            // refused the frame.
+            let mut rows = BoundedRows::new(
                 out,
-                rpc_response(
-                    "workspace.list",
-                    request_id,
-                    json!({ "workspaces": workspaces }),
-                ),
+                ctx.global_inbound.clone(),
+                "workspace.list",
+                request_id,
+                "workspaces",
+            );
+            let mut outcome = RowPush::Accepted;
+            let complete = ctx
+                .core
+                .visit_workspace_descriptors_filtered(include_archived, include_background, |row| {
+                    outcome = rows.push(row);
+                    outcome == RowPush::Accepted
+                })
+                .await;
+            if !complete && outcome == RowPush::Accepted {
+                // The visit stopped without a row refusal
+                // (a derivation chunk was lost): answer
+                // retryable resource_limit instead of settling
+                // a partial listing as complete.
+                outcome = RowPush::OverBudget;
+            }
+            settle_bounded_rows(
+                rows,
+                outcome,
+                out,
+                "workspace.list",
+                request_id,
+                "workspaces",
             );
         }
         "workspace.metadata.update.request" => {
@@ -12557,6 +12584,51 @@ mod bounds_tests {
         assert!(budget.used_bytes() <= 8192);
         drop(rows);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn workspace_list_bounded_rows_overflow_settles_as_overflow() {
+        // workspace.list rows settle through BoundedRows like
+        // agent.list: a descriptor that cannot fit the
+        // remaining outbound capacity trips overflow (the
+        // pre-existing oversize-list outcome) instead of
+        // queueing a partial listing, and a busy shared
+        // budget answers OverBudget (retryable
+        // resource_limit at settle).
+        let channel = Out::channel(4096);
+        let budget = GlobalInbound::new(1 << 20);
+        let mut rows = BoundedRows::new(
+            &channel.out,
+            budget.clone(),
+            "workspace.list",
+            Some("req-ws"),
+            "workspaces",
+        );
+        let outcome = rows.push(json!({ "blob": "x".repeat(8192) }));
+        assert_eq!(outcome, RowPush::OverCapacity);
+        settle_bounded_rows(
+            rows,
+            outcome,
+            &channel.out,
+            "workspace.list",
+            Some("req-ws"),
+            "workspaces",
+        );
+        assert!(channel.out.is_dead_or_overflowed());
+
+        let channel = Out::channel(1 << 20);
+        let budget = GlobalInbound::new(1024);
+        let mut rows = BoundedRows::new(
+            &channel.out,
+            budget,
+            "workspace.list",
+            Some("req-ws2"),
+            "workspaces",
+        );
+        assert_eq!(
+            rows.push(json!({ "blob": "x".repeat(4096) })),
+            RowPush::OverBudget
+        );
     }
 
     #[tokio::test]

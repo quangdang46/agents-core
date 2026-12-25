@@ -16790,44 +16790,139 @@ impl AgentsCore {
         include_archived: bool,
         include_background: bool,
     ) -> Vec<serde_json::Value> {
-        let workspaces = self
-            .list_workspaces_filtered(include_archived, include_background)
-            .await;
-        let bus = self.inner.bus.clone();
-        let plain: Vec<serde_json::Value> = workspaces
-            .iter()
-            .map(crate::workspace::workspace_wire_json)
-            .collect();
-        let fallback = plain.clone();
-        tokio::task::spawn_blocking(move || {
-            // forgeWeb derivation shells out to git (and
-            // possibly `ssh -G`) per workspace; sequential
-            // derivation made workspace.list latency the sum
-            // of every workspace's subprocesses. Derive in
-            // parallel, bounded, preserving list order.
-            let items: Vec<(Workspace, serde_json::Value)> =
-                workspaces.into_iter().zip(plain).collect();
-            parallel_map_ordered(items, 8, |(workspace, mut descriptor)| {
-                let waiter = forge_web_republish_waiter(
-                    bus.clone(),
-                    workspace.workspace_id.clone(),
-                    workspace.cwd.clone(),
-                );
-                if let Some(forge_web) = crate::forge_web::global()
-                    .forge_web_for_cwd_waiter(&workspace.cwd, Some(waiter))
+        let mut descriptors = Vec::new();
+        self.visit_workspace_descriptors_filtered(
+            include_archived,
+            include_background,
+            |descriptor| {
+                descriptors.push(descriptor);
+                true
+            },
+        )
+        .await;
+        descriptors
+    }
+
+    /// Visit workspace descriptors (see
+    /// [`Self::list_workspace_descriptors_filtered`]) in
+    /// listing order, one bounded chunk at a time, until
+    /// `visit` returns `false`. Returns whether every
+    /// descriptor was visited. The daemon's `workspace.list`
+    /// bounds response materialization with this: descriptors
+    /// are charged as each chunk is built and the visit stops
+    /// at the outbound/budget bound, instead of cloning every
+    /// workspace plus the full descriptor list (and a second
+    /// fallback clone of it) before capped serialization
+    /// refuses the frame. The published snapshot is held for
+    /// the whole visit, so the listing is one committed state;
+    /// `forgeWeb` derivation still runs in parallel within a
+    /// chunk, and a derivation panic degrades that descriptor
+    /// to the plain record instead of losing the chunk.
+    pub async fn visit_workspace_descriptors_filtered<F>(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+        visit: F,
+    ) -> bool
+    where
+        F: FnMut(serde_json::Value) -> bool + Send,
+    {
+        self.visit_workspace_rows_filtered(include_archived, include_background, true, visit)
+            .await
+    }
+
+    /// [`Self::visit_workspace_descriptors_filtered`] with
+    /// optional `forgeWeb` derivation: the plain wire-row
+    /// shape (no git subprocess per workspace) is what MCP
+    /// `list_workspaces` serves.
+    pub(crate) async fn visit_workspace_rows_filtered<F>(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+        derive_forge_web: bool,
+        mut visit: F,
+    ) -> bool
+    where
+        F: FnMut(serde_json::Value) -> bool + Send,
+    {
+        // One chunk of descriptors (plus their id/cwd for
+        // derivation) is materialized at a time; the filtered
+        // pointer list is the only whole-list allocation.
+        const CHUNK: usize = 32;
+        let snapshot = self
+            .inner
+            .workspace_snapshot
+            .read()
+            .expect("workspace snapshot lock poisoned")
+            .snapshot
+            .clone();
+        let filtered = snapshot.list_workspaces_filtered(include_archived, include_background);
+        for chunk in filtered.chunks(CHUNK) {
+            let items: Vec<(String, String, serde_json::Value)> = chunk
+                .iter()
+                .map(|workspace| {
+                    (
+                        workspace.workspace_id.clone(),
+                        workspace.cwd.clone(),
+                        crate::workspace::workspace_wire_json(workspace),
+                    )
+                })
+                .collect();
+            let descriptors = if derive_forge_web {
+                let bus = self.inner.bus.clone();
+                match tokio::task::spawn_blocking(move || {
+                    // forgeWeb derivation shells out to git (and
+                    // possibly `ssh -G`) per workspace; sequential
+                    // derivation made workspace.list latency the
+                    // sum of every workspace's subprocesses.
+                    // Derive in parallel, bounded, preserving
+                    // list order.
+                    parallel_map_ordered(items, 8, |(workspace_id, cwd, mut descriptor)| {
+                        let derived =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let waiter = forge_web_republish_waiter(
+                                    bus.clone(),
+                                    workspace_id,
+                                    cwd.clone(),
+                                );
+                                crate::forge_web::global()
+                                    .forge_web_for_cwd_waiter(&cwd, Some(waiter))
+                            }));
+                        if let Ok(Some(forge_web)) = derived {
+                            if let Some(object) = descriptor.as_object_mut() {
+                                object.insert(
+                                    "forgeWeb".to_string(),
+                                    serde_json::to_value(forge_web)
+                                        .unwrap_or(serde_json::Value::Null),
+                                );
+                            }
+                        }
+                        descriptor
+                    })
+                })
+                .await
                 {
-                    if let Some(object) = descriptor.as_object_mut() {
-                        object.insert(
-                            "forgeWeb".to_string(),
-                            serde_json::to_value(forge_web).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
+                    Ok(descriptors) => descriptors,
+                    // The chunk is lost with the panicked task;
+                    // report the visit incomplete so the caller
+                    // refuses instead of settling a partial
+                    // listing as complete. No fallback clone of
+                    // the descriptor list is kept for this.
+                    Err(_) => return false,
                 }
-                descriptor
-            })
-        })
-        .await
-        .unwrap_or(fallback)
+            } else {
+                items
+                    .into_iter()
+                    .map(|(_, _, descriptor)| descriptor)
+                    .collect()
+            };
+            for descriptor in descriptors {
+                if !visit(descriptor) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub async fn set_workspace_background(
@@ -25097,6 +25192,46 @@ mod schedule_safety_tests {
             .await;
         assert!(!complete);
         assert_eq!(seen, 1);
+    }
+
+    #[tokio::test]
+    async fn visit_workspace_descriptors_match_listing_and_stop_early() {
+        // Parity + early stop for the chunked descriptor
+        // visit behind daemon workspace.list: same rows and
+        // order as the collecting listing (filters included),
+        // and refusing a row stops the visit instead of
+        // deriving every remaining chunk.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        for _ in 0..3 {
+            core.create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+                .await
+                .unwrap();
+        }
+        let expected = core.list_workspace_descriptors_filtered(false, false).await;
+        assert_eq!(expected.len(), 3);
+        let mut visited = Vec::new();
+        let complete = core
+            .visit_workspace_descriptors_filtered(false, false, |row| {
+                visited.push(row);
+                true
+            })
+            .await;
+        assert!(complete);
+        assert_eq!(visited, expected);
+        let mut seen = 0usize;
+        let complete = core
+            .visit_workspace_descriptors_filtered(false, false, |_row| {
+                seen += 1;
+                seen < 2
+            })
+            .await;
+        assert!(!complete);
+        assert_eq!(seen, 2);
+        core.stop().await.unwrap();
     }
 
     #[tokio::test]
