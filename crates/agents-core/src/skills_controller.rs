@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 const TRANSACTION_DIR: &str = "skills-transaction";
-const TRANSACTION_OWNER: &str = "paseo-skills-transaction";
+const TRANSACTION_OWNER: &str = "agents-skills-transaction";
+const LEGACY_TRANSACTION_OWNER: &str = "paseo-skills-transaction";
 const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,7 +370,7 @@ impl Transaction {
                 "skills transaction manifest is corrupt ({e}); refusing recovery"
             ))
         })?;
-        if manifest.owner != TRANSACTION_OWNER {
+        if manifest.owner != TRANSACTION_OWNER && manifest.owner != LEGACY_TRANSACTION_OWNER {
             return Ok(false);
         }
         match manifest.phase.as_str() {

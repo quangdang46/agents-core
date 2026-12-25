@@ -1375,7 +1375,7 @@ pub struct AgentsSettings {
     /// (`agents.catalogRefreshTimeoutMs`, docs/custom-providers.md).
     /// Covers availability plus the whole catalog probe for each
     /// provider independently. `None` falls back to
-    /// `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS`, then 120s. Re-read on
+    /// `$AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS (legacy $PASEO_PROVIDER_REFRESH_TIMEOUT_MS)`, then 120s. Re-read on
     /// every catalog refresh, so a patch applies live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_refresh_timeout_ms: Option<u64>,
@@ -1395,7 +1395,7 @@ pub const DEFAULT_CATALOG_REFRESH_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_CATALOG_REFRESH_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Resolve the catalog-refresh timeout: config field wins, then
-/// `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS`, then the 120s default.
+/// `$AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS (legacy $PASEO_PROVIDER_REFRESH_TIMEOUT_MS)`, then the 120s default.
 /// Non-positive or unparsable values are ignored (a hand-edited
 /// config must not turn every refresh into an instant timeout);
 /// patch validation rejects them on the write path. Values

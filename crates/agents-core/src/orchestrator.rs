@@ -4571,7 +4571,7 @@ impl AgentsCore {
     ///
     /// Each provider's availability + catalog probe is bounded
     /// independently by `agents.catalogRefreshTimeoutMs`
-    /// (config > `$PASEO_PROVIDER_REFRESH_TIMEOUT_MS` > 120s,
+    /// (config > `$AGENTS_CORE_PROVIDER_REFRESH_TIMEOUT_MS (legacy $PASEO_PROVIDER_REFRESH_TIMEOUT_MS)` > 120s,
     /// docs/custom-providers.md), re-read from `config.json` on
     /// every call so a patch applies live. A provider that
     /// exceeds the limit degrades to an `incomplete` entry with
@@ -6635,7 +6635,7 @@ impl AgentsCore {
                 .await
             else {
                 return Err(AgentsError::storage(
-                    "idempotency receipt journal unavailable (paseo.db is not open); creation not attempted",
+                    "idempotency receipt journal unavailable (agents-core.db is not open); creation not attempted",
                 ));
             };
             let claim = claim??;
@@ -12256,7 +12256,7 @@ impl AgentsCore {
                 .await
             else {
                 return Err(AgentsError::storage(
-                    "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
+                    "idempotency receipt journal unavailable (agents-core.db is not open); prompt not submitted",
                 ));
             };
             let claim = claim?;
@@ -12464,7 +12464,7 @@ impl AgentsCore {
                 .await
             else {
                 return Err(AgentsError::storage(
-                    "idempotency receipt journal unavailable (paseo.db is not open); prompt not submitted",
+                    "idempotency receipt journal unavailable (agents-core.db is not open); prompt not submitted",
                 ));
             };
             let claim = claim?;
@@ -12547,7 +12547,7 @@ impl AgentsCore {
                 .await
             {
                 Some(outcome) => outcome,
-                None => Err(AgentsError::storage("paseo.db is not open")),
+                None => Err(AgentsError::storage("agents-core.db is not open")),
             };
             match outcome {
                 Ok(moved) => Ok(moved),
@@ -12628,7 +12628,7 @@ impl AgentsCore {
                 .await
             {
                 Some(outcome) => outcome,
-                None => Err(AgentsError::storage("paseo.db is not open")),
+                None => Err(AgentsError::storage("agents-core.db is not open")),
             };
             match outcome {
                 Ok(moved) => Ok(moved),
