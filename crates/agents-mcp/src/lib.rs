@@ -6053,7 +6053,7 @@ impl McpServer {
                     Some(error_response(
                         id,
                         -32601,
-                        &format!("method not found: '{method}'"),
+                        &format!("method not found: '{}'", echo_capped(&method)),
                     )),
                 );
             }
@@ -9268,6 +9268,17 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["error"]["code"], -32601);
+        // Hostile method name: the echo caps at 256 bytes,
+        // never the whole frame-sized value.
+        let hostile = "m".repeat(100_000);
+        let line = json!({"jsonrpc": "2.0", "id": 7, "method": hostile}).to_string();
+        let resp = server.handle_request(&line).await.unwrap();
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["code"], -32601);
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.len() < 320, "echo unbounded: {}", message.len());
+        assert!(message.contains(&"m".repeat(256)));
+        assert!(!message.contains(&"m".repeat(257)));
     }
 
     #[tokio::test]

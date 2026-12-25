@@ -3561,7 +3561,11 @@ impl PluginManager {
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
-                    message: format!("plugin '{plugin_id}' has no tool '{tool}'"),
+                    message: format!(
+                        "plugin '{}' has no tool '{}'",
+                        echo_capped(plugin_id),
+                        echo_capped(tool)
+                    ),
                 })?;
             check_required_permissions(
                 &process,
@@ -3636,7 +3640,11 @@ impl PluginManager {
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
-                    message: format!("plugin '{plugin_id}' has no usage source '{source_id}'"),
+                    message: format!(
+                        "plugin '{}' has no usage source '{}'",
+                        echo_capped(plugin_id),
+                        echo_capped(source_id)
+                    ),
                 })?;
             check_required_permissions(
                 &process,
@@ -3975,7 +3983,11 @@ impl PluginManager {
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
-                    message: format!("plugin '{plugin_id}' has no tunnel provider '{provider_id}'"),
+                    message: format!(
+                        "plugin '{}' has no tunnel provider '{}'",
+                        echo_capped(plugin_id),
+                        echo_capped(provider_id)
+                    ),
                 })?;
             check_required_permissions(
                 &process,
@@ -4388,7 +4400,11 @@ impl PluginManager {
                 .ok_or_else(|| PluginError::Rpc {
                     plugin: plugin_id.to_string(),
                     code: -32601,
-                    message: format!("plugin '{plugin_id}' has no provider '{provider_id}'"),
+                    message: format!(
+                        "plugin '{}' has no provider '{}'",
+                        echo_capped(plugin_id),
+                        echo_capped(provider_id)
+                    ),
                 })?;
             check_required_permissions(
                 &process,
@@ -8550,6 +8566,55 @@ for line in sys.stdin:
         assert_eq!(hooks[0].1.as_ref().unwrap()["payload"]["id"], "a1");
         manager.shutdown_all().await;
         assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn has_no_contribution_echoes_are_capped() {
+        // Hostile tool/source/tunnel/provider ids echo back
+        // capped at 256 bytes, never frame-sized.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(Some(Arc::new(StubHost)), None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let hostile = "x".repeat(100_000);
+        let perms = perms(&["workspace.read"]);
+        let errors = [
+            manager
+                .call_tool("test-plugin", &hostile, json!({}), &perms)
+                .await
+                .unwrap_err(),
+            manager
+                .check_usage("test-plugin", &hostile, &perms)
+                .await
+                .unwrap_err(),
+            match manager
+                .tunnel_provider("test-plugin", &hostile, &perms, None)
+                .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("hostile tunnel provider must refuse"),
+            },
+            match manager
+                .provider_contribution(
+                    "test-plugin",
+                    &hostile,
+                    "plugin.provider.status",
+                    &perms,
+                    None,
+                )
+                .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("hostile provider must refuse"),
+            },
+        ];
+        for err in errors {
+            let message = err.to_string();
+            assert!(message.contains("has no"), "{message}");
+            assert!(message.len() < 400, "echo unbounded: {}", message.len());
+            assert!(message.contains(&"x".repeat(256)));
+            assert!(!message.contains(&"x".repeat(257)));
+        }
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]
