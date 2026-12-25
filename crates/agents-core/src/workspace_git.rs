@@ -102,7 +102,21 @@ pub fn workspace_ignored_roots(cwd: &str) -> Vec<PathBuf> {
     ) else {
         return Vec::new();
     };
-    let root = Path::new(cwd);
+    parse_ignored_roots(&raw, Path::new(cwd))
+}
+
+const MAX_IGNORED_ROOTS: usize = 16_384;
+const MAX_IGNORED_ROOT_BYTES: usize = 4 * 1024 * 1024;
+fn parse_ignored_roots(raw: &[u8], root: &Path) -> Vec<PathBuf> {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for entry in raw.split(|b| *b == 0).filter(|e| e.ends_with(b"/")) {
+        count += 1;
+        bytes = bytes.saturating_add(entry.len());
+        if count > MAX_IGNORED_ROOTS || bytes > MAX_IGNORED_ROOT_BYTES {
+            return Vec::new();
+        }
+    }
     let mut roots: Vec<PathBuf> = raw
         .split(|b| *b == 0)
         .filter(|entry| entry.ends_with(b"/"))
@@ -877,6 +891,17 @@ mod tests {
         assert!(!status.clean);
     }
 
+    #[test]
+    fn ignored_roots_over_cap_fail_closed() {
+        let raw = b"a/\0".repeat(MAX_IGNORED_ROOTS + 1);
+        assert!(parse_ignored_roots(&raw, Path::new("/tmp")).is_empty());
+        let raw = format!("{}/\0", "a".repeat(MAX_IGNORED_ROOT_BYTES));
+        assert!(parse_ignored_roots(raw.as_bytes(), Path::new("/tmp")).is_empty());
+        assert_eq!(
+            parse_ignored_roots(b"a/\0b.txt\0", Path::new("/tmp")).len(),
+            1
+        );
+    }
     #[test]
     fn ignored_roots_collapse_only_fully_ignored_dirs() {
         let dir = tempfile::tempdir().unwrap();
