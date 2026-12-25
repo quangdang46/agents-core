@@ -295,7 +295,7 @@ impl DaemonConfigStore {
                     ));
                 };
                 let mut next = current_map.clone();
-                let mut changed: Vec<Vec<String>> = Vec::new();
+                let mut changed: Vec<ConfigPath> = Vec::new();
                 merge_patch(&mut next, &patch, &mut Vec::new(), &mut changed);
                 // A canonical-key patch retires the legacy alias
                 // spelling in the file, so the two never coexist
@@ -330,20 +330,16 @@ impl DaemonConfigStore {
                     ))
                 })?;
                 let dirty = &next_value != current;
-                let mut applied: Vec<String> = changed
-                    .iter()
-                    .filter(|path| is_live_path(path, &next_value))
-                    .map(|path| path.join("."))
-                    .collect();
-                applied.sort();
-                applied.dedup();
-                let mut stored_no_consumer: Vec<String> = changed
-                    .iter()
-                    .filter(|path| is_stored_no_consumer_path(path, &next_value))
-                    .map(|path| path.join("."))
-                    .collect();
-                stored_no_consumer.sort();
-                stored_no_consumer.dedup();
+                let applied = join_paths_bounded(
+                    changed
+                        .iter()
+                        .filter(|path| is_live_path(path, &next_value)),
+                );
+                let stored_no_consumer = join_paths_bounded(
+                    changed
+                        .iter()
+                        .filter(|path| is_stored_no_consumer_path(path, &next_value)),
+                );
                 let result = ConfigPatchResult {
                     config: read_view(&next_value),
                     applied,
@@ -618,17 +614,51 @@ fn insert_mapped(
     }
 }
 
+/// One config leaf path. Segments are shared `Arc<str>` so a
+/// deep prefix is interned once per walk instead of cloned
+/// into every leaf under it (a 4MiB document can otherwise
+/// amplify into gigabytes of path clones).
+type ConfigPath = Vec<Arc<str>>;
+
+/// Total joined bytes one path list (applied /
+/// restart-required / stored-no-consumer) may retain. Past
+/// the budget, remaining paths are counted, not joined, and
+/// a truncation marker names the omission — a partial list
+/// must never read as complete.
+const MAX_JOINED_PATH_BYTES: usize = 1024 * 1024;
+
+fn join_paths_bounded<'a>(paths: impl Iterator<Item = &'a ConfigPath>) -> Vec<String> {
+    let mut joined: Vec<String> = Vec::new();
+    let mut retained = 0usize;
+    let mut omitted = 0usize;
+    for path in paths {
+        let len = path.iter().map(|s| s.len()).sum::<usize>() + path.len().saturating_sub(1);
+        if retained.saturating_add(len) > MAX_JOINED_PATH_BYTES {
+            omitted += 1;
+            continue;
+        }
+        retained += len;
+        joined.push(path.iter().map(|s| &**s).collect::<Vec<_>>().join("."));
+    }
+    joined.sort();
+    joined.dedup();
+    if omitted > 0 {
+        joined.push(format!("… (truncated: {omitted} more paths)"));
+    }
+    joined
+}
+
 /// Recursive sparse merge. Objects merge, `null` removes,
 /// everything else (arrays included) replaces whole. Changed
 /// leaf paths are collected at patch granularity.
 fn merge_patch(
     target: &mut Map<String, Value>,
     patch: &Map<String, Value>,
-    path: &mut Vec<String>,
-    changed: &mut Vec<Vec<String>>,
+    path: &mut ConfigPath,
+    changed: &mut Vec<ConfigPath>,
 ) {
     for (key, value) in patch {
-        path.push(key.clone());
+        path.push(Arc::from(key.as_str()));
         match value {
             Value::Null => {
                 if target.remove(key).is_some() {
@@ -721,10 +751,10 @@ const PLUGIN_KEYS: &[&str] = &[
     "settings",
 ];
 
-fn is_unknown_in_known_section(path: &[String]) -> bool {
+fn is_unknown_in_known_section(path: &[Arc<str>]) -> bool {
     // Specific (longer) prefixes first: a general arm would
     // match and return before the sub-section check runs.
-    let s: Vec<&str> = path.iter().map(String::as_str).collect();
+    let s: Vec<&str> = path.iter().map(|s| &**s).collect();
     let unknown = |key: &str, known: &[&str]| !known.contains(&key);
     match s.as_slice() {
         ["daemon", "git", key, ..] => {
@@ -801,11 +831,11 @@ fn reject_near_miss(key: &str, known: &[&str], path: &str) -> Result<()> {
 /// startup-only. `doc` is the stored document after the
 /// patch, used to resolve each provider's base driver for
 /// the per-base no-consumer fields.
-fn is_live_path(path: &[String], doc: &Value) -> bool {
+fn is_live_path(path: &[Arc<str>], doc: &Value) -> bool {
     if is_stored_no_consumer_path(path, doc) {
         return false;
     }
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    let segments: Vec<&str> = path.iter().map(|s| &**s).collect();
     // Known leaves only: a typo'd subkey must not report applied.
     // Pi rpcTimeoutMs is captured at registry construction
     // (restart-required); off Pi it and clientCapabilities
@@ -867,11 +897,11 @@ fn is_live_path(path: &[String], doc: &Value) -> bool {
 /// registry rebuild — the registry also refuses to register
 /// such an entry as written. `doc` resolves the base from
 /// the entry's `extends` (else the provider id itself).
-fn is_stored_no_consumer_path(path: &[String], doc: &Value) -> bool {
+fn is_stored_no_consumer_path(path: &[Arc<str>], doc: &Value) -> bool {
     if is_unknown_in_known_section(path) {
         return true;
     }
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    let segments: Vec<&str> = path.iter().map(|s| &**s).collect();
     if let ["agents", "providers", id, field @ ..] = segments.as_slice() {
         let base = doc
             .get("agents")
@@ -940,14 +970,11 @@ fn is_stored_no_consumer_path(path: &[String], doc: &Value) -> bool {
 fn stored_no_consumer_paths(raw: &Value) -> Vec<String> {
     let mut leaves = Vec::new();
     collect_leaves(raw, &mut Vec::new(), &mut leaves);
-    let mut paths: Vec<String> = leaves
-        .iter()
-        .filter(|path| is_stored_no_consumer_path(path, raw))
-        .map(|path| path.join("."))
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
+    join_paths_bounded(
+        leaves
+            .iter()
+            .filter(|path| is_stored_no_consumer_path(path, raw)),
+    )
 }
 
 /// Startup-only leaf paths where `current` differs from the
@@ -963,21 +990,14 @@ fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
         &mut Vec::new(),
         &mut leaves,
     );
-    let mut paths: Vec<String> = leaves
-        .iter()
-        .filter(|path| {
-            !is_live_path(path, current)
+    join_paths_bounded(leaves.iter().filter(|path| {
+        !is_live_path(path, current)
                 && !is_stored_no_consumer_path(path, current)
                 // A field stored-no-consumer under the launch
                 // base stays out even if the entry (and its
                 // `extends`) was removed since.
                 && !is_stored_no_consumer_path(path, launch)
-        })
-        .map(|path| path.join("."))
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
+    }))
 }
 
 fn normalize_for_diff(raw: &Value) -> Value {
@@ -1010,8 +1030,8 @@ fn prune_empty_objects(value: Value) -> Value {
 fn diff_leaves(
     launch: &Value,
     current: &Value,
-    path: &mut Vec<String>,
-    leaves: &mut Vec<Vec<String>>,
+    path: &mut ConfigPath,
+    leaves: &mut Vec<ConfigPath>,
 ) {
     match (launch, current) {
         (Value::Object(a), Value::Object(b)) => {
@@ -1020,7 +1040,7 @@ fn diff_leaves(
                 if !seen.insert(key) {
                     continue;
                 }
-                path.push(key.clone());
+                path.push(Arc::from(key.as_str()));
                 match (a.get(key), b.get(key)) {
                     (Some(x), Some(y)) => diff_leaves(x, y, path, leaves),
                     (Some(x), None) | (None, Some(x)) => collect_leaves(x, path, leaves),
@@ -1037,11 +1057,11 @@ fn diff_leaves(
     }
 }
 
-fn collect_leaves(value: &Value, path: &mut Vec<String>, leaves: &mut Vec<Vec<String>>) {
+fn collect_leaves(value: &Value, path: &mut ConfigPath, leaves: &mut Vec<ConfigPath>) {
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (key, inner) in map {
-                path.push(key.clone());
+                path.push(Arc::from(key.as_str()));
                 collect_leaves(inner, path, leaves);
                 path.pop();
             }
@@ -2739,5 +2759,30 @@ mod tests {
             };
             assert!(!msg.contains(other), "{spelling}: {msg}");
         }
+    }
+    #[test]
+    fn deep_prefix_many_leaves_path_list_is_bounded() {
+        // daemon.relay.* is stored-no-consumer: a deep prefix
+        // over many leaves must not amplify into an unbounded
+        // joined-path list.
+        let mut bottom = Map::new();
+        for i in 0..2000 {
+            bottom.insert(format!("leaf{i}"), json!(1));
+        }
+        let mut value = Value::Object(bottom);
+        for _ in 0..40 {
+            let mut map = Map::new();
+            map.insert("x".repeat(64), value);
+            value = Value::Object(map);
+        }
+        let raw = json!({"daemon": {"relay": value}});
+        let paths = stored_no_consumer_paths(&raw);
+        let total: usize = paths.iter().map(String::len).sum();
+        assert!(total <= MAX_JOINED_PATH_BYTES + 64, "{total}");
+        assert!(
+            paths.last().is_some_and(|p| p.contains("truncated")),
+            "{:?}",
+            paths.last()
+        );
     }
 }
