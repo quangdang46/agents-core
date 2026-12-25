@@ -28,6 +28,23 @@ fn daemon_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConf
 /// `Value` slot per element, so serialized charging let
 /// updates far under the 64 MiB budget retain many times it
 /// over a long response timeout.
+/// Bound a daemon-supplied string before echoing it into a
+/// CLI error: a hostile (or broken) daemon frame can carry
+/// a near-100 MiB `reason`/`code`/`message`, and copying it
+/// whole into the error would pin and print all of it.
+/// Truncates on a char boundary with a marker; short
+/// strings pass through borrowed.
+fn bound_daemon_echo(value: &str, cap: usize) -> std::borrow::Cow<'_, str> {
+    if value.len() <= cap {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut end = cap;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}… (truncated)", &value[..end]))
+}
+
 const MAX_UPDATE_FRAMES: usize = 10_000;
 const MAX_UPDATE_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -366,7 +383,7 @@ async fn call_daemon_gated_with_updates_budgeted(
         if frame["type"] == "hello.rejected" {
             return Err(err(format!(
                 "daemon rejected the local credential (stale credential file?): {}",
-                frame["reason"].as_str().unwrap_or("unknown")
+                bound_daemon_echo(frame["reason"].as_str().unwrap_or("unknown"), 256)
             )));
         }
         if frame["message"]["payload"]["status"] == "server_info" {
@@ -431,8 +448,8 @@ async fn call_daemon_gated_with_updates_budgeted(
         if inner["type"] == "rpc_error" {
             return Err(err(format!(
                 "{}: {}",
-                inner["error"]["code"].as_str().unwrap_or("rpc_error"),
-                inner["error"]["message"].as_str().unwrap_or("")
+                bound_daemon_echo(inner["error"]["code"].as_str().unwrap_or("rpc_error"), 256),
+                bound_daemon_echo(inner["error"]["message"].as_str().unwrap_or(""), 4096)
             )));
         }
         if inner["type"] == format!("{rpc}.update") {
@@ -512,6 +529,20 @@ async fn next_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_echo_bound_truncates_hostile_strings() {
+        assert_eq!(bound_daemon_echo("short", 256), "short");
+        let hostile = "x".repeat(100_000);
+        let bounded = bound_daemon_echo(&hostile, 256);
+        assert!(bounded.len() < 300, "{}", bounded.len());
+        assert!(bounded.ends_with("… (truncated)"));
+        // Char boundary: multi-byte chars never split.
+        let hostile = "é".repeat(100_000);
+        let bounded = bound_daemon_echo(&hostile, 255);
+        assert!(bounded.starts_with('é'));
+        assert!(bounded.len() < 300);
+    }
 
     #[test]
     fn loopback_url_validation() {

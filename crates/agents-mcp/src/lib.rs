@@ -2821,7 +2821,10 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         if let Some(timezone) = obj.get("timezone").and_then(|v| v.as_str()) {
             if !UTC_ONLY_TIMEZONES.contains(&timezone) {
                 return Err(ToolCallError(format!(
-                    "tool '{name}' argument 'timezone' value '{timezone}' is not supported yet; cron schedules run in UTC (one of {})",
+                    // No echo of the supplied value: a hostile
+                    // timezone string could be megabytes and
+                    // the error would copy it back whole.
+                    "tool '{name}' argument 'timezone' is not supported yet; cron schedules run in UTC (one of {})",
                     UTC_ONLY_TIMEZONES.join("|")
                 )));
             }
@@ -3110,7 +3113,10 @@ pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), ToolCallError>
         if let Some(allowed) = spec["enum"].as_array() {
             if !allowed.contains(value) {
                 return Err(ToolCallError(format!(
-                    "tool '{name}' argument '{key}' value {value} must be one of {}",
+                    // No echo of the supplied value (see the
+                    // timezone check): enum fields are strings,
+                    // but a hostile one can be arbitrarily long.
+                    "tool '{name}' argument '{key}' must be one of {}",
                     allowed
                         .iter()
                         .filter_map(|v| v.as_str())
@@ -10219,8 +10225,11 @@ mod tests {
             json!({ "agentId": agent.id, "provider": "mock2", "prompt": "  " }),
         ] {
             let err = executor.call("switch_provider", args).await.unwrap_err();
+            // Enum errors no longer echo the supplied value
+            // (loop 68 echo caps), so the steer refusal names
+            // the field and the allowed set instead.
             assert!(
-                err.0.contains("steer") || err.0.contains("non-empty"),
+                err.0.contains("activeTurnBehavior") || err.0.contains("non-empty"),
                 "{}",
                 err.0
             );
@@ -10702,6 +10711,27 @@ mod tests {
             assert!(err.0.starts_with("resource_limit: "), "{tool}: {}", err.0);
         }
         core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn enum_and_timezone_errors_do_not_echo_supplied_value() {
+        let hostile = "x".repeat(100_000);
+        let err = validate_tool_args(
+            "schedule_create",
+            &json!({ "prompt": "x", "cron": "0 9 * * *", "timezone": hostile,
+                     "provider": "mock", "cwd": "/tmp" }),
+        )
+        .unwrap_err();
+        assert!(err.0.len() < 300, "{}", err.0.len());
+        assert!(err.0.contains("argument 'timezone' is not supported yet"));
+        // Enum field (direction on agent_logs is tail|after|before).
+        let err = validate_tool_args(
+            "agent_logs",
+            &json!({ "agentId": "a", "direction": "x".repeat(100_000) }),
+        )
+        .unwrap_err();
+        assert!(err.0.len() < 300, "{}", err.0.len());
+        assert!(err.0.contains("must be one of"), "{}", err.0);
     }
 
     #[tokio::test]

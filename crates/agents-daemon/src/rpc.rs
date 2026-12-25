@@ -2552,6 +2552,24 @@ fn host_string_error_code(message: &str) -> &'static str {
     }
 }
 
+/// Borrowed cap for an agent/workspace id echoed into an
+/// error message: at most 256 bytes on a char boundary,
+/// sliced from the borrowed id with no allocation. Ids
+/// reaching these echoes are caller-supplied and otherwise
+/// unbounded on several paths; the full id must not be
+/// copied back into the error frame. (Agent/workspace
+/// only — other id echoes keep their own bounds.)
+fn echo_id_capped(id: &str) -> &str {
+    if id.len() <= 256 {
+        return id;
+    }
+    let mut end = 256;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &id[..end]
+}
+
 fn queue_rpc_error(
     out: &Out,
     request_id: Option<&str>,
@@ -2563,7 +2581,7 @@ fn queue_rpc_error(
     // message shaping is queue-specific (bare id / provider
     // message instead of the typed display prefix).
     let message = match error {
-        AgentsError::AgentNotFound(id) => format!("no agent '{id}'"),
+        AgentsError::AgentNotFound(id) => format!("no agent '{}'", echo_id_capped(id)),
         AgentsError::ProviderUnavailable(message) => message.clone(),
         _ => error.to_string(),
     };
@@ -7267,7 +7285,7 @@ async fn dispatch_admitted_inner(
                             out,
                             request_id,
                             "agent_not_found",
-                            &format!("no agent '{agent_id}'"),
+                            &format!("no agent '{}'", echo_id_capped(&agent_id)),
                         );
                         return;
                     }
@@ -7276,7 +7294,7 @@ async fn dispatch_admitted_inner(
                             out,
                             request_id,
                             "agent_archived",
-                            &format!("agent {agent_id} is archived"),
+                            &format!("agent {} is archived", echo_id_capped(&agent_id)),
                         );
                         return;
                     }
@@ -7478,7 +7496,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     "agent_not_found",
-                    &format!("no agent '{agent_id}'"),
+                    &format!("no agent '{}'", echo_id_capped(&agent_id)),
                 );
                 return;
             }
@@ -7537,9 +7555,12 @@ async fn dispatch_admitted_inner(
                 if let Err(e) = persist_notify_on_finish_gated(ctx, epoch, &agent_id, notify).await
                 {
                     match e {
-                        agents_core::AgentsError::AgentNotFound(ref id) => {
-                            err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                        }
+                        agents_core::AgentsError::AgentNotFound(ref id) => err(
+                            out,
+                            request_id,
+                            e.wire_code(),
+                            &format!("no agent '{}'", echo_id_capped(id)),
+                        ),
                         e => err(
                             out,
                             request_id,
@@ -7581,9 +7602,12 @@ async fn dispatch_admitted_inner(
                         ),
                     );
                 }
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
                     err(out, request_id, e.wire_code(), &e.to_string())
                 }
@@ -7680,7 +7704,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     "agent_not_found",
-                    &format!("no agent '{agent_id}'"),
+                    &format!("no agent '{}'", echo_id_capped(&agent_id)),
                 );
                 return;
             }
@@ -7742,9 +7766,12 @@ async fn dispatch_admitted_inner(
                         }),
                     ),
                 ),
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e @ agents_core::AgentsError::AgentArchived(_)) => {
                     err(out, request_id, e.wire_code(), &e.to_string())
                 }
@@ -8008,7 +8035,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     "agent_not_found",
-                    &format!("no agent '{agent_id}'"),
+                    &format!("no agent '{}'", echo_id_capped(&agent_id)),
                 );
                 return;
             }
@@ -8045,9 +8072,12 @@ async fn dispatch_admitted_inner(
                         json!({ "agentId": agent_id, "retired": retired }),
                     ),
                 ),
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e @ agents_core::AgentsError::RewindUnsupported { .. }) => {
                     err(out, request_id, e.wire_code(), &e.to_string())
                 }
@@ -8098,7 +8128,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     "agent_not_found",
-                    &format!("no agent '{agent_id}'"),
+                    &format!("no agent '{}'", echo_id_capped(&agent_id)),
                 );
                 return;
             }
@@ -8148,9 +8178,12 @@ async fn dispatch_admitted_inner(
                 Err(e @ agents_core::AgentsError::ForkUnsupported { .. }) => {
                     err(out, request_id, e.wire_code(), &e.to_string())
                 }
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
@@ -8307,7 +8340,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     "agent_not_found",
-                    &format!("no agent '{agent_id}'"),
+                    &format!("no agent '{}'", echo_id_capped(&agent_id)),
                 );
                 return;
             }
@@ -8460,9 +8493,12 @@ async fn dispatch_admitted_inner(
                         rpc_response("agent.metadata.update", request_id, payload),
                     );
                 }
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
@@ -8586,9 +8622,12 @@ async fn dispatch_admitted_inner(
                     };
                     send(out, rpc_response(&rpc, request_id, payload));
                 }
-                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => {
-                    err(out, request_id, e.wire_code(), &format!("no agent '{id}'"))
-                }
+                Err(ref e @ agents_core::AgentsError::AgentNotFound(ref id)) => err(
+                    out,
+                    request_id,
+                    e.wire_code(),
+                    &format!("no agent '{}'", echo_id_capped(id)),
+                ),
                 Err(e) => err(
                     out,
                     request_id,
@@ -9054,7 +9093,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     e.wire_code(),
-                    &format!("no workspace '{id}'"),
+                    &format!("no workspace '{}'", echo_id_capped(id)),
                 ),
                 Err(e) => err(
                     out,
@@ -9131,7 +9170,7 @@ async fn dispatch_admitted_inner(
                     out,
                     request_id,
                     e.wire_code(),
-                    &format!("no workspace '{id}'"),
+                    &format!("no workspace '{}'", echo_id_capped(id)),
                 ),
                 Err(e) => err(
                     out,
@@ -13046,6 +13085,17 @@ mod bounds_tests {
             project_agent_logs_cursor(cursor.as_object().unwrap()),
             json!({ "seq": 0, "epoch": null })
         );
+    }
+
+    #[test]
+    fn echo_id_capped_bounds_agent_workspace_id_echoes() {
+        assert_eq!(echo_id_capped("agent-1"), "agent-1");
+        let hostile = "a".repeat(100_000);
+        assert_eq!(echo_id_capped(&hostile).len(), 256);
+        let hostile = "é".repeat(100_000);
+        let capped = echo_id_capped(&hostile);
+        assert!(capped.len() <= 256);
+        assert!(hostile.starts_with(capped));
     }
 
     #[tokio::test]
