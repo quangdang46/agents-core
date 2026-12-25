@@ -25,9 +25,34 @@ pub fn sanitize_log(input: &str, multiline: bool) -> String {
     out
 }
 
-/// Single-line field: newline/tab escaped too.
+/// Single-line field: newline/tab escaped too. Output is
+/// capped: callers pass planted ids/errors that can be
+/// megabytes, and a log field never needs more than a
+/// bounded prefix plus a truncation marker.
 pub fn sanitize_log_field(input: &str) -> String {
-    sanitize_log(input, false)
+    const MAX_FIELD_BYTES: usize = 512;
+    let mut out = String::with_capacity(input.len().min(MAX_FIELD_BYTES));
+    for c in input.chars() {
+        let piece = match c {
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\t' => "\\t".to_string(),
+            '\u{1b}' => "\\x1b".to_string(),
+            c if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                format!("\\u{{{:x}}}", c as u32)
+            }
+            c => c.to_string(),
+        };
+        if out.len() + piece.len() > MAX_FIELD_BYTES {
+            out.push_str("…[truncated]");
+            return out;
+        }
+        out.push_str(&piece);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -45,5 +70,13 @@ mod tests {
         assert!(out.contains("\\u{85}"));
         assert!(out.contains("\\u{202e}"));
         assert_eq!(sanitize_log("a\nb\tc", true), "a\nb\tc");
+    }
+
+    #[test]
+    fn field_output_is_capped() {
+        let out = sanitize_log_field(&"x".repeat(100_000));
+        assert!(out.len() <= 512 + "…[truncated]".len(), "{}", out.len());
+        assert!(out.ends_with("…[truncated]"));
+        assert_eq!(sanitize_log_field("short"), "short");
     }
 }

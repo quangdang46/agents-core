@@ -1163,6 +1163,7 @@ impl TimelineStore {
         let mut max_seq: Option<u64> = None;
         let mut low_watermark: u64 = 0;
         let mut high_watermark: u64 = u64::MAX;
+        let mut unknown_type_rows = 0usize;
         self.scan_lines(agent_id, |line, torn_tail| {
             let item = match serde_json::from_str::<TimelineItem>(line) {
                 Ok(item) => item,
@@ -1171,15 +1172,25 @@ impl TimelineStore {
                     // skip that row with a warning and keep the
                     // rest of the history; the row stays on disk
                     // for a build that understands it.
-                    let unknown_type = serde_json::from_str::<Value>(line)
+                    #[derive(serde::Deserialize)]
+                    struct TypeHead<'a> {
+                        #[serde(rename = "type", borrow)]
+                        item_type: Option<&'a str>,
+                    }
+                    let unknown_type = serde_json::from_str::<TypeHead>(line)
                         .ok()
-                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+                        .and_then(|head| head.item_type)
                         .filter(|t| !is_known_timeline_item_type(t));
                     if let Some(item_type) = unknown_type {
-                        eprintln!(
-                            "warning: skipping timeline row with unknown type \
-                             '{item_type}' for agent {agent_id}"
-                        );
+                        unknown_type_rows += 1;
+                        if unknown_type_rows == 1 {
+                            eprintln!(
+                                "warning: skipping timeline row with unknown type \
+                                 '{}' for agent {}",
+                                agents_text::log_sanitize::sanitize_log_field(item_type),
+                                agents_text::log_sanitize::sanitize_log_field(agent_id),
+                            );
+                        }
                         return Ok(());
                     }
                     // Torn final append: keep every complete row
@@ -1226,6 +1237,12 @@ impl TimelineStore {
             }
             Ok(())
         })?;
+        if unknown_type_rows > 1 {
+            eprintln!(
+                "warning: skipped {unknown_type_rows} timeline rows with unknown types for agent {}",
+                agents_text::log_sanitize::sanitize_log_field(agent_id),
+            );
+        }
         Ok(WindowedRows {
             rows: retained.into_values().collect(),
             min_seq,
