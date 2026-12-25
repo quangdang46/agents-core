@@ -16139,15 +16139,32 @@ impl AgentsCore {
                 // before — direct children gated on `cut_at`,
                 // descendants ungated, archived excluded, cycle
                 // cut by `seen`.
-                let children_map = registry.children_map();
+                // Projected (id, parent, created_at) rows in
+                // listing order, non-archived like children_map,
+                // instead of cloning every record.
+                let rows = registry.projected_listing(false, true, |record| {
+                    record
+                        .parent_agent_id()
+                        .map(|parent| (record.id.clone(), parent.to_string(), record.created_at))
+                });
+                let mut children_map: HashMap<
+                    String,
+                    Vec<(String, chrono::DateTime<chrono::Utc>)>,
+                > = HashMap::new();
+                for (id, parent, created_at) in rows {
+                    children_map
+                        .entry(parent)
+                        .or_default()
+                        .push((id, created_at));
+                }
                 let mut ids = Vec::new();
                 let mut stack: Vec<String> = children_map
                     .get(&owned_id)
                     .map(|children| {
                         children
                             .iter()
-                            .filter(|c| c.created_at >= cut_at)
-                            .map(|c| c.id.clone())
+                            .filter(|c| c.1 >= cut_at)
+                            .map(|c| c.0.clone())
                             .collect()
                     })
                     .unwrap_or_default();
@@ -16157,7 +16174,7 @@ impl AgentsCore {
                         continue;
                     }
                     if let Some(grandchildren) = children_map.get(&child) {
-                        stack.extend(grandchildren.iter().map(|c| c.id.clone()));
+                        stack.extend(grandchildren.iter().map(|c| c.0.clone()));
                     }
                     ids.push(child);
                 }
@@ -17796,15 +17813,11 @@ impl AgentsCore {
         let agent_ids: Vec<String> = {
             let owned_workspace = workspace_id.to_string();
             self.registry_read(move |registry| {
-                registry
-                    .list(true, true)
-                    .into_iter()
-                    .filter(|r| {
-                        r.workspace_id.as_deref() == Some(owned_workspace.as_str())
-                            && r.archived_at.is_none()
-                    })
-                    .map(|r| r.id.clone())
-                    .collect()
+                registry.projected_listing(true, true, |r| {
+                    (r.workspace_id.as_deref() == Some(owned_workspace.as_str())
+                        && r.archived_at.is_none())
+                    .then(|| r.id.clone())
+                })
             })
             .await
         };
@@ -18032,15 +18045,11 @@ impl AgentsCore {
     async fn stamped_agent_ids(&self, workspace_id: &str) -> Vec<String> {
         let owned_workspace = workspace_id.to_string();
         self.registry_read(move |registry| {
-            registry
-                .list(true, true)
-                .into_iter()
-                .filter(|r| {
-                    label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                        == Some(owned_workspace.as_str())
-                })
-                .map(|r| r.id.clone())
-                .collect()
+            registry.projected_listing(true, true, |r| {
+                (label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
+                    == Some(owned_workspace.as_str()))
+                .then(|| r.id.clone())
+            })
         })
         .await
     }
@@ -18069,15 +18078,11 @@ impl AgentsCore {
         let recoverable: Vec<String> = {
             let owned_workspace = workspace_id.to_string();
             self.registry_read(move |registry| {
-                registry
-                    .list(true, true)
-                    .into_iter()
-                    .filter(|r| {
-                        label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
-                            == Some(owned_workspace.as_str())
-                    })
-                    .map(|r| r.id.clone())
-                    .collect()
+                registry.projected_listing(true, true, |r| {
+                    (label_get(&r.labels, "archived-by-workspace").map(|v| v.as_str())
+                        == Some(owned_workspace.as_str()))
+                    .then(|| r.id.clone())
+                })
             })
             .await
         };
