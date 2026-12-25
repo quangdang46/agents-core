@@ -96,9 +96,17 @@ fn bound_run_text(text: &mut Option<String>) {
 /// for a full bounded run history inside the state-file cap,
 /// so a schedule admitted today still persists after 50 runs
 /// instead of failing its tick writes at the cap.
+/// Serialized admission limit for one schedule record:
+/// the state-file cap minus full bounded run-history
+/// headroom (see [`validate_schedule_admission`]). Surfaces
+/// cap a borrowed cadence/target against this before
+/// cloning it, so an over-limit subtree is refused with
+/// the admission error instead of copied first.
+pub const MAX_SCHEDULE_RECORD_BYTES: usize = (crate::MAX_STATE_FILE_BYTES as usize)
+    - MAX_SCHEDULE_RUNS_KEPT * (2 * MAX_SCHEDULE_RUN_TEXT_BYTES + 512);
+
 pub fn validate_schedule_admission(schedule: &Schedule) -> Result<()> {
-    let headroom = MAX_SCHEDULE_RUNS_KEPT * (2 * MAX_SCHEDULE_RUN_TEXT_BYTES + 512);
-    let limit = (crate::MAX_STATE_FILE_BYTES as usize).saturating_sub(headroom);
+    let limit = MAX_SCHEDULE_RECORD_BYTES;
     // Capped counting measure: serialize-to-measure allocated
     // a full copy of an over-limit record just to refuse it.
     // Past the limit the exact size is not computed, so the

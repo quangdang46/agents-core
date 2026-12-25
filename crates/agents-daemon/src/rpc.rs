@@ -2402,6 +2402,111 @@ fn plugin_rpc_error(
     );
 }
 
+/// Clone-before-cap guard: `true` when the borrowed value
+/// exceeds its serialized or retained cap. Handlers run
+/// this on the RPC body subtree BEFORE cloning it into an
+/// owned value for core/plugin admission, so an oversize
+/// subtree is refused with the downstream cap error
+/// instead of being copied first (the body already paid
+/// the inbound retained charge; the clone would double
+/// it). Both walks are capped prefix walks that allocate
+/// nothing.
+fn over_clone_caps(value: &Value, serialized_cap: usize, retained_cap: usize) -> bool {
+    agents_core::serialized_len_capped(value, serialized_cap) > serialized_cap
+        || agents_core::retained_len_capped(value, retained_cap) > retained_cap
+}
+
+/// Borrowed agent-config cap check mirroring core
+/// `validate_agent_config_caps` messages for one object
+/// field (`featureValues`/`providerOptions`/`mcpServers`)
+/// before the daemon clones it: entry count, serialized
+/// cap, retained cap, and the `mcpServers` nested counts.
+/// Returns the exact core error message on refusal; a
+/// wrong-typed value returns `None` here and fails the
+/// existing shape check after a cap-bounded clone.
+fn agent_config_field_cap_error(field: &str, value: &Value) -> Option<String> {
+    use agents_core::provider::{
+        MAX_AGENT_CONFIG_RETAINED_BYTES, MAX_MCP_SERVERS, MAX_MCP_SERVERS_BYTES,
+        MAX_MCP_SERVER_ARGS, MAX_MCP_SERVER_MAP_ENTRIES, MAX_PROVIDER_OPTIONS_BYTES,
+        MAX_PROVIDER_OPTIONS_ENTRIES,
+    };
+    let (max_entries, max_bytes) = if field == "mcpServers" {
+        (MAX_MCP_SERVERS, MAX_MCP_SERVERS_BYTES)
+    } else {
+        (MAX_PROVIDER_OPTIONS_ENTRIES, MAX_PROVIDER_OPTIONS_BYTES)
+    };
+    if let Some(obj) = value.as_object() {
+        if obj.len() > max_entries {
+            return Some(format!(
+                "'{field}' has {} entries, over the {max_entries} entry limit",
+                obj.len()
+            ));
+        }
+        if field == "mcpServers" {
+            for server in obj.values() {
+                let Some(server) = server.as_object() else {
+                    continue;
+                };
+                if let Some(args) = server.get("args").and_then(Value::as_array) {
+                    if args.len() > MAX_MCP_SERVER_ARGS {
+                        return Some(format!(
+                            "'mcpServers' server 'args' has {} entries, over the \
+                             {MAX_MCP_SERVER_ARGS} entry limit",
+                            args.len()
+                        ));
+                    }
+                }
+                for map_field in ["env", "headers"] {
+                    if let Some(map) = server.get(map_field).and_then(Value::as_object) {
+                        if map.len() > MAX_MCP_SERVER_MAP_ENTRIES {
+                            return Some(format!(
+                                "'mcpServers' server '{map_field}' has {} entries, over the \
+                                 {MAX_MCP_SERVER_MAP_ENTRIES} entry limit",
+                                map.len()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if agents_core::serialized_len_capped(value, max_bytes) > max_bytes {
+        return Some(format!(
+            "'{field}' is over the {max_bytes} byte limit serialized"
+        ));
+    }
+    if agents_core::retained_len_capped(value, MAX_AGENT_CONFIG_RETAINED_BYTES)
+        > MAX_AGENT_CONFIG_RETAINED_BYTES
+    {
+        return Some(format!(
+            "'{field}' retained size is over the \
+             {MAX_AGENT_CONFIG_RETAINED_BYTES} byte limit"
+        ));
+    }
+    None
+}
+
+/// Borrowed schedule cadence/target cap check: either
+/// subtree alone over the record admission limit (or
+/// retaining more than it) can never be admitted, so it
+/// is refused before cloning with the admission error
+/// core `validate_schedule_admission` would produce.
+fn schedule_subtree_over_admission(value: &Value) -> bool {
+    over_clone_caps(
+        value,
+        agents_core::MAX_SCHEDULE_RECORD_BYTES,
+        agents_core::MAX_SCHEDULE_RECORD_BYTES,
+    )
+}
+
+fn schedule_admission_cap_message() -> String {
+    format!(
+        "schedule record is over the {} byte admission limit serialized \
+         (state-file cap minus run-history headroom)",
+        agents_core::MAX_SCHEDULE_RECORD_BYTES
+    )
+}
+
 /// Host-link errors are strings; the unknown-registration
 /// message is the `HostNotFound` display text, and it keeps
 /// the `host_not_found` code (CLI exit 3) instead of
@@ -6056,10 +6161,16 @@ fn parse_schedule_update(body: &Value) -> std::result::Result<agents_core::Sched
     };
     let cadence = match body.get("cadence") {
         None => None,
-        Some(value) => Some(
-            serde_json::from_value(value.clone())
-                .map_err(|_| "schedule.update 'cadence' is malformed".to_string())?,
-        ),
+        Some(value) => {
+            // Borrowed admission cap before the clone.
+            if schedule_subtree_over_admission(value) {
+                return Err(schedule_admission_cap_message());
+            }
+            Some(
+                serde_json::from_value(value.clone())
+                    .map_err(|_| "schedule.update 'cadence' is malformed".to_string())?,
+            )
+        }
     };
     let prompt = match body.get("prompt") {
         None | Some(Value::Null) => None,
@@ -6766,6 +6877,14 @@ async fn dispatch_admitted_inner(
             let feature_values = match body.get("featureValues") {
                 None | Some(Value::Null) => None,
                 Some(v) => {
+                    // Borrowed cap check before the clone:
+                    // an oversize subtree is refused with
+                    // the core admission message, not
+                    // copied first.
+                    if let Some(message) = agent_config_field_cap_error("featureValues", v) {
+                        err(out, request_id, "invalid_request", &message);
+                        return;
+                    }
                     match serde_json::from_value::<std::collections::HashMap<String, Value>>(
                         v.clone(),
                     ) {
@@ -6785,6 +6904,14 @@ async fn dispatch_admitted_inner(
             let provider_options = match body.get("providerOptions") {
                 None | Some(Value::Null) => None,
                 Some(v) => {
+                    // Borrowed cap check before the clone:
+                    // an oversize subtree is refused with
+                    // the core admission message, not
+                    // copied first.
+                    if let Some(message) = agent_config_field_cap_error("providerOptions", v) {
+                        err(out, request_id, "invalid_request", &message);
+                        return;
+                    }
                     match serde_json::from_value::<std::collections::HashMap<String, Value>>(
                         v.clone(),
                     ) {
@@ -6814,18 +6941,24 @@ async fn dispatch_admitted_inner(
             };
             let mcp_servers = match body.get("mcpServers") {
                 None | Some(Value::Null) => None,
-                Some(v) => match serde_json::from_value(v.clone()) {
-                    Ok(map) => Some(map),
-                    Err(_) => {
-                        err(
-                            out,
-                            request_id,
-                            "invalid_request",
-                            "agent.create 'mcpServers' must be an object of MCP server configs",
-                        );
+                Some(v) => {
+                    if let Some(message) = agent_config_field_cap_error("mcpServers", v) {
+                        err(out, request_id, "invalid_request", &message);
                         return;
                     }
-                },
+                    match serde_json::from_value(v.clone()) {
+                        Ok(map) => Some(map),
+                        Err(_) => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "agent.create 'mcpServers' must be an object of MCP server configs",
+                            );
+                            return;
+                        }
+                    }
+                }
             };
             // Optional config fields are strict-typed: a
             // wrong-typed `modeId`/`workspaceId`/`background`
@@ -10110,6 +10243,38 @@ async fn dispatch_admitted_inner(
             // target parse rejects unknown config keys by name);
             // only a genuinely absent field gets the requires
             // message.
+            // Borrowed admission caps before cloning
+            // cadence/target out of the body: either subtree
+            // alone over the record limit is refused with
+            // the admission error, not copied first. The
+            // nested target config caps are checked borrowed
+            // too, with the core messages.
+            for field in ["cadence", "target"] {
+                if let Some(value) = body.get(field) {
+                    if schedule_subtree_over_admission(value) {
+                        err(
+                            out,
+                            request_id,
+                            "invalid_request",
+                            &schedule_admission_cap_message(),
+                        );
+                        return;
+                    }
+                }
+            }
+            if let Some(target) = body.get("target") {
+                let config = target.get("config").unwrap_or(target);
+                for field in ["featureValues", "providerOptions", "mcpServers"] {
+                    if let Some(value) = config.get(field) {
+                        if !value.is_null() {
+                            if let Some(message) = agent_config_field_cap_error(field, value) {
+                                err(out, request_id, "invalid_request", &message);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             let (Some(prompt), Some(cadence_raw), Some(target_raw)) = (
                 req_str(body, "prompt"),
                 body.get("cadence").cloned(),
@@ -11299,7 +11464,35 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let arguments = body.get("arguments").cloned().unwrap_or(Value::Null);
+            // Borrowed cap check before cloning arguments
+            // out of the body (same errors the plugin layer
+            // produces): object, 256 KiB serialized, and a
+            // retained bound so a node-dense value under the
+            // serialized cap cannot pin many times it.
+            let arguments_ref = body.get("arguments").unwrap_or(&Value::Null);
+            if !arguments_ref.is_object() {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "tool arguments must be a JSON object",
+                );
+                return;
+            }
+            if over_clone_caps(
+                arguments_ref,
+                agents_plugins::MAX_PLUGIN_TOOL_ARGUMENTS_BYTES,
+                4 * 1024 * 1024,
+            ) {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "tool arguments must be an object of at most 256 KiB",
+                );
+                return;
+            }
+            let arguments = arguments_ref.clone();
             match ctx
                 .plugins
                 .call_tool_gated(
@@ -11371,7 +11564,33 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let settings = body.get("settings").cloned().unwrap_or(Value::Null);
+            let settings_ref = body.get("settings").unwrap_or(&Value::Null);
+            if !settings_ref.is_object() {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "settings must be a JSON object",
+                );
+                return;
+            }
+            if over_clone_caps(
+                settings_ref,
+                agents_plugins::MAX_PLUGIN_SETTINGS_BYTES,
+                1024 * 1024,
+            ) {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    &format!(
+                        "settings exceed {} byte limit",
+                        agents_plugins::MAX_PLUGIN_SETTINGS_BYTES
+                    ),
+                );
+                return;
+            }
+            let settings = settings_ref.clone();
             match ctx
                 .plugins
                 .set_settings_gated(&plugin_id, settings, Some(epoch))
@@ -11521,7 +11740,20 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let target = body.get("target").cloned().unwrap_or(Value::Null);
+            // Validate/sanitize on the borrowed target:
+            // a huge extra field is refused with the same
+            // error without being cloned; only the small
+            // sanitized target is owned from here.
+            let target = match agents_plugins::PluginManager::validate_tunnel_target(
+                &plugin_id,
+                body.get("target").unwrap_or(&Value::Null),
+            ) {
+                Ok(target) => target,
+                Err(e) => {
+                    plugin_rpc_error(out, request_id, "plugin_error", &e);
+                    return;
+                }
+            };
             match ctx
                 .plugins
                 .tunnel_open_gated(
@@ -11664,7 +11896,28 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let request_ref = body.get("request").unwrap_or(&Value::Null);
+            if let Err(e) = agents_plugins::PluginManager::validate_provider_session_request(
+                &plugin_id,
+                request_ref,
+            ) {
+                plugin_rpc_error(out, request_id, "plugin_error", &e);
+                return;
+            }
+            if over_clone_caps(
+                request_ref,
+                agents_plugins::MAX_PLUGIN_PROVIDER_SESSION_REQUEST_BYTES,
+                4 * 1024 * 1024,
+            ) {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "provider session request must be an object of at most 256 KiB",
+                );
+                return;
+            }
+            let request = request_ref.clone();
             match ctx
                 .plugins
                 .provider_session_run_gated(
@@ -11705,7 +11958,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let request_ref = body.get("request").unwrap_or(&Value::Null);
+            if !request_ref.is_object()
+                || over_clone_caps(
+                    request_ref,
+                    agents_plugins::MAX_PLUGIN_WORKTREE_REQUEST_BYTES,
+                    1024 * 1024,
+                )
+            {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "worktree request must be an object of at most 64 KiB",
+                );
+                return;
+            }
+            let request = request_ref.clone();
             match ctx
                 .plugins
                 .worktree_create_gated(&plugin_id, request, &caller.permissions, Some(caller.epoch))
@@ -11740,7 +12009,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let request_ref = body.get("request").unwrap_or(&Value::Null);
+            if !request_ref.is_object()
+                || over_clone_caps(
+                    request_ref,
+                    agents_plugins::MAX_PLUGIN_WORKTREE_REQUEST_BYTES,
+                    1024 * 1024,
+                )
+            {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "worktree request must be an object of at most 64 KiB",
+                );
+                return;
+            }
+            let request = request_ref.clone();
             match ctx
                 .plugins
                 .worktree_remove_gated(&plugin_id, request, &caller.permissions, Some(caller.epoch))
@@ -11775,7 +12060,23 @@ async fn dispatch_admitted_inner(
                 );
                 return;
             };
-            let request = body.get("request").cloned().unwrap_or(Value::Null);
+            let request_ref = body.get("request").unwrap_or(&Value::Null);
+            if !request_ref.is_object()
+                || over_clone_caps(
+                    request_ref,
+                    agents_plugins::MAX_PLUGIN_WORKTREE_REQUEST_BYTES,
+                    1024 * 1024,
+                )
+            {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "worktree request must be an object of at most 64 KiB",
+                );
+                return;
+            }
+            let request = request_ref.clone();
             match ctx
                 .plugins
                 .worktree_restore_gated(
@@ -12629,6 +12930,64 @@ mod bounds_tests {
             rows.push(json!({ "blob": "x".repeat(4096) })),
             RowPush::OverBudget
         );
+    }
+
+    #[test]
+    fn clone_before_cap_borrowed_checks_match_downstream_errors() {
+        // Agent-config fields: same messages core admission
+        // produces, decided on the borrowed subtree.
+        let big = json!({ "k": "x".repeat(300 * 1024) });
+        assert_eq!(
+            agent_config_field_cap_error("providerOptions", &big).as_deref(),
+            Some("'providerOptions' is over the 262144 byte limit serialized")
+        );
+        let dense = json!({ "k": vec![0; 20_000] });
+        assert_eq!(
+            agent_config_field_cap_error("featureValues", &dense).as_deref(),
+            Some("'featureValues' retained size is over the 1048576 byte limit")
+        );
+        let many: serde_json::Map<String, Value> =
+            (0..65).map(|i| (format!("k{i}"), json!(i))).collect();
+        assert_eq!(
+            agent_config_field_cap_error("providerOptions", &Value::Object(many)).as_deref(),
+            Some("'providerOptions' has 65 entries, over the 64 entry limit")
+        );
+        let mcp = json!({ "s": { "command": "x", "args": vec!["a"; 65] } });
+        assert_eq!(
+            agent_config_field_cap_error("mcpServers", &mcp).as_deref(),
+            Some("'mcpServers' server 'args' has 65 entries, over the 64 entry limit")
+        );
+        assert_eq!(
+            agent_config_field_cap_error("providerOptions", &json!({"a": 1})),
+            None
+        );
+        // Wrong-typed values skip the cap pass and fail the
+        // existing shape check after a bounded clone.
+        assert_eq!(
+            agent_config_field_cap_error("providerOptions", &json!([1])),
+            None
+        );
+
+        // Schedule cadence/target: admission limit borrowed.
+        let huge = json!({ "type": "cron", "expression": "x".repeat(4 * 1024 * 1024) });
+        assert!(schedule_subtree_over_admission(&huge));
+        assert!(!schedule_subtree_over_admission(
+            &json!({ "type": "every", "everyMs": 60_000 })
+        ));
+        assert!(schedule_admission_cap_message().contains("byte admission limit serialized"));
+
+        // Plugin clone caps: serialized and retained.
+        assert!(over_clone_caps(&big, 256 * 1024, 4 * 1024 * 1024));
+        assert!(over_clone_caps(
+            &json!({ "k": vec![0; 100_000] }),
+            256 * 1024,
+            4 * 1024 * 1024
+        ));
+        assert!(!over_clone_caps(
+            &json!({ "k": "v" }),
+            256 * 1024,
+            4 * 1024 * 1024
+        ));
     }
 
     #[tokio::test]
