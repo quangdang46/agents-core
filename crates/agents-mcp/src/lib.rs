@@ -164,9 +164,36 @@ impl ListByteBudget {
 
 /// Executes one catalog tool. Implementations return the JSON result
 /// (serialized as the tool's text content plus `structuredContent`).
+/// Tool result plus the retained-reply charge covering its
+/// allocation, when it came from a routed destination. The
+/// server holds the guard until the response line is built,
+/// so wrapping cannot run uncharged while fresh replies are
+/// admitted against the released budget.
+pub struct ToolCallOutput {
+    pub value: Value,
+    pub retained: Option<agents_host_link::RetainedReplyGuard>,
+}
+
+impl ToolCallOutput {
+    pub fn plain(value: Value) -> Self {
+        Self {
+            value,
+            retained: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError>;
+
+    async fn call_retained(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolCallOutput, ToolCallError> {
+        self.call(name, args).await.map(ToolCallOutput::plain)
+    }
 
     /// Current catalog when the executor owns a live one (the
     /// production executor with config reload enabled): the
@@ -985,7 +1012,11 @@ impl CoreToolExecutor {
 
     /// Route one tool call to the host selected by `serverId`.
     /// Returns `None` when the call is local (no id, or own id).
-    async fn routed_call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolCallError>> {
+    async fn routed_call(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Option<Result<ToolCallOutput, ToolCallError>> {
         self.resume_finish_subscriptions().await;
         let server_id = arg(args, "serverId")?;
         match self.self_server_id().await {
@@ -1256,10 +1287,10 @@ impl CoreToolExecutor {
                 let tool = RoutedTool::from_name(name).ok_or_else(|| {
                     ToolCallError(format!("tool '{name}' does not accept serverId routing"))
                 })?;
-                // Hold the retained-reply charge until the
-                // payload is normalized (consumed); the
-                // normalized result is this process's own
-                // allocation from there.
+                // The charge travels with the normalized
+                // result (which now moves the payload's
+                // allocations) until the server has built
+                // the response line.
                 let (payload, retained) = payload.into_parts();
                 let normalized = normalize_routed_result(
                     tool,
@@ -1269,8 +1300,10 @@ impl CoreToolExecutor {
                     args,
                     self.list_byte_budget,
                 )?;
-                drop(retained);
-                Ok(normalized)
+                Ok(ToolCallOutput {
+                    value: normalized,
+                    retained: Some(retained),
+                })
             }
             .await,
         )
@@ -3719,6 +3752,14 @@ impl ToolExecutor for CoreToolExecutor {
     }
 
     async fn call(&self, name: &str, args: Value) -> Result<Value, ToolCallError> {
+        self.call_retained(name, args).await.map(|out| out.value)
+    }
+
+    async fn call_retained(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolCallOutput, ToolCallError> {
         // Live config first, before validation and routing: a
         // provider/policy patch applies to this call (create/
         // run/switch see the new registry; a tool disabled
@@ -3787,7 +3828,7 @@ impl ToolExecutor for CoreToolExecutor {
                 .await
                 .map_err(ToolCallError::from)?;
         }
-        match name {
+        let local = match name {
             "list_agents" => {
                 let mut rows = ListByteBudget::new(self.list_byte_budget, "agents");
                 self.core
@@ -4139,21 +4180,21 @@ impl ToolExecutor for CoreToolExecutor {
                     .await
                     .map_err(ToolCallError::from)?;
                 if arg(&args, "sinceCursor") == Some(descriptor.cursor.as_str()) {
-                    return Ok(json!({
+                    return Ok(ToolCallOutput::plain(json!({
                         "agentId": descriptor.agent_id,
                         "held": descriptor.held,
                         "messages": [],
                         "cursor": descriptor.cursor,
                         "unchanged": true,
                         "invalidated": false,
-                    }));
+                    })));
                 }
                 if queue_snapshot_oversize(&descriptor) {
-                    return Ok(queue_invalidated_json(
+                    return Ok(ToolCallOutput::plain(queue_invalidated_json(
                         &descriptor.agent_id,
                         descriptor.held,
                         &descriptor.cursor,
-                    ));
+                    )));
                 }
                 let snapshot = self
                     .core
@@ -4581,7 +4622,8 @@ impl ToolExecutor for CoreToolExecutor {
                 "unknown tool '{}'",
                 echo_capped(name)
             ))),
-        }
+        };
+        local.map(ToolCallOutput::plain)
     }
 }
 
@@ -6238,63 +6280,67 @@ impl McpServer {
         // catalog change its refresh observes), sent ahead
         // of the response.
         let mut notifications: Vec<String> = Vec::new();
-        let result: Result<Value, String> = match method.as_str() {
-            // Negotiation only, no lifecycle gate: the
-            // handler keeps no session state beyond the
-            // catalog watch (requests dispatch concurrently),
-            // so initialize is not required
-            // before tools/list/tools/call/ping, may repeat,
-            // and notifications/initialized is an optional
-            // no-op notification. A missing/non-string/
-            // unknown protocolVersion negotiates the newest
-            // supported version; capabilities/clientInfo are
-            // accepted and ignored. A live catalog declares
-            // tools.listChanged (and this request arms the
-            // announcement: no server notification is sent
-            // before initialize); a static catalog declares
-            // no listChanged, since its list cannot change.
-            "initialize" => {
-                self.watch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .initialized = true;
-                let client_version = params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&client_version) {
-                    client_version.to_string()
-                } else {
-                    LATEST_PROTOCOL_VERSION.to_string()
-                };
-                Ok(json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": { "tools": if self.executor.catalog_can_change() {
-                        json!({ "listChanged": true })
+        let result: Result<(Value, Option<agents_host_link::RetainedReplyGuard>), String> =
+            match method.as_str() {
+                // Negotiation only, no lifecycle gate: the
+                // handler keeps no session state beyond the
+                // catalog watch (requests dispatch concurrently),
+                // so initialize is not required
+                // before tools/list/tools/call/ping, may repeat,
+                // and notifications/initialized is an optional
+                // no-op notification. A missing/non-string/
+                // unknown protocolVersion negotiates the newest
+                // supported version; capabilities/clientInfo are
+                // accepted and ignored. A live catalog declares
+                // tools.listChanged (and this request arms the
+                // announcement: no server notification is sent
+                // before initialize); a static catalog declares
+                // no listChanged, since its list cannot change.
+                "initialize" => {
+                    self.watch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .initialized = true;
+                    let client_version = params
+                        .get("protocolVersion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&client_version) {
+                        client_version.to_string()
                     } else {
-                        json!({})
-                    } },
-                    "serverInfo": { "name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION },
-                }))
-            }
-            "ping" => Ok(json!({})),
-            // A live executor re-fingerprints config here: a
-            // policy patch since startup changes this list
-            // (and the unknown-tool check below) without a
-            // restart. A config that no longer parses fails
-            // closed — internal error on list, `isError` on
-            // call, the same refusal the executor returns —
-            // never the startup catalog.
-            "tools/list" => {
-                // Single page: the whole (policy-filtered)
-                // catalog fits one result and no nextCursor
-                // is ever issued, so any cursor a client
-                // sends back is unknown. Refuse it instead
-                // of ignoring it and re-serving page one,
-                // which a paging client would loop on.
-                // cursor:null is absent, like tool arguments.
-                if matches!(params.get("cursor"), Some(v) if !v.is_null()) {
-                    return (
+                        LATEST_PROTOCOL_VERSION.to_string()
+                    };
+                    Ok((
+                        json!({
+                            "protocolVersion": negotiated,
+                            "capabilities": { "tools": if self.executor.catalog_can_change() {
+                                json!({ "listChanged": true })
+                            } else {
+                                json!({})
+                            } },
+                            "serverInfo": { "name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION },
+                        }),
+                        None,
+                    ))
+                }
+                "ping" => Ok((json!({}), None)),
+                // A live executor re-fingerprints config here: a
+                // policy patch since startup changes this list
+                // (and the unknown-tool check below) without a
+                // restart. A config that no longer parses fails
+                // closed — internal error on list, `isError` on
+                // call, the same refusal the executor returns —
+                // never the startup catalog.
+                "tools/list" => {
+                    // Single page: the whole (policy-filtered)
+                    // catalog fits one result and no nextCursor
+                    // is ever issued, so any cursor a client
+                    // sends back is unknown. Refuse it instead
+                    // of ignoring it and re-serving page one,
+                    // which a paging client would loop on.
+                    // cursor:null is absent, like tool arguments.
+                    if matches!(params.get("cursor"), Some(v) if !v.is_null()) {
+                        return (
                         notifications,
                         Some(error_response(
                             id,
@@ -6302,108 +6348,126 @@ impl McpServer {
                             "invalid params: unknown cursor (tools/list is a single page; no nextCursor is issued)",
                         )),
                     );
+                    }
+                    let (refresh, announce) = self.refresh_catalog_noted().await;
+                    if announce {
+                        notifications.push(tools_list_changed_notification());
+                    }
+                    match refresh {
+                        Ok(Some(catalog)) => {
+                            Ok((json!({ "tools": Self::list_tools_from(&catalog) }), None))
+                        }
+                        Ok(None) => Ok((json!({ "tools": self.list_tools() }), None)),
+                        Err(e) => return (notifications, Some(error_response(id, -32603, &e.0))),
+                    }
                 }
-                let (refresh, announce) = self.refresh_catalog_noted().await;
-                if announce {
-                    notifications.push(tools_list_changed_notification());
-                }
-                match refresh {
-                    Ok(Some(catalog)) => Ok(json!({ "tools": Self::list_tools_from(&catalog) })),
-                    Ok(None) => Ok(json!({ "tools": self.list_tools() })),
-                    Err(e) => return (notifications, Some(error_response(id, -32603, &e.0))),
-                }
-            }
-            "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                // Arguments move out of params by value (see
-                // the envelope move above); absent arguments
-                // keep the historical empty-object default,
-                // an explicit null stays null for validation.
-                let args = match params {
-                    Value::Object(mut map) => map.remove("arguments").unwrap_or(json!({})),
-                    _ => json!({}),
-                };
-                let (refresh, announce) = self.refresh_catalog_noted().await;
-                if announce {
-                    notifications.push(tools_list_changed_notification());
-                }
-                let catalog = match refresh {
-                    Ok(catalog) => catalog,
-                    Err(e) => {
+                "tools/call" => {
+                    let name = params
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // Arguments move out of params by value (see
+                    // the envelope move above); absent arguments
+                    // keep the historical empty-object default,
+                    // an explicit null stays null for validation.
+                    let args = match params {
+                        Value::Object(mut map) => map.remove("arguments").unwrap_or(json!({})),
+                        _ => json!({}),
+                    };
+                    let (refresh, announce) = self.refresh_catalog_noted().await;
+                    if announce {
+                        notifications.push(tools_list_changed_notification());
+                    }
+                    let catalog = match refresh {
+                        Ok(catalog) => catalog,
+                        Err(e) => {
+                            return (
+                                notifications,
+                                Some(success_response(
+                                    id,
+                                    json!({
+                                        "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
+                                        "isError": true,
+                                    }),
+                                )),
+                            );
+                        }
+                    };
+                    if catalog
+                        .as_ref()
+                        .unwrap_or(&self.catalog)
+                        .get(&name)
+                        .is_none()
+                    {
                         return (
                             notifications,
-                            Some(success_response(
+                            Some(error_response(
                                 id,
-                                json!({
-                                    "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
-                                    "isError": true,
-                                }),
+                                -32602,
+                                &format!("unknown tool '{}'", echo_capped(&name)),
                             )),
                         );
                     }
-                };
-                if catalog
-                    .as_ref()
-                    .unwrap_or(&self.catalog)
-                    .get(&name)
-                    .is_none()
-                {
+                    if let Err(e) = validate_tool_args(&name, &args) {
+                        return (notifications, Some(error_response(id, -32602, &e.0)));
+                    }
+                    match self.executor.call_retained(&name, args).await {
+                        Ok(out) => {
+                            let ToolCallOutput { value, retained } = out;
+                            // Pre-cap the wrap: the text copy plus
+                            // structuredContent duplicates the
+                            // value, so a result under the writer
+                            // cap alone could wrap past it and be
+                            // replaced by a null-id error after
+                            // allocating ~2x. Refuse here with the
+                            // id preserved, before allocating.
+                            if wrapped_tools_call_len(&id, &value, MAX_STDIO_RESPONSE_BYTES)
+                                .is_none()
+                            {
+                                Ok((
+                                    json!({
+                                        "content": [{ "type": "text", "text": format!("resource_limit: tool result exceeds the {MAX_STDIO_RESPONSE_BYTES} byte stdio response cap when wrapped; narrow the request") }],
+                                        "isError": true,
+                                    }),
+                                    retained,
+                                ))
+                            } else {
+                                // Move value into structuredContent
+                                // (json! interpolation would clone
+                                // the whole tree).
+                                let text = serde_json::to_string(&value).unwrap_or_default();
+                                let mut result = serde_json::Map::new();
+                                result.insert(
+                                    "content".to_string(),
+                                    json!([{ "type": "text", "text": text }]),
+                                );
+                                result.insert("structuredContent".to_string(), value);
+                                Ok((Value::Object(result), retained))
+                            }
+                        }
+                        Err(e) => Ok((
+                            json!({
+                                "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
+                                "isError": true,
+                            }),
+                            None,
+                        )),
+                    }
+                }
+                _ => {
                     return (
                         notifications,
                         Some(error_response(
                             id,
-                            -32602,
-                            &format!("unknown tool '{}'", echo_capped(&name)),
+                            -32601,
+                            &format!("method not found: '{}'", echo_capped(&method)),
                         )),
                     );
                 }
-                if let Err(e) = validate_tool_args(&name, &args) {
-                    return (notifications, Some(error_response(id, -32602, &e.0)));
-                }
-                match self.executor.call(&name, args).await {
-                    Ok(value) => {
-                        // Pre-cap the wrap: the text copy plus
-                        // structuredContent duplicates the
-                        // value, so a result under the writer
-                        // cap alone could wrap past it and be
-                        // replaced by a null-id error after
-                        // allocating ~2x. Refuse here with the
-                        // id preserved, before allocating.
-                        if wrapped_tools_call_len(&id, &value, MAX_STDIO_RESPONSE_BYTES).is_none() {
-                            Ok(json!({
-                                "content": [{ "type": "text", "text": format!("resource_limit: tool result exceeds the {MAX_STDIO_RESPONSE_BYTES} byte stdio response cap when wrapped; narrow the request") }],
-                                "isError": true,
-                            }))
-                        } else {
-                            Ok(json!({
-                                "content": [{ "type": "text", "text": serde_json::to_string(&value).unwrap_or_default() }],
-                                "structuredContent": value,
-                            }))
-                        }
-                    }
-                    Err(e) => Ok(json!({
-                        "content": [{ "type": "text", "text": bounded_mcp_error(&e.0) }],
-                        "isError": true,
-                    })),
-                }
-            }
-            _ => {
-                return (
-                    notifications,
-                    Some(error_response(
-                        id,
-                        -32601,
-                        &format!("method not found: '{}'", echo_capped(&method)),
-                    )),
-                );
-            }
-        };
+            };
         match result {
-            Ok(value) => (notifications, Some(success_response(id, value))),
+            Ok((value, _retained)) => (notifications, Some(success_response(id, value))),
             Err(msg) => (notifications, Some(error_response(id, -32603, &msg))),
         }
     }
@@ -6855,12 +6919,11 @@ fn wrapped_tools_call_len(id: &Option<Value>, value: &Value, cap: usize) -> Opti
 }
 
 fn success_response(id: Option<Value>, result: Value) -> String {
-    serde_json::to_string(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    }))
-    .unwrap_or_default()
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("jsonrpc".to_string(), json!("2.0"));
+    envelope.insert("id".to_string(), id.unwrap_or(Value::Null));
+    envelope.insert("result".to_string(), result);
+    serde_json::to_string(&Value::Object(envelope)).unwrap_or_default()
 }
 
 const MAX_MCP_ERROR_BYTES: usize = 8192;
