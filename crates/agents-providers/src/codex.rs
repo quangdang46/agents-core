@@ -2238,7 +2238,7 @@ mod tests {
         // `cancelled` standing, and never send turn/start.
         let dir = tempfile::tempdir().unwrap();
         let count = dir.path().join("spawns");
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let turns = dir.path().join("turns.log");
         let script = crate::write_mock_script(
             dir.path(),
@@ -2249,7 +2249,7 @@ n=0
 [ -f {count} ] && n=$(cat {count})
 n=$((n+1))
 echo $n > {count}
-if [ $n -ge 2 ]; then (sleep 2; touch {marker}) & fi
+if [ $n -ge 2 ]; then sleep 30 & echo $! > {pidfile}; fi
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
   case "$line" in
@@ -2269,7 +2269,7 @@ while IFS= read -r line; do
 done
 "#,
                 count = count.display(),
-                marker = marker.display(),
+                pidfile = pidfile.display(),
                 turns = turns.display()
             ),
         );
@@ -2293,8 +2293,10 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        // Respawn successor is inside its delayed initialize.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Respawn successor is inside its delayed initialize
+        // once its grandchild pidfile lands.
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         session.close().await.unwrap();
         assert!(
             session.cancelled.load(Ordering::SeqCst),
@@ -2308,8 +2310,7 @@ done
         assert!(err.to_string().contains("session is closed"), "{err}");
         assert!(session.cancelled.load(Ordering::SeqCst));
         assert!(!turns.exists(), "turn/start sent into closed session");
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "successor grandchild survived close");
+        assert_pid_dead(grandchild, "close during delayed respawn").await;
     }
 
     #[tokio::test]

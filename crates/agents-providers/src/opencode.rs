@@ -5205,21 +5205,21 @@ mod tests {
         // (spawn guard), not orphan grandchildren behind
         // leader-only kill_on_drop.
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let script = crate::write_mock_script(
             dir.path(),
             "opencode",
             &format!(
-                "#!/bin/sh\n(sleep 1; touch {}) & sleep 30\n",
-                marker.display()
+                "#!/bin/sh\nsleep 30 & echo $! > {}\nsleep 30\n",
+                pidfile.display()
             ),
         );
         let spawn = tokio::spawn(async move { spawn_server(&script, "/tmp").await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         spawn.abort();
         assert!(spawn.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived readiness abort");
+        assert_pid_dead(grandchild, "readiness abort").await;
     }
 
     #[tokio::test]

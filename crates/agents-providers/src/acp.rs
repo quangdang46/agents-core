@@ -2950,13 +2950,13 @@ mod tests {
         // orphaning them behind leader-only kill_on_drop.
         use agents_core::provider::AgentClient as _;
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let script = crate::write_mock_script(
             dir.path(),
             "mock-acp.sh",
             &format!(
-                "#!/bin/sh\n(sleep 1; touch {}) & while IFS= read -r line; do :; done\n",
-                marker.display()
+                "#!/bin/sh\nsleep 30 & echo $! > {}\nwhile IFS= read -r line; do :; done\n",
+                pidfile.display()
             ),
         );
         let spec = AcpSpec {
@@ -2976,11 +2976,11 @@ mod tests {
             ..Default::default()
         };
         let task = tokio::spawn(async move { client.create_session(&config).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         task.abort();
         assert!(matches!(task.await, Err(e) if e.is_cancelled()));
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived initialize abort");
+        assert_pid_dead(grandchild, "initialize abort").await;
     }
 
     #[tokio::test]
