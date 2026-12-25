@@ -2334,13 +2334,13 @@ done
         // whose Drop group-kills instead of orphaning
         // grandchildren behind leader-only kill_on_drop.
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let script = crate::write_mock_script(
             dir.path(),
             "mock-pi.sh",
             &format!(
-                "#!/bin/sh\n(sleep 1; touch {}) & while IFS= read -r line; do :; done\n",
-                marker.display()
+                "#!/bin/sh\nsleep 30 & echo $! > {}\nwhile IFS= read -r line; do :; done\n",
+                pidfile.display()
             ),
         );
         let task = tokio::spawn(async move {
@@ -2352,11 +2352,11 @@ done
                 .request(json!({ "type": "get_state" }), None)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived get_state abort");
+        assert_pid_dead(grandchild, "get_state abort").await;
     }
 
     /// Full Pi loop against a mock `pi` (shell script speaking Pi's JSONL
@@ -3424,22 +3424,22 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("agents-pi-shutdown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("grandchild-survived");
+        let pidfile = dir.join("grandchild.pid");
         let script = crate::write_mock_script(
             &dir,
             "graceful.sh",
             &format!(
-                "#!/bin/sh\n(sleep 1; touch {}) &\ncat >/dev/null\n",
-                marker.display()
+                "#!/bin/sh\nsleep 30 & echo $! > {}\ncat >/dev/null\n",
+                pidfile.display()
             ),
         );
         let (transport, _events) = PiTransport::spawn("pi", &script, &[], "/tmp", &HashMap::new())
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         transport.shutdown().await;
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!marker.exists(), "grandchild survived graceful shutdown");
+        assert_pid_dead(grandchild, "graceful shutdown").await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

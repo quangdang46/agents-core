@@ -3737,7 +3737,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("first-ran");
-        let survived = dir.join("grandchild-survived");
+        let pidfile = dir.join("grandchild.pid");
         let script = crate::write_mock_script(
             &dir,
             "claude",
@@ -3753,14 +3753,14 @@ else
   while IFS= read -r line; do
     echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"hello"}}]}}}}'
     echo '{{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-tl"}}'
-    (sleep 1; touch {survived}) &
+    sleep 30 & echo $! > {pidfile}
     python3 -c 'print("x" * 70000, flush=True)'
     sleep 30
   done
 fi
 "#,
                 marker = marker.display(),
-                survived = survived.display()
+                pidfile = pidfile.display()
             ),
         );
         let mut client = ClaudeClient::with_command(script, Vec::new());
@@ -3774,18 +3774,23 @@ fi
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "hello");
-        // Let the oversize line kill the reader + group, and
-        // the grandchild's marker window pass.
-        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-        assert!(
-            session.respawn_needed.load(Ordering::SeqCst),
-            "reader death must flag respawn while idle"
-        );
-        assert!(
-            session.child.lock().unwrap().is_none(),
-            "reader death must take/kill the child"
-        );
-        assert!(!survived.exists(), "grandchild survived reader-death kill");
+        // The grandchild pidfile lands before the oversize
+        // line; reader death must then kill the group and
+        // flag respawn while idle. Poll both outcomes instead
+        // of sleeping past the marker window.
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
+        assert_pid_dead(grandchild, "reader-death kill").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(session.respawn_needed.load(Ordering::SeqCst)
+            && session.child.lock().unwrap().is_none())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader death must flag respawn and take/kill the child while idle"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             session.run("hi again", &tx),
@@ -4070,7 +4075,7 @@ fi
         use agents_core::provider::AgentSessionConfig;
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("first-ran");
-        let grandchild = dir.path().join("grandchild-survived");
+        let pidfile = dir.path().join("grandchild.pid");
         let script = crate::write_mock_script(
             dir.path(),
             "claude",
@@ -4083,12 +4088,12 @@ if [ -f {marker} ]; then
   done
 else
   touch {marker}
-  (sleep 1; touch {grandchild}) &
+  sleep 30 & echo $! > {pidfile}
   sleep 30
 fi
 "#,
                 marker = marker.display(),
-                grandchild = grandchild.display()
+                pidfile = pidfile.display()
             ),
         );
         let client = ClaudeClient::with_command(script, Vec::new());
@@ -4101,14 +4106,14 @@ fi
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        use crate::process::grandchild_tests::{assert_pid_dead, wait_pidfile};
+        let grandchild = wait_pidfile(&pidfile).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.respawn_needed.load(Ordering::SeqCst));
         assert!(session.child.lock().unwrap().is_none());
         assert!(!session.running.load(Ordering::SeqCst));
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert!(!grandchild.exists(), "grandchild survived abort");
+        assert_pid_dead(grandchild, "abort").await;
         let (tx, _rx) = agents_core::agent_event_channel();
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(5), session.run("hi", &tx))

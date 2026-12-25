@@ -1134,19 +1134,22 @@ pub fn write_private_config_file(json: &str) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// Grandchild deflake helpers shared by the provider
+/// group-kill tests: the leader script backgrounds the
+/// grandchild and writes its pid (`$!` — `$$` inside a
+/// subshell is still the leader's pid, so writing `$$`
+/// would only ever prove the leader died) to a pidfile, the
+/// test waits for that file before triggering the kill (no
+/// fixed sleep hoping it spawned), then polls the pid dead
+/// — a zombie counts as dead, since its parent is gone and
+/// init may reap lazily — instead of sleeping past a marker
+/// touch and asserting the marker absent. The disarm
+/// positive control waits for its marker the same way.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod grandchild_tests {
+    use std::path::Path;
 
-    /// Grandchild deflake helpers: the grandchild writes its
-    /// pid to a pidfile before sleeping, the test waits for
-    /// that file before triggering the kill (no fixed sleep
-    /// hoping it spawned), then polls the pid dead — a zombie
-    /// counts as dead, since its parent is gone and init may
-    /// reap lazily — instead of sleeping past a marker touch
-    /// and asserting the marker absent. The disarm positive
-    /// control waits for its marker the same way.
-    async fn wait_pidfile(path: &Path) -> i32 {
+    pub(crate) async fn wait_pidfile(path: &Path) -> i32 {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Ok(text) = std::fs::read_to_string(path) {
@@ -1175,7 +1178,7 @@ mod tests {
             .unwrap_or(false)
     }
 
-    async fn assert_pid_dead(pid: i32, what: &str) {
+    pub(crate) async fn assert_pid_dead(pid: i32, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !pid_dead(pid) {
             assert!(
@@ -1186,7 +1189,7 @@ mod tests {
         }
     }
 
-    async fn wait_marker(path: &Path, what: &str) {
+    pub(crate) async fn wait_marker(path: &Path, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !path.exists() {
             assert!(
@@ -1196,6 +1199,13 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::grandchild_tests::{assert_pid_dead, wait_marker, wait_pidfile};
 
     #[tokio::test]
     async fn write_progress_deadline_trips_on_stalled_reader_only() {
@@ -1373,7 +1383,7 @@ mod tests {
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("grandchild.pid");
-        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
         let mut cmd = Command::new(&sh);
         cmd.args(["-c", &script])
             .stdin(std::process::Stdio::null())
@@ -1395,7 +1405,7 @@ mod tests {
         let sh = find_binary("sh").expect("sh on PATH");
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("grandchild.pid");
-        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
         let task = tokio::spawn(async move {
             run_one_shot(
                 &sh,
@@ -1485,7 +1495,7 @@ mod tests {
         let budget = agents_core::parse_budget::ParseBudget::new(256 * 1024);
         let mut lines = Vec::new();
         let script = format!(
-            "(echo $$ > {}; sleep 30) & python3 -c 'import json,sys; print(json.dumps([0]*8000), flush=True)'; sleep 30",
+            "sleep 30 & echo $! > {}; python3 -c 'import json,sys; print(json.dumps([0]*8000), flush=True)'; sleep 30",
             pidfile.display()
         );
         let err = tokio::time::timeout(
@@ -1680,7 +1690,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("grandchild.pid");
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let script = format!("(echo $$ > {}; sleep 30) & sleep 30", pidfile.display());
+        let script = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
         let task = {
             let sh = sh.clone();
             let cancelled = cancelled.clone();
@@ -1820,9 +1830,9 @@ mod tests {
         let pidfile = dir.path().join("grandchild.pid");
         let marker = dir.path().join("grandchild-survived");
         let script = format!(
-            "(echo $$ > {}; python3 -c \"for i in range(1000000): print('x'*100, flush=True)\"; touch {}) & exit 0",
-            pidfile.display(),
-            marker.display()
+            "(python3 -c \"for i in range(1000000): print('x'*100, flush=True)\"; touch {}) & echo $! > {}; exit 0",
+            marker.display(),
+            pidfile.display()
         );
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(10),
