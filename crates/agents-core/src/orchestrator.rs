@@ -11463,57 +11463,14 @@ impl AgentsCore {
             }
             // No SQLite handle for this process: JSONL fallback below.
         }
-        {
-            // Fold on a clone of the mirror and install it only
-            // after the durable append lands: readers keep
-            // seeing the pre-append mirror during the write
-            // (never a ghost row a failed write rolls back),
-            // and a failed append leaves mirror and seq
-            // untouched — the same outcome the old
-            // snapshot-and-restore under the global lock had,
-            // without holding that lock (or the executor)
-            // across the seed scan and write+sync.
-            let existing = {
-                let projections = self.inner.projections.lock().await;
-                projections.get(agent_id).cloned()
-            };
-            let mut projection = match existing {
-                Some(projection) => projection,
-                None => {
-                    // Seed the sequence from the durable JSONL
-                    // rows so a restart does not re-assign seqs
-                    // 1.. over existing rows. A corrupt seq (out
-                    // of range, or no successor left) fails the
-                    // append loudly: seeding from 0 on error
-                    // would re-assign seqs over durable rows.
-                    // The full-file scan runs on the blocking
-                    // pool; the per-agent lock makes concurrent
-                    // first appends seed exactly once.
-                    let store = self.inner.timelines.clone();
-                    let agent_owned = agent_id.to_string();
-                    let seed = tokio::task::spawn_blocking(move || store.max_seq(&agent_owned))
-                        .await
-                        .expect("jsonl seed task panicked")?;
-                    if seed >= crate::timeline::MAX_TIMELINE_SEQ {
-                        return Err(AgentsError::storage(format!(
-                            "JSONL timeline for agent {agent_id} has seq {seed} with no successor; refusing to append"
-                        )));
-                    }
-                    TimelineProjection::with_next_seq(seed)
-                }
-            };
-            let stored = projection.append(item).clone();
-            let store = self.inner.timelines.clone();
-            let agent_owned = agent_id.to_string();
-            tokio::task::spawn_blocking(move || store.append(&agent_owned, &stored))
-                .await
-                .expect("jsonl append task panicked")
-                .map_err(AgentsError::from)?;
-            let mut projections = self.inner.projections.lock().await;
-            projections.insert(agent_id.to_string(), projection);
-            enforce_global_mirror_budget(&mut projections, self.mirror_budget_bytes());
-            Ok(())
-        }
+        // Delegate to the chunk path with one item: it
+        // takes the mirror out of the map and folds in
+        // place with a rollback checkpoint, instead of
+        // cloning the whole projection (up to 4096 rows /
+        // 32MiB) on every single append. Readers during
+        // the write serve the durable pre-append rows,
+        // never a ghost row, as on the chunk path.
+        self.append_timeline_chunk_jsonl(agent_id, vec![item]).await
     }
 
     /// Append one chunk of raw timeline entries strictly
