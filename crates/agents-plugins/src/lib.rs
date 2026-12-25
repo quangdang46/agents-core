@@ -2024,13 +2024,13 @@ struct ProcessInner {
     /// Declarations of the current generation. Cleared when a
     /// spawn begins, so a respawning plugin never advertises the
     /// previous generation's tools while `initialize` runs.
-    declarations: DeclaredSet,
+    declarations: Arc<DeclaredSet>,
     /// Last successfully initialized declarations, retained
     /// across a crash so callers can be authorized (or refused)
     /// before a respawn is triggered on their behalf. The
     /// post-respawn check against `declarations` stays
     /// authoritative.
-    last_known: Option<DeclaredSet>,
+    last_known: Option<Arc<DeclaredSet>>,
     /// Timestamps of recent auto-restart attempts (budget).
     auto_restarts: VecDeque<Instant>,
     last_error: Option<String>,
@@ -2537,7 +2537,7 @@ impl PluginManager {
                 pid: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
-                declarations: DeclaredSet::default(),
+                declarations: Arc::new(DeclaredSet::default()),
                 last_known: None,
                 auto_restarts: VecDeque::new(),
                 last_error: None,
@@ -2692,7 +2692,7 @@ impl PluginManager {
                             pid: None,
                             next_id: 1,
                             status: PluginStatus::Failed,
-                            declarations: DeclaredSet::default(),
+                            declarations: Arc::new(DeclaredSet::default()),
                             last_known: None,
                             auto_restarts: VecDeque::new(),
                             last_error: Some(error.to_string()),
@@ -2780,7 +2780,7 @@ impl PluginManager {
             // hooks and tool calls must not reach a plugin that
             // has not finished initializing.
             let mut inner = process.inner.lock().await;
-            inner.declarations = DeclaredSet::default();
+            inner.declarations = Arc::new(DeclaredSet::default());
             inner.status = PluginStatus::Stopped;
             process.running_generation.store(0, Ordering::SeqCst);
         }
@@ -2898,7 +2898,7 @@ impl PluginManager {
             // so the previous generation's poison cannot refuse
             // writes to this one.
             let cleared_pending = process.drain_pending();
-            inner.declarations = DeclaredSet::default();
+            inner.declarations = Arc::new(DeclaredSet::default());
             inner.status = PluginStatus::Stopped;
             process.running_generation.store(0, Ordering::SeqCst);
             inner.last_error = None;
@@ -3206,7 +3206,8 @@ impl PluginManager {
                 message: "plugin generation superseded during initialize".to_string(),
             });
         }
-        inner.last_known = Some(declared.clone());
+        let declared = Arc::new(declared);
+        inner.last_known = Some(Arc::clone(&declared));
         inner.declarations = declared;
         // A new generation is about to become reachable:
         // advance the hook epoch under the same `inner`
@@ -3392,21 +3393,21 @@ impl PluginManager {
     /// generation's declarations remains authoritative, so a
     /// plugin that changes its declarations on respawn is
     /// still gated by the new set.
-    async fn declaration_snapshot(process: &Arc<PluginProcess>) -> (bool, DeclaredSet) {
+    async fn declaration_snapshot(process: &Arc<PluginProcess>) -> (bool, Arc<DeclaredSet>) {
         let inner = process.inner.lock().await;
         if inner.status == PluginStatus::Running {
-            (true, inner.declarations.clone())
+            (true, Arc::clone(&inner.declarations))
         } else if let Some(last_known) = &inner.last_known {
-            (true, last_known.clone())
+            (true, Arc::clone(last_known))
         } else {
-            (false, inner.declarations.clone())
+            (false, Arc::clone(&inner.declarations))
         }
     }
 
     /// Current declarations, for the authoritative check after
     /// `ensure_running`.
-    async fn current_declarations(process: &Arc<PluginProcess>) -> DeclaredSet {
-        process.inner.lock().await.declarations.clone()
+    async fn current_declarations(process: &Arc<PluginProcess>) -> Arc<DeclaredSet> {
+        Arc::clone(&process.inner.lock().await.declarations)
     }
 
     async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
@@ -3562,7 +3563,7 @@ impl PluginManager {
         // No respawn on behalf of a session already gone.
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
-        authorize(&Self::current_declarations(&process).await)?;
+        authorize(&*Self::current_declarations(&process).await)?;
         let (result, _result_guard) = self
             .request(
                 &process,
@@ -3631,7 +3632,7 @@ impl PluginManager {
         }
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
-        authorize(&Self::current_declarations(&process).await)?;
+        authorize(&*Self::current_declarations(&process).await)?;
         let (report, _result_guard) = self
             .request(
                 &process,
@@ -3966,7 +3967,7 @@ impl PluginManager {
         }
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
-        let provider = authorize(&Self::current_declarations(&process).await)?;
+        let provider = authorize(&*Self::current_declarations(&process).await)?;
         Ok((process, provider))
     }
 
@@ -4394,7 +4395,7 @@ impl PluginManager {
         }
         check_authority(plugin_id, authority)?;
         self.ensure_running(&process).await?;
-        let provider = authorize(&Self::current_declarations(&process).await)?;
+        let provider = authorize(&*Self::current_declarations(&process).await)?;
         Ok((process, provider))
     }
 
@@ -4707,7 +4708,7 @@ impl PluginManager {
         // write follows), so the post-respawn recheck is
         // its point of no return.
         check_authority(plugin_id, authority)?;
-        let manager = authorize(&Self::current_declarations(&process).await)?;
+        let manager = authorize(&*Self::current_declarations(&process).await)?;
         Ok((process, manager))
     }
 
@@ -5506,7 +5507,7 @@ impl PluginManager {
                 pid: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
-                declarations: DeclaredSet::default(),
+                declarations: Arc::new(DeclaredSet::default()),
                 last_known: None,
                 auto_restarts: VecDeque::new(),
                 last_error: None,
@@ -5947,7 +5948,7 @@ impl Drop for InitializeAbortGuard {
                 inner.status = PluginStatus::Failed;
                 process.running_generation.store(0, Ordering::SeqCst);
                 inner.last_error = Some(ERROR.to_string());
-                inner.declarations = DeclaredSet::default();
+                inner.declarations = Arc::new(DeclaredSet::default());
                 if inner.pid == self.pid {
                     inner.pid = None;
                 }
@@ -12002,6 +12003,21 @@ for line in sys.stdin:
         );
     }
 
+    #[tokio::test]
+    async fn declaration_snapshot_shares_arc_allocation() {
+        let process = test_process();
+        {
+            let mut inner = process.inner.lock().await;
+            inner.status = PluginStatus::Running;
+            inner.last_known = Some(Arc::clone(&inner.declarations));
+        }
+        let (_, snapshot) = PluginManager::declaration_snapshot(&process).await;
+        let current = PluginManager::current_declarations(&process).await;
+        assert!(Arc::ptr_eq(&snapshot, &current));
+        let inner = process.inner.lock().await;
+        assert!(Arc::ptr_eq(&snapshot, inner.last_known.as_ref().unwrap()));
+    }
+
     /// Bare process for guard tests: generation 1, nothing spawned.
     fn test_process() -> Arc<PluginProcess> {
         Arc::new(PluginProcess {
@@ -12014,7 +12030,7 @@ for line in sys.stdin:
                 pid: None,
                 next_id: 1,
                 status: PluginStatus::Stopped,
-                declarations: DeclaredSet::default(),
+                declarations: Arc::new(DeclaredSet::default()),
                 last_known: None,
                 auto_restarts: VecDeque::new(),
                 last_error: None,
