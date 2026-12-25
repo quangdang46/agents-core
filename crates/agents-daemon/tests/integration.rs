@@ -6376,9 +6376,31 @@ fn second_daemon_same_home_refused_before_recovery_or_credential_clobber() {
 // ---------------------------------------------------------------------------
 
 /// Hold an agent's queue with Stop, then admit one queued prompt
-/// that stays queued behind the hold. Returns after the admission
-/// receipt; the queue entry exists because a first prompt ran.
+/// that stays queued behind the hold. Returns once the held
+/// queue holds exactly that one row.
+///
+/// The first prompt only creates the queue entry Stop can hold;
+/// its admission receipt does not wait for dispatch (the daemon
+/// acknowledges acceptance and spawns the turn). Stopping on the
+/// receipt therefore races the drain: a Stop that lands before
+/// the drain claims the seed row holds the queue with the seed
+/// still in it, so the seeded row queues behind `seed` instead
+/// of alone (and a Stop after the claim holds an empty queue).
+/// Wait for the seed turn to settle — the queue snapshot carries
+/// the seed row, queued or dispatching, until its turn is done,
+/// so an empty snapshot is the settled state — before stopping.
 async fn seed_held_queue(owner: &mut Client, agent_id: &str, message_id: &str) {
+    async fn queue_list(owner: &mut Client, agent_id: &str, request_id: String) -> Value {
+        owner
+            .send(json!({
+                "type": "agent.queue.list.request",
+                "requestId": request_id,
+                "agentId": agent_id,
+            }))
+            .await;
+        owner.next_of_type("agent.queue.list.response").await
+    }
+
     let first = prompt_frame(
         owner,
         json!({
@@ -6391,6 +6413,26 @@ async fn seed_held_queue(owner: &mut Client, agent_id: &str, message_id: &str) {
     )
     .await;
     assert_eq!(first["type"], "agent.prompt.response", "{first}");
+    assert_eq!(first["payload"]["accepted"], true, "{first}");
+    let deadline = Instant::now() + TIMEOUT;
+    let mut attempt = 0usize;
+    loop {
+        let list = queue_list(
+            owner,
+            agent_id,
+            format!("seed-settle-{message_id}-{attempt}"),
+        )
+        .await;
+        if list["payload"]["messages"] == json!([]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seed turn for {message_id} never settled: {list}"
+        );
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     owner
         .send(json!({
             "type": "agent.stop.request",
@@ -6398,7 +6440,10 @@ async fn seed_held_queue(owner: &mut Client, agent_id: &str, message_id: &str) {
             "agentId": agent_id,
         }))
         .await;
-    owner.next_of_type("agent.stop.response").await;
+    let stopped = owner.next_of_type("agent.stop.response").await;
+    // The seed turn settled above, so Stop interrupts nothing;
+    // it only holds the (empty) queue.
+    assert_eq!(stopped["payload"]["interrupted"], false, "{stopped}");
     let queued = prompt_frame(
         owner,
         json!({
@@ -6412,6 +6457,21 @@ async fn seed_held_queue(owner: &mut Client, agent_id: &str, message_id: &str) {
     )
     .await;
     assert_eq!(queued["payload"]["status"], "queued", "{queued}");
+    // Settled held state, exact: the one seeded row, not held
+    // behind a stranded seed row and not dispatched.
+    let list = queue_list(owner, agent_id, format!("seed-held-{message_id}")).await;
+    assert_eq!(list["payload"]["held"], true, "{list}");
+    assert_eq!(
+        list["payload"]["messages"].as_array().unwrap().len(),
+        1,
+        "{list}"
+    );
+    assert_eq!(list["payload"]["messages"][0]["messageId"], message_id);
+    assert_eq!(
+        list["payload"]["messages"][0]["text"],
+        format!("queued {message_id}")
+    );
+    assert_eq!(list["payload"]["messages"][0]["dispatching"], false);
 }
 
 #[tokio::test]
