@@ -1041,6 +1041,21 @@ impl SqliteTimeline {
             .map_err(|e| store_error(e.into()))
     }
 
+    /// One keyset batch of [`Self::queue_recipients`] (see
+    /// `agents_store::SqliteAgentMessageQueueStore::list_recipients_batch`):
+    /// startup restore pages recipients in bounded batches
+    /// instead of materializing every summary first.
+    pub fn queue_recipients_batch(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<agents_store::QueueRecipientSummary>> {
+        self.store
+            .queue_store()
+            .list_recipients_batch(after, limit)
+            .map_err(|e| store_error(e.into()))
+    }
+
     /// Remove a gone agent's queue recipient entirely:
     /// items and counter row. Live recipients keep their
     /// counter row for seq monotonicity; this is only for
