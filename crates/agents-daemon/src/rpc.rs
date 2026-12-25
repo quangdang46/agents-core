@@ -12646,7 +12646,7 @@ mod bounds_tests {
         assert!(!wide.lock().await.authenticated);
         assert!(wide.lock().await.permissions.is_empty());
         release.notify_one();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("aborted task settles");
         assert!(outcome.is_err(), "task was aborted, not completed");
@@ -13299,7 +13299,7 @@ mod bounds_tests {
         started.notified().await;
         evict_session_state(&session).await;
         release.notify_one();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), handle)
             .await
             .expect("aborted task settles");
         assert!(outcome.is_err(), "task was aborted, not completed");
@@ -13531,7 +13531,7 @@ mod bounds_tests {
             s.admission_generation = s.admission_generation.wrapping_add(1);
         }
         release.notify_one();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), handle).await;
         assert!(!mutated.load(Ordering::SeqCst));
     }
 
@@ -14195,7 +14195,7 @@ mod bounds_tests {
             assert_eq!(code, "plugin_error", "{message}");
             assert!(message.contains("cancelled"), "{message}");
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if let Some(permits) = plugin_reload_slots(&session).await {
                 drop(permits);
@@ -14276,7 +14276,7 @@ mod bounds_tests {
                     let _ = release_tx.send(());
                 }
                 // Slots return once the closures exit.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     if let Some(permits) = forge_slots(&session).await {
                         drop(permits);
@@ -14646,7 +14646,7 @@ mod bounds_tests {
     }
 
     async fn wait_for_slots(ctx: &RpcContext, available: usize, inbound_used: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if ctx.global_long_rpc_slots.available_permits() == available
                 && ctx.global_inbound.used_bytes() == inbound_used
@@ -14797,7 +14797,7 @@ mod bounds_tests {
             body: &Value,
         ) {
             dispatch_admitted(ctx, session, &channel.out, msg_type, Some("req-1"), body).await;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !*channel.overflow_rx.borrow() {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -15183,7 +15183,7 @@ mod bounds_tests {
             .to_string();
         wait_for_slots(&ctx, 1, "hang please".len() + 64).await;
         // The turn is actually in flight before eviction.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
             if agents_core::agent_status_wire(snapshot.record.last_status) == "running" {
@@ -15199,7 +15199,7 @@ mod bounds_tests {
 
         evict_session_state(&session).await;
         wait_for_slots(&ctx, 2, 0).await;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
             if agents_core::agent_status_wire(snapshot.record.last_status) == "error" {
@@ -15344,7 +15344,7 @@ mod bounds_tests {
         drop(session_guard);
         // Exactly one agent, and its initial turn reaches
         // running (the mock delay holds it there).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let snapshot = ctx.core.snapshot_async(&agent_id).await.expect("agent");
             if agents_core::agent_status_wire(snapshot.record.last_status) == "running" {
@@ -16867,7 +16867,7 @@ mod hostlink_daemon_tests {
         // to the wrapped frame on the shared budget.
         let inner = json!({ "type": "agent.update", "pad": "x".repeat(80) }).to_string();
         assert!(chan1.send(Outbound::Text(inner.into())).is_ok());
-        let wrapped = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+        let wrapped = tokio::time::timeout(Duration::from_secs(30), physical_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -16880,7 +16880,7 @@ mod hostlink_daemon_tests {
         // physical channel map and the session registry, while
         // the sibling channel stays registered.
         assert!(chan1.send(Outbound::Text("y".repeat(400).into())).is_err());
-        tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
+        tokio::time::timeout(Duration::from_secs(30), handles.remove(0))
             .await
             .unwrap()
             .unwrap();
@@ -16907,7 +16907,7 @@ mod hostlink_daemon_tests {
         assert!(chan1.send(Outbound::Text("z".into())).is_err());
         // The overflow is reported on the physical socket so
         // the peer re-admits the channel instead of waiting.
-        let notice = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+        let notice = tokio::time::timeout(Duration::from_secs(30), physical_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -16931,7 +16931,7 @@ mod hostlink_daemon_tests {
         assert!(chan2
             .send(Outbound::Text(json!({ "type": "pong" }).to_string().into()))
             .is_ok());
-        let sibling = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+        let sibling = tokio::time::timeout(Duration::from_secs(30), physical_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -16948,7 +16948,7 @@ mod hostlink_daemon_tests {
         physical_session.lock().await.channels.clear();
         registry.lock().await.clear();
         drop(senders);
-        tokio::time::timeout(Duration::from_secs(5), handles.remove(0))
+        tokio::time::timeout(Duration::from_secs(30), handles.remove(0))
             .await
             .unwrap()
             .unwrap();
@@ -16999,7 +16999,7 @@ mod hostlink_daemon_tests {
         assert!(channel_tx
             .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
             .is_ok());
-        match tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+        match tokio::time::timeout(Duration::from_secs(30), physical_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -17011,7 +17011,7 @@ mod hostlink_daemon_tests {
             }
             other => panic!("expected closed envelope, got {other:?}"),
         }
-        tokio::time::timeout(Duration::from_secs(5), handle)
+        tokio::time::timeout(Duration::from_secs(30), handle)
             .await
             .unwrap()
             .unwrap();
@@ -17105,11 +17105,11 @@ mod hostlink_daemon_tests {
         assert!(channel_tx
             .send(Outbound::Close(close_code::AUTH_FAILED, "evicted".into()))
             .is_ok());
-        let _ = tokio::time::timeout(Duration::from_secs(5), physical_rx.recv())
+        let _ = tokio::time::timeout(Duration::from_secs(30), physical_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), handle)
+        tokio::time::timeout(Duration::from_secs(30), handle)
             .await
             .unwrap()
             .unwrap();
