@@ -3275,13 +3275,22 @@ done
     #[tokio::test]
     async fn spawn_command_strips_inherited_secrets_but_explicit_env_wins() {
         let sh = crate::process::find_binary("sh").expect("sh on PATH");
-        std::env::set_var("PASEO_PASSWORD", "inherited-secret");
-        std::env::set_var("GH_TOKEN", "inherited-secret");
+        // No process-global set_var: parallel tests in this
+        // binary share the env. The strip records
+        // unconditional removals, asserted on the command.
         let script = "echo \"paseo=${PASEO_PASSWORD:-absent} gh=${GH_TOKEN:-absent}\"";
         let argv = vec!["-c".to_string(), script.to_string()];
-        let inherited = spawn_command(&sh, &argv, "/tmp", &HashMap::new())
-            .output()
-            .await;
+        let mut inherited_cmd = spawn_command(&sh, &argv, "/tmp", &HashMap::new());
+        for key in ["PASEO_PASSWORD", "GH_TOKEN"] {
+            assert!(
+                inherited_cmd
+                    .as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_none()),
+                "{key} removal not recorded"
+            );
+        }
+        let inherited = inherited_cmd.output().await;
         // launch_env keeps an explicitly configured entry; the
         // command-level strip must not remove it again.
         let explicit_env =
@@ -3289,8 +3298,6 @@ done
         let explicit = spawn_command(&sh, &argv, "/tmp", &explicit_env)
             .output()
             .await;
-        std::env::remove_var("PASEO_PASSWORD");
-        std::env::remove_var("GH_TOKEN");
         assert_eq!(
             String::from_utf8_lossy(&inherited.unwrap().stdout).trim(),
             "paseo=absent gh=absent"
