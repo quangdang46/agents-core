@@ -6,6 +6,43 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 69 (2026-12-25, 7 units + docs, stacked on main
+  `897d2e8` PR #862; loop 68 merged PR #855-#862, real
+  4-provider gate PASS on its head): the post-return
+  event drain counts toward the cumulative turn total
+  budget (`try_recv_counted`), so a provider that queues
+  a flood and returns settles `turn_total_budget_exceeded`
+  instead of clean — root cause of the
+  `turn_total_budget_aborts_paced_flood` flake in loops
+  63/64/68, with a burst regression test; daemon
+  `plugin.list`, `workspace.labels.list` (with `colors`
+  extra), `host.list` (with `selfServerId` extra), and
+  `provider.list` settle through BoundedRows over visit
+  APIs (`visit_infos`, `visit_workspace_labels`,
+  chunked `visit_provider_catalogs` probing 24 at a
+  time, later chunks never probed once the caller
+  refuses), and MCP local `list_providers` joins the
+  64MiB ListByteBudget; single JSONL timeline appends
+  delegate to the chunk path (take-out + rollback
+  checkpoint) instead of cloning the whole mirror
+  projection per append; remaining hostile error echoes
+  cap at 256 bytes (plugin/provider ids, MCP unknown
+  tool, plugin unknown host method / initialize key,
+  protocolVersion wrong-type names the type instead of
+  echoing the value, MCP cursor field no longer echoed);
+  daemon `agent.logs` moves page fields instead of
+  cloning the page and charges its retained size to the
+  shared budget while serializing. Tests 2204 passed /
+  0 failed / 2 ignored measured full workspace at stack
+  head before docs; fmt CI 35-crate list and clippy
+  `--workspace --all-targets -D warnings` clean.
+  Backlog: agent.logs page byte ceiling for
+  non-wholeTurns + JSONL wholeTurns window, plugin
+  gated-epoch / daemon post-claim abort deflake, flock
+  wall-clock discriminators, AgentsError Display echo
+  caps, RPC abort sleep-cluster counters, registry scan
+  cap (owner over-cap call), plus the unchanged
+  owner/design/external list.
 - Loop 68 (2026-12-25, 7 units + docs, stacked on main
   `5a7b6c0` PR #854; loop 67 merged PR #847-#854, real
   4-provider gate PASS on its head): git-limiter tests run
@@ -37,10 +74,7 @@ this file keeps only facts that are still load-bearing.
   at stack head before docs (one earlier full run flaked
   `turn_total_budget_aborts_paced_flood` under parallel
   load; single-test rerun and full rerun clean). Real
-  4-provider gate pending parent for loop 68: not run by
-  the implementing agent, no evidence claimed and no
-  waiver recorded — gate or explicit waiver required
-  before shipping. Backlog: RPC abort sleep-cluster
+  4-provider gate PASS on its head before shipping. Backlog: RPC abort sleep-cluster
   counters, registry scan cap (owner over-cap call), plus
   the unchanged owner/design/external list.
 - Loop 67 (2026-12-25, 7 units + docs, merged PR
