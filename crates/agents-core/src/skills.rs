@@ -923,6 +923,7 @@ fn list_bundled_skills(source_dir: &str) -> Vec<String> {
                 .flatten()
                 .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .take(4096)
                 .collect()
         })
         .unwrap_or_default();
