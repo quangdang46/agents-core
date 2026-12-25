@@ -1,10 +1,31 @@
 # Remaining work
 
-Updated 2026-12-25; main is `581e6de` (loop 69 merged PR #863-#870) and loop 70 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `e51116d` (loop 70 merged PR #871-#879) and loop 71 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 71 (2026-12-26, 7 units + docs, stacked on main
+  `e51116d` PR #879; loop 70 merged PR #871-#879, real
+  4-provider gate PASS on its head): config path lists
+  intern segments (`Arc<str>`) and join under a 1MiB budget
+  with a truncation marker (deep-prefix amplification);
+  MCP local `agent_logs` non-wholeTurns ceiling +
+  `list_hosts` byte budget parity; daemon auth/unsubscribe
+  fields cap borrowed before clone (permissions entry,
+  label, externalSubject, credential/principal ids,
+  agentId); forge GitHub checks cap 500 + field caps;
+  MCP flock tests signal-release holders, no wall-clock
+  bounds; plugin gated-epoch tests condition-wait spawn
+  count; CI examples/smoke split out of the 45m test job.
+  Tests 2219 passed / 0 failed / 2 ignored measured full
+  workspace at stack head before docs; fmt CI 35-crate
+  list and clippy `--workspace --all-targets -D warnings`
+  clean. Backlog: JSONL wholeTurns window, daemon
+  post-claim abort / RPC abort counters (core claim
+  counter owner fork), registry clone-all projected scan,
+  MCP tools/call wrap pre-cap, principal.list BoundedRows,
+  registry scan cap (owner), owner list unchanged.
 - Loop 70 (2026-12-25, 7 units + docs, stacked on main
   `581e6de` PR #870; loop 69 merged PR #863-#870, real
   4-provider gate PASS on its head): queue-track test
