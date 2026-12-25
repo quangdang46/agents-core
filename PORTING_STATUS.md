@@ -6,8 +6,45 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
-- Loop 67 (2026-12-25, 7 units + docs, stacked on main
-  `030877a` PR #846; loop 66 merged PR #839-#846, real
+- Loop 68 (2026-12-25, 7 units + docs, stacked on main
+  `5a7b6c0` PR #854; loop 67 merged PR #847-#854, real
+  4-provider gate PASS on its head): git-limiter tests run
+  on isolated `Arc<GitLimiter>` instances with
+  condition-waits and `recv_timeout`, rate window split
+  into its own test, no global configure; workspace
+  descriptor visits materialize in chunks of 32 with
+  early stop and no fallback clone, and daemon
+  `workspace.list` settles through BoundedRows with a
+  dead-connection check; host `agent.list` and MCP local
+  `list_agents`/`list_workspaces`/`schedule_list` carry a
+  64MiB serialized byte budget over visit rows, refusing
+  `resource_limit` instead of a partial listing; queue
+  restore pages recipients by keyset batch of 1000
+  (`list_recipients_batch` subquery), fail-closed on any
+  batch error; daemon clone-before-cap checks
+  serialized/retained caps on the borrowed subtree before
+  cloning agent.create featureValues/providerOptions/
+  mcpServers, schedule cadence/target (admission limit),
+  and plugin arguments/settings/tunnel/provider/worktree,
+  same downstream errors; workspace.create's detached
+  commit keeps only the capped `worktree_request`, not a
+  body clone, and agent.logs projects its cursor to
+  seq/epoch/retirementCount; MCP enum/timezone errors no
+  longer echo the supplied value, daemon agent/workspace
+  id echoes cap at 256 borrowed bytes, and the CLI bounds
+  hostile daemon reason/code/message echoes. Tests 2203
+  passed / 0 failed / 2 ignored measured full workspace
+  at stack head before docs (one earlier full run flaked
+  `turn_total_budget_aborts_paced_flood` under parallel
+  load; single-test rerun and full rerun clean). Real
+  4-provider gate pending parent for loop 68: not run by
+  the implementing agent, no evidence claimed and no
+  waiver recorded — gate or explicit waiver required
+  before shipping. Backlog: RPC abort sleep-cluster
+  counters, registry scan cap (owner over-cap call), plus
+  the unchanged owner/design/external list.
+- Loop 67 (2026-12-25, 7 units + docs, merged PR
+  #847-#854 to main `5a7b6c0`; loop 66 merged PR #839-#846, real
   4-provider gate PASS on its head): fork-journal startup
   reconciliation pages distinct scope ids in keyset batches
   (scope_id only) with a registry refresh per batch and a
