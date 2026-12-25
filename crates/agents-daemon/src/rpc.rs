@@ -11488,15 +11488,25 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
-            let plugins = ctx.plugins.list().await;
-            send(
+            // Rows charged one at a time (BoundedRows):
+            // materializing every PluginInfo plus its
+            // Value tree first let parallel daemon.read
+            // callers clone all declarations uncharged.
+            let mut rows = BoundedRows::new(
                 out,
-                rpc_response(
-                    "plugin.list",
-                    request_id,
-                    json!({ "plugins": serde_json::to_value(plugins).unwrap_or_default() }),
-                ),
+                ctx.global_inbound.clone(),
+                "plugin.list",
+                request_id,
+                "plugins",
             );
+            let mut outcome = RowPush::Accepted;
+            ctx.plugins
+                .visit_infos(|info| {
+                    outcome = rows.push(serde_json::to_value(info).unwrap_or(Value::Null));
+                    outcome == RowPush::Accepted
+                })
+                .await;
+            settle_bounded_rows(rows, outcome, out, "plugin.list", request_id, "plugins");
         }
         "plugin.logs.request" => {
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
