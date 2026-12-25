@@ -3288,13 +3288,28 @@ impl PluginManager {
     /// iteration order changes per process, which reshuffled
     /// `plugin.list` output between runs.
     pub async fn list(&self) -> Vec<PluginInfo> {
+        let mut out = Vec::new();
+        self.visit_infos(|info| {
+            out.push(info);
+            true
+        })
+        .await;
+        out
+    }
+
+    /// Visit plugin infos in deterministic id order, one
+    /// materialized at a time; stops as soon as `visit`
+    /// returns false, so a bounded caller (daemon
+    /// `plugin.list` through BoundedRows) never builds
+    /// every declaration clone before refusing the frame.
+    pub async fn visit_infos(&self, mut visit: impl FnMut(PluginInfo) -> bool) {
         let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
         processes.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut out = Vec::new();
         for p in processes {
-            out.push(p.info().await);
+            if !visit(p.info().await) {
+                break;
+            }
         }
-        out
     }
 
     pub async fn logs(&self, id: &str) -> Result<Vec<String>> {
