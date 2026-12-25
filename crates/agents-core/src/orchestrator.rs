@@ -3712,38 +3712,66 @@ fn external_state_fingerprint(home: &std::path::Path) -> u64 {
             *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    fn mix_file(hash: &mut u64, path: &std::path::Path) {
-        mix(hash, path.to_string_lossy().as_bytes());
+    fn file_hash(path: &std::path::Path) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        mix(&mut hash, path.to_string_lossy().as_bytes());
         match std::fs::metadata(path) {
-            Ok(meta) => mix_stat_fingerprint(hash, &meta),
-            Err(_) => mix(hash, b"absent"),
+            Ok(meta) => mix_stat_fingerprint(&mut hash, &meta),
+            Err(_) => mix(&mut hash, b"absent"),
         }
+        hash
     }
+    // Streaming commutative combine (mirrors
+    // schedules_disk_fingerprint): no collect/sort of the whole
+    // agents tree per list, and an over-cap tree still changes
+    // fingerprint on any add/remove/edit (per-file hash XOR +
+    // count). Hash need only be stable within an epoch.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut combined: u64 = 0;
+    let mut count: u64 = 0;
     let agents_root = home.join("agents");
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&agents_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Ok(inner) = std::fs::read_dir(&path) {
-                    files.extend(inner.flatten().map(|e| e.path()));
-                } else {
-                    mix(&mut hash, b"unreadable-dir");
-                    mix(&mut hash, path.to_string_lossy().as_bytes());
+    match std::fs::read_dir(&agents_root) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    combined ^= 0x9e37_79b9_7f4a_7c15;
+                    continue;
+                };
+                let path = entry.path();
+                if path.is_dir() {
+                    match std::fs::read_dir(&path) {
+                        Ok(inner) => {
+                            for e in inner {
+                                let Ok(e) = e else {
+                                    combined ^= 0x9e37_79b9_7f4a_7c15;
+                                    continue;
+                                };
+                                let f = e.path();
+                                if f.extension().and_then(|x| x.to_str()) == Some("json") {
+                                    count += 1;
+                                    combined ^= file_hash(&f).rotate_left(17);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                            mix(&mut h, b"unreadable-dir");
+                            mix(&mut h, path.to_string_lossy().as_bytes());
+                            combined ^= h.rotate_left(17);
+                        }
+                    }
+                } else if path.extension().and_then(|x| x.to_str()) == Some("json") {
+                    count += 1;
+                    combined ^= file_hash(&path).rotate_left(17);
                 }
-            } else {
-                files.push(path);
             }
         }
-    } else {
-        mix(&mut hash, b"no-agents-root");
+        Err(_) => mix(&mut hash, b"no-agents-root"),
     }
-    files.sort();
-    for file in &files {
-        if file.extension().and_then(|e| e.to_str()) == Some("json") {
-            mix_file(&mut hash, file);
-        }
+    hash ^= combined;
+    mix(&mut hash, &count.to_le_bytes());
+    if count as usize > MAX_AGENTS {
+        mix(&mut hash, b"over-cap");
     }
     for name in [
         "projects.json",
@@ -3751,7 +3779,8 @@ fn external_state_fingerprint(home: &std::path::Path) -> u64 {
         "workspace-labels.json",
         "workspace-labels.transaction.json",
     ] {
-        mix_file(&mut hash, &home.join("projects").join(name));
+        let h = file_hash(&home.join("projects").join(name));
+        mix(&mut hash, &h.to_le_bytes());
     }
     hash
 }
@@ -28219,6 +28248,23 @@ mod start_mode_tests {
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(projects.join("workspaces.json"), "[]").unwrap();
         assert_ne!(empty, external_state_fingerprint(home.path()));
+    }
+
+    #[test]
+    fn external_state_fingerprint_over_cap_still_tracks_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents").join("proj");
+        std::fs::create_dir_all(&agents).unwrap();
+        for i in 0..=MAX_AGENTS {
+            std::fs::write(agents.join(format!("a{i}.json")), "{}").unwrap();
+        }
+        let before = external_state_fingerprint(home.path());
+        assert_eq!(before, external_state_fingerprint(home.path()));
+        std::fs::write(agents.join("extra.json"), "{}").unwrap();
+        assert_ne!(before, external_state_fingerprint(home.path()));
+        std::fs::remove_file(agents.join("extra.json")).unwrap();
+        std::fs::write(agents.join("a0.json"), "{\"x\":1}").unwrap();
+        assert_ne!(before, external_state_fingerprint(home.path()));
     }
 
     #[cfg(unix)]
