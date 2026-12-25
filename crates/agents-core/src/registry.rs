@@ -207,7 +207,10 @@ enum DiskRecord {
 pub(crate) struct DiskScan {
     agents: HashMap<String, AgentRecord>,
     corrupt_ids: HashSet<String>,
-    loaded: Vec<(PathBuf, AgentRecord)>,
+    /// (legacy file, canonical path) pairs awaiting migration;
+    /// the only part of the loaded set the apply still needs
+    /// after records drain into `agents`.
+    legacy_candidates: Vec<(PathBuf, PathBuf)>,
     versions_at_start: HashMap<String, u64>,
 }
 
@@ -407,6 +410,7 @@ impl AgentRegistry {
         let mut agents: HashMap<String, AgentRecord> = HashMap::new();
         let mut corrupt_ids: HashSet<String> = HashSet::new();
         let mut loaded: Vec<(PathBuf, AgentRecord)> = Vec::new();
+        let mut legacy_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
         if self.root.exists() {
             // Records live in `agents/{sanitized-cwd}/{id}.json`; a few early
             // records may sit directly under `agents/` (relative cwd) — read
@@ -426,9 +430,9 @@ impl AgentRegistry {
             }
             // Canonical-path records win over legacy-named duplicates of
             // the same agent, regardless of directory sort order.
-            for file in &files {
-                match self.read_file(file)? {
-                    DiskRecord::Present(record) => loaded.push((file.clone(), *record)),
+            for file in files {
+                match self.read_file(&file)? {
+                    DiskRecord::Present(record) => loaded.push((file, *record)),
                     DiskRecord::Corrupt { path, reason } => {
                         eprintln!(
                             "warning: skipping corrupt agent file {}: {}",
@@ -481,22 +485,32 @@ impl AgentRegistry {
                     }
                 }
             }
-            for (_, record) in &loaded {
-                agents
-                    .entry(record.id.clone())
-                    .or_insert_with(|| record.clone());
+            // Drain instead of clone: canonical-first order
+            // means the first record per id wins and twins
+            // drop here. Legacy candidates keep only the two
+            // paths migration needs, not the whole record.
+            for (file, record) in loaded {
+                let canonical = self.path_for(&record);
+                if file != canonical && file == self.legacy_path_for(&record) {
+                    legacy_candidates.push((file, canonical));
+                }
+                agents.entry(record.id.clone()).or_insert(record);
             }
         }
         Ok(DiskScan {
             agents,
             corrupt_ids,
-            loaded,
+            legacy_candidates,
             versions_at_start,
         })
     }
 
-    fn version_unchanged(state: &RegistryState, scan: &DiskScan, id: &str) -> bool {
-        Self::version_of(state, id) == scan.versions_at_start.get(id).copied().unwrap_or(0)
+    fn version_unchanged(
+        state: &RegistryState,
+        versions_at_start: &HashMap<String, u64>,
+        id: &str,
+    ) -> bool {
+        Self::version_of(state, id) == versions_at_start.get(id).copied().unwrap_or(0)
     }
 
     /// Reconcile the corrupt set after a scan apply: the
@@ -505,10 +519,10 @@ impl AgentRegistry {
     /// scan did not read as healthy records and that still
     /// have a shard — a mid-scan repair+save drops its mark
     /// instead of the stale scan re-marking it.
-    fn reconcile_corrupt(state: &mut RegistryState, scan: &DiskScan) {
-        let mut corrupt = scan.corrupt_ids.clone();
+    fn reconcile_corrupt(state: &mut RegistryState, scan: &mut DiskScan) {
+        let mut corrupt = std::mem::take(&mut scan.corrupt_ids);
         for id in &state.corrupt_ids {
-            if !Self::version_unchanged(state, scan, id)
+            if !Self::version_unchanged(state, &scan.versions_at_start, id)
                 && state.shards.contains_key(id)
                 && !scan.agents.contains_key(id)
             {
@@ -524,36 +538,39 @@ impl AgentRegistry {
     /// state (their own commit already persisted it, and the
     /// next load/merge converges). Returns the resulting
     /// record count.
-    pub(crate) fn apply_load(&self, scan: DiskScan, migrate_legacy: bool) -> Result<usize> {
+    pub(crate) fn apply_load(&self, mut scan: DiskScan, migrate_legacy: bool) -> Result<usize> {
         let count = {
             let mut state = self
                 .state
                 .write()
                 .expect("agent registry state lock poisoned");
-            for (id, record) in &scan.agents {
-                if Self::version_unchanged(&state, &scan, id) {
-                    let baseline = Some(record_json(record));
-                    Self::set_shard_locked(&mut state, record.clone(), baseline);
-                }
-            }
+            // Decide before draining: installing bumps each
+            // installed id's version, which must not feed
+            // back into the gone/corrupt reconciliation.
             let gone: Vec<String> = state
                 .shards
                 .keys()
                 .filter(|id| {
                     !scan.agents.contains_key(*id)
                         && !scan.corrupt_ids.contains(*id)
-                        && Self::version_unchanged(&state, &scan, id)
+                        && Self::version_unchanged(&state, &scan.versions_at_start, id)
                 })
                 .cloned()
                 .collect();
+            Self::reconcile_corrupt(&mut state, &mut scan);
+            for (id, record) in scan.agents {
+                if Self::version_unchanged(&state, &scan.versions_at_start, &id) {
+                    let baseline = Some(record_json(&record));
+                    Self::set_shard_locked(&mut state, record, baseline);
+                }
+            }
             for id in gone {
                 Self::remove_shard_locked(&mut state, &id);
             }
-            Self::reconcile_corrupt(&mut state, &scan);
             state.shards.len()
         };
         if migrate_legacy {
-            self.migrate_legacy_files(&scan.loaded);
+            self.migrate_legacy_files(&scan.legacy_candidates);
         }
         Ok(count)
     }
@@ -564,12 +581,8 @@ impl AgentRegistry {
     /// file is removed so a stale copy cannot resurrect on the next
     /// load. Best-effort: a failed move leaves the file readable in
     /// place and is retried on the next load.
-    fn migrate_legacy_files(&self, loaded: &[(PathBuf, AgentRecord)]) {
-        for (file, record) in loaded {
-            let canonical = self.path_for(record);
-            if file == &canonical || file != &self.legacy_path_for(record) {
-                continue;
-            }
+    fn migrate_legacy_files(&self, candidates: &[(PathBuf, PathBuf)]) {
+        for (file, canonical) in candidates {
             if canonical.exists() {
                 let _ = agents_fs::atomic_file::remove_file_durable(file);
                 continue;
@@ -587,7 +600,7 @@ impl AgentRegistry {
             // Rename is a directory-entry change in both dirs:
             // sync both so the move (and the legacy file's
             // disappearance) survives power loss.
-            let renamed = agents_fs::atomic_file::rename_durable(file, &canonical);
+            let renamed = agents_fs::atomic_file::rename_durable(file, canonical);
             if let Err(e) = renamed {
                 eprintln!(
                     "warning: could not migrate agent file {} to {}: {}",
@@ -671,7 +684,7 @@ impl AgentRegistry {
     /// tombstoned (just-inserted id absent from the scan).
     pub(crate) fn apply_merge(
         &self,
-        scan: DiskScan,
+        mut scan: DiskScan,
         live: &HashSet<String>,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut state = self
@@ -679,30 +692,8 @@ impl AgentRegistry {
             .write()
             .expect("agent registry state lock poisoned");
         let (mut added, mut updated, mut removed) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, record) in &scan.agents {
-            if !Self::version_unchanged(&state, &scan, id) {
-                continue;
-            }
-            // Serialize the disk record once per merge pass.
-            let disk_json = record_json(record);
-            match state.shards.get(id) {
-                None => {
-                    Self::set_shard_locked(&mut state, record.clone(), Some(disk_json));
-                    added.push(id.clone());
-                }
-                Some(_) if live.contains(id) => {}
-                Some(shard) => {
-                    let (current_json, baseline) = {
-                        let shard = shard.lock().expect("agent shard lock poisoned");
-                        (record_json(&shard.record), shard.baseline.clone())
-                    };
-                    if current_json != disk_json && baseline.as_ref() != Some(&disk_json) {
-                        Self::set_shard_locked(&mut state, record.clone(), Some(disk_json));
-                        updated.push(id.clone());
-                    }
-                }
-            }
-        }
+        // Decide removals before draining installs bump
+        // versions (see apply_load).
         let gone: Vec<String> = state
             .shards
             .keys()
@@ -710,15 +701,44 @@ impl AgentRegistry {
                 !scan.agents.contains_key(*id)
                     && !scan.corrupt_ids.contains(*id)
                     && !live.contains(*id)
-                    && Self::version_unchanged(&state, &scan, id)
+                    && Self::version_unchanged(&state, &scan.versions_at_start, id)
             })
             .cloned()
             .collect();
+        Self::reconcile_corrupt(&mut state, &mut scan);
+        for (id, record) in scan.agents {
+            if !Self::version_unchanged(&state, &scan.versions_at_start, &id)
+                || (live.contains(&id) && state.shards.contains_key(&id))
+            {
+                continue;
+            }
+            // Serialize the disk record once per merge pass,
+            // and only for ids that can actually update: live
+            // and version-moved ids skip it entirely, and an
+            // unchanged baseline skips serializing current.
+            let disk_json = record_json(&record);
+            match state.shards.get(&id) {
+                None => {
+                    Self::set_shard_locked(&mut state, record, Some(disk_json));
+                    added.push(id);
+                }
+                Some(shard) => {
+                    let changed = {
+                        let shard = shard.lock().expect("agent shard lock poisoned");
+                        shard.baseline.as_ref() != Some(&disk_json)
+                            && record_json(&shard.record) != disk_json
+                    };
+                    if changed {
+                        Self::set_shard_locked(&mut state, record, Some(disk_json));
+                        updated.push(id);
+                    }
+                }
+            }
+        }
         for id in gone {
             Self::remove_shard_locked(&mut state, &id);
             removed.push(id);
         }
-        Self::reconcile_corrupt(&mut state, &scan);
         (added, updated, removed)
     }
 
