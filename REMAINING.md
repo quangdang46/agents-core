@@ -1,10 +1,34 @@
 # Remaining work
 
-Updated 2026-12-26; main is `363d14b` (loop 72 merged PR #888-#896) and loop 73 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `550f32c` (loop 73 merged PR #897-#905) and loop 74 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 74 (2026-12-26, 8 units + docs, stacked on main
+  `550f32c` PR #905; loop 73 merged PR #897-#905, real
+  4-provider gate PASS on its head): routed MCP normalize
+  moves payload allocations (owned row projection, take
+  fields) instead of payload+clone peak, retained-reply
+  charge travels through tools/call wrap (wrap/envelope
+  move, no json! tree clones), routed scalar fields coerce
+  string/bool/number-or-null and every non-list arm caps
+  at the list budget; configured plugins cap 256 with id
+  validation at config load, provider overrides cap 256
+  with 64-char id cap and HashSet listing dedupe; forge
+  facts/poll field caps hoisted and applied across
+  GitHub/GitLab/Gitea (poll rateLimit shape fixed, error
+  capped); typo-key written length bounded against
+  separator padding; jsonrpc abort/flood tests
+  condition-wait on test-only stdin counters instead of
+  fixed sleeps. Tests 2231 passed / 0 failed / 2 ignored
+  measured full workspace at stack head before docs; fmt
+  CI 35-crate list clean, clippy `--workspace
+  --all-targets -D warnings` clean. Backlog: JSONL
+  wholeTurns window (owner confirmation), daemon
+  post-claim abort / RPC abort counters, provider sleep
+  deflake remaining clusters, registry scan cap (owner),
+  owner list unchanged.
 - Loop 73 (2026-12-26, 8 units + docs, stacked on main
   `363d14b` PR #896; loop 72 merged PR #888-#896, real
   4-provider gate PASS on its head): registry disk scan
