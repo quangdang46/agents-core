@@ -552,6 +552,9 @@ const MAX_SSH_CONFIG_FILES: usize = 256;
 const MAX_SSH_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SSH_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SSH_INCLUDE_DEPTH: usize = 16;
+const MAX_SSH_INCLUDE_ARGS: usize = 4096;
+const MAX_SSH_GLOB_SCANNED: usize = 65_536;
+const MAX_SSH_GLOB_PATTERN_BYTES: usize = 4096;
 
 /// Does any config `ssh -G` would evaluate contain a
 /// `Match exec` criterion, following `Include`s (relative,
@@ -577,6 +580,7 @@ fn ssh_config_has_match_exec(
     let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
     let mut files = 0usize;
     let mut bytes = 0u64;
+    let mut include_args = 0usize;
     while let Some((path, base, depth)) = queue.pop_front() {
         // Include cycles revisit a file whose contents were
         // already scanned; skipping the repeat is sound and
@@ -629,6 +633,10 @@ fn ssh_config_has_match_exec(
                     return true;
                 }
                 for arg in split_ssh_include_args(rest) {
+                    include_args += 1;
+                    if include_args > MAX_SSH_INCLUDE_ARGS || queue.len() > MAX_SSH_INCLUDE_ARGS {
+                        return true;
+                    }
                     let Some(paths) = expand_ssh_include(&arg, &base, home, alias) else {
                         return true;
                     };
@@ -718,6 +726,9 @@ fn expand_ssh_glob(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
             continue;
         };
         let part = part.to_string_lossy();
+        if part.len() > MAX_SSH_GLOB_PATTERN_BYTES {
+            return None;
+        }
         if !part.contains(['*', '?', '[']) {
             for entry in &mut current {
                 entry.push(part.as_ref());
@@ -725,6 +736,7 @@ fn expand_ssh_glob(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
             continue;
         }
         let mut next = Vec::new();
+        let mut scanned = 0usize;
         for dir in &current {
             let read = match std::fs::read_dir(dir) {
                 Ok(read) => read,
@@ -732,6 +744,10 @@ fn expand_ssh_glob(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
                 Err(_) => return None,
             };
             for entry in read {
+                scanned += 1;
+                if scanned > MAX_SSH_GLOB_SCANNED {
+                    return None;
+                }
                 let entry = entry.ok()?;
                 if ssh_glob_match(&part, &entry.file_name().to_string_lossy()) {
                     next.push(entry.path());
@@ -751,13 +767,34 @@ fn expand_ssh_glob(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
 /// match like OpenSSH's glob (no period special case), so a
 /// hidden included file is scanned too.
 fn ssh_glob_match(pattern: &str, name: &str) -> bool {
-    fn inner(pattern: &[char], name: &[char]) -> bool {
+    // Memoized on (pattern index, name index): the naive
+    // `*` recursion is exponential on patterns like
+    // `*a*a*a*...b` against a long non-matching name, and
+    // the pattern comes from an operator config file.
+    fn inner(
+        pattern: &[char],
+        name: &[char],
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    ) -> bool {
+        let key = (pattern.len(), name.len());
+        if let Some(&hit) = memo.get(&key) {
+            return hit;
+        }
+        let result = compute(pattern, name, memo);
+        memo.insert(key, result);
+        result
+    }
+    fn compute(
+        pattern: &[char],
+        name: &[char],
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    ) -> bool {
         let Some((&head, rest)) = pattern.split_first() else {
             return name.is_empty();
         };
         match head {
-            '*' => (0..=name.len()).any(|skip| inner(rest, &name[skip..])),
-            '?' => !name.is_empty() && inner(rest, &name[1..]),
+            '*' => (0..=name.len()).any(|skip| inner(rest, &name[skip..], memo)),
+            '?' => !name.is_empty() && inner(rest, &name[1..], memo),
             '[' => {
                 let Some((&first, _)) = name.split_first() else {
                     return false;
@@ -785,17 +822,17 @@ fn ssh_glob_match(pattern: &str, name: &str) -> bool {
                     }
                 }
                 if !closed {
-                    // Unterminated class: `[` is a literal.
-                    return first == '[' && inner(rest, &name[1..]);
+                    return first == '[' && inner(rest, &name[1..], memo);
                 }
-                matched != negated && inner(&pattern[i + 1..], &name[1..])
+                matched != negated && inner(&pattern[i + 1..], &name[1..], memo)
             }
-            c => name.first() == Some(&c) && inner(rest, &name[1..]),
+            c => name.first() == Some(&c) && inner(rest, &name[1..], memo),
         }
     }
     inner(
         &pattern.chars().collect::<Vec<_>>(),
         &name.chars().collect::<Vec<_>>(),
+        &mut std::collections::HashMap::new(),
     )
 }
 
@@ -1399,6 +1436,22 @@ mod tests {
             Some(home),
             "git-alias",
         )
+    }
+
+    #[test]
+    fn ssh_glob_match_is_not_exponential_and_scan_caps_args() {
+        let pattern = format!("{}b", "*a".repeat(30));
+        assert!(!ssh_glob_match(&pattern, &"a".repeat(200)));
+        assert!(ssh_glob_match(&pattern, &format!("{}b", "a".repeat(200))));
+        // Semantics preserved: class, negation, unterminated.
+        assert!(ssh_glob_match("[a-c]x", "bx"));
+        assert!(!ssh_glob_match("[!a-c]x", "bx"));
+        assert!(ssh_glob_match("[a", "[a"));
+        assert!(ssh_glob_match("?.conf", "a.conf"));
+        // Include arg flood fails closed.
+        let home = tempfile::tempdir().unwrap();
+        let flood = format!("Include {}\n", "nope.conf ".repeat(5000));
+        assert!(scan_config(home.path(), &flood));
     }
 
     #[test]
