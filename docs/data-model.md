@@ -905,8 +905,14 @@ catalog. Assignment is `workspace.labels.set.request` (`{workspaceId, labels}`, 
 before any lookup), names are normalized and looked up case-insensitively, unknown names fail
 with `workspace_label_not_found`, duplicates collapse, the stored names are the catalog display
 names, and an empty array clears the assignment back to absent. Duplicate creation or a rename
-onto an existing name fails with `workspace_label_already_exists`; an empty name or a colour
-outside the ten fails with `workspace_label_invalid`. The CLI mirrors this as
+onto an existing name fails with `workspace_label_already_exists`; an empty name, a normalized
+name over 128 bytes, or a colour outside the ten fails with `workspace_label_invalid` (the
+rejected colour/name echo in the error is capped at 256 bytes). The catalog holds at most 1024
+entries (creating past that fails `resource_limit`) and each entry's preserved unknown fields
+are capped at 4 KiB retained; a planted catalog violating any of these bounds — like a duplicate
+name or bad colour — freezes registry writes until the file is fixed, while reads stay available.
+Mutation responses build `{label, labels}` row by row under the same bounded-rows budget as
+`workspace.labels.list`, never by cloning the whole catalog first. The CLI mirrors this as
 `agents workspace labels ls|create|update|delete|set`. Secondary/read-only loads never perform
 transaction recovery: a prepared or corrupt marker freezes their writes with the same uncertain
 error while the marker is present. A daemon read-refresh that merely races a CLI

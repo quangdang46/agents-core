@@ -262,6 +262,47 @@ pub fn workspace_label_colors() -> &'static [&'static str] {
     &WORKSPACE_LABEL_COLORS
 }
 
+/// Cap on one label's normalized display name, in bytes.
+/// Labels are short sidebar tags; 128 B matches the daemon's
+/// other short-name bounds and keeps a catalog entry (and every
+/// assignment copying its display name) small. Enforced on
+/// create/rename/assignment lookup and, for a planted catalog,
+/// by `catalog_is_valid` (over-cap freezes writes like a
+/// duplicate or bad colour).
+pub const MAX_WORKSPACE_LABEL_NAME_BYTES: usize = 128;
+
+/// Sanity cap on catalog entries. Matches the
+/// `workspace.labels.set` per-request entry cap (1024): a
+/// catalog larger than any single assignment request is
+/// planted/corrupt, not a sidebar tag set. Creating past it
+/// refuses `resource_limit`; a planted over-cap catalog
+/// freezes writes via `catalog_is_valid`.
+pub const MAX_WORKSPACE_LABEL_CATALOG_ENTRIES: usize = 1024;
+
+/// Cap on one label's preserved unknown fields (`extra`),
+/// retained-charged per node (`crate::retained_len_capped`).
+/// A newer peer's additions ride through load/save, but a
+/// planted multi-MiB `extra` must not pin memory or bloat
+/// every catalog response: 4 KiB retained per label bounds
+/// the whole 1024-entry catalog's extras near the 4 MiB
+/// state-file cap. Over-cap planted extras freeze writes
+/// via `catalog_is_valid`, like duplicates/bad colours.
+pub const MAX_WORKSPACE_LABEL_EXTRA_RETAINED_BYTES: usize = 4 * 1024;
+
+/// Borrowed 256-byte echo cap (char boundary), the daemon's
+/// `echo_id_capped` bound: a caller-supplied colour/name
+/// echoed into an error is never copied back whole.
+fn label_echo_capped(value: &str) -> &str {
+    if value.len() <= 256 {
+        return value;
+    }
+    let mut end = 256;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 /// Normalize a requested label name (kernel rules); empty after
 /// normalization is invalid, never a nameless catalog entry.
 fn normalized_label_name(raw: &str) -> Result<String> {
@@ -271,6 +312,11 @@ fn normalized_label_name(raw: &str) -> Result<String> {
             "label name is empty".into(),
         ));
     }
+    if name.len() > MAX_WORKSPACE_LABEL_NAME_BYTES {
+        return Err(AgentsError::WorkspaceLabelInvalid(format!(
+            "label name must be at most {MAX_WORKSPACE_LABEL_NAME_BYTES} bytes"
+        )));
+    }
     Ok(name)
 }
 
@@ -278,14 +324,23 @@ fn normalized_label_name(raw: &str) -> Result<String> {
 /// (trimmed, case-insensitive); anything outside the ten identity
 /// colours is invalid.
 fn normalized_label_color(raw: &str) -> Result<String> {
-    let wanted = raw.trim().to_lowercase();
+    // No identity colour is longer than 7 bytes; refuse a
+    // longer trimmed value without lowercasing a frame-sized
+    // string just to reject it. The echo is capped either way.
+    let trimmed = raw.trim();
+    let wanted = if trimmed.len() <= 32 {
+        trimmed.to_lowercase()
+    } else {
+        String::new()
+    };
     WORKSPACE_LABEL_COLORS
         .iter()
         .find(|color| **color == wanted)
         .map(|color| color.to_string())
         .ok_or_else(|| {
             AgentsError::WorkspaceLabelInvalid(format!(
-                "color '{raw}' is not one of: {}",
+                "color '{}' is not one of: {}",
+                label_echo_capped(raw),
                 WORKSPACE_LABEL_COLORS.join(", ")
             ))
         })
@@ -502,10 +557,25 @@ impl WorkspaceRegistry {
     }
 
     fn catalog_is_valid(labels: &[WorkspaceLabel]) -> bool {
+        if labels.len() > MAX_WORKSPACE_LABEL_CATALOG_ENTRIES {
+            return false;
+        }
         let mut keys = HashSet::new();
         labels.iter().all(|label| {
-            !normalize_workspace_label_name(&label.name).is_empty()
+            // Stored names are normalized on write, so the
+            // stored-length check is the over-cap parity for
+            // a planted entry (a whitespace-padded giant whose
+            // normalized form is small is still not a name this
+            // build would have written).
+            let normalized = normalize_workspace_label_name(&label.name);
+            !normalized.is_empty()
+                && label.name.len() <= MAX_WORKSPACE_LABEL_NAME_BYTES
+                && normalized.len() <= MAX_WORKSPACE_LABEL_NAME_BYTES
                 && WORKSPACE_LABEL_COLORS.contains(&label.color.as_str())
+                && crate::retained_len_capped(
+                    &label.extra,
+                    MAX_WORKSPACE_LABEL_EXTRA_RETAINED_BYTES,
+                ) <= MAX_WORKSPACE_LABEL_EXTRA_RETAINED_BYTES
                 && keys.insert(workspace_label_key(&label.name))
         })
     }
@@ -953,6 +1023,11 @@ impl WorkspaceRegistry {
         if self.label_index(&name).is_some() {
             return Err(AgentsError::WorkspaceLabelAlreadyExists(name));
         }
+        if self.labels.len() >= MAX_WORKSPACE_LABEL_CATALOG_ENTRIES {
+            return Err(AgentsError::ResourceLimit(format!(
+                "workspace label catalog is full ({MAX_WORKSPACE_LABEL_CATALOG_ENTRIES} entries)"
+            )));
+        }
         let label = WorkspaceLabel {
             name,
             color,
@@ -1009,9 +1084,9 @@ impl WorkspaceRegistry {
                 "update requires a new name, a new colour, or both".into(),
             ));
         }
-        let index = self
-            .label_index(name)
-            .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(name.to_string()))?;
+        let index = self.label_index(name).ok_or_else(|| {
+            AgentsError::WorkspaceLabelNotFound(label_echo_capped(name).to_string())
+        })?;
         let old = self.labels[index].clone();
         let edited_name = match new_name {
             Some(raw) => normalized_label_name(raw)?,
@@ -1084,9 +1159,9 @@ impl WorkspaceRegistry {
         guard: Option<&CommitGuard>,
     ) -> Result<WorkspaceLabel> {
         self.ensure_not_frozen()?;
-        let index = self
-            .label_index(name)
-            .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(name.to_string()))?;
+        let index = self.label_index(name).ok_or_else(|| {
+            AgentsError::WorkspaceLabelNotFound(label_echo_capped(name).to_string())
+        })?;
         let removed = self.labels[index].clone();
         let mut after_labels = self.labels.clone();
         after_labels.remove(index);
@@ -2699,5 +2774,134 @@ mod tests {
         reg.create_label("Other", "red").unwrap();
         assert!(!reg.is_frozen());
         assert_eq!(reg.list_labels().len(), 2);
+    }
+    #[test]
+    fn label_name_and_color_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        // At cap passes; one byte over (after normalization)
+        // is invalid on create, rename, and assignment lookup.
+        let at_cap = "a".repeat(MAX_WORKSPACE_LABEL_NAME_BYTES);
+        reg.create_label(&at_cap, "red").unwrap();
+        let over = "b".repeat(MAX_WORKSPACE_LABEL_NAME_BYTES + 1);
+        assert!(matches!(
+            reg.create_label(&over, "red"),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        assert!(matches!(
+            reg.update_label(&at_cap, Some(&over), None),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        assert!(matches!(
+            reg.set_workspace_labels(&wid, std::slice::from_ref(&over)),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        // Whitespace padding does not count: normalization
+        // runs before the cap.
+        reg.create_label(&format!("  {}  ", "c".repeat(100)), "sky")
+            .unwrap();
+        // Hostile colour: echo capped at 256 bytes, never the
+        // whole frame-sized value.
+        let hostile = "x".repeat(100_000);
+        let err = reg.create_label("Other", &hostile).unwrap_err();
+        let message = err.to_string();
+        assert!(message.len() < 512, "echo unbounded: {}", message.len());
+        assert!(message.contains(&"x".repeat(256)));
+        assert!(!message.contains(&"x".repeat(257)));
+        // Hostile unknown name on update/delete: same cap.
+        let err = reg.delete_label(&hostile).unwrap_err();
+        assert!(err.to_string().len() < 320, "{}", err.to_string().len());
+    }
+
+    #[test]
+    fn planted_over_cap_catalog_freezes_writes_like_duplicate_or_bad_colour() {
+        let valid = |name: String| WorkspaceLabel {
+            name,
+            color: "sky".into(),
+            extra: Map::new(),
+        };
+        // Direct validity parity: duplicate, bad colour,
+        // over-cap name, over-cap extra, over-cap count.
+        assert!(WorkspaceRegistry::catalog_is_valid(&[valid("A".into())]));
+        assert!(!WorkspaceRegistry::catalog_is_valid(&[
+            valid("A".into()),
+            valid("a".into())
+        ]));
+        let mut bad_colour = valid("A".into());
+        bad_colour.color = "chartreuse".into();
+        assert!(!WorkspaceRegistry::catalog_is_valid(&[bad_colour]));
+        assert!(!WorkspaceRegistry::catalog_is_valid(&[valid(
+            "a".repeat(MAX_WORKSPACE_LABEL_NAME_BYTES + 1)
+        )]));
+        let mut fat_extra = valid("A".into());
+        fat_extra.extra.insert(
+            "blob".into(),
+            Value::String("x".repeat(MAX_WORKSPACE_LABEL_EXTRA_RETAINED_BYTES)),
+        );
+        assert!(!WorkspaceRegistry::catalog_is_valid(&[fat_extra]));
+        let many: Vec<WorkspaceLabel> = (0..=MAX_WORKSPACE_LABEL_CATALOG_ENTRIES)
+            .map(|i| valid(format!("label-{i}")))
+            .collect();
+        assert!(!WorkspaceRegistry::catalog_is_valid(&many));
+        assert!(WorkspaceRegistry::catalog_is_valid(
+            &many[..MAX_WORKSPACE_LABEL_CATALOG_ENTRIES]
+        ));
+
+        // Planted on disk: writes freeze while present and
+        // unfreeze once fixed, exactly like the bad-colour
+        // catalog above.
+        for planted in [
+            vec![valid("a".repeat(MAX_WORKSPACE_LABEL_NAME_BYTES + 1))],
+            vec![{
+                let mut label = valid("Fat".into());
+                label
+                    .extra
+                    .insert("blob".into(), Value::String("x".repeat(64 * 1024)));
+                label
+            }],
+            many,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut reg, _wid) = registry_with_workspace(&dir);
+            reg.create_label("Old", "sky").unwrap();
+            write_json_atomic(&reg.labels_path(), &planted).unwrap();
+            reg.refresh_external().unwrap();
+            assert!(reg.is_frozen(), "planted over-cap catalog must freeze");
+            assert!(matches!(
+                reg.create_label("Other", "red"),
+                Err(AgentsError::WorkspaceLabelStorageUncertain)
+            ));
+            write_json_atomic(&reg.labels_path(), &[valid("Old".into())]).unwrap();
+            reg.create_label("Other", "red").unwrap();
+            assert!(!reg.is_frozen());
+        }
+    }
+
+    #[test]
+    fn label_catalog_full_refuses_create_with_resource_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, _wid) = registry_with_workspace(&dir);
+        let full: Vec<WorkspaceLabel> = (0..MAX_WORKSPACE_LABEL_CATALOG_ENTRIES)
+            .map(|i| WorkspaceLabel {
+                name: format!("label-{i}"),
+                color: "sky".into(),
+                extra: Map::new(),
+            })
+            .collect();
+        write_json_atomic(&reg.labels_path(), &full).unwrap();
+        reg.refresh_external().unwrap();
+        assert!(!reg.is_frozen(), "at-cap catalog is valid");
+        assert!(matches!(
+            reg.create_label("one-more", "red"),
+            Err(AgentsError::ResourceLimit(_))
+        ));
+        // A duplicate still reports already-exists, not full.
+        assert!(matches!(
+            reg.create_label("label-0", "red"),
+            Err(AgentsError::WorkspaceLabelAlreadyExists(_))
+        ));
+        // Delete frees a slot again.
+        reg.delete_label("label-0").unwrap();
+        reg.create_label("one-more", "red").unwrap();
     }
 }

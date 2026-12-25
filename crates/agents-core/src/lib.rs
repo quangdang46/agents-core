@@ -127,7 +127,8 @@ pub use tasks::{
 pub use timeline::{TimelineItem, TimelineKind};
 pub use workspace::{
     canonical_workspace_path, workspace_label_colors, workspace_wire_json, Project, Workspace,
-    WorkspaceKind, WorkspaceLabel,
+    WorkspaceKind, WorkspaceLabel, MAX_WORKSPACE_LABEL_CATALOG_ENTRIES,
+    MAX_WORKSPACE_LABEL_EXTRA_RETAINED_BYTES, MAX_WORKSPACE_LABEL_NAME_BYTES,
 };
 pub use workspace_git::{workspace_git_status, workspace_ignored_roots, WorkspaceGitStatus};
 pub use workspace_script::{
