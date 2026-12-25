@@ -4612,6 +4612,30 @@ impl AgentsCore {
         &self,
         provider_id: Option<&str>,
     ) -> Result<Vec<ProviderCatalogEntry>> {
+        let mut entries = Vec::new();
+        self.visit_provider_catalogs(provider_id, |entry| {
+            entries.push(entry);
+            true
+        })
+        .await?;
+        Ok(entries)
+    }
+
+    /// Visit provider catalog entries in listing order,
+    /// probing one chunk at a time (permits still bound
+    /// in-flight probes within the chunk); stops between
+    /// entries when `visit` returns false and never probes
+    /// later chunks, so a bounded caller (daemon
+    /// `provider.list`, MCP `list_providers`) does not
+    /// retain every catalog before refusing the frame.
+    pub async fn visit_provider_catalogs<F>(
+        &self,
+        provider_id: Option<&str>,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(ProviderCatalogEntry) -> bool,
+    {
         let listings: Vec<CatalogListing> = {
             let registry = self.inner.providers.read().await;
             let ids = match provider_id {
@@ -4669,40 +4693,50 @@ impl AgentsCore {
         // order regardless of completion order, diagnostics
         // riding each entry as before; diagnostic-only
         // entries probe nothing and take no permit.
-        let count = listings.len();
+        const CHUNK: usize = 24;
         let permits = Arc::new(Semaphore::new(MAX_PROVIDER_CATALOG_PROBES));
-        let mut probes = tokio::task::JoinSet::new();
-        for (index, listing) in listings.into_iter().enumerate() {
-            let permits = permits.clone();
-            probes.spawn(async move {
-                let _permit = if listing.client.is_some() {
-                    Some(
-                        permits
-                            .acquire_owned()
-                            .await
-                            .expect("catalog probe semaphore never closes"),
-                    )
-                } else {
-                    None
-                };
-                (index, catalog_entry(listing, catalog_timeout).await)
-            });
-        }
-        let mut slots: Vec<Option<ProviderCatalogEntry>> = (0..count).map(|_| None).collect();
-        while let Some(joined) = probes.join_next().await {
-            match joined {
-                Ok((index, entry)) => slots[index] = Some(entry),
-                // A panicking probe panics the caller, exactly
-                // as the sequential probe did — not a silently
-                // degraded entry.
-                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(error) => panic!("catalog probe task failed: {error}"),
+        let mut listings = listings.into_iter();
+        loop {
+            let chunk: Vec<CatalogListing> = listings.by_ref().take(CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let count = chunk.len();
+            let mut probes = tokio::task::JoinSet::new();
+            for (index, listing) in chunk.into_iter().enumerate() {
+                let permits = permits.clone();
+                probes.spawn(async move {
+                    let _permit = if listing.client.is_some() {
+                        Some(
+                            permits
+                                .acquire_owned()
+                                .await
+                                .expect("catalog probe semaphore never closes"),
+                        )
+                    } else {
+                        None
+                    };
+                    (index, catalog_entry(listing, catalog_timeout).await)
+                });
+            }
+            let mut slots: Vec<Option<ProviderCatalogEntry>> = (0..count).map(|_| None).collect();
+            while let Some(joined) = probes.join_next().await {
+                match joined {
+                    Ok((index, entry)) => slots[index] = Some(entry),
+                    // A panicking probe panics the caller, exactly
+                    // as the sequential probe did — not a silently
+                    // degraded entry.
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(error) => panic!("catalog probe task failed: {error}"),
+                }
+            }
+            for entry in slots {
+                if !visit(entry.expect("every catalog probe joined")) {
+                    return Ok(());
+                }
             }
         }
-        Ok(slots
-            .into_iter()
-            .map(|entry| entry.expect("every catalog probe joined"))
-            .collect())
+        Ok(())
     }
 
     /// Subscribe to all core events.

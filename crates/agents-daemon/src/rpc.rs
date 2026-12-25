@@ -6818,14 +6818,29 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            match ctx.core.provider_catalogs(provider_id.as_deref()).await {
-                Ok(providers) => send(
+            let mut rows = BoundedRows::new(
+                out,
+                ctx.global_inbound.clone(),
+                "provider.list",
+                request_id,
+                "providers",
+            );
+            let mut outcome = RowPush::Accepted;
+            match ctx
+                .core
+                .visit_provider_catalogs(provider_id.as_deref(), |entry| {
+                    outcome = rows.push(serde_json::to_value(entry).unwrap_or(Value::Null));
+                    outcome == RowPush::Accepted
+                })
+                .await
+            {
+                Ok(()) => settle_bounded_rows(
+                    rows,
+                    outcome,
                     out,
-                    rpc_response(
-                        "provider.list",
-                        request_id,
-                        json!({ "providers": providers }),
-                    ),
+                    "provider.list",
+                    request_id,
+                    "providers",
                 ),
                 Err(ref e @ agents_core::AgentsError::ProviderUnavailable(ref id)) => err(
                     out,
