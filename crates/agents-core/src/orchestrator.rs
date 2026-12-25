@@ -17118,6 +17118,28 @@ impl AgentsCore {
             .await
     }
 
+    /// Visit workspace labels one clone at a time from the
+    /// published snapshot; stops when `visit` returns
+    /// false, so the daemon's bounded `workspace.labels.list`
+    /// never clones the whole catalog before refusing.
+    pub async fn visit_workspace_labels<F>(&self, mut visit: F)
+    where
+        F: FnMut(WorkspaceLabel) -> bool,
+    {
+        let snapshot = self
+            .inner
+            .workspace_snapshot
+            .read()
+            .expect("workspace snapshot lock poisoned")
+            .snapshot
+            .clone();
+        for label in &snapshot.labels {
+            if !visit(label.clone()) {
+                break;
+            }
+        }
+    }
+
     pub async fn create_workspace_label(&self, name: &str, color: &str) -> Result<WorkspaceLabel> {
         self.create_workspace_label_gated(name, color, None).await
     }
