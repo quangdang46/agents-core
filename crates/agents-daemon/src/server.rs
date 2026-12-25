@@ -1077,6 +1077,7 @@ impl Daemon {
                 server_id: self.server_id.clone(),
                 registry: registry.clone(),
                 notifications: Mutex::new(NotificationState::default()),
+                agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
             })),
             Some(self.core.home().clone()),
         );
@@ -2528,11 +2529,22 @@ fn parse_notification_params(
 
 /// Host services exposed to plugins. Permission checks happen in
 /// `agents-plugins` before this is called.
+/// Serialized byte budget for one `host.agent.list`
+/// response (docs/plugins.md): rows are charged as the
+/// visit builds them and the visit stops at the budget,
+/// answering `resource_limit` instead of materializing a
+/// listing no plugin frame should carry. 64 MiB matches
+/// the daemon outbound frame budget.
+const MAX_HOST_AGENT_LIST_BYTES: usize = 64 * 1024 * 1024;
+
 struct DaemonPluginHost {
     core: AgentsCore,
     server_id: String,
     registry: SessionRegistry,
     notifications: Mutex<NotificationState>,
+    /// `host.agent.list` byte budget; tests inject a small
+    /// one to prove the early stop without a 64 MiB listing.
+    agent_list_byte_budget: usize,
 }
 
 impl DaemonPluginHost {
@@ -2672,13 +2684,45 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
             })),
             "host.agent.list" => {
                 let include_archived = parse_include_archived(_plugin_id, &params)?;
-                let agents: Vec<Value> = self
-                    .core
-                    .list_snapshots_async(include_archived, false)
-                    .await
-                    .iter()
-                    .map(agent_json)
-                    .collect();
+                // Rows are charged against the byte budget as
+                // the visit builds them (envelope included)
+                // and the visit stops at the bound: cloning
+                // every snapshot plus the full response first
+                // materialized far past any frame a plugin
+                // should receive.
+                let budget = self.agent_list_byte_budget;
+                let mut used = agents_core::serialized_len_capped(
+                    &json!({ "agents": Vec::<Value>::new() }),
+                    budget,
+                );
+                let mut agents: Vec<Value> = Vec::new();
+                let mut over_budget = used > budget;
+                if !over_budget {
+                    self.core
+                        .visit_agent_wire_rows(include_archived, false, |row| {
+                            let separator = usize::from(!agents.is_empty());
+                            let remaining = budget.saturating_sub(used + separator);
+                            let serialized = agents_core::serialized_len_capped(&row, remaining);
+                            if serialized > remaining {
+                                over_budget = true;
+                                return false;
+                            }
+                            used += separator + serialized;
+                            agents.push(row);
+                            true
+                        })
+                        .await;
+                }
+                if over_budget {
+                    return Err(agents_plugins::PluginError::Rpc {
+                        plugin: _plugin_id.to_string(),
+                        code: -32000,
+                        message: format!(
+                            "resource_limit: host.agent.list response exceeds \
+                             {budget} byte budget"
+                        ),
+                    });
+                }
                 Ok(json!({ "agents": agents }))
             }
             "host.notification.send" => {
@@ -3009,6 +3053,63 @@ mod bind_policy_tests {
         }
     }
 
+    #[tokio::test]
+    async fn host_agent_list_byte_budget_parity_and_resource_limit() {
+        use agents_plugins::PluginHost as _;
+        // Parity: visit rows equal the snapshot listing rows.
+        // Budget: a small injected budget stops the visit
+        // with a resource_limit error, never a partial list.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(std::sync::Arc::new(agents_providers::MockClient::new()))
+            .await;
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        core.create_agent(agents_core::provider::AgentSessionConfig {
+            provider: "mock".into(),
+            cwd,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let validity = agents_plugins::PluginGenerationValidity::from_predicate(|| true);
+        let host = DaemonPluginHost {
+            core: core.clone(),
+            server_id: "test-server".to_string(),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            notifications: Mutex::new(NotificationState::default()),
+            agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+        };
+        let listed = host
+            .handle("p", "host.agent.list", json!({}), validity.clone())
+            .await
+            .unwrap();
+        let expected: Vec<Value> = core
+            .list_snapshots_async(false, false)
+            .await
+            .iter()
+            .map(agent_json)
+            .collect();
+        assert_eq!(listed["agents"], json!(expected));
+        let small = DaemonPluginHost {
+            agent_list_byte_budget: 64,
+            ..host
+        };
+        let err = small
+            .handle("p", "host.agent.list", json!({}), validity)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                agents_plugins::PluginError::Rpc { code: -32000, ref message, .. }
+                    if message.starts_with("resource_limit: ")
+            ),
+            "{err}"
+        );
+        core.stop().await.unwrap();
+    }
+
     #[test]
     fn notification_field_caps_reject_oversized_with_invalid_params() {
         // At each cap: accepted.
@@ -3136,6 +3237,7 @@ mod bind_policy_tests {
             server_id: "test-server".to_string(),
             registry,
             notifications: Mutex::new(NotificationState::default()),
+            agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
         });
         let params = json!({ "title": "Build done", "dedupeKey": "build-1" });
         let current = Arc::new(AtomicBool::new(true));

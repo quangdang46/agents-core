@@ -16831,10 +16831,25 @@ impl AgentsCore {
             .await
     }
 
+    /// Visit plain workspace wire rows in listing order,
+    /// chunked like [`Self::visit_workspace_descriptors_filtered`]
+    /// but without `forgeWeb` derivation (no git subprocess
+    /// per workspace): the MCP `list_workspaces` shape.
+    pub async fn visit_workspace_wire_rows_filtered<F>(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+        visit: F,
+    ) -> bool
+    where
+        F: FnMut(serde_json::Value) -> bool + Send,
+    {
+        self.visit_workspace_rows_filtered(include_archived, include_background, false, visit)
+            .await
+    }
+
     /// [`Self::visit_workspace_descriptors_filtered`] with
-    /// optional `forgeWeb` derivation: the plain wire-row
-    /// shape (no git subprocess per workspace) is what MCP
-    /// `list_workspaces` serves.
+    /// optional `forgeWeb` derivation.
     pub(crate) async fn visit_workspace_rows_filtered<F>(
         &self,
         include_archived: bool,
@@ -19030,7 +19045,13 @@ impl AgentsCore {
             let Some(schedule) = self.get_schedule(&id).await else {
                 continue;
             };
-            if !visit(crate::schedule::schedule_wire_json(&schedule)) {
+            let mut row = crate::schedule::schedule_wire_json(&schedule);
+            // Effective count (legacy records seed from
+            // retained history), not the raw stored counter:
+            // the MCP schedule_list shape, now shared by every
+            // visitor instead of patched up per surface.
+            row["totalRuns"] = serde_json::json!(schedule.run_count());
+            if !visit(row) {
                 return false;
             }
         }
@@ -25172,7 +25193,11 @@ mod schedule_safety_tests {
             .list_schedules()
             .await
             .iter()
-            .map(crate::schedule::schedule_wire_json)
+            .map(|schedule| {
+                let mut row = crate::schedule::schedule_wire_json(schedule);
+                row["totalRuns"] = serde_json::json!(schedule.run_count());
+                row
+            })
             .collect();
         let mut visited = Vec::new();
         let complete = core
