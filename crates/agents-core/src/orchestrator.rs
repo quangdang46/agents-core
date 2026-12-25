@@ -2746,31 +2746,41 @@ fn schedules_disk_fingerprint(dir: &Path) -> u64 {
             return hash;
         }
     };
-    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    // Streaming commutative combine: no collect/sort, and an
+    // over-cap directory still changes fingerprint on any
+    // add/remove/edit (per-file hash XOR + count).
+    let mut combined: u64 = 0;
+    let mut count: u64 = 0;
     for entry in entries {
-        match entry {
-            Ok(entry) => {
-                if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
-                    names.push(entry.file_name());
-                }
-            }
-            Err(_) => mix(&mut hash, b"unreadable-entry"),
+        let Ok(entry) = entry else {
+            combined ^= 0x9e37_79b9_7f4a_7c15;
+            continue;
+        };
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
         }
-    }
-    names.sort();
-    for name in &names {
+        count += 1;
+        let mut file_hash: u64 = 0xcbf2_9ce4_8422_2325;
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            mix(&mut hash, name.as_os_str().as_bytes());
+            mix(&mut file_hash, entry.file_name().as_os_str().as_bytes());
         }
         #[cfg(not(unix))]
-        mix(&mut hash, name.to_string_lossy().as_bytes());
-        // `metadata` follows symlinks, like the loader's read.
-        match std::fs::metadata(dir.join(name)) {
-            Ok(meta) => mix_stat_fingerprint(&mut hash, &meta),
-            Err(_) => mix(&mut hash, b"absent"),
+        mix(
+            &mut file_hash,
+            entry.file_name().to_string_lossy().as_bytes(),
+        );
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) => mix_stat_fingerprint(&mut file_hash, &meta),
+            Err(_) => mix(&mut file_hash, b"absent"),
         }
+        combined ^= file_hash.rotate_left(17);
+    }
+    hash ^= combined;
+    mix(&mut hash, &count.to_le_bytes());
+    if count as usize > MAX_SCHEDULES {
+        mix(&mut hash, b"over-cap");
     }
     hash
 }
@@ -18504,6 +18514,10 @@ impl AgentsCore {
                         // baseline, so listings report the
                         // effective state; the next persist writes
                         // it back.
+                        if map.len() >= MAX_SCHEDULES {
+                            eprintln!("warning: skipping schedule file {}: schedule cap {MAX_SCHEDULES} reached", entry.path().display());
+                            continue;
+                        }
                         schedule.normalize_loaded_history();
                         let from = schedule.baseline();
                         schedule.refresh_completion(from);
@@ -24286,7 +24300,7 @@ mod schedule_safety_tests {
              the scan is not exercising the blocking pool"
         );
         load.await.unwrap().unwrap();
-        assert_eq!(core.list_schedules().await.len(), COUNT);
+        assert_eq!(core.list_schedules().await.len(), MAX_SCHEDULES);
     }
 
     #[tokio::test]
