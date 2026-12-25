@@ -9210,7 +9210,12 @@ for line in sys.stdin:
         // registration lands in `Failed` with last-known
         // declarations retained). Generation 3 is healthy.
         let dir = write_plugin("usage-crash-initfail", &["daemon.read"]);
-        let manager = PluginManager::new(None, None);
+        let mut manager = PluginManager::new(None, None);
+        // Inject a tiny restart backoff: the second respawn
+        // waits base (200ms in production) after the first,
+        // and a fixed sleep past it flaked under load.
+        manager.restart_backoff_base = Duration::from_millis(5);
+        manager.restart_backoff_cap = Duration::from_millis(5);
         manager.start_plugin(dir.path(), None).await.unwrap();
         assert_eq!(spawn_count(&dir), 1);
         assert!(manager
@@ -9237,10 +9242,23 @@ for line in sys.stdin:
         assert_eq!(manager.list().await[0].status, PluginStatus::Failed);
 
         // Failed (not stopped/terminal) also respawns from
-        // last-known on the next authorized list. Wait out the
-        // auto-restart backoff between respawn attempts.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+        // last-known on the next authorized list. Condition-
+        // wait on the spawn count instead of sleeping out the
+        // backoff: a list inside the backoff window returns
+        // an error entry and spawns nothing, so retrying is
+        // safe until generation 3 lands.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reports = loop {
+            let reports = manager.list_usage_reports(&perms(&["daemon.read"])).await;
+            if spawn_count(&dir) == 3 {
+                break reports;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "failed plugin never respawned: {reports:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!(reports[0]["usedPercent"], 42, "{reports:?}");
         assert_eq!(reports[0]["pluginId"], "test-plugin");
