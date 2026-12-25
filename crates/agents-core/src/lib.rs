@@ -52,7 +52,7 @@ pub mod hosts;
 pub mod ids;
 pub mod line_reader;
 pub mod orchestrator;
-pub mod parse_budget;
+pub use agents_js::parse_budget;
 pub mod plugins;
 pub mod provider;
 pub mod redact;

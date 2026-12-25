@@ -1793,6 +1793,15 @@ impl StagedTimelineReplace<'_> {
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let (seq, row_json): (i64, String) = (row.get(0)?, row.get(1)?);
+                // Re-parse of staged rows pays the shared parse
+                // budget too; refusal rolls the replace back.
+                let _parse_guard = agents_js::parse_budget::shared_parse_budget()
+                    .try_acquire_json(row_json.as_bytes())
+                    .ok_or_else(|| {
+                        TimelineError::Message(
+                            "staged timeline row exceeds the shared JSON parse budget".into(),
+                        )
+                    })?;
                 let source: Value = serde_json::from_str(&row_json).map_err(|e| {
                     TimelineError::Message(format!("corrupt staged timeline row JSON: {e}"))
                 })?;
