@@ -53,6 +53,25 @@ pub fn aggregate_checks(checks: &[NormalizedCheck]) -> &'static str {
     "success"
 }
 
+/// Field caps for forge payloads: CLI stdout is capped at
+/// 8MiB, but one remote-controlled field could still echo
+/// megabytes into every facts/view response. Truncation is
+/// char-boundary safe and marked.
+pub(crate) fn cap_field(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+pub(crate) fn cap_opt(value: &Option<String>, max: usize) -> Option<String> {
+    value.as_deref().map(|v| cap_field(v, max))
+}
+
 /// Injectable forge CLI runner (argv only, never a shell).
 pub type ForgeCliRunner = Arc<dyn Fn(&[String]) -> crate::Result<String> + Send + Sync>;
 /// Same, in a working directory (checkout).
