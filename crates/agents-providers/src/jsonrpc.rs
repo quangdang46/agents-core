@@ -30,6 +30,8 @@ use agents_core::parse_budget::{ParseBudget, ParseGuard};
 use agents_core::{AgentsError, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::BufReader;
@@ -113,6 +115,13 @@ pub struct JsonRpcTransport {
     /// later sends refuse instead of appending to the partial
     /// frame, and the child group is already killed.
     write_poisoned: Arc<AtomicBool>,
+    /// Test-only synchronization: sends waiting on the stdin
+    /// lock / writes started under it, so abort tests poll a
+    /// condition instead of sleeping a fixed window.
+    #[cfg(test)]
+    stdin_waiters: AtomicUsize,
+    #[cfg(test)]
+    writes_started: AtomicUsize,
     detached: Arc<Semaphore>,
     /// Bounded stderr tail of the child (see
     /// `process::stderr_suffix`): process-ended errors append
@@ -191,6 +200,10 @@ impl JsonRpcTransport {
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             write_poisoned: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            stdin_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            writes_started: AtomicUsize::new(0),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             stderr_tail,
             _child: Arc::new(Mutex::new(Some(child))),
@@ -713,7 +726,13 @@ impl JsonRpcTransport {
                 "stdin poisoned by a cancelled write",
             ));
         }
+        #[cfg(test)]
+        self.stdin_waiters.fetch_add(1, Ordering::SeqCst);
         let mut stdin = self.stdin.lock().await;
+        #[cfg(test)]
+        self.stdin_waiters.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(test)]
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         if self.write_poisoned.load(Ordering::SeqCst) {
             return Err(AgentsError::provider(
                 &self.label,
@@ -1056,8 +1075,13 @@ done
             let transport = transport.clone();
             tokio::spawn(async move { transport.request("echo", json!({ "pad": big })).await })
         };
-        // Let the large write park on the stdin lock.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Large write started (and parks: child floods before
+        // reading stdin).
+        wait_until(
+            || transport.writes_started.load(Ordering::SeqCst) >= 1,
+            "large write started",
+        )
+        .await;
         // Detached respond must not wait for the lock.
         transport.respond_detached(json!(999), json!({ "decision": "decline" }));
         // Drain the flood; the child then reads stdin.
@@ -1096,6 +1120,16 @@ done
             "pending never reached {want}: {}",
             transport.pending.lock().unwrap().len()
         );
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+        for _ in 0..1000 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("condition never reached: {what}");
     }
 
     #[tokio::test]
@@ -1167,7 +1201,6 @@ done
             }));
         }
         wait_pending(&transport, crate::MAX_PENDING_REQUESTS).await;
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             transport.request("echo", json!({})),
@@ -1208,9 +1241,12 @@ done
         let (transport, mut incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
             .await
             .unwrap();
-        // Let the flood fill the queue; it must stop at capacity.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert_eq!(incoming.len(), crate::TRANSPORT_INCOMING_CAPACITY);
+        // Flood fills the queue and stops at capacity.
+        wait_until(
+            || incoming.len() == crate::TRANSPORT_INCOMING_CAPACITY,
+            "incoming queue at capacity",
+        )
+        .await;
         // Drain concurrently with the request: all flood
         // notifications arrive (none dropped) and the response
         // behind them resolves.
@@ -1431,8 +1467,13 @@ for line in sys.stdin:
             let transport = transport.clone();
             tokio::spawn(async move { transport.notify("big", json!({ "pad": big })).await })
         };
-        // Let the large write park on the full stdin pipe.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Large write started and parks on the full pipe
+        // (hang request was write 1).
+        wait_until(
+            || transport.writes_started.load(Ordering::SeqCst) >= 2,
+            "large write started",
+        )
+        .await;
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
         assert!(transport.write_poisoned.load(Ordering::SeqCst));
@@ -1472,12 +1513,20 @@ for line in sys.stdin:
             let transport = transport.clone();
             tokio::spawn(async move { transport.notify("big", json!({ "pad": big })).await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until(
+            || transport.writes_started.load(Ordering::SeqCst) >= 1,
+            "large write started",
+        )
+        .await;
         let queued = {
             let transport = transport.clone();
             tokio::spawn(async move { transport.notify("queued", json!({})).await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until(
+            || transport.stdin_waiters.load(Ordering::SeqCst) >= 1,
+            "queued send waiting on stdin lock",
+        )
+        .await;
         queued.abort();
         assert!(queued.await.unwrap_err().is_cancelled());
         assert!(
