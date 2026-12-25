@@ -1916,6 +1916,44 @@ fn settle_bounded_rows(
     }
 }
 
+/// Answer a label mutation (`workspace.labels.create/update/
+/// delete`): `{label, labels}` with the whole catalog, built
+/// row by row through [`BoundedRows`] + `visit_workspace_labels`
+/// like `workspace.labels.list` (loop 69), instead of cloning
+/// the whole catalog (`list_workspace_labels`) plus a full
+/// `Value` tree before `send`'s capped writer could refuse it.
+/// The mutated `label` rides as the envelope extra, so its
+/// serialized bytes are charged before any row is built.
+async fn send_label_mutation_response(
+    ctx: &RpcContext,
+    out: &Out,
+    rpc_name: &str,
+    request_id: Option<&str>,
+    label: agents_core::WorkspaceLabel,
+) {
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "label".to_string(),
+        serde_json::to_value(&label).unwrap_or(Value::Null),
+    );
+    let mut rows = BoundedRows::new_with_extra(
+        out,
+        ctx.global_inbound.clone(),
+        rpc_name,
+        request_id,
+        "labels",
+        extra,
+    );
+    let mut outcome = RowPush::Accepted;
+    ctx.core
+        .visit_workspace_labels(|label| {
+            outcome = rows.push(serde_json::to_value(label).unwrap_or(Value::Null));
+            outcome == RowPush::Accepted
+        })
+        .await;
+    settle_bounded_rows(rows, outcome, out, rpc_name, request_id, "labels");
+}
+
 fn close(out: &Out, code: u16, reason: &str) {
     let _ = out.send(Outbound::Close(code, reason.to_string()));
 }
@@ -9375,17 +9413,16 @@ async fn dispatch_admitted_inner(
                 ))
             });
             match outcome {
-                Ok(label) => send(
-                    out,
-                    rpc_response(
+                Ok(label) => {
+                    send_label_mutation_response(
+                        ctx,
+                        out,
                         "workspace.labels.create",
                         request_id,
-                        json!({
-                            "label": label,
-                            "labels": ctx.core.list_workspace_labels().await,
-                        }),
-                    ),
-                ),
+                        label,
+                    )
+                    .await
+                }
                 Err(e) => {
                     workspace_label_rpc_error(out, request_id, "workspace_labels_create_failed", &e)
                 }
@@ -9447,17 +9484,16 @@ async fn dispatch_admitted_inner(
                 ))
             });
             match outcome {
-                Ok(label) => send(
-                    out,
-                    rpc_response(
+                Ok(label) => {
+                    send_label_mutation_response(
+                        ctx,
+                        out,
                         "workspace.labels.update",
                         request_id,
-                        json!({
-                            "label": label,
-                            "labels": ctx.core.list_workspace_labels().await,
-                        }),
-                    ),
-                ),
+                        label,
+                    )
+                    .await
+                }
                 Err(e) => {
                     workspace_label_rpc_error(out, request_id, "workspace_labels_update_failed", &e)
                 }
@@ -9494,17 +9530,16 @@ async fn dispatch_admitted_inner(
                 ))
             });
             match outcome {
-                Ok(label) => send(
-                    out,
-                    rpc_response(
+                Ok(label) => {
+                    send_label_mutation_response(
+                        ctx,
+                        out,
                         "workspace.labels.delete",
                         request_id,
-                        json!({
-                            "label": label,
-                            "labels": ctx.core.list_workspace_labels().await,
-                        }),
-                    ),
-                ),
+                        label,
+                    )
+                    .await
+                }
                 Err(e) => {
                     workspace_label_rpc_error(out, request_id, "workspace_labels_delete_failed", &e)
                 }
