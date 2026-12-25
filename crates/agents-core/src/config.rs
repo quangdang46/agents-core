@@ -1087,10 +1087,45 @@ pub struct DaemonConfig {
     pub agents: AgentsSettings,
     #[serde(default, alias = "plugins_enabled")]
     pub plugins_enabled: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_plugins_capped"
+    )]
     pub plugins: BTreeMap<String, PluginSourceConfig>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Configured-plugin count cap: each enabled entry retains a
+/// `PluginProcess` (failed entries included), so an unbounded
+/// map in a 4MiB config retained ~10^5 processes at startup.
+/// Ids validate with the manifest rule here too — a MiB id
+/// was retained as map key, directory path, and list row.
+pub const MAX_CONFIGURED_PLUGINS: usize = 256;
+
+fn deserialize_plugins_capped<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, PluginSourceConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let plugins = BTreeMap::<String, PluginSourceConfig>::deserialize(deserializer)?;
+    if plugins.len() > MAX_CONFIGURED_PLUGINS {
+        return Err(serde::de::Error::custom(format!(
+            "config.json plugins exceeds {MAX_CONFIGURED_PLUGINS} entries ({} configured)",
+            plugins.len()
+        )));
+    }
+    for id in plugins.keys() {
+        if !crate::plugins::is_valid_plugin_id(id) {
+            let echo: String = id.chars().take(64).collect();
+            return Err(serde::de::Error::custom(format!(
+                "config.json plugin id '{echo}' is invalid"
+            )));
+        }
+    }
+    Ok(plugins)
 }
 
 fn daemon_config_version() -> u32 {
@@ -1827,5 +1862,20 @@ mod tests {
         }))
         .unwrap();
         assert!(clean.typo_keys().is_empty());
+    }
+    #[test]
+    fn configured_plugins_capped_and_ids_validated() {
+        let mut plugins = serde_json::Map::new();
+        for i in 0..=MAX_CONFIGURED_PLUGINS {
+            plugins.insert(format!("p{i}"), serde_json::json!({}));
+        }
+        let err = serde_json::from_value::<DaemonConfig>(serde_json::json!({ "plugins": plugins }))
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let err = serde_json::from_value::<DaemonConfig>(
+            serde_json::json!({ "plugins": { "Bad Id": {} } }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
     }
 }
