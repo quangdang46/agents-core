@@ -6,6 +6,28 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 65 (2026-12-25, 7 units + docs, stacked on main
+  `e669d72` PR #830; loop 64 merged PR #821-#830, real
+  4-provider gate PASS on its head via OpenRouter
+  `recursive/flint-v1.1:free` before the remainder shipped):
+  plugin declared sets are Arc-shared instead of deep-cloned
+  per authorize call; MCP/plugin error echoes are capped
+  (8 KiB MCP, unknown-key lists truncated, failed-plugin
+  last_error bounded at seed); the skills managed-files
+  manifest migrates to `.agents-managed-files.json` with
+  legacy `.paseo-managed-files.json` read-fallback and
+  removal on sync/retire; file-observer ignored roots are
+  count/byte capped fail-closed; schedule load enforces
+  MAX_SCHEDULES and its disk fingerprint streams a
+  commutative combine instead of collect+sort; internal
+  names go agents-primary (`agents-core.db` errors,
+  `agents-skills-transaction` owner with legacy accepted);
+  CORS origins capped at 256 with HashSet dedup and the
+  bundled-skills list is capped. Backlog: RPC abort
+  counters/hang-guard, JSONL migration parse charge,
+  registry scan cap (owner over-cap call), plugin-startup
+  deflake residual, external fingerprint streaming, plus
+  the unchanged owner/design/external list.
 - Loop 64 (2026-12-25, 9 units + this docs unit, stacked on
   main `8cb5ea0`): CI deflakes first — mirror-budget row
   timestamps are pinned so retained-byte totals stop depending
