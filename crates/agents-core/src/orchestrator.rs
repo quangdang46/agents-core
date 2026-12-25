@@ -10226,7 +10226,28 @@ impl AgentsCore {
         // instead of recorded: it is exactly the flood the budget
         // refused to keep buffering.
         if turn_abort.is_none() {
-            while let Ok(event) = rx.try_recv() {
+            // The drain counts toward the same cumulative
+            // total budget as the main loop: `select!` may
+            // take the provider-done branch while a flood
+            // is still queued, and draining it uncounted
+            // settled the turn clean past the cap (the
+            // paced-flood flake, loops 63/64/68).
+            while let Ok((event, event_bytes)) = rx.try_recv_counted() {
+                turn_events = turn_events.saturating_add(1);
+                turn_bytes = turn_bytes.saturating_add(event_bytes);
+                if turn_events > turn_limits.max_turn_events
+                    || turn_bytes > turn_limits.max_turn_bytes
+                {
+                    turn_abort = Some((
+                        "turn_total_budget_exceeded",
+                        format!(
+                            "turn total budget exceeded ({} events / {} bytes appended); provider turn aborted",
+                            turn_limits.max_turn_events,
+                            turn_limits.max_turn_bytes,
+                        ),
+                    ));
+                    break;
+                }
                 let outputs = coalescer.handle(id, event);
                 self.process_stream_outputs(
                     id,
@@ -10262,6 +10283,16 @@ impl AgentsCore {
                 Ok(r) => r,
                 Err(e) => Err(AgentsError::Other(format!("provider task failed: {e}"))),
             });
+        }
+        if let Some((_, abort_message)) = &turn_abort {
+            if matches!(run_outcome, Some(Ok(_))) {
+                // Drain-detected abort: the provider already
+                // returned Ok, but its queued stream crossed
+                // the total budget; settle as the abort, not
+                // a clean completion, and evict below.
+                turn_guard.mark_session_unusable();
+                run_outcome = Some(Err(AgentsError::Other(abort_message.clone())));
+            }
         }
         turn_guard.mark_provider_finished();
         // The provider run is over: free the gate slot
@@ -32796,6 +32827,7 @@ mod turn_event_budget_tests {
     struct PacedSession {
         index: usize,
         events: usize,
+        burst: bool,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
@@ -32830,7 +32862,9 @@ mod turn_event_budget_tests {
                         timestamp: None,
                         turn_metrics: None,
                     });
-                    tokio::task::yield_now().await;
+                    if !self.burst {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
             Ok(AgentRunResult {
@@ -32895,6 +32929,7 @@ mod turn_event_budget_tests {
     struct PacedClient {
         sessions: Arc<AtomicUsize>,
         events: usize,
+        burst: bool,
         flags: crate::provider::AgentCapabilityFlags,
     }
 
@@ -32911,6 +32946,7 @@ mod turn_event_budget_tests {
             Ok(Arc::new(PacedSession {
                 index,
                 events: self.events,
+                burst: self.burst,
                 flags: self.flags.clone(),
             }))
         }
@@ -32937,6 +32973,7 @@ mod turn_event_budget_tests {
         core.register_provider(Arc::new(PacedClient {
             sessions: sessions.clone(),
             events: 200,
+            burst: false,
             flags: Default::default(),
         }))
         .await;
@@ -32971,6 +33008,53 @@ mod turn_event_budget_tests {
             "{last_error}"
         );
         // Core stays alive: the next turn completes.
+        let result = core.run_agent(&record.id, "again").await.unwrap();
+        assert_eq!(result.final_text, "ok");
+        core.stop().await.unwrap();
+    }
+
+    /// Burst variant: the provider queues the whole flood
+    /// and returns before the consumer counts it, so the
+    /// post-return drain is what must trip the total
+    /// budget (deterministic pre-fix failure shape).
+    #[tokio::test]
+    async fn turn_total_budget_aborts_burst_flood_in_drain() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.register_provider(Arc::new(PacedClient {
+            sessions: sessions.clone(),
+            events: 200,
+            burst: true,
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(
+            MAX_CONCURRENT_TURNS,
+            50,
+            MAX_TURN_BYTES,
+            TURN_IDLE_DEADLINE_MS,
+        );
+        let record = core
+            .create_agent(AgentSessionConfig {
+                provider: "mock".into(),
+                cwd: home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            core.run_agent(&record.id, "burst"),
+        )
+        .await
+        .expect("total-budget abort must end the turn")
+        .unwrap();
+        assert_ne!(result.final_text, "ok");
+        assert_eq!(result.code.as_deref(), Some("turn_total_budget_exceeded"));
+        let snapshot = core.snapshot(&record.id).unwrap();
+        assert_eq!(snapshot.record.last_status, AgentStatus::Error);
         let result = core.run_agent(&record.id, "again").await.unwrap();
         assert_eq!(result.final_text, "ok");
         core.stop().await.unwrap();
