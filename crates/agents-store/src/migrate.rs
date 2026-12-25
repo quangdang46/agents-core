@@ -34,9 +34,11 @@ use crate::error::StoreError;
 use crate::timeline::TimelineStore as _;
 use crate::timeline_backend::{StagedTimelineReplace, TimelineScope};
 use crate::SqliteStore;
+use agents_js::parse_budget::{shared_parse_budget, ParseBudget};
 use serde_json::{Map, Value};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Per-line cap for migration reads (loader parity:
 /// `agents-core` stdio line cap; store cannot depend on core).
@@ -141,6 +143,15 @@ fn stream_jsonl_to_staging(
     path: &Path,
     staging: &mut StagedTimelineReplace<'_>,
 ) -> Result<usize, StoreError> {
+    stream_jsonl_to_staging_budgeted(file, path, staging, &shared_parse_budget())
+}
+
+fn stream_jsonl_to_staging_budgeted(
+    file: std::fs::File,
+    path: &Path,
+    staging: &mut StagedTimelineReplace<'_>,
+    budget: &Arc<ParseBudget>,
+) -> Result<usize, StoreError> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let mut lines_read = 0;
     let mut index = 0usize;
@@ -170,6 +181,17 @@ fn stream_jsonl_to_staging(
             continue;
         }
         lines_read += 1;
+        // Charge parse expansion against the shared budget
+        // before parsing (number-dense line expands many x);
+        // guard held until the row is staged. Refusal drops
+        // staging, existing scope untouched, marker retries.
+        let _parse_guard = budget.try_acquire_json(line.as_bytes()).ok_or_else(|| {
+            StoreError::Message(format!(
+                "line {} of {} exceeds the shared JSON parse budget",
+                index,
+                path.display()
+            ))
+        })?;
         let item: Value = serde_json::from_str(&line).map_err(|e| {
             StoreError::Message(format!(
                 "invalid JSON on line {} of {}: {e}",
@@ -313,6 +335,29 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].agent_id, "agent-1");
         assert!(store.head("").unwrap().is_none());
+    }
+
+    #[test]
+    fn migration_dense_line_refused_by_parse_budget_scope_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dense = format!(
+            "{{\"seq\":1,\"type\":\"system\",\"x\":[{}0]}}",
+            "0,".repeat(8192)
+        );
+        let path = write_jsonl(dir.path(), "agent-1", &[&dense]);
+        let store = SqliteStore::open_in_memory().unwrap();
+        let budget = ParseBudget::new(64 * 1024);
+        let mut staging = store.timeline_backend().begin_staged_replace().unwrap();
+        let file = agents_fs::regular_file::open_regular_file(&path).unwrap();
+        let err = stream_jsonl_to_staging_budgeted(file, &path, &mut staging, &budget).unwrap_err();
+        assert!(err.to_string().contains("parse budget"), "{err}");
+        drop(staging);
+        assert_eq!(budget.used_bytes(), 0, "guard released on refusal");
+        assert!(store.head("agent-1").unwrap().is_none());
+        assert_eq!(staging_table_count(&store), 0);
+        // Retry with room succeeds: refusal is not sticky.
+        let report = migrate_jsonl_file(&path, &store, "agent-1").unwrap();
+        assert_eq!(report.rows_imported, 1);
     }
 
     #[test]
