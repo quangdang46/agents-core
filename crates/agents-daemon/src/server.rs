@@ -1011,10 +1011,14 @@ impl Daemon {
             .unwrap_or(HostnamesConfig::Undefined);
         let hostnames = merge_hostnames(&[file_hostnames, env_hostnames, override_hostnames]);
         let mut allowed_origins: Vec<String> = Vec::new();
+        let mut seen_origins: std::collections::HashSet<String> = Default::default();
         let mut push_origins = |entries: &[String]| {
             for entry in entries {
+                if allowed_origins.len() >= 256 {
+                    break;
+                }
                 if let Some(normalized) = normalize_allowed_origin(entry) {
-                    if !allowed_origins.contains(&normalized) {
+                    if seen_origins.insert(normalized.clone()) {
                         allowed_origins.push(normalized);
                     }
                 }
