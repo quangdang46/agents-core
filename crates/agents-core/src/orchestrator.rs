@@ -7835,8 +7835,9 @@ impl AgentsCore {
     /// counter is dirty: the re-sync heals it). Anything else
     /// — legacy fingerprints, mixed held, dispatching rows —
     /// is dirty and takes the re-sync, which rewrites/heals
-    /// exactly those rows. Depth/byte caps are not checked:
-    /// a grandfathered over-cap queue verifies and restores
+    /// exactly those rows. Admission depth/byte caps are not
+    /// checked here: a grandfathered queue over those (but
+    /// under the restore precheck caps) verifies and restores
     /// like any other, and its dirty re-sync is same-size,
     /// which the store allows.
     #[cfg(feature = "sqlite")]
@@ -7873,6 +7874,14 @@ impl AgentsCore {
                         ActiveTurnBehavior::Queue => None,
                     }
         })
+    }
+
+    /// Restore precheck predicate: strictly past either cap
+    /// freezes; boundary values restore normally.
+    #[cfg(feature = "sqlite")]
+    fn restore_queue_exceeds_caps(row_count: i64, stored_bytes: i64) -> bool {
+        row_count > agents_store::MAX_RESTORE_QUEUE_ROWS
+            || stored_bytes > agents_store::MAX_RESTORE_QUEUE_STORED_BYTES
     }
 
     /// Restore persisted queues into memory at startup; returns
@@ -7966,6 +7975,32 @@ impl AgentsCore {
                     // gone, so the counter row goes too (loop
                     // 59 L1) instead of leaking per churned id.
                     self.delete_queue_recipient_logged(&agent_id).await;
+                    continue;
+                }
+                // Restore precheck on the light summary, before
+                // any payload loads: a queue past the row/byte
+                // caps (only a foreign/corrupt writer or a
+                // grandfathered store can hold one — admission
+                // caps far below) freezes this agent fail-closed
+                // exactly like a corrupt row: rows preserved, no
+                // admission/persist/dispatch, siblings restore.
+                // Boundary values themselves restore normally.
+                if Self::restore_queue_exceeds_caps(summary.row_count, summary.stored_bytes) {
+                    eprintln!(
+                        "error: persisted queue for agent {agent_id} exceeds restore caps \\
+                         ({} rows, {} stored bytes); that agent's queue persistence frozen, \\
+                         persisted rows preserved",
+                        summary.row_count, summary.stored_bytes
+                    );
+                    self.freeze_queue_agent(
+                        &agent_id,
+                        format!(
+                            "persisted queue exceeds restore caps ({} rows, {} stored bytes)",
+                            summary.row_count, summary.stored_bytes
+                        ),
+                    )
+                    .await;
+                    self.inner.queues.lock().await.remove(&agent_id);
                     continue;
                 }
                 let loaded = {
@@ -25709,6 +25744,203 @@ mod start_mode_tests {
         let rows = ensured.store.queue_store().list_all().unwrap();
         assert_eq!(rows.len(), 2, "persisted rows preserved: {rows:?}");
         assert!(rows.iter().any(|r| r.id == "corrupt-row"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn restore_precheck_freezes_over_cap_recipient_preserving_rows_and_sibling() {
+        // Boundary predicate: exactly at either cap restores,
+        // one past either freezes.
+        assert!(!AgentsCore::restore_queue_exceeds_caps(
+            agents_store::MAX_RESTORE_QUEUE_ROWS,
+            agents_store::MAX_RESTORE_QUEUE_STORED_BYTES
+        ));
+        assert!(AgentsCore::restore_queue_exceeds_caps(
+            agents_store::MAX_RESTORE_QUEUE_ROWS + 1,
+            0
+        ));
+        assert!(AgentsCore::restore_queue_exceeds_caps(
+            0,
+            agents_store::MAX_RESTORE_QUEUE_STORED_BYTES + 1
+        ));
+
+        // Plant held rows seq 2..=last for the seeded agent
+        // (seed_home already queued seq 1) straight in SQL, the
+        // way a foreign/corrupt writer would leave them.
+        fn plant_rows(home: &std::path::Path, agent_id: &str, last_seq: i64) {
+            let ensured = crate::store::ensure_sqlite_store(home).unwrap();
+            ensured
+                .store
+                .queue_store()
+                .connection()
+                .execute_batch(&format!(
+                    "WITH RECURSIVE n(x) AS (SELECT 2 UNION ALL SELECT x + 1 FROM n \
+                      WHERE x < {last_seq}) \
+                     INSERT INTO agent_message_queue_items \
+                       (recipient_id, id_json, seq, enqueued_at, text_json, \
+                        attachments_json, source_json, session_mode_json, \
+                        provider_switch_json, unarchive, \
+                        clear_pending_permissions, urgency, held, state, \
+                        dispatch_attempted_at, fingerprint_json) \
+                     SELECT '{agent_id}', '\"planted-' || x || '\"', x, \
+                            '2026-12-25T00:00:00Z', '\"x\"', '[]', NULL, NULL, \
+                            NULL, 0, 0, NULL, 1, 'queued', NULL, NULL FROM n; \
+                     UPDATE agent_message_queue_items SET held = 1 \
+                      WHERE recipient_id = '{agent_id}'; \
+                     UPDATE agent_message_queue_recipients \
+                        SET next_seq = {next} WHERE recipient_id = '{agent_id}';",
+                    next = last_seq + 1
+                ))
+                .unwrap();
+        }
+
+        // Over the row cap: frozen, rows preserved, sibling ok.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let seeded = seed_home(home.path());
+            let registry = AgentRegistry::new(home.path().to_path_buf());
+            registry
+                .insert(AgentRecord::new(
+                    "sibling-agent".into(),
+                    "mock".into(),
+                    home.path().to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+            {
+                let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+                ensured
+                    .store
+                    .queue_store()
+                    .enqueue(agents_store::EnqueueStoreInput {
+                        id: "sibling-1".into(),
+                        recipient_id: "sibling-agent".into(),
+                        enqueued_at: Utc::now().to_rfc3339(),
+                        text: "sibling".into(),
+                        attachments: serde_json::json!([]),
+                        source: None,
+                        session_mode: None,
+                        provider_switch: None,
+                        unarchive: false,
+                        clear_pending_permissions: false,
+                        urgency: None,
+                        held: true,
+                        fingerprint: None,
+                        insert_before_id: None,
+                    })
+                    .unwrap();
+            }
+            plant_rows(
+                home.path(),
+                &seeded.agent_id,
+                agents_store::MAX_RESTORE_QUEUE_ROWS + 1,
+            );
+            let (core, _sessions, _turns) = counting_core(home.path()).await;
+            core.start_with_mode(StartMode::Primary).await.unwrap();
+            assert!(core.persist_queue(&seeded.agent_id).await.is_err());
+            assert_eq!(
+                core.inner
+                    .queue_frozen_agents
+                    .lock()
+                    .await
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![seeded.agent_id.clone()],
+                "only the over-cap agent freezes"
+            );
+            assert_eq!(
+                core.inner
+                    .queues
+                    .lock()
+                    .await
+                    .get("sibling-agent")
+                    .map(|q| q.len()),
+                Some(1),
+                "sibling queue restored"
+            );
+            core.stop().await.unwrap();
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let summaries = ensured.store.queue_store().list_recipients().unwrap();
+            let seeded_summary = summaries
+                .iter()
+                .find(|s| s.recipient_id == seeded.agent_id)
+                .expect("over-cap rows preserved");
+            assert_eq!(
+                seeded_summary.row_count,
+                agents_store::MAX_RESTORE_QUEUE_ROWS + 1
+            );
+        }
+
+        // Over the stored-bytes cap with a single row: frozen
+        // before its payload ever loads, rows preserved. The
+        // planted row is >256MiB, so this home lives under
+        // target/ (real disk), not the small tmpfs tempdir.
+        {
+            let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+            std::fs::create_dir_all(&target).unwrap();
+            let home = tempfile::tempdir_in(&target).unwrap();
+            let seeded = seed_home(home.path());
+            {
+                let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+                ensured
+                    .store
+                    .queue_store()
+                    .connection()
+                    .execute_batch(&format!(
+                        "UPDATE agent_message_queue_items \
+                            SET attachments_json = zeroblob({}) \
+                          WHERE recipient_id = '{}';",
+                        agents_store::MAX_RESTORE_QUEUE_STORED_BYTES + 1,
+                        seeded.agent_id
+                    ))
+                    .unwrap();
+            }
+            let (core, _sessions, _turns) = counting_core(home.path()).await;
+            core.start_with_mode(StartMode::Primary).await.unwrap();
+            assert!(core.persist_queue(&seeded.agent_id).await.is_err());
+            assert!(core
+                .inner
+                .queues
+                .lock()
+                .await
+                .get(&seeded.agent_id)
+                .is_none());
+            core.stop().await.unwrap();
+            let ensured = crate::store::ensure_sqlite_store(home.path()).unwrap();
+            let summaries = ensured.store.queue_store().list_recipients().unwrap();
+            assert_eq!(summaries.len(), 1, "over-cap row preserved");
+            assert!(
+                summaries[0].stored_bytes > agents_store::MAX_RESTORE_QUEUE_STORED_BYTES,
+                "{summaries:?}"
+            );
+        }
+
+        // Boundary row count restores normally.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let seeded = seed_home(home.path());
+            plant_rows(
+                home.path(),
+                &seeded.agent_id,
+                agents_store::MAX_RESTORE_QUEUE_ROWS,
+            );
+            let (core, _sessions, _turns) = counting_core(home.path()).await;
+            core.start_with_mode(StartMode::Primary).await.unwrap();
+            assert!(
+                core.inner.queue_frozen_agents.lock().await.is_empty(),
+                "boundary queue must not freeze"
+            );
+            assert_eq!(
+                core.inner
+                    .queues
+                    .lock()
+                    .await
+                    .get(&seeded.agent_id)
+                    .map(|q| q.len()),
+                Some(agents_store::MAX_RESTORE_QUEUE_ROWS as usize)
+            );
+            core.stop().await.unwrap();
+        }
     }
 
     #[cfg(feature = "sqlite")]

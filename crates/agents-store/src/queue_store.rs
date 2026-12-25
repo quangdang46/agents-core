@@ -37,6 +37,17 @@ use std::sync::Arc;
 /// `MAX_AGENT_QUEUE_DEPTH` from TS `store.ts`.
 pub const MAX_AGENT_QUEUE_DEPTH: i64 = 100;
 
+/// Startup-restore precheck caps, per recipient: a persisted
+/// queue past either bound is not loaded into memory at all
+/// (its agent's queue freezes fail-closed, rows preserved).
+/// Admission caps depth at [`MAX_AGENT_QUEUE_DEPTH`] and text
+/// well under these, so only a foreign/corrupt writer or a
+/// grandfathered store can trip them; the bounds sit far above
+/// any queue admission could have built, purely to keep a
+/// hostile database from forcing an unbounded restore load.
+pub const MAX_RESTORE_QUEUE_ROWS: i64 = 10_000;
+pub const MAX_RESTORE_QUEUE_STORED_BYTES: i64 = 256 * 1024 * 1024;
+
 /// TS `agentMessageQueueSchema` v1 migration, verbatim.
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS agent_message_queue_recipients (
@@ -158,6 +169,12 @@ pub struct PersistedQueuedMessage {
 pub struct QueueRecipientSummary {
     pub recipient_id: String,
     pub row_count: i64,
+    /// Sum of the stored byte lengths of every text column of
+    /// this recipient's rows (JSON payloads included), computed
+    /// in SQL without loading payloads: the restore precheck
+    /// freezes a recipient past
+    /// [`MAX_RESTORE_QUEUE_STORED_BYTES`] before any row loads.
+    pub stored_bytes: i64,
     pub max_seq: Option<i64>,
     pub next_seq: Option<i64>,
 }
@@ -529,6 +546,18 @@ impl SqliteAgentMessageQueueStore {
         let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT items.recipient_id, COUNT(*), \
+                    COALESCE(SUM( \
+                      length(CAST(items.id_json AS BLOB)) \
+                      + length(CAST(items.enqueued_at AS BLOB)) \
+                      + length(CAST(items.text_json AS BLOB)) \
+                      + length(CAST(items.attachments_json AS BLOB)) \
+                      + COALESCE(length(CAST(items.source_json AS BLOB)), 0) \
+                      + COALESCE(length(CAST(items.session_mode_json AS BLOB)), 0) \
+                      + COALESCE(length(CAST(items.provider_switch_json AS BLOB)), 0) \
+                      + length(CAST(items.state AS BLOB)) \
+                      + COALESCE(length(CAST(items.urgency AS BLOB)), 0) \
+                      + COALESCE(length(CAST(items.dispatch_attempted_at AS BLOB)), 0) \
+                      + COALESCE(length(CAST(items.fingerprint_json AS BLOB)), 0)), 0), \
                     CASE WHEN typeof(MAX(items.seq)) = 'integer' \
                          THEN MAX(items.seq) END, \
                     CASE WHEN typeof(recipients.next_seq) = 'integer' \
@@ -543,8 +572,9 @@ impl SqliteAgentMessageQueueStore {
             Ok(QueueRecipientSummary {
                 recipient_id: row.get(0)?,
                 row_count: row.get(1)?,
-                max_seq: row.get(2)?,
-                next_seq: row.get(3)?,
+                stored_bytes: row.get(2)?,
+                max_seq: row.get(3)?,
+                next_seq: row.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1592,23 +1622,19 @@ mod corrupt_row_tests {
             )
             .unwrap();
         let summaries = store.list_recipients().unwrap();
-        assert_eq!(
-            summaries,
-            vec![
-                QueueRecipientSummary {
-                    recipient_id: "agent-b".into(),
-                    row_count: 1,
-                    max_seq: Some(1),
-                    next_seq: None,
-                },
-                QueueRecipientSummary {
-                    recipient_id: "agent1".into(),
-                    row_count: 2,
-                    max_seq: Some(2),
-                    next_seq: Some(3),
-                },
-            ]
-        );
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert_eq!(summaries[0].recipient_id, "agent-b");
+        assert_eq!(summaries[0].row_count, 1);
+        assert_eq!(summaries[0].max_seq, Some(1));
+        assert_eq!(summaries[0].next_seq, None);
+        assert_eq!(summaries[1].recipient_id, "agent1");
+        assert_eq!(summaries[1].row_count, 2);
+        assert_eq!(summaries[1].max_seq, Some(2));
+        assert_eq!(summaries[1].next_seq, Some(3));
+        // stored_bytes sums stored text-column byte lengths in
+        // SQL: two same-shaped rows cost exactly twice one.
+        assert!(summaries[0].stored_bytes > 0, "{summaries:?}");
+        assert_eq!(summaries[1].stored_bytes, 2 * summaries[0].stored_bytes);
     }
 
     #[test]
