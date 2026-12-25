@@ -18667,6 +18667,7 @@ impl AgentsCore {
     /// fresh map; see [`Self::load_schedules_locked`].
     fn load_schedules_from_dir(dir: &Path) -> Result<HashMap<String, Schedule>> {
         let mut map = HashMap::new();
+        let mut over_cap_skipped = 0usize;
         if dir.exists() {
             for entry in std::fs::read_dir(dir)? {
                 // A skipped schedule file must never be silent:
@@ -18685,6 +18686,17 @@ impl AgentsCore {
                     }
                 };
                 if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                // Cap before read+parse: past MAX_SCHEDULES a
+                // planted directory of thousands of files each
+                // cost a capped read, a parse, and a warning
+                // line. read_dir order is already
+                // nondeterministic, so which files load past
+                // the cap was never a contract; count the
+                // suppressed files and warn once below.
+                if map.len() >= MAX_SCHEDULES {
+                    over_cap_skipped += 1;
                     continue;
                 }
                 let text = match crate::read_to_string_capped(
@@ -18771,10 +18783,6 @@ impl AgentsCore {
                         // baseline, so listings report the
                         // effective state; the next persist writes
                         // it back.
-                        if map.len() >= MAX_SCHEDULES {
-                            eprintln!("warning: skipping schedule file {}: schedule cap {MAX_SCHEDULES} reached", entry.path().display());
-                            continue;
-                        }
                         schedule.normalize_loaded_history();
                         let from = schedule.baseline();
                         schedule.refresh_completion(from);
@@ -18788,6 +18796,11 @@ impl AgentsCore {
                     }
                 }
             }
+        }
+        if over_cap_skipped > 0 {
+            eprintln!(
+                "warning: skipped {over_cap_skipped} schedule file(s) past the schedule cap {MAX_SCHEDULES}"
+            );
         }
         Ok(map)
     }
