@@ -5342,21 +5342,16 @@ impl AgentsCore {
             let primary = mode.is_primary();
             let (records, stale, saved_stale, result) =
                 Self::registry_blocking_on(self.inner.registry.clone(), move |registry| {
-                    let records: Vec<(String, AgentStatus)> = registry
-                        .list(true, true)
-                        .iter()
-                        .map(|r| (r.id.clone(), r.last_status))
-                        .collect();
+                    let records: Vec<(String, AgentStatus)> =
+                        registry
+                            .projected_listing(true, true, |r| Some((r.id.clone(), r.last_status)));
                     let mut stale: Vec<String> = Vec::new();
                     let mut saved_stale: Vec<String> = Vec::new();
                     let mut result: Result<()> = Ok(());
                     if primary {
-                        stale = registry
-                            .list(true, true)
-                            .iter()
-                            .filter(|r| r.last_status == AgentStatus::Running)
-                            .map(|r| r.id.clone())
-                            .collect();
+                        stale = registry.projected_listing(true, true, |r| {
+                            (r.last_status == AgentStatus::Running).then(|| r.id.clone())
+                        });
                         for id in &stale {
                             match registry.update_gated(
                                 id,
@@ -5437,9 +5432,9 @@ impl AgentsCore {
             let visible: std::collections::HashSet<String> = self
                 .registry_read(|registry| {
                     registry
-                        .list(false, false)
-                        .iter()
-                        .map(|r| r.id.clone())
+                        .listing_entries(false, false)
+                        .0
+                        .into_iter()
                         .collect()
                 })
                 .await;
@@ -5588,11 +5583,7 @@ impl AgentsCore {
         // and are left alone.
         let records: Vec<(String, AgentStatus)> = self
             .registry_read(|registry| {
-                registry
-                    .list(true, true)
-                    .iter()
-                    .map(|r| (r.id.clone(), r.last_status))
-                    .collect()
+                registry.projected_listing(true, true, |r| Some((r.id.clone(), r.last_status)))
             })
             .await;
         // Agents gone from disk since load: prune their
@@ -13991,7 +13982,7 @@ impl AgentsCore {
                 let owned_id = id.to_string();
                 let owned_workspace = workspace_id.clone();
                 self.registry_read(move |registry| {
-                    registry.list(true, true).iter().any(|r| {
+                    registry.any_projected(|r| {
                         r.id != owned_id
                             && r.archived_at.is_none()
                             && r.workspace_id.as_deref() == Some(owned_workspace.as_str())
@@ -19436,7 +19427,7 @@ impl AgentsCore {
     /// created before the stamp existed are found through
     /// the schedule's run records instead (their agent ids
     /// are the only linkage those runs kept).
-    async fn schedule_owned_agents(&self, schedule_id: &str) -> Vec<AgentRecord> {
+    async fn schedule_owned_agents(&self, schedule_id: &str) -> Vec<(String, AgentStatus)> {
         let run_agent_ids: HashSet<String> = self
             .get_schedule(schedule_id)
             .await
@@ -19450,21 +19441,17 @@ impl AgentsCore {
             .unwrap_or_default();
         let owned_id = schedule_id.to_string();
         self.registry_read(move |registry| {
-            let mut owned: Vec<AgentRecord> = registry
-                .list(true, true)
-                .into_iter()
-                .filter(|record| !record.is_archived())
-                .filter(|record| {
-                    record.schedule_id() == Some(owned_id.as_str())
-                        || run_agent_ids.contains(&record.id)
-                })
-                .collect();
-            owned.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| b.id.cmp(&a.id))
+            let mut owned = registry.projected_listing(true, true, |record| {
+                (!record.is_archived()
+                    && (record.schedule_id() == Some(owned_id.as_str())
+                        || run_agent_ids.contains(&record.id)))
+                .then(|| (record.created_at, record.id.clone(), record.last_status))
             });
+            owned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             owned
+                .into_iter()
+                .map(|(_, id, status)| (id, status))
+                .collect()
         })
         .await
     }
@@ -19493,22 +19480,21 @@ impl AgentsCore {
         let owned = self.schedule_owned_agents(schedule_id).await;
         let mut remaining = owned.len();
         // Oldest first: the tail of the newest-first list.
-        for candidate in owned.iter().rev() {
+        for (candidate_id, candidate_status) in owned.iter().rev() {
             if remaining < keep {
                 break;
             }
             if !matches!(
-                candidate.last_status,
+                candidate_status,
                 AgentStatus::Idle | AgentStatus::Error | AgentStatus::Closed
             ) {
                 continue;
             }
-            match self.delete_agent(&candidate.id).await {
+            match self.delete_agent(candidate_id).await {
                 Ok(_) => remaining -= 1,
                 Err(e) => eprintln!(
                     "warning: schedule {schedule_id} retention could not delete \
-                     agent {}: {e}",
-                    candidate.id
+                     agent {candidate_id}: {e}"
                 ),
             }
         }

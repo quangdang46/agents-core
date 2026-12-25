@@ -854,6 +854,58 @@ impl AgentRegistry {
             .count()
     }
 
+    /// Projected listing: like [`Self::list`] order, but
+    /// the closure extracts only what the caller needs from
+    /// each borrowed record instead of cloning every record
+    /// (each up to the state-file cap). The closure runs
+    /// under a per-shard lock: keep it cheap, no IO, and
+    /// never re-enter the registry.
+    pub fn projected_listing<T>(
+        &self,
+        include_archived: bool,
+        include_background: bool,
+        mut f: impl FnMut(&AgentRecord) -> Option<T>,
+    ) -> Vec<T> {
+        let shards: Vec<Arc<Mutex<Shard>>> = {
+            let state = self
+                .state
+                .read()
+                .expect("agent registry state lock poisoned");
+            state.shards.values().cloned().collect()
+        };
+        let mut entries: Vec<(chrono::DateTime<chrono::Utc>, String, T)> = Vec::new();
+        for shard in &shards {
+            let shard = shard.lock().expect("agent shard lock poisoned");
+            let record = &shard.record;
+            if (include_archived || !record.is_archived())
+                && (include_background || record.background != Some(true))
+            {
+                if let Some(value) = f(record) {
+                    entries.push((record.updated_at, record.id.clone(), value));
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        entries.into_iter().map(|(_, _, value)| value).collect()
+    }
+
+    /// Early-exit existence check over borrowed records,
+    /// no clone-all and no sort. Same closure contract as
+    /// [`Self::projected_listing`].
+    pub fn any_projected(&self, mut pred: impl FnMut(&AgentRecord) -> bool) -> bool {
+        let shards: Vec<Arc<Mutex<Shard>>> = {
+            let state = self
+                .state
+                .read()
+                .expect("agent registry state lock poisoned");
+            state.shards.values().cloned().collect()
+        };
+        shards.iter().any(|shard| {
+            let shard = shard.lock().expect("agent shard lock poisoned");
+            pred(&shard.record)
+        })
+    }
+
     pub fn list_for_workspace(&self, workspace_id: &str) -> Vec<AgentRecord> {
         let mut out: Vec<AgentRecord> = self
             .all_records()
