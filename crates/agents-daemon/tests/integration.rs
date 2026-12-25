@@ -8250,3 +8250,42 @@ async fn aborting_serve_cleans_up_and_allows_reserve() {
     assert!(!home.path().join("local-credential").exists());
     assert!(!home.path().join("daemon-listen.json").exists());
 }
+
+#[tokio::test]
+async fn oversize_auth_and_unsubscribe_fields_refuse_invalid_request() {
+    let daemon = start_daemon().await;
+    let mut client = Client::connect(&daemon.url).await;
+    hello_local(&mut client, &daemon.home).await;
+    let long = "x".repeat(100_000);
+    for (msg, extra) in [
+        ("agent.unsubscribe.request", json!({ "agentId": long })),
+        (
+            "daemon.auth.pairing.create.request",
+            json!({ "label": long }),
+        ),
+        (
+            "daemon.auth.pairing.create.request",
+            json!({ "permissions": [long] }),
+        ),
+        (
+            "daemon.auth.credential.revoke.request",
+            json!({ "credentialId": long }),
+        ),
+    ] {
+        let mut frame = json!({ "type": msg, "requestId": "r-long" });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.send(frame).await;
+        let err = client.next_of_type("rpc_error").await;
+        assert_eq!(err["error"]["code"], "invalid_request", "{msg}: {err}");
+        assert!(err.to_string().len() < 1000, "{msg} echoed input");
+    }
+    client.close().await;
+    let _ = daemon.shutdown.send(());
+    tokio::time::timeout(TIMEOUT, daemon.serve)
+        .await
+        .expect("serve shutdown")
+        .expect("serve task");
+}

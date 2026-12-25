@@ -2324,6 +2324,40 @@ fn opt_str_or_err(
     }
 }
 
+/// [`opt_str_or_err`] with a borrowed length cap checked
+/// before cloning: an oversize value refuses `invalid_request`
+/// ("<field> too long") instead of cloning frame-sized input.
+fn opt_str_capped_or_err(
+    body: &Value,
+    field: &str,
+    max_bytes: usize,
+    out: &Out,
+    request_id: Option<&str>,
+) -> Option<Option<String>> {
+    match body.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(value)) if value.len() > max_bytes => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("{field} too long"),
+            );
+            None
+        }
+        Some(Value::String(value)) => Some(Some(value.clone())),
+        Some(_) => {
+            err(
+                out,
+                request_id,
+                "invalid_request",
+                &format!("'{field}' must be a string"),
+            );
+            None
+        }
+    }
+}
+
 /// The `prompt`/`message` alias pair (`agent.prompt`,
 /// `agent.provider.switch`): exactly one non-null, non-blank
 /// value, matching the MCP `switch_provider` validator. Both
@@ -5145,6 +5179,15 @@ async fn handle_pairing_create(
         let mut perms: Vec<String> = Vec::new();
         for item in items {
             match item.as_str() {
+                Some(p) if p.len() > 128 => {
+                    err(
+                        out,
+                        request_id,
+                        "invalid_request",
+                        "permissions entries must be at most 128 bytes",
+                    );
+                    return;
+                }
                 Some(p) => {
                     if !perms.iter().any(|existing| existing == p) {
                         perms.push(p.to_string());
@@ -5185,6 +5228,15 @@ async fn handle_pairing_create(
     let label = match body.get("label") {
         None => None,
         Some(value) => match value.as_str() {
+            Some(label) if label.len() > crate::auth::MAX_LABEL_BYTES => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "label must be at most 256 bytes with no control characters",
+                );
+                return;
+            }
             Some(label) => Some(label.to_string()),
             None => {
                 err(out, request_id, "invalid_request", "label must be a string");
@@ -5210,6 +5262,15 @@ async fn handle_pairing_create(
     let external_subject = match body.get("externalSubject") {
         None => None,
         Some(value) => match value.as_str() {
+            Some(subject) if subject.len() > crate::auth::MAX_EXTERNAL_SUBJECT_BYTES => {
+                err(
+                    out,
+                    request_id,
+                    "invalid_request",
+                    "externalSubject must be at most 256 bytes",
+                );
+                return;
+            }
             Some(subject) => Some(subject.to_string()),
             None => {
                 err(
@@ -5289,6 +5350,14 @@ async fn handle_credential_revoke(
     request_id: Option<&str>,
     body: &Value,
 ) {
+    if body
+        .get("credentialId")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.len() > 256)
+    {
+        err(out, request_id, "invalid_request", "credentialId too long");
+        return;
+    }
     let Some(credential_id) = req_str(body, "credentialId") else {
         err(
             out,
@@ -5402,6 +5471,14 @@ async fn handle_principal_revoke(
     body: &Value,
 ) {
     if !require_any(session, out, request_id, &[PERM_ACCESS_MANAGE]).await {
+        return;
+    }
+    if body
+        .get("principalId")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.len() > 256)
+    {
+        err(out, request_id, "invalid_request", "principalId too long");
         return;
     }
     let Some(principal_id) = req_str(body, "principalId") else {
@@ -8897,13 +8974,10 @@ async fn dispatch_admitted_inner(
             }
             // Absent/null subscribes to all agents; a
             // wrong-typed agentId must not widen into that.
-            let Some(agent_id) = opt_str_or_err(body, "agentId", out, request_id) else {
+            let Some(agent_id) = opt_str_capped_or_err(body, "agentId", 256, out, request_id)
+            else {
                 return;
             };
-            if agent_id.as_deref().map(str::len).unwrap_or(0) > 256 {
-                err(out, request_id, "invalid_request", "agentId too long");
-                return;
-            }
             {
                 let mut s = session.lock().await;
                 if !s.subscriptions.contains(&agent_id) && s.subscriptions.len() >= 1024 {
@@ -9105,7 +9179,8 @@ async fn dispatch_admitted_inner(
         }
         "agent.unsubscribe.request" => {
             // No permission required beyond admission.
-            let Some(agent_id) = opt_str_or_err(body, "agentId", out, request_id) else {
+            let Some(agent_id) = opt_str_capped_or_err(body, "agentId", 256, out, request_id)
+            else {
                 return;
             };
             {
