@@ -326,6 +326,21 @@ async fn hello_returns_server_info_and_list_is_empty() {
     let err = client.next_of_type("rpc_error").await;
     assert_eq!(err["error"]["code"], "unknown_rpc");
     assert_eq!(err["requestId"], "r-bad");
+    assert_eq!(
+        err["error"]["message"],
+        "unknown message type 'bogus.thing.request'"
+    );
+
+    // Hostile unknown type: refused at ingress (type cap)
+    // without echoing the frame-sized value back.
+    client
+        .send(json!({ "type": "t".repeat(100_000), "requestId": "r-huge" }))
+        .await;
+    let err = client.next_of_type("rpc_error").await;
+    assert_eq!(err["requestId"], "r-huge");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.len() < 320, "echo unbounded: {}", message.len());
+    assert!(!message.contains(&"t".repeat(257)));
 
     client.close().await;
     let _ = daemon.shutdown.send(());

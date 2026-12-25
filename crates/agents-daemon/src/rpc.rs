@@ -2624,9 +2624,9 @@ fn host_string_error_code(message: &str) -> &'static str {
 /// sliced from the borrowed id with no allocation. Ids
 /// reaching these echoes are caller-supplied and otherwise
 /// unbounded on several paths; the full id must not be
-/// copied back into the error frame. (Agent/workspace
-/// only — other id echoes keep their own bounds.)
-fn echo_id_capped(id: &str) -> &str {
+/// copied back into the error frame. Also the unknown
+/// message-type / unknown host-method echoes (`server.rs`).
+pub(crate) fn echo_id_capped(id: &str) -> &str {
     if id.len() <= 256 {
         return id;
     }
@@ -12530,7 +12530,7 @@ async fn dispatch_admitted_inner(
                 out,
                 request_id,
                 "unknown_rpc",
-                &format!("unknown message type '{other}'"),
+                &format!("unknown message type '{}'", echo_id_capped(other)),
             );
         }
     }

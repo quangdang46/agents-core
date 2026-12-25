@@ -38,8 +38,8 @@ use crate::protocol::{
     queue_snapshot_oversize,
 };
 use crate::rpc::{
-    close_admitted_sessions, close_code, evict_revoked_sessions, handle_inbound, ConnHandle, Out,
-    Outbound, RpcContext, SessionRegistry, SessionState, MAX_GLOBAL_LONG_RPCS,
+    close_admitted_sessions, close_code, echo_id_capped, evict_revoked_sessions, handle_inbound,
+    ConnHandle, Out, Outbound, RpcContext, SessionRegistry, SessionState, MAX_GLOBAL_LONG_RPCS,
     MAX_OUTBOUND_QUEUED_BYTES, MIN_OUTBOUND_FRAME_BYTES,
 };
 use agents_core::events::CoreEvent;
@@ -2732,7 +2732,7 @@ impl agents_plugins::PluginHost for DaemonPluginHost {
             other => Err(agents_plugins::PluginError::Rpc {
                 plugin: _plugin_id.to_string(),
                 code: -32601,
-                message: format!("unknown host method '{other}'"),
+                message: format!("unknown host method '{}'", echo_id_capped(other)),
             }),
         }
     }
@@ -3108,6 +3108,29 @@ mod bind_policy_tests {
             "{err}"
         );
         core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_host_method_echo_is_capped() {
+        use agents_plugins::PluginHost as _;
+        let home = tempfile::tempdir().unwrap();
+        let host = DaemonPluginHost {
+            core: AgentsCore::new(agents_core::CoreConfig::new(home.path().to_path_buf())),
+            server_id: "test-server".to_string(),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            notifications: Mutex::new(NotificationState::default()),
+            agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+        };
+        let validity = agents_plugins::PluginGenerationValidity::from_predicate(|| true);
+        let hostile = "h".repeat(100_000);
+        let err = host
+            .handle("p", &hostile, json!({}), validity)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.len() < 400, "echo unbounded: {}", message.len());
+        assert!(message.contains(&"h".repeat(256)));
+        assert!(!message.contains(&"h".repeat(257)));
     }
 
     #[test]
