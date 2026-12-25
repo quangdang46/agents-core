@@ -2980,27 +2980,34 @@ impl AuthManager {
     }
 
     pub fn list_principals(&self) -> AuthResult<Vec<PrincipalView>> {
+        let mut views = Vec::new();
+        self.visit_principal_views(|view| {
+            views.push(view);
+            true
+        })?;
+        Ok(views)
+    }
+
+    /// Visit principal views one at a time, stopping when
+    /// `visit` returns false. The credential index borrows
+    /// the store, so an early stop (a bounded list response
+    /// that cannot queue) never clones views for principals
+    /// past the stop point.
+    pub fn visit_principal_views(
+        &self,
+        mut visit: impl FnMut(PrincipalView) -> bool,
+    ) -> AuthResult<()> {
         self.read_store(|store| {
-            // Index credentials by principal once: the nested
-            // scan was O(principals x credentials) on every
-            // listing/revalidation-adjacent read.
-            let mut by_principal: std::collections::HashMap<&str, Vec<CredentialView>> =
+            let mut by_principal: std::collections::HashMap<&str, Vec<&Credential>> =
                 std::collections::HashMap::new();
             for c in &store.credentials {
                 by_principal
                     .entry(c.principal_id.as_str())
                     .or_default()
-                    .push(CredentialView {
-                        id: c.id.clone(),
-                        label: c.label.clone(),
-                        created_at: c.created_at,
-                        revoked_at: c.revoked_at,
-                    });
+                    .push(c);
             }
-            store
-                .principals
-                .iter()
-                .map(|p| PrincipalView {
+            for p in &store.principals {
+                let view = PrincipalView {
                     id: p.id.clone(),
                     kind: p.kind,
                     external_subject: p.external_subject.clone(),
@@ -3008,9 +3015,25 @@ impl AuthManager {
                     permissions: p.permissions.clone(),
                     created_at: p.created_at,
                     revoked_at: p.revoked_at,
-                    credentials: by_principal.get(p.id.as_str()).cloned().unwrap_or_default(),
-                })
-                .collect()
+                    credentials: by_principal
+                        .get(p.id.as_str())
+                        .map(|creds| {
+                            creds
+                                .iter()
+                                .map(|c| CredentialView {
+                                    id: c.id.clone(),
+                                    label: c.label.clone(),
+                                    created_at: c.created_at,
+                                    revoked_at: c.revoked_at,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
+                if !visit(view) {
+                    break;
+                }
+            }
         })
     }
 }
@@ -3609,6 +3632,27 @@ mod tests {
         let listed = auth.list_principals().unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|p| p.credentials.len() == 1));
+    }
+
+    #[test]
+    fn visit_principal_views_stops_early_and_matches_list() {
+        let (auth, _home) = manager();
+        let owner = owner_permissions();
+        for _ in 0..3 {
+            let created = auth.create_invitation(&owner, None, 600, None).unwrap();
+            auth.redeem_invitation(&created.code).unwrap();
+        }
+        let mut visited = Vec::new();
+        auth.visit_principal_views(|view| {
+            visited.push(view.id);
+            visited.len() < 2
+        })
+        .unwrap();
+        assert_eq!(visited.len(), 2);
+        let listed = auth.list_principals().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(visited[0], listed[0].id);
+        assert_eq!(visited[1], listed[1].id);
     }
 
     #[test]
