@@ -879,6 +879,14 @@ pub fn near_miss_config_key<'a>(key: &str, known: &[&'a str]) -> Option<&'a str>
     if significant > max_candidate + 2 {
         return None;
     }
+    // Separator padding (`enabled` + MiB of `_`) passes the
+    // significant-char check but is not a plausible typo:
+    // bound the written length too, so typo_keys never clones
+    // or echoes a frame-sized key.
+    let max_written = known.iter().map(|c| c.len()).max().unwrap_or(0) + 8;
+    if key.len() > max_written {
+        return None;
+    }
     let normalized = normalize_config_key(key);
     known
         .iter()
@@ -1877,5 +1885,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("invalid"), "{err}");
+    }
+    #[test]
+    fn near_miss_rejects_separator_padding() {
+        let padded = format!("enabled{}", "_".repeat(4096));
+        assert_eq!(near_miss_config_key(&padded, PLUGIN_SOURCE_KEYS), None);
+        assert_eq!(
+            near_miss_config_key("enable", PLUGIN_SOURCE_KEYS),
+            Some("enabled")
+        );
     }
 }
