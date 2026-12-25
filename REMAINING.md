@@ -1,10 +1,33 @@
 # Remaining work
 
-Updated 2026-12-26; main is `6833b91` (loop 71 merged PR #880-#887) and loop 72 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `363d14b` (loop 72 merged PR #888-#896) and loop 73 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 73 (2026-12-26, 8 units + docs, stacked on main
+  `363d14b` PR #896; loop 72 merged PR #888-#896, real
+  4-provider gate PASS on its head): registry disk scan
+  drains records instead of clone layers (legacy candidates
+  keep paths only, merge skips serializing live/moved ids);
+  descendant-veto, archive cascade, rewind child retire,
+  workspace-archive/stamped/recovery scans are projected
+  tuples, no production clone-all registry listing remains;
+  routed MCP lists enforce the local 64MiB ListByteBudget
+  with projected-size pre-charge (sparse-row expansion
+  refuses), routed logs/queue/single-object results get
+  the local caps; `env::set_var` eliminated repo-wide
+  (injected lookups, recorded env_remove assertions) and
+  banned in CI; workspace merge compares structs instead
+  of serializing Value trees per write. Tests 2226 passed /
+  0 failed / 2 ignored measured full workspace at stack
+  head before docs; fmt CI 35-crate list clean every
+  branch, clippy `--workspace --all-targets -D warnings`
+  clean. Backlog: JSONL wholeTurns window (owner
+  confirmation), daemon post-claim abort / RPC abort
+  counters, MCP routed move-not-clone retention charge,
+  provider sleep deflake cluster, registry scan cap
+  (owner), owner list unchanged.
 - Loop 72 (2026-12-26, 7 units + docs, stacked on main
   `6833b91` PR #887; loop 71 merged PR #880-#887, real
   4-provider gate PASS on its head): principal.list
