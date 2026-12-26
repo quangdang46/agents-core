@@ -2012,6 +2012,22 @@ impl AuthManager {
         self.env_password.is_some()
     }
 
+    /// Whether a candidate of `len` bytes could possibly
+    /// match, decided borrowed before any clone: an env
+    /// password compares directly, so only its exact length
+    /// can match (it may exceed the bcrypt limit); a stored
+    /// or legacy bcrypt password is at most
+    /// [`MAX_PASSWORD_BYTES`]. A length that cannot match
+    /// is a known-incorrect candidate — callers still run
+    /// it through the attempt limiter and record the
+    /// failure, they just never clone or bcrypt it.
+    pub fn password_candidate_len_could_match(&self, len: usize) -> bool {
+        match &self.env_password {
+            Some(env) => len == env.len(),
+            None => len <= MAX_PASSWORD_BYTES,
+        }
+    }
+
     /// Whether a password is configured (env / stored / legacy).
     /// Served from the facts cache: one stat of the store (plus
     /// one of `config.json` only while the legacy fallback is
@@ -3462,6 +3478,15 @@ mod tests {
         assert!(auth.password_configured());
         assert!(auth.verify_password(&long));
         assert!(!auth.verify_password(&"x".repeat(MAX_PASSWORD_BYTES + 27)));
+        // Borrowed length pre-cap: only the env password's
+        // exact length can match; without env, the bcrypt
+        // bound decides.
+        assert!(auth.password_candidate_len_could_match(long.len()));
+        assert!(!auth.password_candidate_len_could_match(long.len() - 1));
+        assert!(!auth.password_candidate_len_could_match(MAX_PASSWORD_BYTES));
+        let stored = AuthManager::new(dir.path().to_path_buf(), None);
+        assert!(stored.password_candidate_len_could_match(MAX_PASSWORD_BYTES));
+        assert!(!stored.password_candidate_len_could_match(MAX_PASSWORD_BYTES + 1));
     }
 
     #[test]
