@@ -30,8 +30,17 @@ pub fn sanitize_log(input: &str, multiline: bool) -> String {
 /// megabytes, and a log field never needs more than a
 /// bounded prefix plus a truncation marker.
 pub fn sanitize_log_field(input: &str) -> String {
-    const MAX_FIELD_BYTES: usize = 512;
-    let mut out = String::with_capacity(input.len().min(MAX_FIELD_BYTES));
+    sanitize_log_field_capped(input, 512)
+}
+
+/// [`sanitize_log_field`] with a caller-chosen prefix cap
+/// (the truncation marker rides past it): human display
+/// fields cap larger than log fields, body text does not
+/// cap at all. The walk stops at the cap, so a megabyte
+/// field costs a bounded prefix, not a full sanitized
+/// copy.
+pub fn sanitize_log_field_capped(input: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_bytes));
     for c in input.chars() {
         let piece = match c {
             '\n' => "\\n".to_string(),
@@ -46,7 +55,7 @@ pub fn sanitize_log_field(input: &str) -> String {
             }
             c => c.to_string(),
         };
-        if out.len() + piece.len() > MAX_FIELD_BYTES {
+        if out.len() + piece.len() > max_bytes {
             out.push_str("…[truncated]");
             return out;
         }
@@ -78,5 +87,17 @@ mod tests {
         assert!(out.len() <= 512 + "…[truncated]".len(), "{}", out.len());
         assert!(out.ends_with("…[truncated]"));
         assert_eq!(sanitize_log_field("short"), "short");
+        // Caller cap: exact fit carries no marker, one byte
+        // over truncates with it, escapes count expanded.
+        assert_eq!(
+            sanitize_log_field_capped(&"x".repeat(8192), 8192).len(),
+            8192
+        );
+        let out = sanitize_log_field_capped(&"x".repeat(8193), 8192);
+        assert!(out.len() <= 8192 + "…[truncated]".len(), "{}", out.len());
+        assert!(out.ends_with("…[truncated]"));
+        let out = sanitize_log_field_capped(&"\u{1b}".repeat(3000), 8192);
+        assert!(!out.contains('\u{1b}'));
+        assert!(out.ends_with("…[truncated]"));
     }
 }
