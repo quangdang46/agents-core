@@ -2547,6 +2547,32 @@ impl InterruptTarget {
     }
 }
 
+/// The exact machine turn a steer was admitted against
+/// (loop 80): admission / promote capture
+/// `(run_generation, active_turn_id)` at their running
+/// snapshot, then recheck before `steer_active_turn`.
+/// The persist + receipt-transition awaits in between let
+/// the captured turn settle and a newer turn start;
+/// steering then would deliver the prompt into a turn the
+/// caller never saw. A mismatch (including a settled or
+/// missing machine, or no capture) refuses the steer so
+/// the row stays queued on the admitted path instead.
+type SteerIdentity = (u64, Option<String>);
+
+fn steer_identity_matches(
+    captured: Option<&SteerIdentity>,
+    current: Option<(u64, Option<String>, AgentStatus)>,
+) -> bool {
+    match (captured, current) {
+        (Some((generation, turn_id)), Some((cur_generation, cur_turn_id, status))) => {
+            status == AgentStatus::Running
+                && *generation == cur_generation
+                && *turn_id == cur_turn_id
+        }
+        _ => false,
+    }
+}
+
 struct TurnAbortGuard {
     core: AgentsCore,
     agent_id: String,
@@ -8978,6 +9004,10 @@ impl AgentsCore {
             .await
         };
         if behavior == ActiveTurnBehavior::Steer && running {
+            // Capture the turn identity at the running check:
+            // the steer arm rechecks it after its persist /
+            // receipt awaits (see `SteerIdentity`).
+            let steer_identity = self.capture_steer_identity(id).await;
             let switch_ahead = snapshot
                 .messages
                 .iter()
@@ -8988,7 +9018,9 @@ impl AgentsCore {
                     "queued message '{message_id}' for agent {id} is behind a staged provider switch; promote it as 'interrupt' so queue order decides the provider"
                 )));
             }
-            return self.promote_queued_steer(id, &row).await;
+            return self
+                .promote_queued_steer(id, &row, generation, steer_identity)
+                .await;
         }
         // Interrupt, or steer with nothing to steer into: cut any
         // running turn, reopen, and dispatch in queue order (the
@@ -9060,6 +9092,8 @@ impl AgentsCore {
         &self,
         id: &str,
         row: &QueuedMessage,
+        generation: u64,
+        steer_identity: Option<SteerIdentity>,
     ) -> Result<QueuePromoteReceipt> {
         let message_id = row.message_id.as_str();
         let previous_behavior = {
@@ -9127,19 +9161,23 @@ impl AgentsCore {
                 });
             }
         }
-        let steered = match self.inner.sessions.lock().await.get(id).cloned() {
-            Some(session) => {
-                let turn_id = self
-                    .inner
-                    .machines
-                    .lock()
-                    .await
-                    .get(id)
-                    .and_then(|m| m.active_turn_id.clone())
-                    .unwrap_or_default();
-                session.steer_active_turn(&row.text, &turn_id).await
+        // Epoch + identity recheck immediately before the
+        // provider steer: a rolled epoch or a settled /
+        // replaced turn refuses as cannot-steer, so the row
+        // stays queued with its receipt back at admitted.
+        let steered = if self.require_generation(generation).is_err() {
+            Ok(false)
+        } else {
+            match (
+                self.inner.sessions.lock().await.get(id).cloned(),
+                self.steer_turn_id_if_live(id, steer_identity.as_ref())
+                    .await,
+            ) {
+                (Some(session), Some(turn_id)) => {
+                    session.steer_active_turn(&row.text, &turn_id).await
+                }
+                _ => Ok(false),
             }
-            None => Ok(false),
         };
         if !matches!(steered, Ok(true)) {
             // Row stays queued: pre-dispatch cleanup covers
@@ -13020,6 +13058,43 @@ impl AgentsCore {
         })
     }
 
+    /// Capture the machine turn a steer is admitted
+    /// against (see `SteerIdentity`).
+    async fn capture_steer_identity(&self, id: &str) -> Option<SteerIdentity> {
+        self.inner
+            .machines
+            .lock()
+            .await
+            .get(id)
+            .map(|m| (m.run_generation, m.active_turn_id.clone()))
+    }
+
+    /// Recheck a captured steer identity against the live
+    /// machine; `Some(turn_id)` only while the exact
+    /// captured turn is still running.
+    async fn steer_turn_id_if_live(
+        &self,
+        id: &str,
+        captured: Option<&SteerIdentity>,
+    ) -> Option<String> {
+        let current = self
+            .inner
+            .machines
+            .lock()
+            .await
+            .get(id)
+            .map(|m| (m.run_generation, m.active_turn_id.clone(), m.status));
+        if steer_identity_matches(captured, current) {
+            Some(
+                captured
+                    .and_then(|(_, turn_id)| turn_id.clone())
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        }
+    }
+
     async fn agent_is_running(&self, id: &str) -> bool {
         let owned_id = id.to_string();
         self.registry_read(move |registry| {
@@ -13101,6 +13176,14 @@ impl AgentsCore {
                 status = AgentStatus::Idle;
             }
         }
+        // Capture the turn identity at the admission
+        // snapshot (see `SteerIdentity`): the steer arm
+        // rechecks it after its persist / receipt awaits.
+        let steer_identity = if status == AgentStatus::Running {
+            self.capture_steer_identity(id).await
+        } else {
+            None
+        };
         // Queued paths claim the receipt atomically WITH the
         // queue row (see `persist_queue_claiming_receipt`), so a
         // crash cannot leave an admitted receipt whose prompt
@@ -13132,7 +13215,15 @@ impl AgentsCore {
         }
         self.require_generation(generation)?;
         self.admit_claimed_message(
-            id, text, sender, behavior, status, message_id, generation, can_steer,
+            id,
+            text,
+            sender,
+            behavior,
+            status,
+            message_id,
+            generation,
+            can_steer,
+            steer_identity,
         )
         .await
     }
@@ -13154,6 +13245,7 @@ impl AgentsCore {
         message_id: Option<&str>,
         generation: u64,
         can_steer: bool,
+        steer_identity: Option<SteerIdentity>,
     ) -> Result<MessageAdmission> {
         self.require_generation(generation)?;
         let effective_id = message_id
@@ -13482,22 +13574,23 @@ impl AgentsCore {
                 // Epoch may have rolled while persisting: never
                 // steer a prior epoch's prompt into a new
                 // epoch's session; it stays queued instead.
+                // Epoch + identity recheck immediately
+                // before the provider steer (see
+                // `SteerIdentity`): a settled / replaced
+                // turn refuses as cannot-steer and the
+                // message stays queued, receipt admitted.
                 let steered = if self.require_generation(generation).is_err() {
                     Ok(false)
                 } else {
-                    match self.inner.sessions.lock().await.get(id).cloned() {
-                        Some(session) => {
-                            let turn_id = self
-                                .inner
-                                .machines
-                                .lock()
-                                .await
-                                .get(id)
-                                .and_then(|m| m.active_turn_id.clone())
-                                .unwrap_or_default();
+                    match (
+                        self.inner.sessions.lock().await.get(id).cloned(),
+                        self.steer_turn_id_if_live(id, steer_identity.as_ref())
+                            .await,
+                    ) {
+                        (Some(session), Some(turn_id)) => {
                             session.steer_active_turn(text, &turn_id).await
                         }
-                        None => Ok(false),
+                        _ => Ok(false),
                     }
                 };
                 if !matches!(steered, Ok(true)) {
@@ -35556,6 +35649,143 @@ mod queue_track_tests {
             .unwrap()
             .iter()
             .any(|prompt| prompt == "steer text"));
+        f.core.stop().await.unwrap();
+    }
+
+    #[test]
+    fn steer_identity_recheck_requires_exact_running_turn() {
+        let captured = Some((3, Some("turn-3".to_string())));
+        assert!(steer_identity_matches(
+            captured.as_ref(),
+            Some((3, Some("turn-3".into()), AgentStatus::Running))
+        ));
+        // Settled, replaced (generation or turn id), missing
+        // machine, and missing capture all refuse.
+        assert!(!steer_identity_matches(
+            captured.as_ref(),
+            Some((3, None, AgentStatus::Idle))
+        ));
+        assert!(!steer_identity_matches(
+            captured.as_ref(),
+            Some((4, Some("turn-4".into()), AgentStatus::Running))
+        ));
+        assert!(!steer_identity_matches(
+            captured.as_ref(),
+            Some((3, Some("turn-other".into()), AgentStatus::Running))
+        ));
+        assert!(!steer_identity_matches(captured.as_ref(), None));
+        assert!(!steer_identity_matches(
+            None,
+            Some((3, Some("turn-3".into()), AgentStatus::Running))
+        ));
+    }
+
+    /// Loop 80: the captured turn settles and a newer turn
+    /// starts while the steer admission's claim persist is
+    /// parked (persist gate seam, machine mutated to the
+    /// successor identity). The recheck must refuse the
+    /// steer: the prompt stays queued, receipt admitted,
+    /// and the provider never sees a steer into the new
+    /// turn.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn steer_admission_refuses_when_turn_replaced_during_persist() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        let original = f.core.capture_steer_identity(&f.agent_id).await.unwrap();
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let admit = tokio::spawn(async move {
+            core.admit_message(
+                &agent_id,
+                "steer text",
+                MessageSenderKind::Human,
+                Some(ActiveTurnBehavior::Steer),
+                Some("s-replaced"),
+            )
+            .await
+        });
+        wait_gate_entered(&gate).await;
+        // Successor turn identity lands during the persist.
+        {
+            let mut machines = f.core.inner.machines.lock().await;
+            let machine = machines.get_mut(&f.agent_id).unwrap();
+            machine.run_generation += 1;
+            machine.active_turn_id = Some("turn-successor".into());
+            machine.status = AgentStatus::Running;
+        }
+        gate.release();
+        let admission = admit.await.unwrap().unwrap();
+        assert_eq!(admission.receipt.status, SendMessageStatus::Queued);
+        assert!(
+            f.steered.lock().unwrap().is_empty(),
+            "steer must not enter the successor turn"
+        );
+        let snapshot = f.core.queue_snapshot(&f.agent_id).await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert!(!snapshot.messages[0].dispatching);
+        // Restore the real turn so it can settle and drain.
+        {
+            let mut machines = f.core.inner.machines.lock().await;
+            let machine = machines.get_mut(&f.agent_id).unwrap();
+            machine.run_generation = original.0;
+            machine.active_turn_id = original.1;
+            machine.status = AgentStatus::Running;
+        }
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        wait_snapshot(&f, |s| s.messages.is_empty()).await;
+        f.core.stop().await.unwrap();
+    }
+
+    /// Loop 80, promote arm: same replacement during the
+    /// promote-steer persist keeps the row queued.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn promote_steer_refuses_when_turn_replaced_during_persist() {
+        let f = fixture().await;
+        f.block.store(true, Ordering::SeqCst);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let running = tokio::spawn(async move { core.run_agent(&agent_id, "first").await });
+        wait_running(&f).await;
+        admit_queued(&f, "q1", "steer me").await;
+        let original = f.core.capture_steer_identity(&f.agent_id).await.unwrap();
+        let gate = install_persist_gate(&f);
+        let core = f.core.clone();
+        let agent_id = f.agent_id.clone();
+        let promote = tokio::spawn(async move {
+            core.promote_queued(&agent_id, "q1", ActiveTurnBehavior::Steer)
+                .await
+        });
+        wait_gate_entered(&gate).await;
+        {
+            let mut machines = f.core.inner.machines.lock().await;
+            let machine = machines.get_mut(&f.agent_id).unwrap();
+            machine.run_generation += 1;
+            machine.active_turn_id = Some("turn-successor".into());
+            machine.status = AgentStatus::Running;
+        }
+        gate.release();
+        let receipt = promote.await.unwrap().unwrap();
+        assert!(receipt.queued);
+        assert_eq!(receipt.status, SendMessageStatus::Queued);
+        assert!(f.steered.lock().unwrap().is_empty());
+        {
+            let mut machines = f.core.inner.machines.lock().await;
+            let machine = machines.get_mut(&f.agent_id).unwrap();
+            machine.run_generation = original.0;
+            machine.active_turn_id = original.1;
+            machine.status = AgentStatus::Running;
+        }
+        f.block.store(false, Ordering::SeqCst);
+        running.await.unwrap().unwrap();
+        wait_snapshot(&f, |s| s.messages.is_empty()).await;
         f.core.stop().await.unwrap();
     }
 
