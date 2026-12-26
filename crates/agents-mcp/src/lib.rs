@@ -2446,15 +2446,17 @@ fn routed_params_with_resolved_cadence(
             required_arg(args, "cwd")?;
             // featureValues fold under providerOptions
             // (explicit options win), matching schedule runs.
-            let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
-            if let Some(explicit) = provider_options_arg(args)? {
+            // Both maps move out of args and extend in place;
+            // mcpServers validates borrowed, then moves
+            // verbatim into the forwarded params.
+            let mut options = take_object_arg(args, "featureValues")?.unwrap_or_default();
+            if let Some(explicit) = take_object_arg(args, "providerOptions")? {
                 options.extend(explicit);
             }
             let mcp_servers = match args.get("mcpServers").filter(|v| !v.is_null()) {
-                Some(servers) => {
-                    // Validate shape locally; forward verbatim.
+                Some(_) => {
                     mcp_servers_arg(args)?;
-                    Some(servers.clone())
+                    args.as_object_mut().and_then(|o| o.remove("mcpServers"))
                 }
                 None => None,
             };
@@ -2493,7 +2495,7 @@ fn routed_params_with_resolved_cadence(
                 params["notifyOnFinish"] = json!(notify);
             }
             if !options.is_empty() {
-                params["providerOptions"] = json!(options);
+                params["providerOptions"] = Value::Object(options);
             }
             if let Some(servers) = mcp_servers {
                 params["mcpServers"] = servers;
@@ -3674,7 +3676,10 @@ fn provider_options_arg(
 ) -> Result<Option<std::collections::HashMap<String, Value>>, ToolCallError> {
     match args.get("providerOptions") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone())
+        // Borrowed deserialize (`&Value` is a deserializer):
+        // the subtree is read in place, not cloned whole
+        // first and then moved into the map.
+        Some(v) => <std::collections::HashMap<String, Value> as serde::Deserialize>::deserialize(v)
             .map(Some)
             .map_err(|_| ToolCallError("'providerOptions' must be an object".to_string())),
     }
@@ -3687,7 +3692,7 @@ fn object_arg(
 ) -> Result<Option<std::collections::HashMap<String, Value>>, ToolCallError> {
     match args.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone())
+        Some(v) => <std::collections::HashMap<String, Value> as serde::Deserialize>::deserialize(v)
             .map(Some)
             .map_err(|_| ToolCallError(format!("'{field}' must be an object"))),
     }
@@ -3700,7 +3705,72 @@ fn mcp_servers_arg(
 {
     match args.get("mcpServers") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| {
+        Some(v) => <std::collections::HashMap<String, agents_core::McpServerConfig> as serde::Deserialize>::deserialize(v)
+            .map(Some)
+            .map_err(|_| {
+                ToolCallError("'mcpServers' must be an object of MCP server configs".to_string())
+            }),
+    }
+}
+
+/// Borrowed object-shape validation with the exact
+/// `'{field}' must be an object` error, without
+/// deserializing (and cloning) the subtree: a
+/// `HashMap<String, Value>` deserialize can only fail on
+/// a non-object, so the shape check is the whole check.
+fn validate_object_arg(args: &Value, field: &str) -> Result<(), ToolCallError> {
+    match args.get(field) {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(ToolCallError(format!("'{field}' must be an object"))),
+    }
+}
+
+/// Move one object argument out of the tool args
+/// (`Map::remove`), preserving the borrowed validators'
+/// exact errors: absent/null is `None`, a non-object
+/// refuses with `'{field}' must be an object` and stays
+/// put. The map's allocations travel into the forwarded
+/// params / schedule target instead of cloning beside the
+/// retained original.
+fn take_object_arg(
+    args: &mut Value,
+    field: &str,
+) -> Result<Option<serde_json::Map<String, Value>>, ToolCallError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(_)) => match args.as_object_mut().and_then(|o| o.remove(field)) {
+            Some(Value::Object(map)) => Ok(Some(map)),
+            _ => Ok(None),
+        },
+        Some(_) => Err(ToolCallError(format!("'{field}' must be an object"))),
+    }
+}
+
+/// [`take_object_arg`] as the `HashMap` the core config /
+/// schedule target carries: entries move, values are not
+/// cloned.
+fn take_object_hashmap_arg(
+    args: &mut Value,
+    field: &str,
+) -> Result<Option<std::collections::HashMap<String, Value>>, ToolCallError> {
+    Ok(take_object_arg(args, field)?.map(|map| map.into_iter().collect()))
+}
+
+/// Move `mcpServers` out of the args after the borrowed
+/// shape validation, then deserialize the owned tree
+/// (strings move) into the typed map. Same error as
+/// [`mcp_servers_arg`].
+fn take_mcp_servers_arg(
+    args: &mut Value,
+) -> Result<Option<std::collections::HashMap<String, agents_core::McpServerConfig>>, ToolCallError>
+{
+    // Validate borrowed first so a refusal consumes
+    // nothing; the owned deserialize below then cannot
+    // fail on shape.
+    mcp_servers_arg(args)?;
+    match args.as_object_mut().and_then(|o| o.remove("mcpServers")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value).map(Some).map_err(|_| {
             ToolCallError("'mcpServers' must be an object of MCP server configs".to_string())
         }),
     }
@@ -3710,7 +3780,7 @@ fn mcp_servers_arg(
 /// local executor and `serverId` routing so both build (and
 /// reject) the same target. `agentId` and new-agent fields are
 /// mutually exclusive — neither side is silently dropped.
-fn schedule_target_arg(args: &Value) -> Result<ScheduleTarget, ToolCallError> {
+fn schedule_target_arg(args: &mut Value) -> Result<ScheduleTarget, ToolCallError> {
     const NEW_AGENT_FIELDS: &[&str] = &[
         "provider",
         "cwd",
@@ -3740,17 +3810,43 @@ fn schedule_target_arg(args: &Value) -> Result<ScheduleTarget, ToolCallError> {
             .map_err(|e| ToolCallError(e.to_string()))?;
         return Ok(target);
     }
+    // Validators borrowed first, in the old construction
+    // order, so every refusal keeps its exact error and
+    // consumes nothing; only then do the large fields
+    // (options/feature maps, system prompt, title, server
+    // configs) move out of args into the target.
+    required_arg(args, "provider")?;
+    required_arg(args, "cwd")?;
+    validate_object_arg(args, "providerOptions")?;
+    validate_object_arg(args, "featureValues")?;
+    mcp_servers_arg(args)?;
+    let provider = required_arg(args, "provider")?.to_string();
+    let cwd = required_arg(args, "cwd")?.to_string();
+    let model = arg(args, "model").map(str::to_string);
+    let mode_id = arg(args, "modeId").map(str::to_string);
+    let thinking_option_id = arg(args, "thinkingOptionId").map(str::to_string);
+    let title = take_large_arg(args, "title").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    });
+    let provider_options = take_object_hashmap_arg(args, "providerOptions")?;
+    let feature_values = take_object_hashmap_arg(args, "featureValues")?;
+    let system_prompt = take_large_arg(args, "systemPrompt").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    });
+    let mcp_servers = take_mcp_servers_arg(args)?;
     let target = ScheduleTarget::NewAgent {
-        provider: required_arg(args, "provider")?.to_string(),
-        cwd: required_arg(args, "cwd")?.to_string(),
-        model: arg(args, "model").map(str::to_string),
-        mode_id: arg(args, "modeId").map(str::to_string),
-        thinking_option_id: arg(args, "thinkingOptionId").map(str::to_string),
-        title: arg(args, "title").map(str::to_string),
-        provider_options: provider_options_arg(args)?,
-        feature_values: object_arg(args, "featureValues")?,
-        system_prompt: arg(args, "systemPrompt").map(str::to_string),
-        mcp_servers: mcp_servers_arg(args)?,
+        provider,
+        cwd,
+        model,
+        mode_id,
+        thinking_option_id,
+        title,
+        provider_options,
+        feature_values,
+        system_prompt,
+        mcp_servers,
     };
     // Same admission rule the core applies on create, checked
     // here so a routed call refuses a blank optional string
@@ -4528,7 +4624,7 @@ impl ToolExecutor for CoreToolExecutor {
                 let prompt = required_arg(&args, "prompt")?.to_string();
                 let cadence = schedule_cadence_arg(&args)?
                     .ok_or_else(|| ToolCallError("'cron' or 'everyMs' is required".to_string()))?;
-                let target = schedule_target_arg(&args)?;
+                let target = schedule_target_arg(&mut args)?;
                 let schedule = self
                     .core
                     .create_schedule_detailed(
@@ -11798,6 +11894,49 @@ mod tests {
         assert_eq!(
             bare["annotations"],
             json!({ "readOnlyHint": false, "destructiveHint": false })
+        );
+    }
+
+    #[test]
+    fn schedule_target_moves_large_fields_and_preserves_errors() {
+        let system_prompt = "s".repeat(4096);
+        let ptr = system_prompt.as_ptr();
+        let mut args = json!({
+            "provider": "mock", "cwd": "/tmp",
+            "providerOptions": { "a": 1 }, "featureValues": { "b": 2 },
+            "mcpServers": { "srv": { "type": "stdio", "command": "x" } },
+        });
+        args["systemPrompt"] = Value::String(system_prompt);
+        let target = schedule_target_arg(&mut args).unwrap();
+        match target {
+            ScheduleTarget::NewAgent {
+                system_prompt,
+                provider_options,
+                feature_values,
+                mcp_servers,
+                ..
+            } => {
+                let system_prompt = system_prompt.unwrap();
+                assert_eq!(system_prompt.as_ptr(), ptr);
+                assert_eq!(provider_options.unwrap()["a"], 1);
+                assert_eq!(feature_values.unwrap()["b"], 2);
+                assert!(mcp_servers.unwrap().contains_key("srv"));
+            }
+            other => panic!("expected new-agent target, got {other:?}"),
+        }
+        assert!(args.get("systemPrompt").is_none());
+        assert!(args.get("providerOptions").is_none());
+        // Exact errors, nothing consumed on refusal.
+        let mut bad = json!({ "provider": "mock", "cwd": "/tmp", "providerOptions": [1] });
+        assert_eq!(
+            schedule_target_arg(&mut bad).unwrap_err().0,
+            "'providerOptions' must be an object"
+        );
+        assert!(bad.get("providerOptions").is_some());
+        let mut bad = json!({ "provider": "mock", "cwd": "/tmp", "mcpServers": { "srv": 1 } });
+        assert_eq!(
+            schedule_target_arg(&mut bad).unwrap_err().0,
+            "'mcpServers' must be an object of MCP server configs"
         );
     }
 
