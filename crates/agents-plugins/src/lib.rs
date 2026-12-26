@@ -6443,40 +6443,6 @@ fn invalid_declaration(plugin_id: &str, message: String) -> PluginError {
     ))
 }
 
-/// Serialized JSON length without materializing the bytes; the
-/// declaration caps are byte budgets, and a hostile value can be
-/// far larger than the cap it is checked against.
-fn json_serialized_len(value: &Value) -> usize {
-    match value {
-        Value::Null => 4,
-        Value::Bool(true) => 4,
-        Value::Bool(false) => 5,
-        Value::Number(n) => n.to_string().len(),
-        Value::String(s) => {
-            2 + s
-                .chars()
-                .map(|c| match c {
-                    '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
-                    c if (c as u32) < 0x20 => 6,
-                    c => c.len_utf8(),
-                })
-                .sum::<usize>()
-        }
-        Value::Array(items) => {
-            2 + items.iter().map(json_serialized_len).sum::<usize>() + items.len().saturating_sub(1)
-        }
-        Value::Object(map) => {
-            2 + map
-                .iter()
-                .map(|(k, v)| {
-                    json_serialized_len(&Value::String(k.clone())) + 1 + json_serialized_len(v)
-                })
-                .sum::<usize>()
-                + map.len().saturating_sub(1)
-        }
-    }
-}
-
 /// A declared name/id: 1..=128 chars, ASCII alphanumeric first,
 /// then alphanumerics, `.`, `_`, or `-`. Tool names, hook names,
 /// capabilities, and contribution ids all share this shape, so a
@@ -6683,7 +6649,10 @@ fn parse_declaration_collection<T: DeserializeOwned>(
     let mut out = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         reject_null_fields(plugin_id, &format!("{field}[{index}]"), item)?;
-        let parsed: T = serde_json::from_value(item.clone()).map_err(|e| {
+        // Borrowed deserialize: `&Value` is a deserializer,
+        // so the entry tree is read in place instead of
+        // cloned whole (inputSchema included) per entry.
+        let parsed: T = T::deserialize(item).map_err(|e| {
             invalid_declaration(plugin_id, format!("{field}[{index}] is invalid: {e}"))
         })?;
         out.push(parsed);
@@ -7009,7 +6978,13 @@ fn parse_initialize_declarations(
             ));
         }
     }
-    let total: usize = [
+    // Capped counting walk per field with the remaining
+    // budget: traversal aborts as soon as the total passes
+    // the cap (and no map key is ever cloned to measure
+    // it), so a hostile multi-megabyte declaration costs a
+    // bounded prefix walk, not a full recursive measure.
+    let mut total = 0usize;
+    for field in [
         "capabilities",
         "tools",
         "hooks",
@@ -7017,18 +6992,17 @@ fn parse_initialize_declarations(
         "tunnelProviders",
         "providers",
         "worktreeManager",
-    ]
-    .iter()
-    .filter_map(|field| value.get(field))
-    .map(json_serialized_len)
-    .sum();
-    if total > MAX_DECLARATIONS_BYTES {
-        return Err(invalid_declaration(
-            plugin_id,
-            format!(
-                "declarations total {total} bytes, cap is {MAX_DECLARATIONS_BYTES} bytes (1 MiB)"
-            ),
-        ));
+    ] {
+        if let Some(declared) = value.get(field) {
+            let remaining = MAX_DECLARATIONS_BYTES - total;
+            total += agents_core::serialized_len_capped(declared, remaining);
+            if total > MAX_DECLARATIONS_BYTES {
+                return Err(invalid_declaration(
+                    plugin_id,
+                    format!("declarations total exceeds {MAX_DECLARATIONS_BYTES} bytes (1 MiB)"),
+                ));
+            }
+        }
     }
 
     let capabilities =
@@ -7071,12 +7045,13 @@ fn parse_initialize_declarations(
         )?;
         if let Some(schema) = &tool.input_schema {
             validate_tool_input_schema(plugin_id, &field, schema)?;
-            let bytes = json_serialized_len(schema);
-            if bytes > MAX_TOOL_INPUT_SCHEMA_BYTES {
+            if agents_core::serialized_len_capped(schema, MAX_TOOL_INPUT_SCHEMA_BYTES)
+                > MAX_TOOL_INPUT_SCHEMA_BYTES
+            {
                 return Err(invalid_declaration(
                     plugin_id,
                     format!(
-                        "{field}.inputSchema is {bytes} bytes, cap is {MAX_TOOL_INPUT_SCHEMA_BYTES} bytes (64 KiB)"
+                        "{field}.inputSchema exceeds {MAX_TOOL_INPUT_SCHEMA_BYTES} bytes (64 KiB)"
                     ),
                 ));
             }
@@ -7189,8 +7164,8 @@ fn parse_initialize_declarations(
         None | Some(Value::Null) => None,
         Some(entry) => {
             reject_null_fields(plugin_id, "worktreeManager", entry)?;
-            let manager: PluginWorktreeManager =
-                serde_json::from_value(entry.clone()).map_err(|e| {
+            let manager: PluginWorktreeManager = PluginWorktreeManager::deserialize(entry)
+                .map_err(|e| {
                     invalid_declaration(plugin_id, format!("worktreeManager is invalid: {e}"))
                 })?;
             validate_required_permissions(
