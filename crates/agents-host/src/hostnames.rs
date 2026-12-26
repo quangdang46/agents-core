@@ -20,7 +20,19 @@
 
 use agents_js::js_text::js_trim;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::net::IpAddr;
+
+/// Bounds on a configured hostname pattern list. The list is
+/// operator config (file/env/override), but it is consulted on
+/// every handshake, so an oversized list must not turn each
+/// handshake into an unbounded scan/normalize. 256 patterns of
+/// at most 253 bytes (the DNS name length limit) is far beyond
+/// any real allowlist; entries past the cap, and entries longer
+/// than a DNS name, are dropped/ignored.
+pub const MAX_HOSTNAME_PATTERNS: usize = 256;
+pub const MAX_HOSTNAME_PATTERN_BYTES: usize = 253;
 
 /// TS `HostnamesConfig`: `true | string[] | undefined`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +52,13 @@ impl HostnamesConfig {
             Value::Array(items) => HostnamesConfig::List(
                 items
                     .iter()
-                    .map(|item| item.as_str().unwrap_or_default().to_string())
+                    .filter_map(|item| item.as_str())
+                    .filter(|item| {
+                        let trimmed = js_trim(item);
+                        !trimmed.is_empty() && trimmed.len() <= MAX_HOSTNAME_PATTERN_BYTES
+                    })
+                    .take(MAX_HOSTNAME_PATTERNS)
+                    .map(str::to_string)
                     .collect(),
             ),
             _ => HostnamesConfig::Undefined,
@@ -63,11 +81,22 @@ impl HostnamesConfig {
 /// JS `String.prototype.toLowerCase` is locale-insensitive Unicode default
 /// casing (final sigma, multi-char expansions); Rust `to_lowercase` applies
 /// the same Unicode Default Case Conversion, so this is a direct port.
-fn normalize_hostname(hostname: &str) -> String {
-    js_trim(hostname).to_lowercase()
+fn normalize_hostname(hostname: &str) -> Cow<'_, str> {
+    let trimmed = js_trim(hostname);
+    // Borrowed fast path: already lowercase (the common case for
+    // both Host headers and configured patterns), so the
+    // per-handshake check allocates nothing.
+    if trimmed
+        .chars()
+        .all(|c| c.to_lowercase().eq(std::iter::once(c)))
+    {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    }
 }
 
-fn parse_hostname_from_host_header(host_header: &str) -> Option<String> {
+fn parse_hostname_from_host_header(host_header: &str) -> Option<Cow<'_, str>> {
     let trimmed = js_trim(host_header);
     if trimmed.is_empty() {
         return None;
@@ -89,7 +118,7 @@ fn parse_hostname_from_host_header(host_header: &str) -> Option<String> {
 
 fn matches_hostname_pattern(hostname: &str, pattern: &str) -> bool {
     let normalized_pattern = normalize_hostname(pattern);
-    if normalized_pattern.is_empty() {
+    if normalized_pattern.is_empty() || normalized_pattern.len() > MAX_HOSTNAME_PATTERN_BYTES {
         return false;
     }
 
@@ -97,10 +126,19 @@ fn matches_hostname_pattern(hostname: &str, pattern: &str) -> bool {
         if base.is_empty() {
             return false;
         }
-        return hostname == base || hostname.ends_with(&format!(".{base}"));
+        // Suffix match without allocating ".{base}": the hostname
+        // ends with the base and the byte before it is the dot.
+        // `base` starts after an ASCII dot in a char-boundary
+        // string and hostname is normalized the same way, so the
+        // split point is a boundary whenever ends_with holds and
+        // the preceding byte is ASCII '.'.
+        return hostname == base
+            || (hostname.len() > base.len()
+                && hostname.ends_with(base)
+                && hostname.as_bytes()[hostname.len() - base.len() - 1] == b'.');
     }
 
-    hostname == normalized_pattern.as_str()
+    hostname == normalized_pattern.as_ref()
 }
 
 /// Node `net.isIP(hostname) !== 0`. Rust's `IpAddr` parser already rejects
@@ -194,25 +232,40 @@ pub fn is_hostname_allowed(host_header: Option<&str>, hostnames: &HostnamesConfi
     };
     patterns
         .iter()
+        .take(MAX_HOSTNAME_PATTERNS)
         .any(|pattern| matches_hostname_pattern(&hostname, pattern))
 }
 
 pub fn merge_hostnames(values: &[HostnamesConfig]) -> HostnamesConfig {
-    let mut merged: Vec<String> = Vec::new();
+    // First-occurrence order (Array.from(new Set(...)) in TS),
+    // deduped on the trimmed entry via a borrowed HashSet: no
+    // clone-all pass and no quadratic scan. Capped at
+    // MAX_HOSTNAME_PATTERNS kept entries; a `True` anywhere in
+    // the inputs still wins even past the cap, so the scan
+    // continues (enum check only) after the list fills.
+    let mut deduped: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for value in values {
         match value {
             HostnamesConfig::True => return HostnamesConfig::True,
-            HostnamesConfig::List(patterns) => merged.extend(patterns.iter().cloned()),
+            HostnamesConfig::List(patterns) => {
+                if deduped.len() >= MAX_HOSTNAME_PATTERNS {
+                    continue;
+                }
+                for pattern in patterns {
+                    if deduped.len() >= MAX_HOSTNAME_PATTERNS {
+                        break;
+                    }
+                    let trimmed = js_trim(pattern);
+                    if trimmed.is_empty() || trimmed.len() > MAX_HOSTNAME_PATTERN_BYTES {
+                        continue;
+                    }
+                    if seen.insert(trimmed) {
+                        deduped.push(trimmed.to_string());
+                    }
+                }
+            }
             HostnamesConfig::Undefined => {}
-        }
-    }
-
-    // Array.from(new Set(...)): first-occurrence order.
-    let mut deduped: Vec<String> = Vec::new();
-    for value in merged {
-        let trimmed = js_trim(&value);
-        if !trimmed.is_empty() && !deduped.iter().any(|seen| seen == trimmed) {
-            deduped.push(trimmed.to_string());
         }
     }
     HostnamesConfig::List(deduped)
@@ -233,7 +286,8 @@ pub fn parse_hostnames_env(raw: Option<&str>) -> HostnamesConfig {
         trimmed
             .split(',')
             .map(js_trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_HOSTNAME_PATTERN_BYTES)
+            .take(MAX_HOSTNAME_PATTERNS)
             .map(str::to_string)
             .collect(),
     )
@@ -320,6 +374,91 @@ impl Origin {
 /// entries that do not parse as origins never match.
 pub fn normalize_allowed_origin(raw: &str) -> Option<String> {
     Origin::parse(raw.trim_end_matches('/')).map(|origin| origin.serialize())
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    fn list(patterns: Vec<String>) -> HostnamesConfig {
+        HostnamesConfig::List(patterns)
+    }
+
+    #[test]
+    fn merge_caps_dedupes_and_drops_oversized() {
+        let mut patterns: Vec<String> = (0..300).map(|i| format!("h{i}.example")).collect();
+        patterns.push("h0.example".to_string());
+        patterns.push("x".repeat(MAX_HOSTNAME_PATTERN_BYTES + 1));
+        patterns.push("  padded.example  ".to_string());
+        let HostnamesConfig::List(merged) = merge_hostnames(&[list(patterns)]) else {
+            panic!("list");
+        };
+        assert_eq!(merged.len(), MAX_HOSTNAME_PATTERNS);
+        assert_eq!(merged[0], "h0.example");
+        // Dedupe is on the trimmed entry, first occurrence wins,
+        // and case variants stay distinct (contract behavior).
+        assert_eq!(
+            merge_hostnames(&[list(vec![
+                " A.example ".into(),
+                "A.example".into(),
+                "a.example".into(),
+                "y".repeat(MAX_HOSTNAME_PATTERN_BYTES + 1),
+            ])]),
+            list(vec!["A.example".into(), "a.example".into()])
+        );
+        // True past the cap still wins.
+        let full: Vec<String> = (0..MAX_HOSTNAME_PATTERNS)
+            .map(|i| format!("h{i}.example"))
+            .collect();
+        assert_eq!(
+            merge_hostnames(&[list(full), HostnamesConfig::True]),
+            HostnamesConfig::True
+        );
+    }
+
+    #[test]
+    fn parse_env_and_from_json_are_capped() {
+        let raw = (0..300)
+            .map(|i| format!("h{i}.example"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let HostnamesConfig::List(parsed) = parse_hostnames_env(Some(&raw)) else {
+            panic!("list");
+        };
+        assert_eq!(parsed.len(), MAX_HOSTNAME_PATTERNS);
+        let long = "x".repeat(MAX_HOSTNAME_PATTERN_BYTES + 1);
+        assert_eq!(
+            parse_hostnames_env(Some(&format!("{long},ok.example"))),
+            list(vec!["ok.example".into()])
+        );
+        let json = serde_json::json!([long, "", 7, "ok.example"]);
+        assert_eq!(
+            HostnamesConfig::from_json(&json),
+            list(vec!["ok.example".into()])
+        );
+    }
+
+    #[test]
+    fn is_allowed_ignores_past_cap_and_oversized_patterns() {
+        let mut patterns: Vec<String> = (0..MAX_HOSTNAME_PATTERNS)
+            .map(|i| format!("h{i}.example"))
+            .collect();
+        patterns.push("late.example".to_string());
+        assert!(!is_hostname_allowed(
+            Some("late.example:6767"),
+            &list(patterns)
+        ));
+        let long = format!("{}.example", "x".repeat(MAX_HOSTNAME_PATTERN_BYTES));
+        assert!(!is_hostname_allowed(
+            Some(&format!("{long}:6767")),
+            &list(vec![long])
+        ));
+        // Suffix patterns still match subdomains and the base.
+        let suffix = list(vec![".Example.COM".into()]);
+        assert!(is_hostname_allowed(Some("a.example.com"), &suffix));
+        assert!(is_hostname_allowed(Some("example.com"), &suffix));
+        assert!(!is_hostname_allowed(Some("badexample.com"), &suffix));
+    }
 }
 
 #[cfg(test)]
