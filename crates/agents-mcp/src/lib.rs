@@ -1015,10 +1015,18 @@ impl CoreToolExecutor {
     async fn routed_call(
         &self,
         name: &str,
-        args: &Value,
+        args: &mut Value,
     ) -> Option<Result<ToolCallOutput, ToolCallError>> {
         self.resume_finish_subscriptions().await;
-        let server_id = arg(args, "serverId")?;
+        // Small routing ids clone; the large fields
+        // (prompt/message/systemPrompt/script/...) move out
+        // of `args` into the forwarded params via
+        // `Map::remove` in `routed_params_*` instead of
+        // cloning beside the retained original. A local
+        // call returns `None` before anything is taken, so
+        // the local executor still sees the whole args.
+        let server_id_owned = arg(args, "serverId")?.to_string();
+        let server_id = server_id_owned.as_str();
         match self.self_server_id().await {
             Ok(self_id) if self_id == server_id => {
                 // A local call has no remote child to observe:
@@ -1061,15 +1069,17 @@ impl CoreToolExecutor {
                 // unless the model passed notifyOnFinish:false.
                 // An explicit notifyAgentId on those tools is
                 // still refused, not ignored.
-                let notify_agent_id = if args.get("notifyOnFinish").and_then(|v| v.as_bool())
-                    == Some(false)
-                {
-                    None
-                } else if matches!(name, "create_agent" | "send_agent_message") {
-                    arg(args, "notifyAgentId").or(self.caller_agent_id.as_deref())
-                } else {
-                    arg(args, "notifyAgentId")
-                };
+                let notify_agent_id_owned: Option<String> =
+                    if args.get("notifyOnFinish").and_then(|v| v.as_bool()) == Some(false) {
+                        None
+                    } else if matches!(name, "create_agent" | "send_agent_message") {
+                        arg(args, "notifyAgentId")
+                            .or(self.caller_agent_id.as_deref())
+                            .map(str::to_string)
+                    } else {
+                        arg(args, "notifyAgentId").map(str::to_string)
+                    };
+                let notify_agent_id = notify_agent_id_owned.as_deref();
                 if notify_agent_id.is_some()
                     && !matches!(name, "create_agent" | "send_agent_message")
                 {
@@ -2362,7 +2372,23 @@ fn retimed_cadence(
 /// surface for the pure mapping.
 #[cfg(test)]
 fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), ToolCallError> {
-    routed_params_with_resolved_cadence(name, args, None)
+    let mut owned = args.clone();
+    routed_params_with_resolved_cadence(name, &mut owned, None)
+}
+
+/// Move one large string field out of the tool args into
+/// the forwarded params (`Map::remove`): the allocation
+/// travels instead of cloning beside the retained
+/// original. Only a string value moves — a wrong-typed
+/// field stays put and reads as absent, exactly as
+/// [`arg`] treated it. Callers validate borrowed first
+/// (required/shape/caps), so a refusal never consumes a
+/// field the error path might still name.
+fn take_large_arg(args: &mut Value, field: &str) -> Option<Value> {
+    if !matches!(args.get(field), Some(Value::String(_))) {
+        return None;
+    }
+    args.as_object_mut()?.remove(field)
 }
 
 /// [`routed_params`] with a cadence the caller resolved from
@@ -2373,7 +2399,7 @@ fn routed_params(name: &str, args: &Value) -> Result<(&'static str, Value), Tool
 /// dropping the timezone.
 fn routed_params_with_resolved_cadence(
     name: &str,
-    args: &Value,
+    args: &mut Value,
     resolved_cadence: Option<Value>,
 ) -> Result<(&'static str, Value), ToolCallError> {
     Ok(match name {
@@ -2413,22 +2439,43 @@ fn routed_params_with_resolved_cadence(
         // the destination, already host-link allowlisted).
         "agent_logs" => ("agent.logs", agent_logs_params(args)?),
         "create_agent" => {
+            // Validators borrowed first: required fields and
+            // the option/server shapes refuse before any
+            // large field moves out of `args`.
+            required_arg(args, "provider")?;
+            required_arg(args, "cwd")?;
+            // featureValues fold under providerOptions
+            // (explicit options win), matching schedule runs.
+            let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
+            if let Some(explicit) = provider_options_arg(args)? {
+                options.extend(explicit);
+            }
+            let mcp_servers = match args.get("mcpServers").filter(|v| !v.is_null()) {
+                Some(servers) => {
+                    // Validate shape locally; forward verbatim.
+                    mcp_servers_arg(args)?;
+                    Some(servers.clone())
+                }
+                None => None,
+            };
             let mut params = json!({
                 "provider": required_arg(args, "provider")?,
                 "cwd": required_arg(args, "cwd")?,
             });
             for field in [
-                "title",
                 "modeId",
                 "model",
                 "thinkingOptionId",
-                "systemPrompt",
-                "prompt",
                 "idempotencyKey",
                 "workspaceId",
             ] {
                 if let Some(value) = arg(args, field) {
                     params[field] = json!(value);
+                }
+            }
+            for field in ["title", "systemPrompt", "prompt"] {
+                if let Some(value) = take_large_arg(args, field) {
+                    params[field] = value;
                 }
             }
             if let Some(background) = args.get("background").and_then(|v| v.as_bool()) {
@@ -2445,19 +2492,11 @@ fn routed_params_with_resolved_cadence(
             if let Some(notify) = args.get("notifyOnFinish").and_then(|v| v.as_bool()) {
                 params["notifyOnFinish"] = json!(notify);
             }
-            // featureValues fold under providerOptions
-            // (explicit options win), matching schedule runs.
-            let mut options = object_arg(args, "featureValues")?.unwrap_or_default();
-            if let Some(explicit) = provider_options_arg(args)? {
-                options.extend(explicit);
-            }
             if !options.is_empty() {
                 params["providerOptions"] = json!(options);
             }
-            if let Some(servers) = args.get("mcpServers").filter(|v| !v.is_null()) {
-                // Validate shape locally; forward verbatim.
-                mcp_servers_arg(args)?;
-                params["mcpServers"] = servers.clone();
+            if let Some(servers) = mcp_servers {
+                params["mcpServers"] = servers;
             }
             ("agent.create", params)
         }
@@ -2476,10 +2515,12 @@ fn routed_params_with_resolved_cadence(
         // finish-notification intent is registered before
         // the prompt and observed on this daemon.
         "send_agent_message" => {
+            required_arg(args, "agentId")?;
+            required_arg(args, "message")?;
             let mut params = json!({
                 "agentId": required_arg(args, "agentId")?,
-                "prompt": required_arg(args, "message")?,
             });
+            params["prompt"] = take_large_arg(args, "message").unwrap_or(Value::Null);
             for field in ["activeTurnBehavior", "messageId"] {
                 if let Some(value) = arg(args, field) {
                     params[field] = json!(value);
@@ -2502,17 +2543,22 @@ fn routed_params_with_resolved_cadence(
             // Validate behavior/prompt locally so a steer or
             // empty prompt fails before any frame is sent.
             switch_behavior(args)?;
-            let prompt = arg(args, "prompt")
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| arg(args, "message").filter(|v| !v.trim().is_empty()))
-                .ok_or_else(|| {
-                    ToolCallError("'prompt' is required and must be non-empty".to_string())
-                })?;
+            let prompt_field = if arg(args, "prompt").is_some_and(|v| !v.trim().is_empty()) {
+                "prompt"
+            } else if arg(args, "message").is_some_and(|v| !v.trim().is_empty()) {
+                "message"
+            } else {
+                return Err(ToolCallError(
+                    "'prompt' is required and must be non-empty".to_string(),
+                ));
+            };
+            required_arg(args, "agentId")?;
+            required_arg(args, "provider")?;
             let mut params = json!({
                 "agentId": required_arg(args, "agentId")?,
                 "provider": required_arg(args, "provider")?,
-                "prompt": prompt,
             });
+            params["prompt"] = take_large_arg(args, prompt_field).unwrap_or(Value::Null);
             for field in ["model", "modeId", "thinkingOptionId", "activeTurnBehavior"] {
                 if let Some(value) = arg(args, field) {
                     params[field] = json!(value);
@@ -2561,8 +2607,8 @@ fn routed_params_with_resolved_cadence(
             let mut params = json!({
                 "agentId": required_arg(args, "agentId")?,
             });
-            if let Some(title) = arg(args, "title") {
-                params["title"] = json!(title);
+            if let Some(title) = take_large_arg(args, "title") {
+                params["title"] = title;
             }
             ("agent.fork", params)
         }
@@ -2626,35 +2672,39 @@ fn routed_params_with_resolved_cadence(
         // (workspace.write at the destination, already
         // host-link allowlisted; the workspaceId names a
         // destination workspace).
-        "run_script" => (
-            "workspace.script.run",
-            json!({
+        "run_script" => {
+            required_arg(args, "workspaceId")?;
+            required_arg(args, "script")?;
+            let mut params = json!({
                 "workspaceId": required_arg(args, "workspaceId")?,
-                "script": required_arg(args, "script")?,
-            }),
-        ),
+            });
+            params["script"] = take_large_arg(args, "script").unwrap_or(Value::Null);
+            ("workspace.script.run", params)
+        }
         // Remote schedules forward schedule.* (automation.manage
         // at the host-link allowlist, caller and link alike).
         "schedule_list" => ("schedule.list", json!({})),
         "schedule_create" => {
             let cadence = schedule_cadence_arg(args)?
                 .ok_or_else(|| ToolCallError("'cron' or 'everyMs' is required".to_string()))?;
-            let mut params = json!({
-                "prompt": required_arg(args, "prompt")?,
-                "cadence": serde_json::to_value(&cadence).unwrap_or(Value::Null),
-                "target": serde_json::to_value(schedule_target_arg(args)?)
-                    .unwrap_or(Value::Null),
-            });
+            required_arg(args, "prompt")?;
+            let target = schedule_target_arg(args)?;
             // Blank optional strings refuse here, before any
             // frame is sent (the destination core refuses them
             // too; validate_tool_args already did for the
             // catalog path).
             agents_core::schedule::validate_schedule_name(arg(args, "name"))
                 .map_err(|e| ToolCallError(e.to_string()))?;
+            let max_runs = opt_u32_arg(args, "maxRuns")?;
+            let mut params = json!({
+                "cadence": serde_json::to_value(&cadence).unwrap_or(Value::Null),
+                "target": serde_json::to_value(target).unwrap_or(Value::Null),
+            });
+            params["prompt"] = take_large_arg(args, "prompt").unwrap_or(Value::Null);
             if let Some(name) = arg(args, "name") {
                 params["name"] = json!(name);
             }
-            if let Some(max_runs) = opt_u32_arg(args, "maxRuns")? {
+            if let Some(max_runs) = max_runs {
                 params["maxRuns"] = json!(max_runs);
             }
             ("schedule.create", params)
@@ -2684,10 +2734,11 @@ fn routed_params_with_resolved_cadence(
                     params[field] = value.clone();
                 }
             }
-            if let Some(prompt) = arg(args, "prompt") {
-                params["prompt"] = json!(prompt);
+            let cadence = schedule_cadence_arg(args)?;
+            if let Some(prompt) = take_large_arg(args, "prompt") {
+                params["prompt"] = prompt;
             }
-            match schedule_cadence_arg(args)? {
+            match cadence {
                 Some(cadence) => {
                     params["cadence"] = serde_json::to_value(&cadence).unwrap_or(Value::Null);
                 }
@@ -3775,7 +3826,7 @@ impl ToolExecutor for CoreToolExecutor {
     async fn call_retained(
         &self,
         name: &str,
-        args: Value,
+        mut args: Value,
     ) -> Result<ToolCallOutput, ToolCallError> {
         // Live config first, before validation and routing: a
         // provider/policy patch applies to this call (create/
@@ -3824,7 +3875,7 @@ impl ToolExecutor for CoreToolExecutor {
                 }
             })?;
         }
-        if let Some(routed) = self.routed_call(name, &args).await {
+        if let Some(routed) = self.routed_call(name, &mut args).await {
             return routed;
         }
         // Secondary/read-only core (the MCP server's mode): the
@@ -11751,6 +11802,30 @@ mod tests {
     }
 
     #[test]
+    fn routed_params_moves_large_fields() {
+        // Large string fields move out of args (same
+        // allocation, field gone from args); small fields
+        // stay for the finish/normalize bookkeeping.
+        let prompt = "p".repeat(4096);
+        let prompt_ptr = prompt.as_ptr();
+        let mut args = json!({
+            "provider": "mock", "cwd": "/tmp",
+            "systemPrompt": "s".repeat(2048), "agentId": "a1",
+        });
+        args["prompt"] = Value::String(prompt);
+        let (_, params) =
+            routed_params_with_resolved_cadence("create_agent", &mut args, None).unwrap();
+        assert_eq!(params["prompt"].as_str().unwrap().as_ptr(), prompt_ptr);
+        assert!(args.get("prompt").is_none(), "prompt left in args");
+        assert!(args.get("systemPrompt").is_none());
+        assert_eq!(args["agentId"], "a1", "small fields stay");
+        // A validator refusal consumes nothing.
+        let mut bad = json!({ "message": "m".repeat(1024) });
+        assert!(routed_params_with_resolved_cadence("send_agent_message", &mut bad, None).is_err());
+        assert!(bad.get("message").is_some(), "refusal consumed message");
+    }
+
+    #[test]
     fn routed_create_agent_forwards_workspace_and_background() {
         let (rpc, params) = routed_params(
             "create_agent",
@@ -11918,7 +11993,7 @@ mod tests {
         // other fields, exactly one forwarded RPC.
         let (rpc, params) = routed_params_with_resolved_cadence(
             "schedule_update",
-            &json!({ "scheduleId": "s1", "timezone": "Etc/UTC", "name": "weekly", "maxRuns": 5 }),
+            &mut json!({ "scheduleId": "s1", "timezone": "Etc/UTC", "name": "weekly", "maxRuns": 5 }),
             Some(cadence),
         )
         .unwrap();
