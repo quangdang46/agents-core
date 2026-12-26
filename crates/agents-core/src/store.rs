@@ -271,6 +271,45 @@ fn appended_row_seq(row: &Value) -> Result<u64> {
         .ok_or_else(|| AgentsError::storage("sqlite append row has no valid seq"))
 }
 
+/// Unknown-type warning aggregation for the SQLite typed
+/// fetch, mirroring the JSONL loader: the first skipped
+/// row warns with its type sanitized (a planted type
+/// carrying ESC/CR/newline or megabytes must not forge
+/// log lines or flood stderr), later rows only count,
+/// and a summary line reports the total. One warning per
+/// row let a foreign writer's history spam a line per
+/// fetch per row.
+#[derive(Default)]
+struct UnknownTypeWarnings {
+    count: usize,
+}
+
+impl UnknownTypeWarnings {
+    /// Record one skipped row; returns the warning to
+    /// print, if this is the first.
+    fn observe(&mut self, item_type: &str) -> Option<String> {
+        self.count += 1;
+        (self.count == 1).then(|| {
+            format!(
+                "warning: skipping timeline row with unknown type '{}'",
+                agents_text::log_sanitize::sanitize_log_field(item_type)
+            )
+        })
+    }
+
+    /// The aggregate summary, when more than one row was
+    /// skipped. Printed only on a successful fetch, like
+    /// the JSONL loader's.
+    fn summary(&self) -> Option<String> {
+        (self.count > 1).then(|| {
+            format!(
+                "warning: skipped {} timeline rows with unknown types",
+                self.count
+            )
+        })
+    }
+}
+
 /// Convert stored rows to typed items, skipping (with a
 /// warning) rows whose `type` this build does not understand —
 /// a newer/foreign writer's row must not fail the whole fetch.
@@ -279,6 +318,7 @@ fn appended_row_seq(row: &Value) -> Result<u64> {
 /// corruption and still errors.
 fn timeline_rows_to_items(rows: &[Value]) -> Result<Vec<TimelineItem>> {
     let mut items = Vec::with_capacity(rows.len());
+    let mut unknown_warnings = UnknownTypeWarnings::default();
     for row in rows {
         match timeline_row_to_item(row) {
             Ok(item) => items.push(item),
@@ -290,12 +330,17 @@ fn timeline_rows_to_items(rows: &[Value]) -> Result<Vec<TimelineItem>> {
                     .filter(|t| !is_known_timeline_item_type(t));
                 match unknown_type {
                     Some(item_type) => {
-                        eprintln!("warning: skipping timeline row with unknown type '{item_type}'");
+                        if let Some(warning) = unknown_warnings.observe(item_type) {
+                            eprintln!("{warning}");
+                        }
                     }
                     None => return Err(e),
                 }
             }
         }
+    }
+    if let Some(summary) = unknown_warnings.summary() {
+        eprintln!("{summary}");
     }
     Ok(items)
 }
@@ -2095,6 +2140,33 @@ mod tests {
             .unwrap();
         assert_eq!(wire["rows"].as_array().unwrap().len(), 3);
         assert_eq!(wire["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unknown_type_warnings_sanitize_and_aggregate() {
+        // Mirror the JSONL loader: first row warns with a
+        // sanitized, capped type; the rest only count into
+        // one summary. A hostile type must not forge log
+        // lines (ESC/CR/newline) or echo unbounded.
+        let mut warnings = UnknownTypeWarnings::default();
+        let hostile = format!("evil\u{1b}]8;;x\u{7}\r\n{}", "x".repeat(100_000));
+        let first = warnings.observe(&hostile).expect("first warns");
+        assert!(!first.contains('\u{1b}'), "{first}");
+        assert!(!first.contains('\r') && !first.contains('\n'), "{first}");
+        assert!(first.contains("\\x1b"), "{first}");
+        assert!(first.len() < 700, "warning unbounded: {}", first.len());
+        assert!(warnings.observe("future_kind").is_none());
+        assert!(warnings.observe("other_kind").is_none());
+        assert_eq!(
+            warnings.summary().as_deref(),
+            Some("warning: skipped 3 timeline rows with unknown types")
+        );
+        // One unknown row: first warning only, no summary.
+        let mut single = UnknownTypeWarnings::default();
+        assert!(single.observe("future_kind").is_some());
+        assert!(single.summary().is_none());
+        // None: silence.
+        assert!(UnknownTypeWarnings::default().summary().is_none());
     }
 
     #[test]
