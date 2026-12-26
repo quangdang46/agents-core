@@ -1,10 +1,39 @@
 # Remaining work
 
-Updated 2026-12-26; main is `b11a9bc` (loop 74 merged PR #906-#914) and loop 75 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `8823a71` (loop 75 merged PR #915-#923) and loop 76 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 76 (2026-12-26, 8 units + docs, stacked on main
+  `8823a71` PR #923; loop 75 merged PR #915-#923):
+  hostname pattern list bounded (256 entries, 253 bytes
+  each) with borrowed HashSet dedupe and Cow normalize on
+  the per-handshake path; daemon abort/flock tests
+  condition-wait on cfg(test) detached-commit
+  waiter/claim/finished counters (per-context, claim hook
+  on the commit gate) instead of fixed sleeps and settle
+  windows; provider interrupt/steer/abort tests
+  condition-wait on turn-active plus mock markers where
+  write ordering matters; pi/claude abort-mid-write tests
+  wait on writes_started counters; flood/idle tests wait
+  on the bounded queue actually filling (incoming/lines
+  length), reader-death generation, and wakeup backlog
+  length; negative wire assertions order on sentinels
+  (sequential recording/squatter servers, echo-before-
+  response mock logs, daemon notification entered
+  counter); integration negatives order on server.info
+  and sentinel prompts; SECURITY.md documents the
+  hostname/origin allowlist caps (rpc-index 102 methods,
+  MCP 25 serverId tools, plugin timeouts verified
+  unchanged). Tests 2239 passed / 0 failed / 2 ignored
+  measured full workspace at code head `c564e83` before
+  docs; fmt CI 35-crate list clean every branch, clippy
+  `--workspace --all-targets -D warnings` clean at head.
+  Backlog: JSONL wholeTurns window (owner confirmation),
+  registry scan cap (owner), remaining provider/daemon
+  sleep clusters outside these units, owner list
+  unchanged.
 - Loop 75 (2026-12-26, 8 units + docs, stacked on main
   `b11a9bc` PR #914; loop 74 merged PR #906-#914):
   move-not-clone sweep — host `host.settings.set` moves
