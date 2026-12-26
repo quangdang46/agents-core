@@ -9,6 +9,10 @@ name: Rust
 # docs-only change can break them and must run this workflow.
 # README.md / SECURITY.md / PORTING.md are triggers for the
 # same reason: drift tests pin claims in all three.
+# REMAINING.md / PORTING_STATUS.md are triggers too: the
+# status-docs tail drift guard reads both, so a
+# status-docs-only change must run it instead of merging
+# stale present-tense tails unchecked.
 
 on:
   push:
@@ -23,6 +27,8 @@ on:
       - "README.md"
       - "SECURITY.md"
       - "PORTING.md"
+      - "REMAINING.md"
+      - "PORTING_STATUS.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"
@@ -38,6 +44,8 @@ on:
       - "README.md"
       - "SECURITY.md"
       - "PORTING.md"
+      - "REMAINING.md"
+      - "PORTING_STATUS.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"

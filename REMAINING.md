@@ -1604,9 +1604,12 @@ from scratch.
   proven. Loops 26-27
   shipped docs/CLI/MCP/plugin drift fixes (1053 tests).
 - 36 crates under root `crates/`, full Rust, 0 TS/JS, no `target/`
-  committed or left on disk.
-- Tests: 2060 passed / 0 failed / 2 ignored (measured workspace,
-  loop 59 head; loop 58 baseline 1979).
+  committed.
+- Main is `af3b04b` (loop 77 merged PR #933-#940 and docs
+  #942; loop 76 merged PR #924-#932).
+- Tests: 2247 passed / 0 failed / 2 ignored (measured full
+  workspace at loop 77 code head `75addf6` before its docs
+  unit).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy runs in CI as an advisory job (`continue-on-error`);
   the workspace is clippy-clean at the pinned toolchain and
@@ -1646,22 +1649,29 @@ in the owner section below, not here. Remaining:
 
 1. Continue new-angle audits (docs-vs-code, security, dogfood)
    and ship any real non-owner unit found; one unit per PR.
-   Main is `8cb5ea0` (loop 63 merged PR #810-#820; loop 62
-   merged PR #801-#809; loops 58-61 held stack PR #778-#800
-   shipped under the owner's waiver scoped to that stack;
-   real 4-provider gate NOT proven loops 45-63) and loop 64
-   is stacked on it (9 units + docs; real gate also not
-   proven for loop 64 and no waiver claimed for it). Audit residual L4 is closed (CLI
+   Main is `af3b04b` (loop 77 merged PR #933-#940 and docs
+   #942; loop 76 merged PR #924-#932). Real 4-provider gate
+   history, precisely: not proven at ship time for loops
+   45-57, 62, 63, and the already-merged portion of loop 64;
+   loops 58-61 shipped under the owner's waiver scoped to
+   that held stack; the loop 64 remainder shipped after a
+   gate PASS on its head; later batches carry their own
+   gate evidence in Current state (the loop 67 bullet
+   records none claimed by its implementer) — do not
+   generalize any of it. Audit residual L4 is closed (CLI
    ignored-frame budget, loop 62) and L5 is narrowed (latent
    unbounded helpers deprecated, no production caller;
-   deletion waits on contract vectors). See Current state
-   for the owner-review numbers and open scope questions.
-   Owner items added by loops 60-63: the host-link
-   deadline-exemption ceiling (owner number) and
-   finish-notification 'following' (owner fork); loop 64
-   adds the `.paseo-managed-files.json` rename migration
-   (separate unit: existing manifests must keep being read
-   through the rename) to the backlog. The rest of the
+   deletion is owner-gated on the contract vectors, see
+   the owner list). See Current state for the owner-review
+   numbers and open scope questions. Owner items added
+   since loop 63: the host-link deadline-exemption ceiling
+   (owner number), finish-notification 'following' (owner
+   fork), the JSONL wholeTurns window (owner confirmation),
+   and the registry scan cap (owner over-cap call). The
+   managed-files rename migration is done (loop 65:
+   `.agents-managed-files.json` primary, legacy
+   `.paseo-managed-files.json` read-fallback and removal on
+   sync/retire) and is no longer backlog. The rest of the
    owner/design/external list is unchanged.
 2. Stretch items from the loop 59 proposal, if still real
    on re-check (verified 2026-12-21): forge `glab`/`tea`
@@ -1677,7 +1687,8 @@ in the owner section below, not here. Remaining:
    oversize invalidation exist; row paging does not);
    delete the deprecated latent full-materialization
    helpers once the contract vectors stop exercising
-   them as oracles (L5 narrowed in loop 62; L4 closed).
+   them as oracles (L5 narrowed in loop 62; L4 closed) —
+   owner-gated, see the owner list below.
    Timeline `wholeTurns` pages are capped at 64MiB
    wire-estimated by owner decision (loop 59); the JSONL
    degraded fallback's page is uncapped (owner scope
@@ -1742,6 +1753,15 @@ Summarized to maintainer 2026-12-13, still open (unchanged in loop 37):
 - Fork handoff-seed/checkpoint, attachment storage/capability,
   workspace icon upload format/caps.
 - `workspace.create` permission gate intent (above).
+- Added since loop 63: registry scan cap (the owner
+  over-cap call: fail-closed vs partial load); JSONL
+  wholeTurns window (gap+wholeTurns behavior change needs
+  owner confirmation; the JSONL degraded fallback's page
+  cap scope is the loop 59 question above); host-link
+  deadline-exemption ceiling (owner-chosen number);
+  finish-notification 'following' (owner fork); L5 latent
+  full-materialization helper deletion, gated on the
+  contract vectors stopping exercising them as oracles.
 
 ## External blockers
 
@@ -1773,9 +1793,13 @@ Summarized to maintainer 2026-12-13, still open (unchanged in loop 37):
   green; contract divergence is a bug in the port. Justify any
   test change in the PR.
 - Ship each unit as its own PR into `main`; read CI checks for
-  the exact new head before merging (config/example-only PRs may
-  not trigger rust CI — read the checks that did run, e.g.
-  GitGuardian, then merge). Delete PR branches; remote ends
+  the exact new head before merging. Rust CI triggers on
+  `crates/**`, `docs/**`, README/SECURITY/PORTING/REMAINING/
+  PORTING_STATUS, `plugin-examples/**`, `examples/**`, and
+  `scripts/smoke.sh` (push and pull_request; drift-guarded),
+  so a status-docs-only PR runs it; a config-only PR may
+  still not — read the checks that did run, e.g.
+  GitGuardian, then merge. Delete PR branches; remote ends
   with only `main`.
 - Never write close/fix/resolve near an issue number in a
   PR/commit body (GitHub auto-closes even when negated); plain

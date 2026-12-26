@@ -1701,7 +1701,8 @@ this file keeps only facts that are still load-bearing.
   persistence handle, and shuts the child down on close. MCP
   caller identity landed: per-session injection passes
   `--caller-agent <id>`, agent-scoped `create_agent` stamps
-  `paseo.parent-agent-id` and inherits the caller workspace,
+  `agents.parent-agent-id` (legacy `paseo.parent-agent-id`
+  alias) and inherits the caller workspace,
   routed create/prompt default `notifyAgentId` to the caller;
   `options.supportsMcpServers: false` and capability-false
   providers are skipped by injection, and legacy
@@ -1787,15 +1788,19 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Tests: **2165 passed / 0 failed / 2 ignored**
-  measured loop 63 stack head `398b8ff`
-  (`cargo test --workspace --locked`, full workspace, before
-  the loop-63 docs unit; loop 63 then merged to main
-  `8cb5ea0`, PR #810-#820, and loop 64 — 9 units + docs —
-  is stacked on it). Real 4-provider gate NOT proven loops
-  45-64 (loops 58-61 shipped under the owner's waiver
-  scoped to that held stack; no waiver claimed for loops
-  62-64). Kernel
+- Main is `af3b04b` (loop 77 merged PR #933-#940 and docs
+  #942; loop 76 merged PR #924-#932).
+- Tests: **2247 passed / 0 failed / 2 ignored**
+  measured full workspace at loop 77 code head `75addf6`
+  before its docs unit. Real 4-provider gate history,
+  precisely: not proven at ship time for loops 45-57, 62,
+  63, and the already-merged portion of loop 64; loops
+  58-61 shipped under the owner's waiver scoped to that
+  held stack; the loop 64 remainder shipped after a gate
+  PASS on its head; later batches carry their own gate
+  evidence in State above (the loop 67 bullet records
+  none claimed by its implementer) — do not generalize
+  any of it. Kernel
   contract tests: **410 passed / 2 ignored** (412 total, measured loop 10), preserved through the whole
   kernel split.
 - Clippy: 0 warnings at the pinned toolchain (1.100.1); the CI
@@ -1846,12 +1851,14 @@ this file keeps only facts that are still load-bearing.
   de-Paseo rename (crate `agents-protocol`, `AGENTS_CORE_*`
   env, `agents-core.db`/`.pid`/`agents-plugin.json`,
   `agents.*` wire names — all with compat alias/migration).
-  Remaining `paseo` grep: 96 files / 645 hits,
-  dominated by contract-test wire fixtures, compat-alias
-  code, and origin attribution (LICENSE/NOTICE kept).
-  Dependabot: rusqlite 0.44 + checkout 7 merge if CI
-  exact-head green; rust-toolchain 1.120 standalone close
-  (pin invariant), coordinated bump instead.
+  Remaining `paseo` grep is dominated by contract-test
+  wire fixtures, compat-alias code, and origin attribution
+  (LICENSE/NOTICE kept); no volatile hit count is pinned
+  here. Dependabot items from that loop are done:
+  rusqlite 0.44 and checkout 7 are in tree, and the
+  rust-toolchain 1.120 proposal is ignored in
+  dependabot.yml (pin invariant; coordinated bump
+  instead, see loop 20).
 - Loop 20: plugin hook payloads enriched additively
   (`status/title/cwd/workspaceId/provider/archived` beside
   `agentId`; `agent.removed` stays minimal); `agents plugin
@@ -1871,9 +1878,10 @@ this file keeps only facts that are still load-bearing.
   `includeAgent` is opt-in; password-env precedence and
   `--json`/help text corrected to match code.
 
-- Loop 21 (stacked audit units): RPC index for all 99 daemon
-  `.request` methods (`docs/rpc-index.md`, drift-tested against
-  dispatch + host-link allowlist); plugin `initialize`
+- Loop 21 (stacked audit units): RPC index for all daemon
+  `.request` methods (99 then, 102 now; `docs/rpc-index.md`,
+  drift-tested against dispatch + host-link allowlist);
+  plugin `initialize`
   declarations parsed strictly (present-but-invalid fails
   startup, caps + name/permission validation); plugin lifecycle
   serialized per plugin with spawn-generation guards and a
@@ -2017,7 +2025,8 @@ this file keeps only facts that are still load-bearing.
   archive cascade + recovery (`workspace.archive` /
   `workspace.recovery.inspect` / `workspace.recovery.restore`
   / `workspace.unarchive`, `features.workspaceRecovery`,
-  provenance label `paseo.archived-by-workspace`, dirty
+  provenance label `agents.archived-by-workspace` (legacy
+  `paseo.archived-by-workspace` alias), dirty
   owned worktree refuses archive, restore recreates the
   checkout and unarchives only stamped agents; undo lane
   deferred); provider subagent/background emission: Claude
@@ -2062,7 +2071,8 @@ this file keeps only facts that are still load-bearing.
   kept, `features.wholeTurnTimeline`); config consumers fixed
   (`daemon.appendSystemPrompt` reaches session system prompts,
   `daemon.listen` used when CLI host/port are not explicit,
-  `PASEO_SERVER_ID` override, `daemon.mcp.enabled: false`
+  `AGENTS_CORE_SERVER_ID` override (legacy `PASEO_SERVER_ID`
+  alias), `daemon.mcp.enabled: false`
   disables injection even with `daemon.tools` present,
   `daemon.tools.groups.browser: false` filters the — currently
   empty, browser tools removed — browser group); subprocess
@@ -2079,8 +2089,9 @@ this file keeps only facts that are still load-bearing.
   Loop 14 (audit remainder): secondary/read-only core start
   (CLI reads + injected MCP no longer run daemon recovery:
   no repair/resume/queue dispatch/ticker, read-only creates
-  nothing and refuses mutations); daemon `paseo.pid` home
-  flock before recovery + locked JSON RMW for auth/hosts;
+  nothing and refuses mutations); daemon `agents-core.pid`
+  (legacy `paseo.pid`) home flock before recovery + locked
+  JSON RMW for auth/hosts;
   providerOptions persisted, defaults deep-merged at launch,
   consumed/validated by Codex/Claude/OpenCode with
   key-specific unknown-key creation errors; custom-provider
@@ -2206,28 +2217,32 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Main is `8cb5ea0`: loop 63 merged PR #810-#820, loop 62
-  merged PR #801-#809, loops 58-61 (late loop 58
-  #778-#782, late loop 59 #783-#791, loop 60 #792-#795,
-  loop 61 #796, #797, #799, #800; authored 2026-12-19,
-  merged 2026-12-23/24) shipped under the owner's waiver
-  scoped to that held stack, and loop 64 (9 units + docs)
-  is stacked on it. Real 4-provider gate NOT proven loops
-  45-64; no waiver is claimed for loops 62-64. Audit residual L4 is closed
-  (loop 62 ignored-frame budget) and L5 is narrowed
-  (latent unbounded helpers deprecated, no production
-  caller; deletion waits on contract vectors). Remaining:
+- Main is `af3b04b`: loop 77 merged PR #933-#940 and docs
+  #942, loop 76 merged PR #924-#932. Real 4-provider gate
+  history, precisely: not proven at ship time for loops
+  45-57, 62, 63, and the already-merged portion of loop
+  64; loops 58-61 shipped under the owner's waiver scoped
+  to that held stack; the loop 64 remainder shipped after
+  a gate PASS on its head; later batches carry their own
+  gate evidence in State above — do not generalize any of
+  it. Audit residual L4 is closed (loop 62 ignored-frame
+  budget) and L5 is narrowed (latent unbounded helpers
+  deprecated, no production caller; deletion is
+  owner-gated on the contract vectors). The managed-files
+  rename migration is done (loop 65:
+  `.agents-managed-files.json` primary, legacy
+  `.paseo-managed-files.json` read-fallback). Remaining:
   the stretch items (forge `glab`/`tea` explicit-host
   pinning for facts/PR ops, Gitea `actions_runs` wire,
   `wss://` private-CA/SPKI, `log.file` sink + rotation,
-  grandfathered queue row pagination), L5 helper deletion,
-  the `.paseo-managed-files.json` rename migration
-  (separate unit; existing manifests must keep being read),
-  the host-link deadline-exemption ceiling (owner number),
-  finish-notification 'following' (owner fork), the
-  owner-review numbers and open scope questions in the
-  Loop 59 state bullet, and the owner/design list below
-  (unchanged).
+  grandfathered queue row pagination), L5 helper deletion
+  (owner), the host-link deadline-exemption ceiling
+  (owner number), finish-notification 'following' (owner
+  fork), the JSONL wholeTurns window (owner
+  confirmation), the registry scan cap (owner over-cap
+  call), the owner-review numbers and open scope
+  questions in the Loop 59 state bullet, and the
+  owner/design list below (unchanged).
 - Plugin registry protocol/hosting/trust (registry install is
   explicitly unsupported; directory and git sources work).
   Contributed plugin providers are an operator surface, not yet
