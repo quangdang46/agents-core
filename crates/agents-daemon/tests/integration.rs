@@ -4762,7 +4762,10 @@ async fn timeline_freshness_current_behind_attach_and_validation() {
         assert_eq!(err["requestId"], "r-freshness-bad");
     }
     run_agent(&mut client, &agent_id, "third turn").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Sentinel ordering, not a sleep: any stream fan-out
+    // from the third turn was enqueued on this connection
+    // during the turn, ahead of the server.info response
+    // requested after it.
     rejected
         .send(json!({ "type": "server.info.request", "requestId": "r-after-bad" }))
         .await;
@@ -5548,8 +5551,30 @@ async fn agent_prompt_receipt_restart_completed_and_dispatching_unknown() {
     .await;
     assert_eq!(retry["payload"]["status"], "duplicate", "{retry}");
     assert_eq!(retry["payload"]["messageId"], "restart-msg-1");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(user_rows(&core, &agent_id).await.len(), 1);
+    // Sentinel prompt: a wrongly resubmitted duplicate
+    // would queue ahead of it on the same agent, so the
+    // settled rows must be exactly the original + sentinel.
+    let sentinel = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "restart-sentinel-1",
+            "agentId": agent_id,
+            "prompt": "sentinel one",
+            "messageId": "sentinel-msg-1",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(sentinel["payload"]["status"], "dispatched", "{sentinel}");
+    let rows = wait_user_rows(&core, &agent_id, 2).await;
+    assert_eq!(
+        rows.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["before restart", "sentinel one"],
+        "{rows:?}"
+    );
     client.close().await;
     let _ = shutdown.send(());
     serve.await.expect("second daemon stops");
@@ -5611,10 +5636,30 @@ async fn agent_prompt_receipt_restart_completed_and_dispatching_unknown() {
         frame["error"]["code"], "agent_request_outcome_unknown",
         "{frame}"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let rows = user_rows(&core, &agent_id).await;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows.iter().all(|(_, text)| text != "seeded prompt"));
+    // Sentinel prompt (see the duplicate case above): a
+    // wrongly resubmitted seeded prompt would queue ahead
+    // of it, so settled rows exclude it exactly.
+    let sentinel = prompt_frame(
+        &mut client,
+        json!({
+            "type": "agent.prompt.request",
+            "requestId": "restart-sentinel-2",
+            "agentId": agent_id,
+            "prompt": "sentinel two",
+            "messageId": "sentinel-msg-2",
+            "activeTurnBehavior": "queue",
+        }),
+    )
+    .await;
+    assert_eq!(sentinel["payload"]["status"], "dispatched", "{sentinel}");
+    let rows = wait_user_rows(&core, &agent_id, 3).await;
+    assert_eq!(
+        rows.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["before restart", "sentinel one", "sentinel two"],
+        "{rows:?}"
+    );
 
     client.close().await;
     let _ = shutdown.send(());
