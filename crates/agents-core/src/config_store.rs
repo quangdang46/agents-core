@@ -65,6 +65,7 @@ use crate::config::{
 };
 use crate::{AgentsError, Result};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -271,8 +272,8 @@ impl DaemonConfigStore {
         patch: &Value,
         guard: Option<CommitGuard>,
     ) -> Result<ConfigPatchResult> {
-        // Early cap, before normalize (which clones the
-        // patch), validation, and the flock wait: a patch
+        // Early cap, before normalize, validation, and the
+        // flock wait: a patch
         // past the state-file cap can never produce a
         // storable document.
         check_config_bytes(patch, "patch")?;
@@ -314,7 +315,7 @@ impl DaemonConfigStore {
                 }
                 let next_value = Value::Object(next);
                 // Early result cap, before the typed parse
-                // clone and the read-view/diff walks: a small
+                // and the read-view/diff walks: a small
                 // patch on a near-cap stored document must not
                 // pay those copies just to be refused by the
                 // write cap after them.
@@ -324,7 +325,7 @@ impl DaemonConfigStore {
                 // while a hand-edited known field is malformed:
                 // a patch that fixes the field parses and lands,
                 // anything else leaves the file untouched.
-                serde_json::from_value::<DaemonConfig>(next_value.clone()).map_err(|e| {
+                <DaemonConfig as serde::Deserialize>::deserialize(&next_value).map_err(|e| {
                     AgentsError::InvalidConfig(format!(
                         "config patch would leave config.json invalid: {e}"
                     ))
@@ -527,12 +528,26 @@ fn read_view(raw: &Value) -> Value {
 /// `daemon.allowedHosts` → `daemon.hostnames`,
 /// `plugins_enabled` → `pluginsEnabled`. Conflicting spellings
 /// of one field in a single patch are an error.
-fn normalize_patch(patch: &Value) -> Result<Map<String, Value>> {
+fn normalize_patch(patch: &Value) -> Result<Cow<'_, Map<String, Value>>> {
     let Some(patch) = patch.as_object() else {
         return Err(AgentsError::InvalidConfig(
             "config patch must be a JSON object".into(),
         ));
     };
+    // Only the legacy spellings below need rewriting, so a
+    // canonical patch is borrowed as-is instead of cloned
+    // whole. The owned path keeps the exact rewrite (and
+    // error) order: relay, then daemon.allowedHosts, then
+    // plugins_enabled.
+    let has_legacy = patch.contains_key("relay")
+        || patch.contains_key("plugins_enabled")
+        || patch
+            .get("daemon")
+            .and_then(Value::as_object)
+            .is_some_and(|daemon| daemon.contains_key("allowedHosts"));
+    if !has_legacy {
+        return Ok(Cow::Borrowed(patch));
+    }
     let mut patch = patch.clone();
     if let Some(relay) = patch.remove("relay") {
         // `relay: null` removes the mapped flag, restoring its
@@ -578,7 +593,7 @@ fn normalize_patch(patch: &Value) -> Result<Map<String, Value>> {
     if let Some(enabled) = patch.remove("plugins_enabled") {
         insert_mapped(&mut patch, &["pluginsEnabled"], enabled, "plugins_enabled")?;
     }
-    Ok(patch)
+    Ok(Cow::Owned(patch))
 }
 
 fn insert_mapped(
@@ -1130,41 +1145,43 @@ fn check_object<'a>(value: &'a Value, path: &str) -> Result<Option<&'a Map<Strin
 /// secret-named or `env`/`headers` value carrying the sentinel
 /// is refused, wherever it sits in the patch. Omit unchanged
 /// secret entries instead.
-fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
-    match value {
-        Value::Object(map) => {
-            for (key, entry) in map {
-                let child = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
-                let env_map = matches!(key.as_str(), "env" | "headers" | "environment");
-                if crate::redact::is_secret_key(key) && entry.as_str() == Some(REDACTED) {
-                    return Err(AgentsError::InvalidConfig(format!(
-                        "config patch field '{child}' carries the redaction \
+fn reject_redaction_sentinel_map(map: &Map<String, Value>, path: &str) -> Result<()> {
+    for (key, entry) in map {
+        let child = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        let env_map = matches!(key.as_str(), "env" | "headers" | "environment");
+        if crate::redact::is_secret_key(key) && entry.as_str() == Some(REDACTED) {
+            return Err(AgentsError::InvalidConfig(format!(
+                "config patch field '{child}' carries the redaction \
                          sentinel; omit unchanged secret entries instead of \
                          writing the redacted value back"
-                    )));
-                }
-                if env_map {
-                    if let Some(env) = entry.as_object() {
-                        for (name, env_value) in env {
-                            if env_value.as_str() == Some(REDACTED) {
-                                return Err(AgentsError::InvalidConfig(format!(
-                                    "config patch field '{child}.{name}' carries \
+            )));
+        }
+        if env_map {
+            if let Some(env) = entry.as_object() {
+                for (name, env_value) in env {
+                    if env_value.as_str() == Some(REDACTED) {
+                        return Err(AgentsError::InvalidConfig(format!(
+                            "config patch field '{child}.{name}' carries \
                                      the redaction sentinel; omit unchanged env \
                                      entries instead of writing the redacted \
                                      value back"
-                                )));
-                            }
-                        }
+                        )));
                     }
                 }
-                reject_redaction_sentinel(entry, &child)?;
             }
-            Ok(())
         }
+        reject_redaction_sentinel(entry, &child)?;
+    }
+    Ok(())
+}
+
+fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
+    match value {
+        Value::Object(map) => reject_redaction_sentinel_map(map, path),
         Value::Array(items) => {
             for item in items {
                 reject_redaction_sentinel(item, path)?;
@@ -1176,7 +1193,7 @@ fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
 }
 
 fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
-    reject_redaction_sentinel(&Value::Object(patch.clone()), "")?;
+    reject_redaction_sentinel_map(patch, "")?;
     for (key, value) in patch {
         match key.as_str() {
             "version" => {
