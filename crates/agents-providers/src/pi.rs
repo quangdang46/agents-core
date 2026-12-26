@@ -3598,8 +3598,7 @@ for line in sys.stdin:
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(session.is_turn_active());
+        crate::wait_until(|| session.is_turn_active(), "turn never became active").await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.is_dead(), "aborted session not marked dead");
