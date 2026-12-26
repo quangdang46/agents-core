@@ -5331,10 +5331,19 @@ async fn create_mock_agent(client: &mut Client, home: &tempfile::TempDir) -> Str
 /// Send one `agent.prompt.request`; returns the response or the
 /// `rpc_error` frame, whichever the daemon answers.
 async fn prompt_frame(client: &mut Client, body: Value) -> Value {
+    // Correlate by requestId: agent.prompt is a long RPC, so
+    // responses may arrive out of order, and a stale response
+    // or rpc_error from an earlier request on this connection
+    // must not be judged as this request's answer (the
+    // receipt-conflict assertion failed in CI judging a frame
+    // that was not its own). Callers use unique requestIds.
+    let request_id = body["requestId"].as_str().map(str::to_string);
     client.send(body).await;
     loop {
         let frame = client.next().await;
-        if frame["type"] == "agent.prompt.response" || frame["type"] == "rpc_error" {
+        if (frame["type"] == "agent.prompt.response" || frame["type"] == "rpc_error")
+            && frame["requestId"].as_str() == request_id.as_deref()
+        {
             return frame;
         }
     }
@@ -5463,16 +5472,19 @@ async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
 
     // Validation: oversized/empty/non-string messageId and an
     // unknown behaviour are invalid_request, before any receipt.
-    for body in [
+    for (index, body) in [
         json!({ "messageId": "" }),
         json!({ "messageId": "x".repeat(257) }),
         json!({ "messageId": 42 }),
         json!({ "activeTurnBehavior": "direct" }),
         json!({ "activeTurnBehavior": 42 }),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut request = json!({
             "type": "agent.prompt.request",
-            "requestId": "receipt-invalid",
+            "requestId": format!("receipt-invalid-{index}"),
             "agentId": agent_id,
             "prompt": "never sent",
         });
@@ -5528,12 +5540,36 @@ async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
 
     // Same id, different text or different behaviour: conflict,
     // and still no second turn.
-    for (prompt, behavior) in [("different text", "queue"), ("receipt hello", "interrupt")] {
+    // Condition-wait for the in-memory projection to settle
+    // too: receipt completion is persisted before the snapshot
+    // status flips back from Running, and an interrupt-behaviour
+    // conflict judged against a still-Running agent takes the
+    // direct path instead of the queue claim path.
+    let settle_deadline = Instant::now() + TIMEOUT;
+    loop {
+        let running = core
+            .snapshot(&agent_id)
+            .is_some_and(|s| s.record.last_status == agents_core::AgentStatus::Running);
+        if !running && core.queued_messages(&agent_id).await.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "agent never settled idle before conflict checks: status={:?} queued={}",
+            core.snapshot(&agent_id).map(|s| s.record.last_status),
+            core.queued_messages(&agent_id).await.len(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for (index, (prompt, behavior)) in [("different text", "queue"), ("receipt hello", "interrupt")]
+        .into_iter()
+        .enumerate()
+    {
         let frame = prompt_frame(
             &mut client,
             json!({
                 "type": "agent.prompt.request",
-                "requestId": "receipt-conflict",
+                "requestId": format!("receipt-conflict-{index}"),
                 "agentId": agent_id,
                 "prompt": prompt,
                 "messageId": "client-msg-1",

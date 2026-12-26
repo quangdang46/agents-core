@@ -2210,6 +2210,7 @@ impl OpenCodeClient {
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(self.effective_model(config)),
             default_model: crate::common::default_model(&self.models),
@@ -2516,6 +2517,7 @@ pub struct OpenCodeSession {
     /// evict and respawn instead of reusing this session.
     dead: Arc<AtomicBool>,
     active: AtomicBool,
+    steer_gate: crate::common::SteerGate,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Catalog default a clear (`set_model(None)`) returns
@@ -3561,6 +3563,9 @@ impl AgentSession for OpenCodeSession {
         // belt-and-braces for the reader task lifetime).
         let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "OpenCode")?;
+        // Steer gate: setup until the prompt dispatch below;
+        // guard returns it to idle on every exit.
+        let _steer_turn = self.steer_gate.begin_setup();
         self.cancelled.store(false, Ordering::SeqCst);
         // Respawn a dead serve before the turn instead of
         // failing on the stale endpoint (and every later turn).
@@ -3696,6 +3701,8 @@ impl AgentSession for OpenCodeSession {
         }
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
+        // Prompt dispatch starts here: steers may enter.
+        self.steer_gate.mark_active();
         let message_path = session_path(&session_id, "/message");
         let message_fut = http.request("POST", &message_path, Some(body), None);
         tokio::pin!(message_fut);
@@ -3889,6 +3896,10 @@ impl AgentSession for OpenCodeSession {
         // Reader would otherwise leak blocked in next_event on
         // a silent stream after cancel/idle exits.
         run_guard.abort_reader();
+        // Settle flip through the gate: an in-flight steer
+        // wire finishes first, later steers refuse instead
+        // of queueing into a turn nobody streams.
+        self.steer_gate.begin_closing().await;
         self.active.store(false, Ordering::SeqCst);
         // Turn over: stale pending permissions clear (rejected
         // best-effort) so they cannot veto idle collection or
@@ -3971,12 +3982,20 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        // Idle guard: prompt_async on an idle session starts a
-        // turn nobody is streaming, so the steered text would
-        // run unseen (and its session.idle could settle the
-        // next real turn). Refuse without touching the wire;
-        // the caller queues instead.
-        if !self.active.load(Ordering::SeqCst) {
+        // Gate check + wire under one hold: idle/setup/
+        // closing refuse without touching the wire (a
+        // prompt_async on an idle session starts a turn
+        // nobody streams; during setup it would queue
+        // ahead of the prompt; while closing its idle
+        // could settle the next turn). Cancelled/closed/
+        // dead refuse under the same hold.
+        let Some(_gate) = self.steer_gate.lock_active().await else {
+            return Ok(false);
+        };
+        if self.cancelled.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+            || self.dead.load(Ordering::SeqCst)
+        {
             return Ok(false);
         }
         // Queue a follow-up via prompt_async; the SSE stream picks it up.
@@ -4011,6 +4030,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.steer_gate.close();
         self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) {
@@ -4020,6 +4040,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn close(&self) -> Result<()> {
+        self.steer_gate.close();
         self.closed.store(true, Ordering::SeqCst);
         // Unblock a run waiting on a silent event stream; if a
         // turn is active, abort it bounded (reaping a wedged
@@ -4236,6 +4257,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,
@@ -4305,6 +4327,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(true),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,
@@ -4386,6 +4409,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(active),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,
@@ -4878,8 +4902,17 @@ mod tests {
         // The active steer below is the sentinel: an idle
         // steer that hit the wire would be logged ahead of
         // it (sequential recording server).
+        // Setup (claimed, prompt not dispatched) refuses too.
+        let turn = session.steer_gate.begin_setup();
         session.active.store(true, Ordering::SeqCst);
+        assert!(!session.steer_active_turn("setup", "t").await.unwrap());
+        session.steer_gate.mark_active();
+        // Cancelled refuses under the gate hold.
+        session.cancelled.store(true, Ordering::SeqCst);
+        assert!(!session.steer_active_turn("cancelled", "t").await.unwrap());
+        session.cancelled.store(false, Ordering::SeqCst);
         assert!(session.steer_active_turn("more", "t").await.unwrap());
+        drop(turn);
         let wire = log.lock().unwrap().join("\n");
         assert_eq!(
             wire.matches("POST /session/ses_1/prompt_async").count(),
@@ -4887,7 +4920,10 @@ mod tests {
             "idle steer hit the wire ahead of the sentinel: {wire}"
         );
         assert!(
-            wire.contains("more") && !wire.contains("too soon"),
+            wire.contains("more")
+                && !wire.contains("too soon")
+                && !wire.contains("setup")
+                && !wire.contains("cancelled"),
             "{wire}"
         );
     }
