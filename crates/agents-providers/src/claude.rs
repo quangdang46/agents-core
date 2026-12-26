@@ -1427,6 +1427,8 @@ impl ClaudeClient {
             respawn_needed: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             write_poisoned_generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            writes_started: std::sync::atomic::AtomicUsize::new(0),
             reader_dead_generation: Arc::new(AtomicU64::new(0)),
             pending_steers: Arc::new(AtomicU64::new(0)),
             turn_counter: AtomicU64::new(0),
@@ -1586,6 +1588,11 @@ pub struct ClaudeSession {
     /// Generation whose stdin a cancelled/failed write
     /// poisoned (0 = none; generations start at 1).
     write_poisoned_generation: Arc<AtomicU64>,
+    /// Test-only count of writes started under the stdin
+    /// lock, so abort-mid-write tests condition-wait on the
+    /// writer actually being mid-frame (see `jsonrpc.rs`).
+    #[cfg(test)]
+    writes_started: std::sync::atomic::AtomicUsize,
     /// Generation whose stdout reader died (EOF / oversize /
     /// IO error / parse refusal / channel gone).
     reader_dead_generation: Arc<AtomicU64>,
@@ -1892,6 +1899,8 @@ impl ClaudeSession {
                 "Claude process reader ended; respawn required",
             ));
         }
+        #[cfg(test)]
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         let poisoned = self.write_poisoned_generation.clone();
         let current_generation = self.generation.clone();
         let respawn = self.respawn_needed.clone();
@@ -3998,6 +4007,7 @@ fi
         };
         let session = client.make_session(&config, None).unwrap();
         session.ensure_process().await.unwrap();
+        let writes = session.writes_started.load(Ordering::SeqCst);
         let writer = {
             let session = session.clone();
             tokio::spawn(async move {
@@ -4006,7 +4016,11 @@ fi
                     .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::wait_until(
+            || session.writes_started.load(Ordering::SeqCst) > writes,
+            "big write never started",
+        )
+        .await;
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
         assert_eq!(
