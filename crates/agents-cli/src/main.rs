@@ -2935,16 +2935,16 @@ fn provider_base(
 /// for, not a field in a row.
 const MAX_DISPLAY_FIELD_BYTES: usize = 8192;
 
-fn display_field<T: std::fmt::Display + ?Sized>(value: &T) -> String {
-    agents_text::log_sanitize::sanitize_log_field_capped(
-        &value.to_string(),
-        MAX_DISPLAY_FIELD_BYTES,
-    )
+fn display_field(value: &str) -> agents_text::log_sanitize::SanitizedLogField<'_> {
+    // Borrowed capped sink: the field renders straight into
+    // the caller's format string; a megabyte title/cwd is
+    // never cloned or fully sanitized to keep an 8KiB prefix.
+    agents_text::log_sanitize::log_field_capped(value, MAX_DISPLAY_FIELD_BYTES)
 }
 
 /// Multi-line human body text (final text, timeline, errors).
-fn display_text<T: std::fmt::Display + ?Sized>(value: &T) -> String {
-    sanitize_display(&value.to_string(), true)
+fn display_text(value: &str) -> String {
+    sanitize_display(value, true)
 }
 
 /// Count cap for one human list: each item is already a
@@ -2957,17 +2957,27 @@ fn display_text<T: std::fmt::Display + ?Sized>(value: &T) -> String {
 const MAX_DISPLAY_LIST_ITEMS: usize = 64;
 
 /// A comma-joined human list; each item is a field.
-fn display_list<T: std::fmt::Display>(items: &[T]) -> String {
-    let mut shown: Vec<String> = items
-        .iter()
-        .take(MAX_DISPLAY_LIST_ITEMS)
-        .map(display_field)
-        .collect();
-    let hidden = items.len().saturating_sub(shown.len());
-    if hidden > 0 {
-        shown.push(format!("and {hidden} more"));
+fn display_list<T: AsRef<str>>(items: &[T]) -> String {
+    // Borrowed items rendered through the capped sink into
+    // one output string: no per-item clone before the cap,
+    // no intermediate Vec<String> to join.
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let shown = items.len().min(MAX_DISPLAY_LIST_ITEMS);
+    for (index, item) in items.iter().take(shown).enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}", display_field(item.as_ref()));
     }
-    shown.join(", ")
+    let hidden = items.len() - shown;
+    if hidden > 0 {
+        if shown > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "and {hidden} more");
+    }
+    out
 }
 
 /// Write exact text to stdout without `println!`'s panic on a
@@ -3537,11 +3547,11 @@ async fn main() {
             // stderr by default).
             match error.kind() {
                 clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                    write_stdout(&display_text(&error));
+                    write_stdout(&display_text(&error.to_string()));
                     return;
                 }
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
-                    write_stdout(&display_text(&error.render()));
+                    write_stdout(&display_text(&error.render().to_string()));
                     return;
                 }
                 _ => {}
@@ -3561,7 +3571,7 @@ async fn main() {
             }
             // Clap echoes the offending argv token; sanitize
             // before it reaches the terminal.
-            eprint!("{}", display_text(&error.render()));
+            eprint!("{}", display_text(&error.render().to_string()));
             std::process::exit(error.exit_code());
         }
     };
@@ -3610,7 +3620,7 @@ async fn main() {
                 serde_json::json!({ "error": e.to_string(), "code": code })
             );
         } else {
-            eprintln!("agents: error: {}", display_text(&e));
+            eprintln!("agents: error: {}", display_text(&e.to_string()));
         }
         std::process::exit(exit);
     }
@@ -3877,7 +3887,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         outln!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
-                        eprintln!("agents: error: {}", display_text(&e));
+                        eprintln!("agents: error: {}", display_text(e));
                     }
                 }
                 if payload["canceled"].as_bool() == Some(true) {
@@ -4033,7 +4043,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 {
                                     if let TimelineKind::AssistantMessage { text, .. } = &item.kind
                                     {
-                                        write_stdout(&display_text(&text));
+                                        write_stdout(&display_text(text));
                                     }
                                 }
                             }
@@ -4057,7 +4067,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             outln!("(turn canceled)");
                         }
                         if let Some(e) = &r.error {
-                            eprintln!("agents: error: {}", display_text(&e));
+                            eprintln!("agents: error: {}", display_text(&e.to_string()));
                         }
                     } else {
                         print_json(
@@ -4107,7 +4117,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             }),
                         );
                     } else {
-                        eprintln!("agents: error: {}", display_text(&e));
+                        eprintln!("agents: error: {}", display_text(&e.to_string()));
                     }
                     std::process::exit(1);
                 }
@@ -4218,8 +4228,8 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         "{:<36}  {:<10}  {:<12}  {}{}",
                         display_field(&r.id),
                         display_field(&r.provider),
-                        display_field(&r.last_status),
-                        display_field(&r.title.clone().unwrap_or_else(|| r.cwd.clone())),
+                        display_field(&r.last_status.to_string()),
+                        display_field(r.title.as_deref().unwrap_or(&r.cwd)),
                         archived
                     );
                 }
@@ -4492,7 +4502,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         outln!("(turn canceled)");
                     }
                     if let Some(e) = payload["error"].as_str() {
-                        eprintln!("agents: error: {}", display_text(&e));
+                        eprintln!("agents: error: {}", display_text(e));
                     }
                 }
                 if let Some(exit) = payload_settled_exit(&payload) {
@@ -4556,7 +4566,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         outln!("(turn canceled)");
                     }
                     if let Some(e) = &result.error {
-                        eprintln!("agents: error: {}", display_text(&e));
+                        eprintln!("agents: error: {}", display_text(&e.to_string()));
                     }
                 }
             }
@@ -4675,7 +4685,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                                 outln!("(turn canceled)");
                             }
                             if let Some(e) = payload["error"].as_str() {
-                                eprintln!("agents: error: {}", display_text(&e));
+                                eprintln!("agents: error: {}", display_text(e));
                             }
                         }
                     }
@@ -4873,16 +4883,16 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         outln!("id:         {}", display_field(&r.id));
                         outln!("provider:   {}", display_field(&r.provider));
                         outln!("cwd:        {}", display_field(&r.cwd));
-                        outln!("status:     {}", display_field(&r.last_status));
+                        outln!("status:     {}", display_field(&r.last_status.to_string()));
                         outln!(
                             "title:      {}",
-                            display_field(&r.title.clone().unwrap_or_default())
+                            display_field(r.title.as_deref().unwrap_or_default())
                         );
-                        outln!("created:    {}", display_field(&r.created_at));
-                        outln!("updated:    {}", display_field(&r.updated_at));
+                        outln!("created:    {}", display_field(&r.created_at.to_string()));
+                        outln!("updated:    {}", display_field(&r.updated_at.to_string()));
                         outln!(
                             "workspace:  {}",
-                            display_field(&r.workspace_id.clone().unwrap_or_default())
+                            display_field(r.workspace_id.as_deref().unwrap_or_default())
                         );
                         outln!(
                             "parent:     {}",
@@ -5160,10 +5170,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                             outln!(
                                 "agent {} settled: {}",
                                 display_field(&agent_id),
-                                display_field(&s)
+                                display_field(&s.to_string())
                             );
                             if let Some(e) = &error {
-                                eprintln!("agents: error: {}", display_text(&e));
+                                eprintln!("agents: error: {}", display_text(&e.to_string()));
                             }
                         }
                         // Settled in error/closed is a failed wait,
@@ -5495,11 +5505,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         outln!(
                             "created plugin '{}' in {}",
                             display_field(report["id"].as_str().unwrap_or_default()),
-                            display_field(&directory.display())
+                            display_field(&directory.to_string_lossy())
                         );
                         outln!(
                             "next: agents plugin validate {}",
-                            display_field(&directory.display())
+                            display_field(&directory.to_string_lossy())
                         );
                     }
                     return Ok(());
@@ -5820,7 +5830,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     eprintln!(
                         "plugin '{}' refused: {}",
                         display_field(id),
-                        display_text(&error)
+                        display_text(&error.to_string())
                     );
                     manager
                         .record_failed(
@@ -5854,7 +5864,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         eprintln!(
                             "plugin '{}' failed to resolve source: {}",
                             display_field(id),
-                            display_text(&e)
+                            display_text(&e.to_string())
                         );
                         manager
                             .record_failed(
@@ -5878,7 +5888,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     eprintln!(
                         "plugin '{}' failed to start: {}",
                         display_field(id),
-                        display_text(&e)
+                        display_text(&e.to_string())
                     );
                     // Manifest errors were never registered;
                     // spawn/initialize/settings failures already
@@ -6084,7 +6094,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     &status_json(&home, agents.len(), running, &providers, &daemon),
                 );
             } else {
-                outln!("home:      {}", display_field(&home.display()));
+                outln!("home:      {}", display_field(&home.to_string_lossy()));
                 outln!("agents:    {} ({} running)", agents.len(), running);
                 outln!("providers: {}", display_list(&providers));
                 outln!("daemon:    {}", daemon_status_line(&daemon));
@@ -6502,7 +6512,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         display_field(&p.id),
                         display_field(p.kind.as_str()),
                         subject,
-                        display_field(&p.label.clone().unwrap_or_default()),
+                        display_field(p.label.as_deref().unwrap_or_default()),
                         revoked,
                         display_list(&p.permissions)
                     );
@@ -6547,11 +6557,11 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     serde_json::json!({ "revoked": revoked, "kind": kind, "id": id })
                 );
             } else if revoked {
-                outln!("revoked {} {}", display_field(&kind), display_field(&id));
+                outln!("revoked {} {}", display_field(kind), display_field(&id));
             } else {
                 outln!(
                     "{} {} not found or already revoked",
-                    display_field(&kind),
+                    display_field(kind),
                     display_field(&id)
                 );
             }
@@ -6651,10 +6661,10 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                 );
                 if let Some(label) = &entry.label {
-                    outln!("label  {}", display_field(&label));
+                    outln!("label  {}", display_field(label));
                 }
                 if let Some(description) = &entry.description {
-                    outln!("description  {}", display_field(&description));
+                    outln!("description  {}", display_field(description));
                 }
                 if let Some(caps) = &entry.capabilities {
                     // One line; an absent optional flag is
@@ -6678,7 +6688,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     outln!("catalog incomplete: synthetic/partial models, not provider-confirmed");
                 }
                 if let Some(error) = &entry.error {
-                    outln!("catalog error: {}", display_text(&error));
+                    outln!("catalog error: {}", display_text(&error.to_string()));
                 }
                 for model in &entry.models {
                     outln!(
@@ -6855,7 +6865,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 let env_error = (!missing_env.is_empty()).then(|| {
                     format!(
                         "envPassThrough variable(s) will not reach the provider child: {}",
-                        missing_env.join(", ")
+                        display_list(&missing_env)
                     )
                 });
                 let error = match (diagnostic, env_error) {
@@ -6890,14 +6900,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         if missing.is_empty() {
                             String::new()
                         } else {
-                            format!(
-                                "  missingEnv={}",
-                                missing
-                                    .iter()
-                                    .map(display_field)
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            )
+                            format!("  missingEnv={}", display_list(&missing))
                         }
                     );
                 }
@@ -9267,24 +9270,24 @@ mod cli_taxonomy_tests {
         // ESC/OSC, CR row-forging, BEL/BS, C1, DEL, bidi: all
         // visible escapes, none reach the terminal raw.
         let hostile = "x\u{1b}[2J\u{1b}]8;;http://evil\u{7}link\rforged\u{8}\u{85}\u{7f}\u{202e}y";
-        let field = display_field(hostile);
+        let field = display_field(hostile).to_string();
         assert!(!field.chars().any(|c| c.is_control()), "{field:?}");
         assert!(field.contains("\\x1b[2J"), "{field}");
         assert!(field.contains("\\rforged"), "{field}");
         // Single-line fields cannot forge rows; body text keeps
         // its newline/tab layout but still escapes ESC/CR.
-        assert_eq!(display_field("a\nb\tc"), "a\\nb\\tc");
+        assert_eq!(display_field("a\nb\tc").to_string(), "a\\nb\\tc");
         assert_eq!(display_text("a\nb\tc\u{1b}[31m\r"), "a\nb\tc\\x1b[31m\\r");
         // Ordinary text (incl. unicode) is untouched.
-        assert_eq!(display_field("título — ok"), "título — ok");
+        assert_eq!(display_field("título — ok").to_string(), "título — ok");
         assert_eq!(
             display_list(&["a\u{1b}b".to_string(), "c".to_string()]),
             "a\\x1bb, c"
         );
         // Fields cap at 8192 bytes plus the truncation
         // marker; exact fit is whole; body text is uncapped.
-        assert_eq!(display_field(&"x".repeat(8192)).len(), 8192);
-        let capped = display_field(&"x".repeat(100_000));
+        assert_eq!(display_field(&"x".repeat(8192)).to_string().len(), 8192);
+        let capped = display_field(&"x".repeat(100_000)).to_string();
         assert!(
             capped.len() <= 8192 + "…[truncated]".len(),
             "{}",
@@ -9304,6 +9307,8 @@ mod cli_taxonomy_tests {
         let at_cap: Vec<String> = (0..64).map(|i| format!("item-{i}")).collect();
         assert_eq!(display_list(&at_cap), at_cap.join(", "));
         assert_eq!(display_list(&["a".to_string()]), "a");
+        // Borrowed &str items render the same, capped per item.
+        assert_eq!(display_list(&["a\u{1b}b", "c"]), "a\\x1bb, c");
         assert_eq!(display_list::<String>(&[]), "");
     }
 
