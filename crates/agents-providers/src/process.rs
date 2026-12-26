@@ -1667,27 +1667,36 @@ mod tests {
     #[tokio::test]
     async fn one_shot_interrupt_during_blocked_stdin_write() {
         let sh = find_binary("sh").expect("sh on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
         let prompt = "x".repeat(300_000);
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run_one_shot(
-                &sh,
-                &["-c".to_string(), "sleep 30".to_string()],
-                Path::new("/tmp"),
-                &HashMap::new(),
-                &prompt,
-                &cancelled,
-                |_| {},
-            ),
-        )
-        .await
-        .expect("interrupt unreachable during blocked stdin write");
+        // Marker-cancel instead of a fixed sleep: cancel
+        // only once the child is provably running (and not
+        // reading stdin, so the large prompt write blocks).
+        let task = {
+            let sh = sh.clone();
+            let cancelled = cancelled.clone();
+            let script = format!("touch {}; sleep 30", marker.display());
+            tokio::spawn(async move {
+                run_one_shot(
+                    &sh,
+                    &["-c".to_string(), script],
+                    Path::new("/tmp"),
+                    &HashMap::new(),
+                    &prompt,
+                    &cancelled,
+                    |_| {},
+                )
+                .await
+            })
+        };
+        wait_marker(&marker, "blocked-stdin child started").await;
+        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("interrupt unreachable during blocked stdin write")
+            .unwrap();
         assert!(result.unwrap_err().to_string().contains("interrupted"));
     }
 
@@ -1952,27 +1961,36 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("did not exit"), "{err}");
 
+        // Marker-cancel: cancel once the child is provably
+        // running with stdout closed, not after a fixed
+        // sleep that load can outrun.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run_one_shot(
-                &sh,
-                &["-c".to_string(), "exec 1>&-; sleep 30".to_string()],
-                Path::new("/tmp"),
-                &HashMap::new(),
-                "",
-                &cancelled,
-                |_| {},
-            ),
-        )
-        .await
-        .expect("cancel during exit wait hung")
-        .unwrap_err();
+        let task = {
+            let sh = sh.clone();
+            let cancelled = cancelled.clone();
+            let script = format!("touch {}; exec 1>&-; sleep 30", marker.display());
+            tokio::spawn(async move {
+                run_one_shot(
+                    &sh,
+                    &["-c".to_string(), script],
+                    Path::new("/tmp"),
+                    &HashMap::new(),
+                    "",
+                    &cancelled,
+                    |_| {},
+                )
+                .await
+            })
+        };
+        wait_marker(&marker, "stdout-closed child started").await;
+        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("cancel during exit wait hung")
+            .unwrap()
+            .unwrap_err();
         assert!(err.to_string().contains("interrupted"), "{err}");
     }
 

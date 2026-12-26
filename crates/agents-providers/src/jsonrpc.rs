@@ -1155,8 +1155,17 @@ done
         wait_pending(&transport, 1).await;
         // Let the hang frame land before aborting, so the abort
         // cannot drop a write mid-frame (that corruption is the
-        // send deadline's job, not this test's).
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // send deadline's job, not this test's): condition-wait
+        // on the write having started and the stdin lock being
+        // free again (write finished), not a fixed sleep.
+        wait_until(
+            || {
+                transport.writes_started.load(Ordering::SeqCst) >= 1
+                    && transport.stdin.try_lock().is_ok()
+            },
+            "hang frame landed",
+        )
+        .await;
         let err = transport
             .request_with_id_raw(json!("dup"), "echo", json!({}))
             .await

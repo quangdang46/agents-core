@@ -23,6 +23,27 @@ struct Shared {
     notify: Notify,
     byte_budget: usize,
     count_cap: usize,
+    /// Test-only count of senders parked waiting for
+    /// space, so wakeup tests condition-wait on a sender
+    /// actually being blocked instead of sleeping a fixed
+    /// guess.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII waiter registration (see `Shared::waiters`):
+/// dropping the send future while parked still
+/// unregisters.
+#[cfg(test)]
+struct WaiterGuard(Arc<Shared>);
+
+#[cfg(test)]
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0
+            .waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +104,13 @@ impl<T> ByteBoundedSender<T> {
                     break;
                 }
             }
+            #[cfg(test)]
+            let _waiter = {
+                self.shared
+                    .waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                WaiterGuard(self.shared.clone())
+            };
             tokio::select! {
                 _ = &mut notified => continue,
                 _ = self.tx.closed() => return Err(ByteBoundedSendError(item)),
@@ -106,6 +134,15 @@ impl<T> ByteBoundedSender<T> {
 
     pub fn queued_bytes(&self) -> usize {
         self.shared.state.lock().unwrap().queued_bytes
+    }
+
+    /// Senders currently parked waiting for space
+    /// (test synchronization).
+    #[cfg(test)]
+    pub fn waiters(&self) -> usize {
+        self.shared
+            .waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -158,6 +195,8 @@ pub fn byte_bounded_channel<T>(
         notify: Notify::new(),
         byte_budget,
         count_cap,
+        #[cfg(test)]
+        waiters: std::sync::atomic::AtomicUsize::new(0),
     });
     (
         ByteBoundedSender {
@@ -257,7 +296,13 @@ mod tests {
             let tx = tx.clone();
             async move { tx.send("y".to_string(), 10).await }
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Condition-wait until the sender is actually
+        // parked on the full budget, not a fixed sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while tx.waiters() == 0 {
+            assert!(std::time::Instant::now() < deadline, "sender never parked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(rx);
         let result = tokio::time::timeout(Duration::from_secs(2), blocked)
             .await

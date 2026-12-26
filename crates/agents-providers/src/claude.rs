@@ -3903,8 +3903,17 @@ else:
         let stdin_guard = session.stdin.lock().await;
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(session.running.load(Ordering::SeqCst));
+        // Condition-wait until the turn claims `running`
+        // (queued behind the held stdin lock), not a fixed
+        // sleep that load can outrun or waste.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !session.running.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "turn never claimed running"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         session.close().await.unwrap();
         assert!(
             session.cancelled.load(Ordering::SeqCst),
