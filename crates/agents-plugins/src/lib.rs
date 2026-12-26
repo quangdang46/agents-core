@@ -2161,6 +2161,15 @@ struct PluginProcess {
     /// or resurrect it past a shutdown. Held across
     /// `initialize`; ordinary requests do not take it.
     lifecycle: Mutex<()>,
+    /// Test-only counts of tasks currently queued on the
+    /// lifecycle / stdin locks (see `lock_lifecycle` /
+    /// `lock_stdin`): queue-ordering tests condition-wait on
+    /// a caller actually reaching the queue instead of
+    /// sleeping a fixed delay and assuming it arrived.
+    #[cfg(test)]
+    lifecycle_waiters: AtomicUsize,
+    #[cfg(test)]
+    stdin_waiters: AtomicUsize,
     /// Current spawn generation, bumped on every spawn and
     /// every shutdown transition. Readers, pending requests,
     /// stdin writes, and host callbacks carry the generation
@@ -2209,7 +2218,54 @@ struct PluginProcess {
     initial_settings: StdMutex<Option<Value>>,
 }
 
+/// RAII waiter count for one queued lock acquisition:
+/// incremented before the lock future is first polled,
+/// decremented when it acquires (or when the waiting
+/// future is dropped / times out, so a cancelled waiter
+/// never leaves the count raised).
+#[cfg(test)]
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+#[cfg(test)]
+impl<'a> WaiterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+#[cfg(test)]
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl PluginProcess {
+    /// Acquire the lifecycle lock. In tests the attempt is
+    /// counted in `lifecycle_waiters` while it queues, so a
+    /// test holding the lock can wait until a spawned
+    /// stop/restart/reload is provably queued behind it
+    /// (queue order is then the spawn order) instead of
+    /// sleeping and assuming. Production is the plain lock.
+    async fn lock_lifecycle(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        let _waiter = WaiterGuard::new(&self.lifecycle_waiters);
+        self.lifecycle.lock().await
+    }
+
+    /// Acquire the stdin lock, counted in `stdin_waiters`
+    /// while queued in tests (see `lock_lifecycle`). The
+    /// `try_lock` shutdown paths stay uncounted: they never
+    /// queue.
+    async fn lock_stdin(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<(u64, Option<u32>, ChildStdin)>> {
+        #[cfg(test)]
+        let _waiter = WaiterGuard::new(&self.stdin_waiters);
+        self.stdin.lock().await
+    }
+
     /// Lock `pending`, recovering from poison instead of
     /// panicking: a panic while holding it must not turn every
     /// later guard drop / drain into a second panic.
@@ -2627,6 +2683,10 @@ impl PluginManager {
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
+            #[cfg(test)]
+            lifecycle_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            stdin_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -2647,7 +2707,7 @@ impl PluginManager {
         // start spawned anyway, leaving the plugin terminal
         // yet `Running`. With the lock held here, that stop
         // queues and stops the spawned generation instead.
-        let _lifecycle = process.lifecycle.lock().await;
+        let _lifecycle = process.lock_lifecycle().await;
         // Reserve the id atomically: the duplicate check above
         // is only error precedence, this insert-or-refuse under
         // one lock hold is what stops two concurrent starts of
@@ -2812,6 +2872,10 @@ impl PluginManager {
                         dropped_host_callbacks: AtomicU64::new(0),
                         pending: StdMutex::new(HashMap::new()),
                         lifecycle: Mutex::new(()),
+                        #[cfg(test)]
+                        lifecycle_waiters: AtomicUsize::new(0),
+                        #[cfg(test)]
+                        stdin_waiters: AtomicUsize::new(0),
                         generation: AtomicU64::new(0),
                         running_generation: AtomicU64::new(0),
                         terminal: AtomicBool::new(false),
@@ -2877,7 +2941,7 @@ impl PluginManager {
         let has_previous = {
             let inner = process.inner.lock().await;
             inner.child.is_some() || inner.pid.is_some() || !process.lock_pending().is_empty()
-        } || process.stdin.lock().await.is_some();
+        } || process.lock_stdin().await.is_some();
         if has_previous {
             shutdown_process_inner_locked(process.clone(), self.write_timeout, false).await;
         }
@@ -2991,7 +3055,7 @@ impl PluginManager {
             // generation must remain the published one, or
             // that writer's timeout would group-kill this
             // successor instead of its own process.
-            let mut stdin_guard = process.stdin.lock().await;
+            let mut stdin_guard = process.lock_stdin().await;
             let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
             inner.child = Some(child);
             inner.pid = pid;
@@ -3589,7 +3653,7 @@ impl PluginManager {
         // on a crashed plugin queue here, the first respawns,
         // the rest observe `Running` and share that generation
         // instead of each spawning their own.
-        let _lifecycle = process.lifecycle.lock().await;
+        let _lifecycle = process.lock_lifecycle().await;
         if self.shutdown_active.load(Ordering::SeqCst) > 0 {
             return Err(PluginError::NotRunning {
                 plugin: process.id.clone(),
@@ -5393,7 +5457,7 @@ impl PluginManager {
                     message: "plugin manager is shutting down".to_string(),
                 });
             }
-            let _lifecycle = process.lifecycle.lock().await;
+            let _lifecycle = process.lock_lifecycle().await;
             if !self.is_current_registration(&process).await {
                 drop(_lifecycle);
                 continue;
@@ -5722,6 +5786,10 @@ impl PluginManager {
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
+            #[cfg(test)]
+            lifecycle_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            stdin_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -5740,7 +5808,7 @@ impl PluginManager {
         // the insert queues behind the spawn instead of
         // stopping the unspawned replacement that this reload
         // would then spawn past.
-        let _new_lifecycle = process.lifecycle.lock().await;
+        let _new_lifecycle = process.lock_lifecycle().await;
         // Hold the old incarnation's lifecycle lock through
         // the compare-and-swap insert below. Dropping it
         // after stopping the old generation but before the
@@ -5753,7 +5821,7 @@ impl PluginManager {
         // registry points at the replacement, rechecks
         // stale, and re-resolves onto the replacement.
         let old_lifecycle = match &old {
-            Some(old) => Some(old.lifecycle.lock().await),
+            Some(old) => Some(old.lock_lifecycle().await),
             None => None,
         };
         // Recheck after queueing on the old lifecycle lock:
@@ -5922,7 +5990,7 @@ impl PluginManager {
         // the recheck, after its queue.
         for _attempt in 0..MAX_LIFECYCLE_REGISTRATION_ATTEMPTS {
             let process = self.get(id).await?;
-            let _lifecycle = process.lifecycle.lock().await;
+            let _lifecycle = process.lock_lifecycle().await;
             if !self.is_current_registration(&process).await {
                 drop(_lifecycle);
                 continue;
@@ -5987,7 +6055,7 @@ impl PluginManager {
         for process in processes {
             let write_timeout = self.write_timeout;
             set.spawn(async move {
-                let _lifecycle = process.lifecycle.lock().await;
+                let _lifecycle = process.lock_lifecycle().await;
                 shutdown_process_inner_locked(process.clone(), write_timeout, true).await;
             });
         }
@@ -6291,7 +6359,7 @@ impl Drop for WriteGuard {
             let generation = self.generation;
             handle.spawn(async move {
                 if process.generation.load(Ordering::SeqCst) == generation {
-                    let mut stdin = process.stdin.lock().await;
+                    let mut stdin = process.lock_stdin().await;
                     if stdin.as_ref().is_some_and(|(tag, _, _)| *tag == generation) {
                         *stdin = None;
                     }
@@ -6342,8 +6410,7 @@ async fn request_process(
     authority: Option<&agents_core::AuthorityEpochSnapshot>,
 ) -> Result<ChargedPluginResult> {
     let stdin_present = process
-        .stdin
-        .lock()
+        .lock_stdin()
         .await
         .as_ref()
         .is_some_and(|(tag, _, _)| Some(*tag) == generation);
@@ -7793,8 +7860,7 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, kill_reaso
     // group-kill, so only a still-current generation whose
     // leader was running (or still initializing) is a crash.
     let stdin_present = process
-        .stdin
-        .lock()
+        .lock_stdin()
         .await
         .as_ref()
         .is_some_and(|(tag, _, _)| *tag == generation);
@@ -7880,7 +7946,7 @@ async fn write_line(
     // the write timeout. Generation + poison are checked
     // before and rechecked under the stdin lock (the tag
     // must still be this generation's stream).
-    let mut guard = match tokio::time::timeout(timeout, process.stdin.lock()).await {
+    let mut guard = match tokio::time::timeout(timeout, process.lock_stdin()).await {
         Ok(guard) => guard,
         Err(_) => {
             return Err(PluginError::Timeout {
@@ -8859,8 +8925,9 @@ for line in sys.stdin:
                     .await
             })
         };
-        // Let the call reach the stdin queue, then evict.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The call is queued on the stdin lock; evict while
+        // it waits there.
+        wait_stdin_waiters(&process, 1).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         drop(stdin_guard);
         let err = call.await.unwrap().unwrap_err();
@@ -10146,6 +10213,39 @@ for line in sys.stdin:
         assert_eq!(manager.lock_exposures().len(), MAX_TUNNEL_EXPOSURES);
         manager.shutdown_all().await;
         assert!(manager.lock_exposures().is_empty());
+    }
+
+    /// Condition-wait with a deadline: poll `cond` until it
+    /// holds, panicking with `what` instead of hanging (or
+    /// sleeping a fixed delay and assuming) when it never
+    /// does.
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !cond() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{what} never happened"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until at least `expected` tasks are queued on
+    /// the process's lifecycle lock.
+    async fn wait_lifecycle_waiters(process: &PluginProcess, expected: usize) {
+        wait_until("lifecycle waiter queueing", || {
+            process.lifecycle_waiters.load(Ordering::SeqCst) >= expected
+        })
+        .await;
+    }
+
+    /// Wait until at least `expected` tasks are queued on
+    /// the process's stdin lock.
+    async fn wait_stdin_waiters(process: &PluginProcess, expected: usize) {
+        wait_until("stdin waiter queueing", || {
+            process.stdin_waiters.load(Ordering::SeqCst) >= expected
+        })
+        .await;
     }
 
     async fn wait_for_spawn_count(dir: &tempfile::TempDir, expected: usize) {
@@ -12656,6 +12756,10 @@ for line in sys.stdin:
             dropped_host_callbacks: AtomicU64::new(0),
             pending: StdMutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
+            #[cfg(test)]
+            lifecycle_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            stdin_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(1),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -13769,7 +13873,7 @@ for line in sys.stdin:
             let manager = manager.clone();
             tokio::spawn(async move { manager.restart_gated("test-plugin", Some(guard)).await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_lifecycle_waiters(&process, 1).await;
         epoch.fetch_add(1, Ordering::SeqCst);
         drop(lifecycle);
         let err = restart.await.unwrap().unwrap_err();
@@ -13882,7 +13986,7 @@ for line in sys.stdin:
                 let manager = manager.clone();
                 tokio::spawn(async move { manager.stop_gated("test-plugin", Some(guard)).await })
             };
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_lifecycle_waiters(&process, 1).await;
             assert!(
                 !process.terminal.load(Ordering::SeqCst),
                 "queued stop marked terminal before its claim"
@@ -14081,14 +14185,19 @@ for line in sys.stdin:
                 let manager = manager.clone();
                 tokio::spawn(async move { manager.stop("test-plugin").await })
             };
-            // Give the stop every chance to land during
-            // seeding: it must queue on the lifecycle lock,
-            // not complete against the unspawned process.
-            // Capture, then release the blocker before
-            // asserting, so a regression fails the test
-            // instead of wedging runtime shutdown on the
-            // occupied blocking thread.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The stop must queue on the lifecycle lock
+            // during seeding, not complete against the
+            // unspawned process: wait until it is provably
+            // queued (or, on regression, finished — the
+            // capture below then fails the assert instead of
+            // this wait hanging). Capture, then release the
+            // blocker before asserting, so a regression
+            // fails the test instead of wedging runtime
+            // shutdown on the occupied blocking thread.
+            wait_until("stop queueing on the lifecycle lock", || {
+                process.lifecycle_waiters.load(Ordering::SeqCst) >= 1 || stop.is_finished()
+            })
+            .await;
             let stop_finished_during_seed = stop.is_finished();
             let terminal_during_seed = process.terminal.load(Ordering::SeqCst);
             blocker_release.store(true, Ordering::SeqCst);
@@ -14150,12 +14259,13 @@ for line in sys.stdin:
                     .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_lifecycle_waiters(&old, 1).await;
         let stop = {
             let manager = manager.clone();
             tokio::spawn(async move { manager.stop("test-plugin").await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Queued behind the reload on the old lifecycle lock.
+        wait_lifecycle_waiters(&old, 2).await;
         drop(lifecycle);
 
         let info = reload.await.unwrap().unwrap();
@@ -14231,12 +14341,13 @@ for line in sys.stdin:
                     .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_lifecycle_waiters(&old, 1).await;
         let restart = {
             let manager = manager.clone();
             tokio::spawn(async move { manager.restart("test-plugin").await })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Queued behind the reload on the old lifecycle lock.
+        wait_lifecycle_waiters(&old, 2).await;
         drop(lifecycle);
 
         let info = reload.await.unwrap().unwrap();
@@ -14337,7 +14448,15 @@ for line in sys.stdin:
         // lifecycle lock after the registry has already moved
         // to the next fake, so every attempt rechecks stale.
         for (index, guard) in lifecycle_guards.into_iter().enumerate() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The stop has captured this fake and is queued
+            // on its lifecycle lock; only then move the
+            // registry so its recheck reads stale. The last
+            // fake is never queued on: the bounded attempts
+            // are exhausted by then and the stop has already
+            // failed with the retry error.
+            if index + 1 < fakes.len() {
+                wait_lifecycle_waiters(&fakes[index], 1).await;
+            }
             if index + 1 < fakes.len() {
                 manager
                     .plugins
