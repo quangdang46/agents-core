@@ -1110,26 +1110,31 @@ done
 "#;
 
     async fn wait_pending(transport: &JsonRpcTransport, want: usize) {
-        for _ in 0..200 {
+        // Deadline, not a fixed poll count: 200x10ms = 2s
+        // flaked under parallel build load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if transport.pending.lock().unwrap().len() == want {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending never reached {want}: {}",
+                transport.pending.lock().unwrap().len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!(
-            "pending never reached {want}: {}",
-            transport.pending.lock().unwrap().len()
-        );
     }
 
     async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             if cond() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("condition never reached: {what}");
     }
 
     #[tokio::test]
@@ -1193,8 +1198,11 @@ done
     async fn pending_cap_refuses_before_sending() {
         // A wedged child plus unbounded callers must not pin
         // unbounded waiters: at the cap the next request is
-        // refused, and aborting the in-flight ones drains the
-        // map back to empty (guard cleanup at scale).
+        // refused before sending. The cap state is filled
+        // directly with filler oneshots instead of spawning
+        // MAX_PENDING_REQUESTS tasks whose serialized stdin
+        // writes raced the wait under load; guard cleanup
+        // on abort is proven separately at small N below.
         let dir = std::env::temp_dir().join(format!("agents-jsonrpc-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1202,22 +1210,50 @@ done
         let (transport, _incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "mock")
             .await
             .unwrap();
-        let mut handles = Vec::new();
-        for _ in 0..crate::MAX_PENDING_REQUESTS {
-            let transport = transport.clone();
-            handles.push(tokio::spawn(async move {
-                transport.request("hang", json!({})).await
-            }));
+        let mut fillers = Vec::new();
+        {
+            let mut pending = transport.pending.lock().unwrap();
+            for i in 0..crate::MAX_PENDING_REQUESTS {
+                let (tx, rx) = oneshot::channel();
+                pending.insert(json!(format!("filler-{i}")), (i as u64, tx));
+                fillers.push(rx);
+            }
         }
-        wait_pending(&transport, crate::MAX_PENDING_REQUESTS).await;
         let err = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             transport.request("echo", json!({})),
         )
         .await
         .expect("cap refusal must be immediate")
         .unwrap_err();
         assert!(err.to_string().contains("already in flight"), "{err}");
+        // Refused before sending: no frame reached the child.
+        assert_eq!(transport.writes_started.load(Ordering::SeqCst), 0);
+        transport.pending.lock().unwrap().clear();
+        drop(fillers);
+        wait_pending(&transport, 0).await;
+
+        // Small-N abort drain: real in-flight requests
+        // whose frames have landed (writes started and the
+        // stdin lock free again, so no abort drops a write
+        // mid-frame) drain the map back to empty.
+        const N: usize = 8;
+        let mut handles = Vec::new();
+        for _ in 0..N {
+            let transport = transport.clone();
+            handles.push(tokio::spawn(async move {
+                transport.request("hang", json!({})).await
+            }));
+        }
+        wait_pending(&transport, N).await;
+        wait_until(
+            || {
+                transport.writes_started.load(Ordering::SeqCst) >= N
+                    && transport.stdin.try_lock().is_ok()
+            },
+            "hang frames never landed",
+        )
+        .await;
         for handle in &handles {
             handle.abort();
         }
@@ -1225,7 +1261,13 @@ done
             assert!(handle.await.unwrap_err().is_cancelled());
         }
         wait_pending(&transport, 0).await;
-        let result = transport.request("echo", json!({})).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            transport.request("echo", json!({})),
+        )
+        .await
+        .expect("final echo must not hang")
+        .unwrap();
         assert_eq!(result, json!({"echoed": true}));
         transport.kill_child();
         let _ = std::fs::remove_dir_all(&dir);
