@@ -283,6 +283,7 @@ dependencies = [
  "agents-core",
  "agents-fs",
  "agents-host",
+ "agents-text",
  "async-trait",
  "libc",
  "serde",

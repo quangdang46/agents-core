@@ -19,6 +19,7 @@ path = "src/lib.rs"
 agents-fs.workspace = true
 agents-core.workspace = true
 agents-host.workspace = true
+agents-text.workspace = true
 async-trait.workspace = true
 libc = "0.2"
 serde.workspace = true

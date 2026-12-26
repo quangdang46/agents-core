@@ -2927,8 +2927,19 @@ fn provider_base(
     current
 }
 
+/// Prefix cap for one human display field: a planted
+/// title/cwd/label can be megabytes, and one `ls` row
+/// must not flood the terminal with it. Body text
+/// (`display_text`) stays uncapped — final text and
+/// timeline output are the content the operator asked
+/// for, not a field in a row.
+const MAX_DISPLAY_FIELD_BYTES: usize = 8192;
+
 fn display_field<T: std::fmt::Display + ?Sized>(value: &T) -> String {
-    sanitize_display(&value.to_string(), false)
+    agents_text::log_sanitize::sanitize_log_field_capped(
+        &value.to_string(),
+        MAX_DISPLAY_FIELD_BYTES,
+    )
 }
 
 /// Multi-line human body text (final text, timeline, errors).
@@ -9256,6 +9267,17 @@ mod cli_taxonomy_tests {
             display_list(&["a\u{1b}b".to_string(), "c".to_string()]),
             "a\\x1bb, c"
         );
+        // Fields cap at 8192 bytes plus the truncation
+        // marker; exact fit is whole; body text is uncapped.
+        assert_eq!(display_field(&"x".repeat(8192)).len(), 8192);
+        let capped = display_field(&"x".repeat(100_000));
+        assert!(
+            capped.len() <= 8192 + "…[truncated]".len(),
+            "{}",
+            capped.len()
+        );
+        assert!(capped.ends_with("…[truncated]"), "{capped}");
+        assert_eq!(display_text(&"x".repeat(100_000)).len(), 100_000);
     }
 
     #[test]

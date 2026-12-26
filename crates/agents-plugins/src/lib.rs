@@ -936,6 +936,16 @@ impl PluginSettingsStore {
     }
 }
 
+/// Sanitize one untrusted value for a log line or an
+/// install error echo: plugin ids, refs, sources, config
+/// keys, and checkout paths are operator/foreign-writer
+/// controlled, and a raw ESC/CR/newline in one forges
+/// daemon log lines or drives the operator's terminal.
+/// Output is the bounded single-line field form.
+fn log_field(value: impl std::fmt::Display) -> String {
+    agents_text::log_sanitize::sanitize_log_field(&value.to_string())
+}
+
 fn install_error(plugin_id: &str, message: String) -> PluginError {
     PluginError::Io {
         plugin: plugin_id.to_string(),
@@ -1111,7 +1121,7 @@ fn validate_git_ref(plugin_id: &str, git_ref: &str) -> Result<()> {
     if bad {
         return Err(install_error(
             plugin_id,
-            format!("invalid git plugin ref '{git_ref}'"),
+            format!("invalid git plugin ref '{}'", log_field(git_ref)),
         ));
     }
     Ok(())
@@ -1167,7 +1177,10 @@ pub fn resolve_plugin_source_with_cancel(
         "git" => install_git_plugin(core_home, plugin_id, entry, cancel.as_ref()),
         other => Err(install_error(
             plugin_id,
-            format!("plugin source '{other}' is not supported (use 'directory' or 'git')"),
+            format!(
+                "plugin source '{}' is not supported (use 'directory' or 'git')",
+                log_field(other)
+            ),
         )),
     }
 }
@@ -1241,7 +1254,7 @@ fn sweep_orphan_clone_staging(installs: &Path) {
         if pid != std::process::id() && !pid_alive(pid) {
             eprintln!(
                 "plugin install: removing orphaned clone staging {}",
-                entry.path().display()
+                log_field(entry.path().display())
             );
             let _ = agents_fs::atomic_file::remove_dir_all_durable(&entry.path());
         }
@@ -1279,8 +1292,9 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
         .unwrap_or(Duration::ZERO);
     if age >= STALE_INDEX_LOCK {
         eprintln!(
-            "plugin '{plugin_id}': removing stale {} (age {age:?})",
-            lock.display()
+            "plugin '{}': removing stale {} (age {age:?})",
+            log_field(plugin_id),
+            log_field(lock.display())
         );
         agents_fs::atomic_file::remove_file_durable(&lock)
             .map_err(|e| install_error(plugin_id, format!("remove stale index.lock: {e}")))?;
@@ -1291,7 +1305,7 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
             format!(
                 "{} exists (age {age:?}); another git process may be updating the \
                  plugin checkout — retry later, or remove it if no git process is running",
-                lock.display()
+                log_field(lock.display())
             ),
         ))
     }
@@ -1494,9 +1508,10 @@ fn reject_local_git_config_redirects(
         return Err(install_error(
             plugin_id,
             format!(
-                "installed plugin checkout .git/config sets '{key}', which can \
+                "installed plugin checkout .git/config sets '{}', which can \
                  redirect the pinned origin or execute on fetch; refusing to \
-                 update it"
+                 update it",
+                log_field(key)
             ),
         ));
     }
@@ -1512,7 +1527,10 @@ fn install_git_plugin(
     if !is_valid_plugin_id(plugin_id) {
         return Err(install_error(
             plugin_id,
-            format!("invalid plugin id '{plugin_id}' for git install"),
+            format!(
+                "invalid plugin id '{}' for git install",
+                log_field(plugin_id)
+            ),
         ));
     }
     let url = entry.url.as_deref().unwrap_or("");
@@ -1528,7 +1546,7 @@ fn install_git_plugin(
     {
         return Err(install_error(
             plugin_id,
-            format!("invalid git plugin subdir '{subdir}'"),
+            format!("invalid git plugin subdir '{}'", log_field(subdir)),
         ));
     }
 
@@ -1558,7 +1576,7 @@ fn install_git_plugin(
                 format!(
                     "installed plugin origin does not match configured url; \
                      remove {} to reinstall",
-                    checkout.display()
+                    log_field(checkout.display())
                 ),
             ));
         }
@@ -1573,7 +1591,7 @@ fn install_git_plugin(
                 format!(
                     "installed plugin checkout {} has local modifications; \
                      refusing to update it",
-                    checkout.display()
+                    log_field(checkout.display())
                 ),
             ));
         }
@@ -1587,7 +1605,7 @@ fn install_git_plugin(
             plugin_id,
             format!(
                 "plugin install path {} exists and is not a git checkout",
-                checkout.display()
+                log_field(checkout.display())
             ),
         ));
     } else {
@@ -1671,8 +1689,9 @@ fn install_git_plugin(
             return Err(install_error(
                 plugin_id,
                 format!(
-                    "git plugin subdir '{subdir}' resolves outside the checkout ({}); refusing",
-                    resolved.display()
+                    "git plugin subdir '{}' resolves outside the checkout ({}); refusing",
+                    log_field(subdir),
+                    log_field(resolved.display())
                 ),
             ));
         }
@@ -1682,7 +1701,7 @@ fn install_git_plugin(
             plugin_id,
             format!(
                 "git plugin checkout has no {MANIFEST_FILENAME} at {}",
-                directory.display()
+                log_field(directory.display())
             ),
         ));
     }
@@ -7375,7 +7394,8 @@ fn note_hook_drop(dropped_counter: &AtomicU64, hook: &str, reason: &str) -> Opti
     let dropped = dropped_counter.fetch_add(1, Ordering::SeqCst) + 1;
     if dropped == 1 || dropped.is_multiple_of(1000) {
         Some(format!(
-            "daemon: plugin hook '{hook}' dropped: {reason} ({dropped} dropped total)"
+            "daemon: plugin hook '{}' dropped: {reason} ({dropped} dropped total)",
+            log_field(hook)
         ))
     } else {
         None
@@ -7565,8 +7585,10 @@ async fn hook_worker(
         {
             if let Err(e) = result {
                 eprintln!(
-                    "daemon: plugin '{plugin_id}' hook '{}' failed: {e}",
-                    job.name
+                    "daemon: plugin '{}' hook '{}' failed: {}",
+                    log_field(plugin_id),
+                    log_field(&job.name),
+                    log_field(&e)
                 );
             }
         }
@@ -10744,6 +10766,38 @@ for line in sys.stdin:
     }
 
     #[cfg(unix)]
+    #[test]
+    fn plugin_install_echoes_are_sanitized() {
+        // Hostile source/ref/id values echoed into install
+        // errors (and the eprintln paths built on the same
+        // helper) must not carry raw ESC/CR/newline or an
+        // unbounded echo.
+        let hostile = format!("evil\u{1b}]8;;x\u{7}\r\n{}", "x".repeat(100_000));
+        let field = log_field(&hostile);
+        assert!(!field.contains('\u{1b}') && !field.contains('\r') && !field.contains('\n'));
+        assert!(field.contains("\\x1b"), "{field}");
+        assert!(field.len() < 700, "echo unbounded: {}", field.len());
+
+        let dir = tempfile::tempdir().unwrap();
+        let entry: agents_core::PluginSourceConfig =
+            serde_json::from_value(json!({ "source": hostile })).unwrap();
+        let err = resolve_plugin_source(dir.path(), "echo", &entry).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains('\u{1b}') && !message.contains('\r'),
+            "{message}"
+        );
+        assert!(message.len() < 900, "error unbounded: {}", message.len());
+
+        let err = validate_git_ref("echo", &hostile).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains('\u{1b}') && !message.contains('\r'),
+            "{message}"
+        );
+        assert!(message.len() < 900, "error unbounded: {}", message.len());
+    }
+
     #[test]
     fn git_install_sweeps_orphan_staging_and_recovers_stale_index_lock() {
         fn git(dir: &Path, args: &[&str]) {
