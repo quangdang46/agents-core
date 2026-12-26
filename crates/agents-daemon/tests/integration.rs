@@ -5389,6 +5389,67 @@ async fn wait_user_rows(core: &AgentsCore, agent_id: &str, count: usize) -> Vec<
     );
 }
 
+/// Condition-wait on persisted state for one receipted
+/// prompt: the receipt journal row is `Completed`, the
+/// durable queue holds no row for the agent, and the
+/// persisted timeline has at least `count` user rows.
+///
+/// This deliberately does not gate on the in-memory
+/// snapshot status / queue view (`wait_user_rows`): those
+/// are process-local projections, and under CI load this
+/// test twice timed out there (loops 75 and 79) while the
+/// durable record was the state the assertions below
+/// actually judge (receipt journal, canonical user rows,
+/// no second turn). Persisted completion is the stronger
+/// settle evidence: the receipt only completes after the
+/// turn settles, and an empty durable queue proves no
+/// duplicate row is left to dispatch after a restart.
+/// The grace sleep matches `wait_user_rows`: a wrongly
+/// duplicated turn landing just after completion must
+/// still overshoot the caller's exact-count assertion.
+async fn wait_receipt_settled(
+    home: &tempfile::TempDir,
+    core: &AgentsCore,
+    agent_id: &str,
+    message_id: &str,
+    count: usize,
+) -> Vec<(String, String)> {
+    use agents_store::MessageQueueStore;
+    let store = agents_store::SqliteStore::open(&home.path().join("agents-core.db"))
+        .expect("open store for receipt wait");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let receipt = store
+            .receipts()
+            .get("agent.prompt", agent_id, message_id)
+            .expect("read receipt row");
+        let durable_queue = store
+            .list_by_recipient(agent_id)
+            .expect("read durable queue");
+        let rows = user_rows(core, agent_id).await;
+        if receipt
+            .as_ref()
+            .is_some_and(|r| r.state == agents_store::ReceiptState::Completed)
+            && durable_queue.is_empty()
+            && rows.len() >= count
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            return user_rows(core, agent_id).await;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "receipt {message_id} for agent {agent_id} never settled persisted: \
+                 receipt={:?} rows={rows:?} durable_queue={:?} status={:?} queued={}",
+                receipt.map(|r| r.state),
+                durable_queue.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                core.snapshot(agent_id).map(|s| s.record.last_status),
+                core.queued_messages(agent_id).await.len(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
     let home = tempfile::tempdir().expect("temp home");
@@ -5459,7 +5520,7 @@ async fn agent_prompt_receipt_duplicate_conflict_and_validation() {
     assert_eq!(retry["payload"]["messageId"], "client-msg-1");
     assert_eq!(retry["payload"]["status"], "duplicate");
     assert_eq!(retry["payload"]["behavior"], "queue");
-    let rows = wait_user_rows(&core, &agent_id, 1).await;
+    let rows = wait_receipt_settled(&home, &core, &agent_id, "client-msg-1", 1).await;
     assert_eq!(
         rows,
         vec![("client-msg-1".to_string(), "receipt hello".to_string())]
