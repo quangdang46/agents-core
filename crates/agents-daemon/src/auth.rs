@@ -1705,6 +1705,14 @@ impl AuthManager {
         self.gated_store_entries.load(Ordering::SeqCst)
     }
 
+    /// Whether a mutation currently holds `store_lock`
+    /// (i.e. is queued on / inside the store flock): the
+    /// try_lock half of the flock-test condition wait.
+    #[cfg(test)]
+    pub(crate) fn store_lock_held(&self) -> bool {
+        self.store_lock.try_lock().is_err()
+    }
+
     #[cfg(test)]
     pub(crate) fn gate_claim_attempts(&self) -> u64 {
         self.gate_claim_attempts.load(Ordering::SeqCst)
@@ -3062,6 +3070,26 @@ mod tests {
         (AuthManager::new(home.path().to_path_buf(), None), home)
     }
 
+    /// Condition-wait until a spawned mutation is queued
+    /// on the store flock: its gated-store entry landed
+    /// (past `baseline`, captured before the spawn) and it
+    /// holds `store_lock` (failed try_lock). Replaces the
+    /// fixed sleeps that guessed the mutation had reached
+    /// the flock wait — under load the guess either fired
+    /// before the thread was scheduled (revocation landed
+    /// before the queue, testing nothing) or wasted the
+    /// window. Poll to a generous deadline instead.
+    fn wait_store_queued(auth: &AuthManager, baseline: u64, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if auth.gated_store_entries() > baseline && auth.store_lock_held() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: mutation never queued");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Condition-wait for a limiter's waiting counter: a
     /// fixed sleep before asserting it flakes under load
     /// when the spawned waiter has not been scheduled yet
@@ -3952,6 +3980,7 @@ mod tests {
             agents_fs::file_lock::FileLock::try_acquire(&home.path().join("daemon-auth.json.lock"))
                 .unwrap()
                 .expect("flock free");
+        let baseline = auth.gated_store_entries();
         let mint = {
             let auth = auth.clone();
             let owner = owner.clone();
@@ -3971,7 +4000,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(150));
+        wait_store_queued(&auth, baseline, "guarded mint");
         // The revoker wins the flock first: principal and
         // credential rows revoked in the store, session
         // evicted (epoch bump).
@@ -4016,6 +4045,7 @@ mod tests {
             ],
             AuthorityEpochSnapshot::capture(owner_epoch.clone()),
         );
+        let baseline = auth.gated_store_entries();
         let lock =
             agents_fs::file_lock::FileLock::try_acquire(&home.path().join("daemon-auth.json.lock"))
                 .unwrap()
@@ -4030,7 +4060,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(150));
+        wait_store_queued(&auth, baseline, "guarded password set");
         owner_epoch.fetch_add(1, Ordering::SeqCst);
         drop(lock);
         assert!(matches!(
@@ -4488,12 +4518,12 @@ mod tests {
         let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
             .unwrap()
             .expect("flock free");
+        let baseline = auth.gated_store_entries();
         let mutating = {
             let auth = auth.clone();
             std::thread::spawn(move || auth.set_password_hash(None))
         };
-        // Let the mutation reach the flock wait.
-        std::thread::sleep(Duration::from_millis(300));
+        wait_store_queued(&auth, baseline, "password facts mutation");
         assert!(!mutating.is_finished(), "mutation queued on the flock");
         let started = Instant::now();
         assert!(auth.password_configured());
@@ -4529,21 +4559,12 @@ mod tests {
         let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
             .unwrap()
             .expect("flock free");
+        let baseline = auth.gated_store_entries();
         let mutating = {
             let auth = auth.clone();
             std::thread::spawn(move || auth.set_password_hash(None))
         };
-        // Wait until the mutation holds store_lock (its
-        // flock wait), via the gated-entries counter plus
-        // a failed try_lock.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if auth.store_lock.try_lock().is_err() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "mutation never took store_lock");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_store_queued(&auth, baseline, "live_ids mutation");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         {
             let auth = auth.clone();

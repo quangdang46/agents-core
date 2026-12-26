@@ -13667,12 +13667,22 @@ mod bounds_tests {
         let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
             .unwrap()
             .expect("flock free");
+        let baseline = auth.gated_store_entries();
         let mutating = {
             let auth = auth.clone();
             std::thread::spawn(move || auth.set_password_hash(None))
         };
-        // Let the mutation reach the flock wait.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Condition-wait for the mutation to queue on the
+        // flock (gated entry landed + store_lock held via
+        // failed try_lock) instead of a fixed sleep.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !(auth.gated_store_entries() > baseline && auth.store_lock_held()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mutation never queued on the flock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(!mutating.is_finished(), "mutation queued on the flock");
 
         // server.info for an admitted session.
