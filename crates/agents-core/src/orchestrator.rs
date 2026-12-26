@@ -35907,8 +35907,30 @@ mod queue_track_tests {
             )
             .await
             .unwrap();
-        // Wait until the batch is dispatching inside the blocked run.
+        // Wait until the batch is dispatching AND the
+        // provider has entered the blocked run: the
+        // dispatching marker alone is set before the run
+        // starts, so aborting on it could land pre-run
+        // under load and exercise a different cleanup
+        // path than the mid-dispatch abort asserted below.
         wait_snapshot(&f, |s| s.messages.iter().any(|m| m.dispatching)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if f.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|prompt| prompt == "dispatch me")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "provider never entered the blocked run: {:?}",
+                f.runs.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         // Abort the drain task mid-dispatch: the cleanup guard
         // must clear the marker and hold the queue instead of
         // wedging the queue track until restart.
