@@ -2947,13 +2947,27 @@ fn display_text<T: std::fmt::Display + ?Sized>(value: &T) -> String {
     sanitize_display(&value.to_string(), true)
 }
 
+/// Count cap for one human list: each item is already a
+/// capped field, but a planted 10k-entry list (labels,
+/// permissions, tools) still flooded the row — and paid
+/// the sanitize+join for every entry. The rest collapse
+/// to `and N more`, the same marker the bounded error
+/// echoes use; lists at or under the cap render exactly
+/// as before.
+const MAX_DISPLAY_LIST_ITEMS: usize = 64;
+
 /// A comma-joined human list; each item is a field.
 fn display_list<T: std::fmt::Display>(items: &[T]) -> String {
-    items
+    let mut shown: Vec<String> = items
         .iter()
+        .take(MAX_DISPLAY_LIST_ITEMS)
         .map(display_field)
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    let hidden = items.len().saturating_sub(shown.len());
+    if hidden > 0 {
+        shown.push(format!("and {hidden} more"));
+    }
+    shown.join(", ")
 }
 
 /// Write exact text to stdout without `println!`'s panic on a
@@ -9278,6 +9292,19 @@ mod cli_taxonomy_tests {
         );
         assert!(capped.ends_with("…[truncated]"), "{capped}");
         assert_eq!(display_text(&"x".repeat(100_000)).len(), 100_000);
+        // List count cap: 10k entries render the first 64
+        // plus the `and N more` marker, never the tail;
+        // exactly-at-cap and small lists are unchanged.
+        let many: Vec<String> = (0..10_000).map(|i| format!("item-{i}")).collect();
+        let listed = display_list(&many);
+        assert!(listed.starts_with("item-0, item-1, "), "{listed}");
+        assert!(listed.ends_with(", and 9936 more"), "{listed}");
+        assert!(!listed.contains("item-64"), "{listed}");
+        assert_eq!(listed.matches(", ").count(), MAX_DISPLAY_LIST_ITEMS);
+        let at_cap: Vec<String> = (0..64).map(|i| format!("item-{i}")).collect();
+        assert_eq!(display_list(&at_cap), at_cap.join(", "));
+        assert_eq!(display_list(&["a".to_string()]), "a");
+        assert_eq!(display_list::<String>(&[]), "");
     }
 
     #[test]
