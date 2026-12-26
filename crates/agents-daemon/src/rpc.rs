@@ -2121,6 +2121,13 @@ fn req_str(body: &Value, field: &str) -> Option<String> {
     body.get(field).and_then(|v| v.as_str()).map(str::to_string)
 }
 
+/// Cap for caller-supplied id fields (`agentId`,
+/// `workspaceId`, `scheduleId`, `registrationId`,
+/// `messageId`, `pluginId`, and kin): minted/declared ids
+/// are far smaller, so an oversize value is malformed,
+/// never cloned frame-sized first.
+const MAX_RPC_ID_BYTES: usize = 256;
+
 /// [`req_str`] with a borrowed length cap: an oversize
 /// value reads as missing (the caller's requires-error),
 /// never cloned frame-sized first.
@@ -5119,7 +5126,7 @@ async fn handle_pairing_redeem(
     request_id: Option<&str>,
     body: &Value,
 ) {
-    let Some(code) = req_str(body, "code").filter(|code| code.len() <= 4096) else {
+    let Some(code) = req_str_capped(body, "code", 4096) else {
         err(
             out,
             request_id,
@@ -5466,7 +5473,7 @@ async fn handle_credential_revoke(
         err(out, request_id, "invalid_request", "credentialId too long");
         return;
     }
-    let Some(credential_id) = req_str(body, "credentialId") else {
+    let Some(credential_id) = req_str_capped(body, "credentialId", MAX_RPC_ID_BYTES) else {
         err(
             out,
             request_id,
@@ -5589,7 +5596,7 @@ async fn handle_principal_revoke(
         err(out, request_id, "invalid_request", "principalId too long");
         return;
     }
-    let Some(principal_id) = req_str(body, "principalId") else {
+    let Some(principal_id) = req_str_capped(body, "principalId", MAX_RPC_ID_BYTES) else {
         err(
             out,
             request_id,
@@ -7234,7 +7241,9 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(provider) = req_str(body, "provider") else {
+            let Some(provider) =
+                req_str_capped(body, "provider", agents_core::MAX_PROVIDER_ID_BYTES)
+            else {
                 err(
                     out,
                     request_id,
@@ -7610,7 +7619,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -7788,7 +7797,9 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8014,7 +8025,9 @@ async fn dispatch_admitted_inner_impl(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8023,7 +8036,10 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let Some(provider) = req_str(body, "provider").filter(|v| !v.trim().is_empty()) else {
+            let Some(provider) =
+                req_str_capped(body, "provider", agents_core::MAX_PROVIDER_ID_BYTES)
+                    .filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8163,7 +8179,9 @@ async fn dispatch_admitted_inner_impl(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8231,7 +8249,9 @@ async fn dispatch_admitted_inner_impl(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8240,7 +8260,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            let Some(message_id) = req_str_capped(body, "messageId", MAX_RPC_ID_BYTES)
+                .filter(|v| !v.trim().is_empty())
             else {
                 err(
                     out,
@@ -8286,7 +8307,9 @@ async fn dispatch_admitted_inner_impl(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8295,7 +8318,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            let Some(message_id) = req_str_capped(body, "messageId", MAX_RPC_ID_BYTES)
+                .filter(|v| !v.trim().is_empty())
             else {
                 err(
                     out,
@@ -8370,7 +8394,9 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8379,7 +8405,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let Some(message_id) = req_str(body, "messageId").filter(|v| !v.trim().is_empty())
+            let Some(message_id) = req_str_capped(body, "messageId", MAX_RPC_ID_BYTES)
+                .filter(|v| !v.trim().is_empty())
             else {
                 err(
                     out,
@@ -8473,7 +8500,9 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId").filter(|v| !v.trim().is_empty()) else {
+            let Some(agent_id) =
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.trim().is_empty())
+            else {
                 err(
                     out,
                     request_id,
@@ -8563,7 +8592,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let Some(agent_id) =
-                req_str(body, "agentId").filter(|v| !v.is_empty() && v.len() <= 256)
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES).filter(|v| !v.is_empty())
             else {
                 err(
                     out,
@@ -8807,7 +8836,7 @@ async fn dispatch_admitted_inner_impl(
             {
                 return;
             }
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -8842,7 +8871,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -8917,7 +8946,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             };
             let rpc = msg_type.trim_end_matches(".request").to_string();
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -8938,18 +8967,20 @@ async fn dispatch_admitted_inner_impl(
             let setting = match rpc.as_str() {
                 "agent.detach" => AgentSetting::Detach,
                 "agent.attention.acknowledge" => AgentSetting::Acknowledge,
-                "agent.mode.set" => match req_str(body, "modeId") {
-                    Some(mode) => AgentSetting::Mode(mode),
-                    None => {
-                        err(
-                            out,
-                            request_id,
-                            "invalid_request",
-                            "agent.mode.set requires 'modeId'",
-                        );
-                        return;
+                "agent.mode.set" => {
+                    match req_str_capped(body, "modeId", agents_core::MAX_PROVIDER_ID_BYTES) {
+                        Some(mode) => AgentSetting::Mode(mode),
+                        None => {
+                            err(
+                                out,
+                                request_id,
+                                "invalid_request",
+                                "agent.mode.set requires 'modeId'",
+                            );
+                            return;
+                        }
                     }
-                },
+                }
                 _ => {
                     // modelId absent/null clears the model override;
                     // a non-string modelId is invalid, not a clear.
@@ -9042,7 +9073,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -9094,7 +9125,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(agent_id) = req_str(body, "agentId") else {
+            let Some(agent_id) = req_str_capped(body, "agentId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -9510,7 +9541,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -9582,7 +9613,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -9843,7 +9874,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -9995,7 +10026,7 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;
             }
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -10080,7 +10111,7 @@ async fn dispatch_admitted_inner_impl(
                     None => return,
                 }
             };
-            let Some(workspace_id) = req_str(body, "workspaceId") else {
+            let Some(workspace_id) = req_str_capped(body, "workspaceId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -10638,8 +10669,8 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(agent_id), Some(request_id_value), Some(response)) = (
-                req_str(body, "agentId"),
-                req_str(body, "permissionRequestId"),
+                req_str_capped(body, "agentId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "permissionRequestId", MAX_RPC_ID_BYTES),
                 body.get("response")
                     .and_then(agents_core::parse_permission_response),
             ) else {
@@ -10881,7 +10912,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(id) = req_str(body, "scheduleId") else {
+            let Some(id) = req_str_capped(body, "scheduleId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -10937,7 +10968,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(id) = req_str(body, "scheduleId") else {
+            let Some(id) = req_str_capped(body, "scheduleId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -11222,7 +11253,8 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(registration_id) = req_str(body, "registrationId") else {
+            let Some(registration_id) = req_str_capped(body, "registrationId", MAX_RPC_ID_BYTES)
+            else {
                 err(
                     out,
                     request_id,
@@ -11273,7 +11305,8 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_TUNNEL_MANAGE]).await {
                 return;
             }
-            let Some(registration_id) = req_str(body, "registrationId") else {
+            let Some(registration_id) = req_str_capped(body, "registrationId", MAX_RPC_ID_BYTES)
+            else {
                 err(
                     out,
                     request_id,
@@ -11298,9 +11331,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(registration_id), Some(rpc)) =
-                (req_str(body, "registrationId"), req_str(body, "rpc"))
-            else {
+            let (Some(registration_id), Some(rpc)) = (
+                req_str_capped(body, "registrationId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "rpc", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -11951,7 +11985,7 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -11978,8 +12012,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(plugin_id), Some(tool)) = (req_str(body, "pluginId"), req_str(body, "tool"))
-            else {
+            let (Some(plugin_id), Some(tool)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "tool", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12048,7 +12084,7 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_DAEMON_MANAGE]).await {
                 return;
             }
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12079,7 +12115,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12137,9 +12173,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(plugin_id), Some(source_id)) =
-                (req_str(body, "pluginId"), req_str(body, "sourceId"))
-            else {
+            let (Some(plugin_id), Some(source_id)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "sourceId", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12212,9 +12249,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(plugin_id), Some(provider_id)) =
-                (req_str(body, "pluginId"), req_str(body, "providerId"))
-            else {
+            let (Some(plugin_id), Some(provider_id)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "providerId", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12253,9 +12291,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(plugin_id), Some(provider_id)) =
-                (req_str(body, "pluginId"), req_str(body, "providerId"))
-            else {
+            let (Some(plugin_id), Some(provider_id)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "providerId", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12310,9 +12349,9 @@ async fn dispatch_admitted_inner_impl(
                 return;
             };
             let (Some(plugin_id), Some(provider_id), Some(exposure_id)) = (
-                req_str(body, "pluginId"),
-                req_str(body, "providerId"),
-                req_str(body, "exposureId"),
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "providerId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "exposureId", MAX_RPC_ID_BYTES),
             ) else {
                 err(
                     out,
@@ -12354,9 +12393,10 @@ async fn dispatch_admitted_inner_impl(
                 return;
             };
             let is_status = msg_type == "plugin.provider.status.request";
-            let (Some(plugin_id), Some(provider_id)) =
-                (req_str(body, "pluginId"), req_str(body, "providerId"))
-            else {
+            let (Some(plugin_id), Some(provider_id)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "providerId", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12409,9 +12449,10 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let (Some(plugin_id), Some(provider_id)) =
-                (req_str(body, "pluginId"), req_str(body, "providerId"))
-            else {
+            let (Some(plugin_id), Some(provider_id)) = (
+                req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES),
+                req_str_capped(body, "providerId", MAX_RPC_ID_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -12473,7 +12514,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12524,7 +12565,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12575,7 +12616,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12638,7 +12679,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12691,7 +12732,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -12746,7 +12787,7 @@ async fn dispatch_admitted_inner_impl(
             else {
                 return;
             };
-            let Some(plugin_id) = req_str(body, "pluginId") else {
+            let Some(plugin_id) = req_str_capped(body, "pluginId", MAX_RPC_ID_BYTES) else {
                 err(
                     out,
                     request_id,
@@ -13086,6 +13127,50 @@ mod bounds_tests {
                 "no password attempt recorded"
             );
         }
+    }
+
+    #[test]
+    fn req_str_capped_id_and_provider_boundaries() {
+        // Id fields cap borrowed at 256 bytes: at-cap
+        // clones, over-cap reads as missing (the caller's
+        // requires-error), wrong type/missing stay missing.
+        for field in [
+            "agentId",
+            "workspaceId",
+            "scheduleId",
+            "registrationId",
+            "messageId",
+            "pluginId",
+        ] {
+            let at_cap = json!({ field: "x".repeat(MAX_RPC_ID_BYTES) });
+            assert_eq!(
+                req_str_capped(&at_cap, field, MAX_RPC_ID_BYTES).map(|v| v.len()),
+                Some(MAX_RPC_ID_BYTES),
+                "{field} at cap"
+            );
+            let over = json!({ field: "x".repeat(MAX_RPC_ID_BYTES + 1) });
+            assert_eq!(
+                req_str_capped(&over, field, MAX_RPC_ID_BYTES),
+                None,
+                "{field} over cap"
+            );
+        }
+        assert_eq!(MAX_RPC_ID_BYTES, 256);
+        // Provider ids keep the core 8 KiB bound.
+        let cap = agents_core::MAX_PROVIDER_ID_BYTES;
+        assert_eq!(cap, 8 * 1024);
+        let at_cap = json!({ "provider": "x".repeat(cap) });
+        assert_eq!(
+            req_str_capped(&at_cap, "provider", cap).map(|v| v.len()),
+            Some(cap)
+        );
+        let over = json!({ "provider": "x".repeat(cap + 1) });
+        assert_eq!(req_str_capped(&over, "provider", cap), None);
+        assert_eq!(
+            req_str_capped(&json!({ "agentId": 42 }), "agentId", 256),
+            None
+        );
+        assert_eq!(req_str_capped(&json!({}), "agentId", 256), None);
     }
 
     #[test]
