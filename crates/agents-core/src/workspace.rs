@@ -1219,15 +1219,31 @@ impl WorkspaceRegistry {
         guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         self.ensure_not_frozen()?;
+        // One key -> display map for the whole request: the
+        // per-name catalog scan recomputed every catalog
+        // key for every requested name (1024 x 1024 key
+        // normalizations at the caps), and the assigned
+        // dedupe scanned linearly too. First catalog entry
+        // per key wins, as `label_index` found it; request
+        // order, display names, and error precedence
+        // (normalize, then unknown, per name in order;
+        // workspace lookup last) are unchanged.
+        let mut catalog: HashMap<String, &str> = HashMap::with_capacity(self.labels.len());
+        for label in &self.labels {
+            catalog
+                .entry(workspace_label_key(&label.name))
+                .or_insert(label.name.as_str());
+        }
         let mut assigned: Vec<String> = Vec::new();
+        let mut assigned_keys: HashSet<String> = HashSet::new();
         for raw in names {
             let normalized = normalized_label_name(raw)?;
-            let index = self
-                .label_index(&normalized)
+            let key = workspace_label_key(&normalized);
+            let display = catalog
+                .get(&key)
                 .ok_or_else(|| AgentsError::WorkspaceLabelNotFound(normalized.clone()))?;
-            let display = self.labels[index].name.clone();
-            if !assigned.contains(&display) {
-                assigned.push(display);
+            if assigned_keys.insert(key) {
+                assigned.push((*display).to_string());
             }
         }
         let mut after_workspaces = self.workspaces.clone();
@@ -2456,6 +2472,59 @@ mod tests {
         reg2.load().unwrap();
         assert!(reg2.list_labels().is_empty());
         assert_eq!(reg2.get_workspace(&wid).unwrap().labels, None);
+    }
+
+    #[test]
+    fn label_assignment_error_precedence_and_order() {
+        // The HashMap catalog lookup must keep the scan's
+        // observable order: per name in request order,
+        // normalize errors and unknown names surface at
+        // their position, and both beat the workspace
+        // lookup; duplicates (exact and normalized forms)
+        // collapse to the first display name in place.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut reg, wid) = registry_with_workspace(&dir);
+        reg.create_label("Alpha", "red").unwrap();
+        reg.create_label("Beta", "sky").unwrap();
+        let ws = reg
+            .set_workspace_labels(
+                &wid,
+                &[
+                    "beta".to_string(),
+                    " ALPHA ".to_string(),
+                    "Beta".to_string(),
+                    "alpha".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            ws.labels.as_deref(),
+            Some(&["Beta".to_string(), "Alpha".to_string()][..])
+        );
+        // Unknown before blank: the unknown name errors.
+        assert!(matches!(
+            reg.set_workspace_labels(&wid, &["ghost".to_string(), "  ".to_string()]),
+            Err(AgentsError::WorkspaceLabelNotFound(name)) if name == "ghost"
+        ));
+        // Blank before unknown: the normalize error wins.
+        assert!(matches!(
+            reg.set_workspace_labels(&wid, &["  ".to_string(), "ghost".to_string()]),
+            Err(AgentsError::WorkspaceLabelInvalid(_))
+        ));
+        // Label errors beat an unknown workspace id.
+        assert!(matches!(
+            reg.set_workspace_labels("no-such-workspace", &["ghost".to_string()]),
+            Err(AgentsError::WorkspaceLabelNotFound(_))
+        ));
+        assert!(matches!(
+            reg.set_workspace_labels("no-such-workspace", &["Alpha".to_string()]),
+            Err(AgentsError::WorkspaceNotFound(_))
+        ));
+        // A failed assignment leaves the stored one intact.
+        assert_eq!(
+            reg.get_workspace(&wid).unwrap().labels.as_deref(),
+            Some(&["Beta".to_string(), "Alpha".to_string()][..])
+        );
     }
 
     #[test]
