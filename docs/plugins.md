@@ -236,8 +236,12 @@ duplicate `env` keys differing only by case are rejected.
   `AGENTS_CORE_HOME` when the manager has a core home (the daemon and
   local-manager CLI do; an embedder without a home does not). Daemon
   secrets never reach the child because nothing else is inherited.
-- `icon`, `media`, `requirements`, `build` keep their old validation
-  rules; `build` is not executed by this runtime.
+- `requirements`: strict object (`agents-core`, legacy alias `paseo`,
+  `app`); values are trimmed, non-empty, at most 256 bytes, unknown
+  keys rejected. The declared ranges are not enforced against this
+  build's version.
+- `icon`, `media`, `build` keep their old validation rules; `build`
+  is not executed by this runtime.
 
 ## Protocol
 

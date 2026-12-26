@@ -7,6 +7,8 @@ name: Rust
 # tests read docs (rpc-index, protocol-compatibility, cli, mcp,
 # custom-providers, providers, architecture, plugins, ...): a
 # docs-only change can break them and must run this workflow.
+# README.md / SECURITY.md / PORTING.md are triggers for the
+# same reason: drift tests pin claims in all three.
 
 on:
   push:
@@ -18,6 +20,9 @@ on:
       - ".github/workflows/rust.yml"
       - ".tool-versions"
       - "docs/**"
+      - "README.md"
+      - "SECURITY.md"
+      - "PORTING.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"
@@ -30,6 +35,9 @@ on:
       - ".github/workflows/rust.yml"
       - ".tool-versions"
       - "docs/**"
+      - "README.md"
+      - "SECURITY.md"
+      - "PORTING.md"
       - "plugin-examples/**"
       - "scripts/smoke.sh"
       - "examples/**"
