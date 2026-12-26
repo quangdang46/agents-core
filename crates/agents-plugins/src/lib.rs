@@ -11239,7 +11239,43 @@ for line in sys.stdin:
         assert_eq!(manager.list().await[0].malformed_lines, 200);
         // 200 stderr + 200 blank lines share the bucket:
         // retained log lines stay near the burst, not 400.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Wait until all 400 are accounted: retained, still
+        // suppressed, or coalesced into an admitted line's
+        // `[+N ... suppressed]` annotation. The suppressed
+        // counter swaps back to zero when such a line lands,
+        // so suppressed + retained alone can drop back under
+        // 400 mid-drain; counting the annotation cannot.
+        // Retained is read before the counter so a swap+push
+        // racing the snapshot undercounts for one poll
+        // instead of double-counting the coalesced lines.
+        let process = manager.get("test-plugin").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let retained: u64 = process
+                .logs
+                .lock()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| {
+                    1 + line
+                        .split("[+")
+                        .nth(1)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let accounted = retained + process.suppressed_log_lines.load(Ordering::SeqCst);
+            if accounted >= 400 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "flood never fully accounted ({accounted}/400)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let logs = manager.logs("test-plugin").await.unwrap();
         assert!(logs.len() < 100, "flood retained {} log lines", logs.len());
         manager.shutdown_all().await;
@@ -12562,7 +12598,14 @@ for line in sys.stdin:
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait until the call is actually in flight (its
+        // pending entry registered), not a fixed delay.
+        let process = manager.get("test-plugin").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process.lock_pending().len() != 1 {
+            assert!(Instant::now() < deadline, "tool call never became pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let started = std::time::Instant::now();
         manager.shutdown_all().await;
         let result = call.await.unwrap();
@@ -13496,8 +13539,13 @@ for line in sys.stdin:
                     .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(manager.list().await[0].status, PluginStatus::Crashed);
+        // Poll until a status refresh observes the dead
+        // leader, not a fixed delay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.list().await[0].status != PluginStatus::Crashed {
+            assert!(Instant::now() < deadline, "leader crash never observed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let _ = crashing.await.unwrap().unwrap_err();
         // Respawn a new generation before the forged lines land.
         let result = manager
@@ -14334,8 +14382,10 @@ for line in sys.stdin:
                     .await
             })
         };
-        // Old generation stopped, replacement initializing.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Old generation stopped, replacement spawned and
+        // inside its 0.8s slow-init (spawn count is written
+        // before the init sleep).
+        wait_for_spawn_count(&dir, 2).await;
         manager.shutdown_all().await;
         let err = reload.await.unwrap().unwrap_err();
         assert!(matches!(err, PluginError::NotRunning { .. }), "{err}");
@@ -14573,10 +14623,11 @@ for line in sys.stdin:
             let manager = manager.clone();
             tokio::spawn(async move { manager.restart("test-plugin").await })
         };
-        // Second initialize sleeps 0.8s; mid-restart the plugin
-        // must not advertise the old generation's tools or
-        // report Running.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Second initialize sleeps 0.8s (spawn count is
+        // written before the init sleep); mid-restart the
+        // plugin must not advertise the old generation's
+        // tools or report Running.
+        wait_for_spawn_count(&dir, 2).await;
         let info = &manager.list().await[0];
         assert_ne!(info.status, PluginStatus::Running, "{info:?}");
         assert!(info.tools.is_empty(), "stale tools: {:?}", info.tools);
@@ -14862,6 +14913,8 @@ for line in sys.stdin:
         // 300s budget.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
+        let pid_file = dir.path().join("git-daemon.pid");
+        let pid_arg = format!("--pid-file={}", pid_file.display());
         let token = agents_core::subprocess::CancelToken::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let runner_token = token.clone();
@@ -14870,6 +14923,7 @@ for line in sys.stdin:
                 "p",
                 &[
                     "daemon",
+                    &pid_arg,
                     "--listen=127.0.0.1",
                     "--port=0",
                     "--export-all",
@@ -14879,8 +14933,16 @@ for line in sys.stdin:
             );
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
-        // Let git spawn and start serving, then cancel.
-        std::thread::sleep(Duration::from_millis(500));
+        // Wait until git daemon is actually serving (its pid
+        // file is written at startup), then cancel.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::metadata(&pid_file).is_ok_and(|meta| meta.len() > 0) {
+            assert!(
+                Instant::now() < deadline,
+                "git daemon never started serving"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let started = Instant::now();
         token.cancel();
         let result = rx
