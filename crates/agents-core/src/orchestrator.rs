@@ -6411,12 +6411,18 @@ impl AgentsCore {
                 ));
             }
             self.refresh_external_state().await;
-            let workspace = self
-                .list_workspaces(true)
-                .await
-                .into_iter()
-                .find(|w| w.workspace_id == workspace_id);
-            match workspace {
+            // Bool projection off the snapshot: only existence
+            // and archived-ness are needed, so no workspace
+            // record (let alone every record) is cloned.
+            let owned_id = workspace_id.to_string();
+            let archived = self
+                .workspace_read(move |workspaces| {
+                    workspaces
+                        .get_workspace(&owned_id)
+                        .map(|workspace| workspace.is_archived())
+                })
+                .await;
+            match archived {
                 None => {
                     return Err(AgentsError::WorkspaceNotFound(workspace_id.to_string()));
                 }
@@ -6424,10 +6430,10 @@ impl AgentsCore {
                 // the recheck under the archive lane at insert
                 // (`ensure_workspace_admissible`), which also
                 // catches an archive landing during validation.
-                Some(workspace) if workspace.is_archived() => {
+                Some(true) => {
                     return Err(Self::workspace_archived_error(workspace_id));
                 }
-                Some(_) => {}
+                Some(false) => {}
             }
         }
         // Config re-read off the async worker (blocking pool).
@@ -13997,16 +14003,21 @@ impl AgentsCore {
                 .await
             };
             if !still_referenced {
+                // Bool projection off the snapshot: cloning
+                // every workspace to read two fields of one
+                // record is waste on the archive path.
+                let owned_workspace = workspace_id.clone();
                 let isolated = self
-                    .list_workspaces(true)
-                    .await
-                    .into_iter()
-                    .find(|w| w.workspace_id == workspace_id)
-                    .map(|w| {
-                        w.is_agents_owned_worktree
-                            || matches!(w.kind, crate::workspace::WorkspaceKind::Worktree)
+                    .workspace_read(move |workspaces| {
+                        workspaces
+                            .get_workspace(&owned_workspace)
+                            .map(|w| {
+                                w.is_agents_owned_worktree
+                                    || matches!(w.kind, crate::workspace::WorkspaceKind::Worktree)
+                            })
+                            .unwrap_or(false)
                     })
-                    .unwrap_or(false);
+                    .await;
                 if isolated {
                     return AutoArchive::Archived(Some(workspace_id));
                 }
@@ -16824,6 +16835,16 @@ impl AgentsCore {
         }
     }
 
+    /// One workspace by id (archived included), cloned off
+    /// the published snapshot: the single-record lookup
+    /// internal callers use instead of cloning the whole
+    /// listing to find one row.
+    pub async fn get_workspace(&self, workspace_id: &str) -> Option<Workspace> {
+        let workspace_id = workspace_id.to_string();
+        self.workspace_read(move |workspaces| workspaces.get_workspace(&workspace_id).cloned())
+            .await
+    }
+
     pub async fn list_workspaces(&self, include_archived: bool) -> Vec<Workspace> {
         self.workspace_read(move |workspaces| {
             workspaces
@@ -17767,10 +17788,8 @@ impl AgentsCore {
         guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         let workspace = self
-            .list_workspaces(true)
+            .get_workspace(workspace_id)
             .await
-            .into_iter()
-            .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         if lane.cancel_requested(seq) {
             // An undo arrived behind this archive before it
@@ -17969,10 +17988,21 @@ impl AgentsCore {
         if !std::path::Path::new(root).exists() {
             return None;
         }
-        let others = self.list_workspaces(false).await.iter().any(|w| {
-            w.workspace_id != workspace.workspace_id
-                && w.worktree_root.as_deref() == Some(root.as_str())
-        });
+        // Borrowed `any` over the snapshot, preserving the
+        // `list_workspaces(false)` filter: archived
+        // workspaces do not block removal, background ones
+        // still count. No record is cloned.
+        let owned_id = workspace.workspace_id.clone();
+        let owned_root = root.clone();
+        let others = self
+            .workspace_read(move |workspaces| {
+                workspaces.workspaces.iter().any(|w| {
+                    !w.is_archived()
+                        && w.workspace_id != owned_id
+                        && w.worktree_root.as_deref() == Some(owned_root.as_str())
+                })
+            })
+            .await;
         if others {
             None
         } else {
@@ -18062,10 +18092,8 @@ impl AgentsCore {
         workspace_id: &str,
     ) -> Result<serde_json::Value> {
         let workspace = self
-            .list_workspaces(true)
+            .get_workspace(workspace_id)
             .await
-            .into_iter()
-            .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         let cwd_exists = std::path::Path::new(&workspace.cwd).exists();
         let worktree = match (&workspace.worktree_root, workspace.is_agents_owned_worktree) {
@@ -18150,10 +18178,8 @@ impl AgentsCore {
         guard: Option<&CommitGuard>,
     ) -> Result<Workspace> {
         let workspace = self
-            .list_workspaces(true)
+            .get_workspace(workspace_id)
             .await
-            .into_iter()
-            .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         // Epoch check before the first commit: eviction/
         // attenuation (or a pre-claim handler abort) while
@@ -18335,12 +18361,7 @@ impl AgentsCore {
                 rollback_error.get_or_insert_with(|| e.to_string());
             }
             if let Some(root) = recreated_root {
-                if let Some(workspace) = self
-                    .list_workspaces(true)
-                    .await
-                    .into_iter()
-                    .find(|w| w.workspace_id == workspace_id)
-                {
+                if let Some(workspace) = self.get_workspace(workspace_id).await {
                     if self.pending_worktree_removal(&workspace).await.as_deref() == Some(root) {
                         if let Err(e) = self.remove_owned_worktree(&workspace, root, None).await {
                             rollback_error.get_or_insert_with(|| e.to_string());
@@ -18443,10 +18464,8 @@ impl AgentsCore {
         workspace_id: &str,
     ) -> Result<crate::workspace_git::WorkspaceGitStatus> {
         let workspace = self
-            .list_workspaces(true)
+            .get_workspace(workspace_id)
             .await
-            .into_iter()
-            .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         let id = workspace.workspace_id.clone();
         let cwd = workspace.cwd.clone();
@@ -18479,10 +18498,8 @@ impl AgentsCore {
         script: &str,
     ) -> Result<crate::workspace_script::WorkspaceScriptResult> {
         let workspace = self
-            .list_workspaces(true)
+            .get_workspace(workspace_id)
             .await
-            .into_iter()
-            .find(|w| w.workspace_id == workspace_id)
             .ok_or_else(|| AgentsError::WorkspaceNotFound(workspace_id.to_string()))?;
         let cwd = workspace.cwd.clone();
         let script = script.to_string();
@@ -25345,6 +25362,47 @@ mod schedule_safety_tests {
             .await;
         assert!(!complete);
         assert_eq!(seen, 2);
+        core.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_workspace_returns_single_record_including_archived() {
+        // Single-record lookup behind the internal callers
+        // that used to clone the whole listing to find one
+        // row: exact record, archived rows included (the
+        // `list_workspaces(true)` semantics those callers
+        // had), unknown id is `None`.
+        let home = tempfile::tempdir().unwrap();
+        let core = AgentsCore::new(CoreConfig::new(home.path().to_path_buf()));
+        core.start().await.unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let project = core.create_project(&cwd).await.unwrap();
+        let first = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+        let second = core
+            .create_workspace(&project.project_id, cwd.clone(), WorkspaceKind::Directory)
+            .await
+            .unwrap();
+
+        let found = core.get_workspace(&second.workspace_id).await.unwrap();
+        assert_eq!(found.workspace_id, second.workspace_id);
+        assert_eq!(found.cwd, second.cwd);
+        assert!(!found.is_archived());
+        assert!(core.get_workspace("no-such-workspace").await.is_none());
+
+        core.archive_workspace(&first.workspace_id).await.unwrap();
+        let archived = core.get_workspace(&first.workspace_id).await.unwrap();
+        assert!(archived.is_archived(), "archived row still resolves");
+        assert!(
+            !core
+                .get_workspace(&second.workspace_id)
+                .await
+                .unwrap()
+                .is_archived(),
+            "archiving one row leaves the other active"
+        );
         core.stop().await.unwrap();
     }
 
