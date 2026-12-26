@@ -2151,7 +2151,11 @@ struct PluginProcess {
     auto_restart: bool,
     /// Operator-provided initial settings from config; seeded into
     /// the store on first start, stored value wins afterwards.
-    initial_settings: Option<Value>,
+    /// Interior-mutable so seeding can clear it once a stored
+    /// value wins: retaining a (possibly over-cap) seed for
+    /// the registration's lifetime after it can never apply
+    /// again is pure retained weight.
+    initial_settings: StdMutex<Option<Value>>,
 }
 
 impl PluginProcess {
@@ -2581,7 +2585,7 @@ impl PluginManager {
             host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: self.auto_restart,
-            initial_settings,
+            initial_settings: StdMutex::new(initial_settings),
         });
         // Hold the lifecycle lock from before registration
         // through seeding and spawn (mirroring the reload
@@ -2678,11 +2682,39 @@ impl PluginManager {
     /// Seed operator settings once; a stored object (written by
     /// the plugin or operator RPC) is never overwritten by config.
     async fn seed_initial_settings(&self, process: &Arc<PluginProcess>) -> Result<()> {
-        if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
-            if !store.exists(&process.id) {
-                let _ = store.set_async(&process.id, seed.clone()).await?;
-            }
+        let Some(store) = &self.settings else {
+            return Ok(());
+        };
+        if store.exists(&process.id) {
+            // Stored wins: the seed can never apply again,
+            // so clear it instead of retaining it for the
+            // registration's lifetime. It is neither cloned
+            // nor validated on this path — an over-cap or
+            // non-object config seed must not refuse a start
+            // whose stored settings are already in place.
+            *process
+                .initial_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            return Ok(());
         }
+        // Borrowed cap before the clone: an over-cap seed
+        // refuses with the exact -32602 `set` reports,
+        // without first copying the object it refuses.
+        let seed = {
+            let initial = process
+                .initial_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match initial.as_ref() {
+                None => return Ok(()),
+                Some(seed) => {
+                    validate_plugin_settings_borrowed(&process.id, seed)?;
+                    seed.clone()
+                }
+            }
+        };
+        let _ = store.set_async(&process.id, seed).await?;
         Ok(())
     }
 
@@ -2738,7 +2770,7 @@ impl PluginManager {
                         host_callback_bucket: StdMutex::new(TokenBucket::new()),
                         restart_count: AtomicU64::new(0),
                         auto_restart: self.auto_restart,
-                        initial_settings: None,
+                        initial_settings: StdMutex::new(None),
                     });
                     plugins.insert(id.to_string(), process.clone());
                     process
@@ -3353,6 +3385,8 @@ impl PluginManager {
         }
         Ok(process
             .initial_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({})))
@@ -5597,7 +5631,7 @@ impl PluginManager {
             host_callback_bucket: StdMutex::new(host_callback_bucket),
             restart_count: AtomicU64::new(restart_count),
             auto_restart: self.auto_restart,
-            initial_settings,
+            initial_settings: StdMutex::new(initial_settings),
         });
         // Hold the replacement's lifecycle lock from before
         // it is registered through seeding and spawning:
@@ -9073,6 +9107,36 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn stored_settings_win_over_overcap_seed_and_clear_it() {
+        // A stored object wins over the config seed: an
+        // over-cap seed on reload neither refuses the start
+        // nor overwrites the stored value, and is cleared
+        // instead of retained.
+        let home = tempfile::tempdir().unwrap();
+        let dir = write_plugin("settings", &["daemon.read", "daemon.manage"]);
+        let manager = PluginManager::new(None, Some(home.path().to_path_buf()));
+        manager
+            .start_plugin_with_settings(dir.path(), None, Some(json!({"theme": "dark"})))
+            .await
+            .unwrap();
+        let over_cap = json!({ "blob": "x".repeat(MAX_PLUGIN_SETTINGS_BYTES) });
+        manager
+            .replace_registration(dir.path(), "test-plugin", None, Some(over_cap))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.settings("test-plugin").await.unwrap()["theme"],
+            "dark"
+        );
+        let process = manager.get("test-plugin").await.unwrap();
+        assert!(
+            process.initial_settings.lock().unwrap().is_none(),
+            "stored-wins seed retained"
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn settings_seed_get_set_and_persist_across_restart() {
         let home = tempfile::tempdir().unwrap();
         let dir = write_plugin("settings", &["daemon.read", "daemon.manage"]);
@@ -12291,7 +12355,7 @@ for line in sys.stdin:
             host_callback_bucket: StdMutex::new(TokenBucket::new()),
             restart_count: AtomicU64::new(0),
             auto_restart: false,
-            initial_settings: None,
+            initial_settings: StdMutex::new(None),
         })
     }
 

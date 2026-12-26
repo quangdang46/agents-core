@@ -6227,7 +6227,7 @@ fn plugin_reload_entry_matches(
 /// the reload refuses and the operator retries against the
 /// config now on disk. `Err` is the wire `(code, message)`.
 fn validate_plugin_reload_config(
-    config: &agents_core::DaemonConfig,
+    config: &mut agents_core::DaemonConfig,
     plugin_id: &str,
     expected: Option<&agents_core::PluginSourceConfig>,
 ) -> Result<agents_core::PluginSourceConfig, (&'static str, String)> {
@@ -6237,7 +6237,10 @@ fn validate_plugin_reload_config(
             "plugins are disabled: set pluginsEnabled=true in config.json".to_string(),
         ));
     }
-    let Some(entry) = config.plugins.get(plugin_id).cloned() else {
+    // Take the entry out of the freshly-read config
+    // instead of cloning it (settings object included):
+    // the config is discarded after this read either way.
+    let Some(entry) = config.plugins.remove(plugin_id) else {
         return Err((
             "plugin_not_found",
             format!("no plugin '{}' in config.json", echo_id_capped(plugin_id)),
@@ -6322,7 +6325,7 @@ async fn plugin_reload_gated(
     guard.check().map_err(|_| authority_changed())?;
     let home = ctx.core.home().clone();
     let resolve_id = plugin_id.clone();
-    let resolve_entry = entry.clone();
+    let resolve_entry = entry.source_only_clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let _permits = permits;
         agents_plugins::resolve_plugin_source_with_cancel(
@@ -6348,12 +6351,12 @@ async fn plugin_reload_gated(
     // Re-read config after the resolve: the entry that was
     // resolved may no longer be the entry on disk (see
     // `validate_plugin_reload_config`).
-    let config = ctx
+    let mut config = ctx
         .core
         .load_daemon_config_async()
         .await
         .map_err(|e| (core_error_code(&e, "plugin_error"), e.to_string()))?;
-    let fresh = validate_plugin_reload_config(&config, &plugin_id, Some(&entry))?;
+    let mut fresh = validate_plugin_reload_config(&mut config, &plugin_id, Some(&entry))?;
     // Epoch recheck immediately before the replace; the
     // guard claims again inside it at each commit point.
     guard.check().map_err(|_| authority_changed())?;
@@ -6362,7 +6365,7 @@ async fn plugin_reload_gated(
             &directory,
             &plugin_id,
             fresh.permissions.as_deref(),
-            fresh.settings.clone(),
+            fresh.settings.take(),
             Some(guard),
         )
         .await
@@ -12611,7 +12614,7 @@ async fn dispatch_admitted_inner(
             // resolve (group-kill) and the gate refuses the
             // replace; aborting after the claim lets the unit
             // finish or roll back at the next epoch recheck.
-            let config = match ctx.core.load_daemon_config_async().await {
+            let mut config = match ctx.core.load_daemon_config_async().await {
                 Ok(config) => config,
                 Err(e) => {
                     err(
@@ -12623,7 +12626,7 @@ async fn dispatch_admitted_inner(
                     return;
                 }
             };
-            let entry = match validate_plugin_reload_config(&config, &plugin_id, None) {
+            let entry = match validate_plugin_reload_config(&mut config, &plugin_id, None) {
                 Ok(entry) => entry,
                 Err((code, message)) => {
                     err(out, request_id, code, &message);
@@ -14859,12 +14862,15 @@ mod bounds_tests {
             }))
             .unwrap()
         };
-        let expected =
-            validate_plugin_reload_config(&config(true, Some(entry_json.clone())), "echo", None)
-                .unwrap();
+        let expected = validate_plugin_reload_config(
+            &mut config(true, Some(entry_json.clone())),
+            "echo",
+            None,
+        )
+        .unwrap();
         // Identical re-read passes and returns the fresh entry.
         let fresh = validate_plugin_reload_config(
-            &config(true, Some(entry_json.clone())),
+            &mut config(true, Some(entry_json.clone())),
             "echo",
             Some(&expected),
         )
@@ -14877,7 +14883,7 @@ mod bounds_tests {
             (true, None, "plugin_not_found"),
         ] {
             let (got, _) = validate_plugin_reload_config(
-                &config(plugins_enabled, entry),
+                &mut config(plugins_enabled, entry),
                 "echo",
                 Some(&expected),
             )
@@ -14886,9 +14892,12 @@ mod bounds_tests {
         }
         let mut disabled = entry_json.clone();
         disabled["enabled"] = json!(false);
-        let (code, _) =
-            validate_plugin_reload_config(&config(true, Some(disabled)), "echo", Some(&expected))
-                .unwrap_err();
+        let (code, _) = validate_plugin_reload_config(
+            &mut config(true, Some(disabled)),
+            "echo",
+            Some(&expected),
+        )
+        .unwrap_err();
         assert_eq!(code, "plugins_disabled");
 
         // Every consumed field changing mid-resolve refuses.
@@ -14914,7 +14923,7 @@ mod bounds_tests {
             let mut changed = entry_json.clone();
             mutate(&mut changed);
             let (code, message) = validate_plugin_reload_config(
-                &config(true, Some(changed)),
+                &mut config(true, Some(changed)),
                 "echo",
                 Some(&expected),
             )
@@ -14927,7 +14936,7 @@ mod bounds_tests {
         let mut typo = entry_json.clone();
         typo["permission"] = json!([]);
         let (code, message) =
-            validate_plugin_reload_config(&config(true, Some(typo)), "echo", None).unwrap_err();
+            validate_plugin_reload_config(&mut config(true, Some(typo)), "echo", None).unwrap_err();
         assert_eq!(code, "plugin_error");
         assert!(message.contains("near-miss"), "{message}");
     }

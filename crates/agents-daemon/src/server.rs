@@ -2784,7 +2784,7 @@ async fn start_configured_plugins(core: AgentsCore, plugins: Arc<agents_plugins:
             let core = core.clone();
             let plugins = plugins.clone();
             starts.spawn(async move {
-                start_one_configured_plugin(&core, &plugins, &id, &entry).await;
+                start_one_configured_plugin(&core, &plugins, &id, entry).await;
             });
         }
         match starts.join_next().await {
@@ -2801,7 +2801,7 @@ async fn start_one_configured_plugin(
     core: &AgentsCore,
     plugins: &Arc<agents_plugins::PluginManager>,
     id: &str,
-    entry: &agents_core::PluginSourceConfig,
+    mut entry: agents_core::PluginSourceConfig,
 ) {
     let typos = entry.typo_keys();
     if !typos.is_empty() {
@@ -2821,7 +2821,7 @@ async fn start_one_configured_plugin(
         plugins
             .record_failed(
                 id,
-                &agents_plugins::plugin_source_directory(core.home(), id, entry),
+                &agents_plugins::plugin_source_directory(core.home(), id, &entry),
                 &error,
             )
             .await;
@@ -2831,7 +2831,7 @@ async fn start_one_configured_plugin(
     // never run it on the daemon executor.
     let resolve_home = core.home().clone();
     let resolve_id = id.to_string();
-    let resolve_entry = entry.clone();
+    let resolve_entry = entry.source_only_clone();
     let resolved = tokio::task::spawn_blocking(move || {
         agents_plugins::resolve_plugin_source(&resolve_home, &resolve_id, &resolve_entry)
     })
@@ -2853,7 +2853,7 @@ async fn start_one_configured_plugin(
             plugins
                 .record_failed(
                     id,
-                    &agents_plugins::plugin_source_directory(core.home(), id, entry),
+                    &agents_plugins::plugin_source_directory(core.home(), id, &entry),
                     &e.to_string(),
                 )
                 .await;
@@ -2865,7 +2865,7 @@ async fn start_one_configured_plugin(
             &directory,
             Some(id),
             entry.permissions.as_deref(),
-            entry.settings.clone(),
+            entry.settings.take(),
         )
         .await
     {

@@ -5808,7 +5808,7 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 let resolve_home = home.clone();
                 let resolve_id = id.clone();
-                let resolve_entry = entry.clone();
+                let resolve_entry = entry.source_only_clone();
                 let resolved = tokio::task::spawn_blocking(move || {
                     agents_plugins::resolve_plugin_source(
                         &resolve_home,
