@@ -6,6 +6,33 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 79 (2026-12-26, 8 units + docs, stacked on main `6bde0b4`;
+  loop 78 merged PR #943-#951): plugin lifecycle/stdin queue tests
+  condition-wait on cfg(test) waiter counters instead of fixed
+  sleeps, and wedged lifecycle awaits fail fast on deadlines with
+  grandchild-pid death waits instead of negative sleeps; an
+  interrupt landing during provider setup settles canceled with the
+  prompt never sent (per-session interrupt epoch rechecked after
+  setup in Claude/Codex/OpenCode/ACP/MSP/Pi, idle interrupt does not
+  cancel the next turn); the turn gate admits FIFO by ticket and
+  wakes on notify instead of a 25ms poll; config path collection
+  charges its budget before retaining a path, not at join; config
+  patches merge in place into the reloaded document with dirtiness
+  from the merge, no whole-document clone or compare;
+  providerOptions merge recurses in place (owned twin moves entries,
+  core adapter moves its owned maps) and known-values echoes (ACP
+  advertised values and offered permission options, core
+  validate_known_mode, common validate_mode) join through
+  bound_echo_keys/bound_echo_key, small lists unchanged; CLI
+  display_list caps at 64 items plus an 'and N more' marker and the
+  config redaction-sentinel check carries its path as a borrowed
+  segment stack joined only on error. Full-workspace test count
+  measured at head by the coordinator before ship; fmt CI 35-crate
+  list clean every branch, clippy clean on touched crates each unit.
+  Backlog: steer TOCTOU (opencode/pi/msp/claude), codex rewind
+  borrowed, hanging agents_core subprocess / config flock, JSONL
+  wholeTurns window (owner confirmation), registry scan cap (owner
+  over-cap call), owner list otherwise unchanged.
 - Loop 78 (2026-12-26, 8 units + docs, stacked on main
   `af3b04b` PR #942; loop 77 merged PR #933-#940 and docs
   #942): single-workspace lookup instead of cloning the
@@ -1814,11 +1841,11 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Main is `af3b04b` (loop 77 merged PR #933-#940 and docs
-  #942; loop 76 merged PR #924-#932).
-- Tests: measured count in the Loop 78 bullet above
-  (loop 77 measured **2247 passed / 0 failed / 2 ignored**
-  at code head `75addf6` before its docs unit). Real 4-provider gate history,
+- Main is `6bde0b4` (loop 78 merged PR #943-#951;
+  loop 77 merged PR #933-#940 and docs #942).
+- Tests: measured count in the Loop 79 bullet above
+  (loop 78 measured **2251 passed / 0 failed / 2 ignored**
+  at its head). Real 4-provider gate history,
   precisely: not proven at ship time for loops 45-57, 62,
   63, and the already-merged portion of loop 64; loops
   58-61 shipped under the owner's waiver scoped to that
@@ -2243,8 +2270,8 @@ this file keeps only facts that are still load-bearing.
 
 ## Remaining gaps and blockers
 
-- Main is `af3b04b`: loop 77 merged PR #933-#940 and docs
-  #942, loop 76 merged PR #924-#932. Real 4-provider gate
+- Main is `6bde0b4`: loop 78 merged PR #943-#951,
+  loop 77 merged PR #933-#940 and docs #942. Real 4-provider gate
   history, precisely: not proven at ship time for loops
   45-57, 62, 63, and the already-merged portion of loop
   64; loops 58-61 shipped under the owner's waiver scoped
