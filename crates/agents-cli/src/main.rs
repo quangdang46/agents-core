@@ -10324,7 +10324,13 @@ mod cli_doc_tests {
         // workflow on both push and pull_request, or a
         // README/SECURITY/PORTING-only change merges
         // without the tests that read them ever running.
-        for path in ["README.md", "SECURITY.md", "PORTING.md"] {
+        for path in [
+            "README.md",
+            "SECURITY.md",
+            "PORTING.md",
+            "REMAINING.md",
+            "PORTING_STATUS.md",
+        ] {
             assert_eq!(
                 rust_yml.matches(&format!("- \"{path}\"")).count(),
                 2,
@@ -10462,5 +10468,62 @@ mod cli_doc_tests {
             !plugin_ls_help.contains("Start configured plugins"),
             "{plugin_ls_help}"
         );
+    }
+
+    #[test]
+    fn status_docs_tails_not_stale() {
+        // Loop 78: the present-tense tails of the status
+        // docs (summary bullets, Next/Remaining sections,
+        // owner list, working rules) kept claiming a
+        // loop-63 main, loop 64 stacked, loop-59/63 test
+        // counts, and backlog items that had since shipped,
+        // while the chronology above them moved on. Pin
+        // the stale markers out — phrased so legitimate
+        // chronology mentions (a loop's own test count,
+        // the main it stacked on) do not match — and pin
+        // both files as rust.yml triggers so a
+        // status-docs-only change runs this guard.
+        let rust_yml = include_str!("../../../.github/workflows/rust.yml");
+        for path in ["REMAINING.md", "PORTING_STATUS.md"] {
+            assert_eq!(
+                rust_yml.matches(&format!("- \"{path}\"")).count(),
+                2,
+                "rust.yml trigger for {path} (push + pull_request)"
+            );
+        }
+        let stale = [
+            "main is `8cb5ea0`",
+            "Main is `8cb5ea0`",
+            "loop 64 is stacked",
+            "loop 64 — 9 units + docs — is stacked",
+            "Tests: 2060 passed",
+            "Tests: **2165 passed",
+            "Real 4-provider gate NOT proven loops 45-64",
+            "adds the `.paseo-managed-files.json` rename migration",
+            "the `.paseo-managed-files.json` rename migration (separate unit",
+            "96 files / 645 hits",
+            "all 99 daemon",
+            "merge if CI exact-head green",
+            "provenance label `paseo.archived-by-workspace`",
+            "daemon `paseo.pid` home",
+            "stamps `paseo.parent-agent-id`",
+        ];
+        for (name, doc) in [
+            ("REMAINING.md", include_str!("../../../REMAINING.md")),
+            (
+                "PORTING_STATUS.md",
+                include_str!("../../../PORTING_STATUS.md"),
+            ),
+        ] {
+            // Whitespace-normalized so a marker split
+            // across wrapped lines still matches.
+            let normalized = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+            for marker in stale {
+                assert!(
+                    !normalized.contains(marker),
+                    "{name} stale tail marker: {marker}"
+                );
+            }
+        }
     }
 }
