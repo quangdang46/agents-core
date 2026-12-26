@@ -176,6 +176,24 @@ pub(crate) fn write_mock_script(
     script
 }
 
+/// Test helper: poll `cond` until it holds (30s deadline).
+/// Condition waits on observable state (turn active, mock
+/// marker/log, drained queue) replace fixed sleeps before
+/// interrupt/steer/abort, which under load could fire
+/// before the turn reached the state being asserted about
+/// (vacuous pass or hang) and otherwise just wasted time.
+#[cfg(test)]
+pub(crate) async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[cfg(test)]
 mod builtin_binary_tests {
     #[test]

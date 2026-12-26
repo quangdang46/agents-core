@@ -3185,6 +3185,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
         let argv_log = dir.join("argv.log");
+        let marker = dir.join("slow-seen.log");
         std::fs::write(
             &script,
             format!(
@@ -3197,6 +3198,7 @@ while IFS= read -r line; do
       echo '{{"type":"result","subtype":"error","is_error":true,"result":"","session_id":"sess-7"}}'
       ;;
     *slow*)
+      echo slow >> {marker}
       sleep 1
       echo '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"slow-done"}}]}}}}'
       echo '{{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-7"}}'
@@ -3213,7 +3215,8 @@ while IFS= read -r line; do
   esac
 done
 "#,
-                argv_log.display()
+                argv_log.display(),
+                marker = marker.display()
             ),
         )
         .unwrap();
@@ -3238,8 +3241,17 @@ done
         // Steer folds the queued turn into the running one.
         let steer_session = session.clone();
         let run_fut = session.run("slow please", &tx);
-        let steer_fut = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let steer_marker = marker.clone();
+        let steer_fut = async move {
+            crate::wait_until(
+                || {
+                    std::fs::read_to_string(&steer_marker)
+                        .map(|seen| seen.lines().count() >= 1)
+                        .unwrap_or(false)
+                },
+                "slow prompt never reached mock",
+            )
+            .await;
             steer_session.steer_active_turn("steered", "t").await
         };
         let (result, steered) = tokio::join!(run_fut, steer_fut);
@@ -3250,8 +3262,17 @@ done
         // session stays usable.
         let int_session = session.clone();
         let run_fut = session.run("slow again", &tx);
-        let int_fut = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let int_marker = marker.clone();
+        let int_fut = async move {
+            crate::wait_until(
+                || {
+                    std::fs::read_to_string(&int_marker)
+                        .map(|seen| seen.lines().count() >= 2)
+                        .unwrap_or(false)
+                },
+                "second slow prompt never reached mock",
+            )
+            .await;
             int_session.interrupt().await
         };
         let (result, _) = tokio::join!(run_fut, int_fut);
@@ -3318,22 +3339,25 @@ done
         // running turn); the run must settle after the grace,
         // not hang. A later prompt kills the child with a
         // stderr message that must surface in the error.
+        let marker = dir.join("slow-seen");
         let script = crate::write_mock_script(
             &dir,
             "claude",
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *die*) echo "auth exploded: token=sekrit" >&2; exit 3 ;;
     *steered*) : ;;
     *slow*)
+      touch __MARKER__
       sleep 1
       echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"slow-done"}]}}'
       echo '{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-fold"}'
       ;;
   esac
 done
-"#,
+"#
+            .replace("__MARKER__", &marker.to_string_lossy()),
         );
         let mut client = ClaudeClient::with_command(script, Vec::new());
         client.steer_grace = std::time::Duration::from_millis(300);
@@ -3346,8 +3370,8 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let steer_session = session.clone();
         let run_fut = session.run("slow please", &tx);
-        let steer_fut = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let steer_fut = async move {
+            crate::wait_until(|| marker.exists(), "slow prompt never reached mock").await;
             steer_session.steer_active_turn("steered", "t").await
         };
         let (result, steered) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -3436,13 +3460,15 @@ done
         let dir = std::env::temp_dir().join(format!("claude-wedged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("slow-seen");
         let script = crate::write_mock_script(
             &dir,
             "claude",
-            r#"#!/bin/sh
+            &r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *slow*)
+      touch __MARKER__
       sleep 30
       echo '{"type":"result","subtype":"success","is_error":false,"result":"slow-done","session_id":"sess-wedged"}'
       ;;
@@ -3452,7 +3478,8 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"#,
+"#
+            .replace("__MARKER__", &marker.to_string_lossy()),
         );
         let mut client = ClaudeClient::with_command(script, Vec::new());
         client.interrupt_grace = std::time::Duration::from_millis(300);
@@ -3465,8 +3492,8 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let int_session = session.clone();
         let run_fut = session.run("slow please", &tx);
-        let int_fut = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let int_fut = async move {
+            crate::wait_until(|| marker.exists(), "slow prompt never reached mock").await;
             int_session.interrupt().await
         };
         let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {

@@ -4497,7 +4497,13 @@ mod tests {
         }
         let set_session = session.clone();
         let task = tokio::spawn(async move { set_session.set_mode("full-access").await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // set_mode drained the pending requests and is
+        // parked on the hanging auto-reply.
+        crate::wait_until(
+            || session.get_pending_permissions().is_empty(),
+            "set_mode never drained pending permissions",
+        )
+        .await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         let ids: Vec<String> = session
@@ -6454,17 +6460,11 @@ server.serve_forever()
         let run_session = session.clone();
         let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
         // Wait until the prompt is on the wire (reader armed).
-        for _ in 0..100 {
-            if paths.lock().unwrap().iter().any(|p| p.contains("/message")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            paths.lock().unwrap().iter().any(|p| p.contains("/message")),
-            "prompt never sent: {:?}",
-            paths.lock().unwrap()
-        );
+        crate::wait_until(
+            || paths.lock().unwrap().iter().any(|p| p.contains("/message")),
+            "prompt never sent",
+        )
+        .await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.is_dead(), "aborted session not marked dead");
@@ -6473,20 +6473,14 @@ server.serve_forever()
         assert!(session.get_pending_permissions().is_empty());
         // Detached bounded abort reaches serve; reader socket
         // closes instead of leaking on the silent stream.
-        for _ in 0..100 {
-            if paths.lock().unwrap().iter().any(|p| p.contains("/abort"))
-                && event_closed.load(Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
-            "serve abort not sent: {:?}",
-            paths.lock().unwrap()
-        );
-        assert!(event_closed.load(Ordering::SeqCst), "SSE reader leaked");
+        crate::wait_until(
+            || {
+                paths.lock().unwrap().iter().any(|p| p.contains("/abort"))
+                    && event_closed.load(Ordering::SeqCst)
+            },
+            "serve abort not sent or SSE reader leaked",
+        )
+        .await;
         let (tx, _rx) = agents_core::agent_event_channel();
         let err = session.run("again", &tx).await.unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");

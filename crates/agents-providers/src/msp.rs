@@ -1983,6 +1983,10 @@ done
 
     #[tokio::test]
     async fn msp_cancel_before_acceptance_settles() {
+        let dir = std::env::temp_dir().join(format!("agents-msp-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("requests.log");
         let fingerprint = MSP_FINGERPRINT;
         let mock_script = format!(
             r#"#!/bin/sh
@@ -2001,15 +2005,14 @@ while IFS= read -r line; do
       printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
       ;;
     *'"method":"turn/start"'*)
+      echo turn-start >> '{log}'
       : # never accept
       ;;
   esac
 done
-"#
+"#,
+            log = log.display()
         );
-        let dir = std::env::temp_dir().join(format!("agents-msp-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "mock-muse.sh", &mock_script);
         let client = MspClient::with_command(script, vec![]);
         let config = AgentSessionConfig {
@@ -2021,7 +2024,8 @@ done
         let (tx, mut rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Turn/start is on the wire but never accepted.
+        wait_log(&log, "turn-start").await;
         session.interrupt().await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(10), run)
             .await
@@ -2133,8 +2137,7 @@ done
             let (tx, mut rx) = agents_core::agent_event_channel();
             let run_session = session.clone();
             let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(session.is_turn_active(), "{action}: turn not active");
+            crate::wait_until(|| session.is_turn_active(), "turn never became active").await;
             if action == "interrupt" {
                 session.interrupt().await.unwrap();
             } else {
@@ -2489,8 +2492,7 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(session.is_turn_active());
+        crate::wait_until(|| session.is_turn_active(), "turn never became active").await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.is_dead(), "aborted session not marked dead");

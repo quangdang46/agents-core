@@ -2995,10 +2995,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agents-acp-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("prompt-seen");
         let script = crate::write_mock_script(
             &dir,
             "mock.py",
-            "#!/usr/bin/env python3\nimport sys\nfor line in sys.stdin:\n    pass\n",
+            &format!(
+                "#!/usr/bin/env python3\nimport sys\nfor line in sys.stdin:\n    if 'session/prompt' in line:\n        open({marker:?}, 'w').close()\n"
+            ),
         );
         let (transport, incoming) =
             AcpTransport::spawn_with_env(&script, &[], "/tmp", &HashMap::new())
@@ -3030,7 +3033,7 @@ mod tests {
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::wait_until(|| marker.exists(), "prompt never reached mock").await;
         session.interrupt().await.unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
             .await
@@ -3038,13 +3041,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(result.canceled);
-        for _ in 0..50 {
-            if session.is_dead() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(session.is_dead(), "grace expiry must kill the child");
+        crate::wait_until(|| session.is_dead(), "grace expiry must kill the child").await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3268,6 +3265,7 @@ while IFS= read -r line; do
           printf '%s\n' "$resp" >> "$MOCK_LOG"
           ;;
         *slow*)
+          printf '%s\n' "$line" >> "$MOCK_LOG"
           IFS= read -r cancel
           printf '%s\n' "$cancel" >> "$MOCK_LOG"
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"cancelled\"}}"
@@ -3413,7 +3411,15 @@ done
         let (tx, mut rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let run = tokio::spawn(async move { run_session.run("slow please", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::wait_until(
+            || {
+                std::fs::read_to_string(&log)
+                    .map(|logged| logged.contains("slow please"))
+                    .unwrap_or(false)
+            },
+            "slow prompt never reached mock",
+        )
+        .await;
         session.interrupt().await.unwrap();
         let result = run.await.unwrap().unwrap();
         assert!(result.canceled);
@@ -5225,7 +5231,7 @@ done
         let (tx, _rx) = agents_core::agent_event_channel();
         let run_session = session.clone();
         let task = tokio::spawn(async move { run_session.run("hi", &tx).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::wait_until(|| session.is_turn_active(), "turn never became active").await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(session.is_dead(), "aborted session not marked dead");
