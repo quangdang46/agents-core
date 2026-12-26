@@ -331,8 +331,9 @@ pub fn validate_claude_thinking(provider: &str, thinking: Option<&str>) -> Resul
     match thinking {
         Some(id) if !id.trim().is_empty() && !CLAUDE_EFFORT_LEVELS.contains(&id) => {
             Err(AgentsError::InvalidConfig(format!(
-                "thinkingOptionId '{id}' is not supported by provider '{provider}' \
+                "thinkingOptionId '{}' is not supported by provider '{provider}' \
                  (Claude --effort levels: {})",
+                agents_core::provider::bound_echo_key(id),
                 CLAUDE_EFFORT_LEVELS.join(", ")
             )))
         }

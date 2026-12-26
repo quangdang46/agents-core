@@ -214,8 +214,12 @@ async fn main() {
         let missing = agents_providers::missing_env_pass_through(&overrides[provider_id]);
         if !missing.is_empty() {
             eprintln!(
-                "agents-daemon: warning: agents.providers.{provider_id}: envPassThrough variable(s) will not reach the provider child: {}",
-                missing.join(", ")
+                "agents-daemon: warning: agents.providers.{}: envPassThrough variable(s) will not reach the provider child: {}",
+                agents_text::log_sanitize::sanitize_log_field_capped(provider_id, 256),
+                agents_core::provider::bound_echo_keys(
+                    missing.iter().map(String::as_str),
+                    missing.len()
+                )
             );
         }
     }

@@ -13,7 +13,7 @@ use agents_core::{
     provider_config_fingerprint, provider_override_no_consumer_fields, ProviderDiagnostic,
     ProviderMetadata, ProviderOverride, ProviderRegistry,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,8 +91,11 @@ fn missing_env_pass_through_from(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
     let mut missing: Vec<String> = Vec::new();
+    // Borrowed dedup: a long envPassThrough list must not
+    // make the contains scan quadratic or clone per name.
+    let mut seen: HashSet<&str> = HashSet::new();
     for name in &over.env_pass_through {
-        if missing.contains(name) {
+        if !seen.insert(name.as_str()) {
             continue;
         }
         let delivered = match over.env.get(name) {
@@ -151,17 +154,36 @@ fn metadata(over: &ProviderOverride, label: &str) -> ProviderMetadata {
 fn diagnostic(registry: &mut ProviderRegistry, id: &str, over: &ProviderOverride, error: String) {
     let existing = registry.metadata(id).cloned();
     registry.unregister(id);
+    // Bound + sanitize centrally: diagnostics are logged
+    // verbatim at daemon/MCP startup and carried in
+    // provider listings, and every field here is config
+    // data (a hostile id/label/error echo must not inject
+    // terminal escapes or build a megabyte log line).
+    let capped =
+        |value: &str, max: usize| agents_text::log_sanitize::sanitize_log_field_capped(value, max);
     registry.add_diagnostic(ProviderDiagnostic {
-        provider: id.chars().take(64).collect(),
-        error,
+        provider: capped(&id.chars().take(64).collect::<String>(), 256),
+        error: capped(&error, 2048),
         label: over
             .label
-            .clone()
-            .or_else(|| existing.as_ref().and_then(|m| m.label.clone())),
+            .as_deref()
+            .map(|label| capped(label, 512))
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|m| m.label.as_deref())
+                    .map(|label| capped(label, 512))
+            }),
         description: over
             .description
-            .clone()
-            .or_else(|| existing.as_ref().and_then(|m| m.description.clone())),
+            .as_deref()
+            .map(|description| capped(description, 512))
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|m| m.description.as_deref())
+                    .map(|description| capped(description, 512))
+            }),
         order: over
             .order
             .or_else(|| existing.as_ref().and_then(|m| m.order)),
@@ -188,7 +210,7 @@ fn catalog_config_error(id: &str, over: &ProviderOverride) -> Option<String> {
         ("models", &over.models),
         ("additionalModels", &over.additional_models),
     ] {
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut defaults: Vec<&str> = Vec::new();
         for (i, model) in models.iter().enumerate() {
             let model_id = model.id();
@@ -199,19 +221,19 @@ fn catalog_config_error(id: &str, over: &ProviderOverride) -> Option<String> {
                      model an id or remove it (docs/custom-providers.md)"
                 ));
             }
-            if seen.contains(&model_id) {
+            if !seen.insert(model_id) {
                 return Some(format!(
-                    "provider '{id}': duplicate model id '{model_id}' in \
+                    "provider '{id}': duplicate model id '{}' in \
                      '{field}'; the entry is not registered as written — \
-                     keep one entry per model id (docs/custom-providers.md)"
+                     keep one entry per model id (docs/custom-providers.md)",
+                    agents_core::provider::bound_echo_key(model_id)
                 ));
             }
-            seen.push(model_id);
             if model.is_default() == Some(true) {
                 defaults.push(model_id);
             }
             if let Some(options) = model.thinking_options() {
-                let mut seen_options: Vec<&str> = Vec::new();
+                let mut seen_options: HashSet<&str> = HashSet::new();
                 for (j, option) in options.iter().enumerate() {
                     if option.id.trim().is_empty() {
                         return Some(format!(
@@ -222,17 +244,17 @@ fn catalog_config_error(id: &str, over: &ProviderOverride) -> Option<String> {
                              remove it (docs/custom-providers.md)"
                         ));
                     }
-                    if seen_options.contains(&option.id.as_str()) {
+                    if !seen_options.insert(option.id.as_str()) {
                         return Some(format!(
                             "provider '{id}': duplicate thinking option id \
-                             '{}' on model '{model_id}' in '{field}'; the \
+                             '{}' on model '{}' in '{field}'; the \
                              entry is not registered as written — keep one \
                              entry per thinking option id \
                              (docs/custom-providers.md)",
-                            option.id
+                            agents_core::provider::bound_echo_key(&option.id),
+                            agents_core::provider::bound_echo_key(model_id)
                         ));
                     }
-                    seen_options.push(&option.id);
                 }
             }
         }
@@ -242,11 +264,22 @@ fn catalog_config_error(id: &str, over: &ProviderOverride) -> Option<String> {
                  isDefault ({}) — only one default model can apply; \
                  the entry is not registered as written \
                  (docs/custom-providers.md)",
-                defaults
-                    .iter()
-                    .map(|model_id| format!("'{model_id}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                {
+                    let mut listed: Vec<String> = defaults
+                        .iter()
+                        .take(agents_core::provider::MAX_ECHO_KEYS)
+                        .map(|model_id| {
+                            format!("'{}'", agents_core::provider::bound_echo_key(model_id))
+                        })
+                        .collect();
+                    if defaults.len() > agents_core::provider::MAX_ECHO_KEYS {
+                        listed.push(format!(
+                            "and {} more",
+                            defaults.len() - agents_core::provider::MAX_ECHO_KEYS
+                        ));
+                    }
+                    listed.join(", ")
+                }
             ));
         }
     }
@@ -613,7 +646,14 @@ fn registry_with_discovered_claude_models(
             // instead; far unknown keys stay forward-compatible.
             let listed = typo_keys
                 .iter()
-                .map(|(written, suggested)| format!("'{written}' (did you mean '{suggested}'?)"))
+                .take(agents_core::provider::MAX_ECHO_KEYS)
+                .map(|(written, suggested)| {
+                    format!(
+                        "'{}' (did you mean '{}'?)",
+                        agents_core::provider::bound_echo_key(written),
+                        agents_core::provider::bound_echo_key(suggested)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             diagnostic(
@@ -669,7 +709,8 @@ fn registry_with_discovered_claude_models(
             if !inert.is_empty() {
                 let listed = inert
                     .iter()
-                    .map(|field| format!("'{field}'"))
+                    .take(agents_core::provider::MAX_ECHO_KEYS)
+                    .map(|field| format!("'{}'", agents_core::provider::bound_echo_key(field)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 diagnostic(
@@ -793,10 +834,11 @@ fn registry_with_discovered_claude_models(
                 id,
                 over,
                 format!(
-                    "provider '{id}': unknown extends '{extends}'; valid values are \
+                    "provider '{id}': unknown extends '{}'; valid values are \
                      claude, codex, copilot, antigravity, opencode, pi, muse, \
                      cursor, kimi, kiro, trae, opencode-acp, mock, and \"acp\" \
-                     (docs/custom-providers.md)"
+                     (docs/custom-providers.md)",
+                    agents_core::provider::bound_echo_key(extends)
                 ),
             );
             continue;
@@ -2248,6 +2290,39 @@ mod tests {
             diagnostics["mcp-zero"].contains("'options.supportsMcpServers (must be a boolean)'"),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn diagnostics_bound_and_sanitize_config_echoes() {
+        // Diagnostics are logged verbatim and listed: a
+        // hostile extends/label/description must not inject
+        // escapes or build an unbounded log line.
+        let long = format!("{}\u{1b}[31m{}", "x".repeat(4096), "y".repeat(4096));
+        let registry = registry_with_overrides(&overrides_from_json(serde_json::json!({
+            "hostile": {
+                "extends": long,
+                "label": long,
+                "description": long
+            }
+        })));
+        let diagnostic = registry.diagnostic("hostile").unwrap();
+        assert!(diagnostic.error.len() < 2200, "{}", diagnostic.error.len());
+        assert!(
+            !diagnostic.error.contains('\u{1b}'),
+            "{:?}",
+            diagnostic.error
+        );
+        assert!(
+            diagnostic.error.contains("[truncated"),
+            "{:?}",
+            diagnostic.error
+        );
+        let label = diagnostic.label.as_deref().unwrap();
+        assert!(label.len() < 600, "{}", label.len());
+        assert!(!label.contains('\u{1b}'), "{label:?}");
+        let description = diagnostic.description.as_deref().unwrap();
+        assert!(description.len() < 600, "{}", description.len());
+        assert!(!description.contains('\u{1b}'), "{description:?}");
     }
 
     #[test]

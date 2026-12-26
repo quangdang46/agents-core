@@ -300,7 +300,8 @@ fn validate_mock_model(provider: &str, model: Option<&str>) -> Result<()> {
     match model {
         None | Some("mock-1") => Ok(()),
         Some(model) => Err(AgentsError::InvalidConfig(format!(
-            "unknown model '{model}' for provider '{provider}' (known: mock-1)"
+            "unknown model '{}' for provider '{provider}' (known: mock-1)",
+            agents_core::provider::bound_echo_key(model)
         ))),
     }
 }

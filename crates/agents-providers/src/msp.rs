@@ -1531,7 +1531,7 @@ impl AgentSession for MspSession {
              the current model '{}' would keep running): start a new \
              session with the desired model (docs/providers.md \
              capability matrix)",
-            current.as_deref().unwrap_or("none")
+            agents_core::provider::bound_echo_key(current.as_deref().unwrap_or("none"))
         )))
     }
 

@@ -660,8 +660,8 @@ fn permission_option_side(kind: &str) -> Option<bool> {
 /// advertise hundreds of long values, and joining them
 /// whole built an unbounded error (and log line). Small
 /// lists render exactly as the plain join did.
-fn bound_known_values(values: &[String]) -> String {
-    bound_echo_keys(values.iter().map(String::as_str), values.len())
+fn bound_known_values<'a>(values: impl Iterator<Item = &'a str>, total: usize) -> String {
+    bound_echo_keys(values, total)
 }
 
 /// Validate a permission response against the options the
@@ -1767,7 +1767,12 @@ impl AcpSession {
                 "{field} must not be empty"
             )));
         }
-        let (config_id, values) = {
+        // Borrowed membership: check the declared values
+        // in place under the lock instead of cloning every
+        // advertised value; only the config id (needed for
+        // the request) and, on refusal, the bounded
+        // known-values echo leave the lock.
+        let (config_id, refusal) = {
             let options = self.config_options.lock().unwrap();
             let option = if kind == "thought_level" {
                 find_thought_option(&options)
@@ -1775,61 +1780,70 @@ impl AcpSession {
                 find_option(&options, kind)
             };
             match option {
-                Some(option) => (
-                    option.id.clone(),
-                    option
-                        .values
-                        .iter()
-                        .map(|(value, _, _)| value.clone())
-                        .collect::<Vec<_>>(),
-                ),
+                Some(option) => {
+                    let known = (!option.values.is_empty()
+                        && !option
+                            .values
+                            .iter()
+                            .any(|(declared, _, _)| declared == value))
+                    .then(|| {
+                        bound_known_values(
+                            option.values.iter().map(|(value, _, _)| value.as_str()),
+                            option.values.len(),
+                        )
+                    });
+                    (option.id.clone(), known)
+                }
                 None => {
                     return Err(AgentsError::InvalidConfig(match kind {
                         "mode" => format!(
-                            "modeId '{value}' is not supported by provider '{}' \
+                            "modeId '{}' is not supported by provider '{}' \
                              (the ACP agent does not advertise a mode config \
                              option): remove modeId or choose a provider \
                              that supports it (docs/providers.md capability matrix)",
+                            bound_echo_key(value),
                             self.provider
                         ),
                         "thought_level" => format!(
-                            "thinkingOptionId '{value}' is not supported by provider '{}' \
+                            "thinkingOptionId '{}' is not supported by provider '{}' \
                              (the ACP agent does not advertise a thought_level config \
                              option): remove thinkingOptionId or choose a provider \
                              that supports it (docs/providers.md capability matrix)",
+                            bound_echo_key(value),
                             self.provider
                         ),
                         _ => format!(
-                            "model '{value}' is not supported by provider '{}' \
+                            "model '{}' is not supported by provider '{}' \
                              (the ACP agent does not advertise a model config \
                              option): remove model or choose a provider \
                              that supports it (docs/providers.md capability matrix)",
+                            bound_echo_key(value),
                             self.provider
                         ),
                     }))
                 }
             }
         };
-        if !values.is_empty() && !values.iter().any(|declared| declared == value) {
+        if let Some(known) = refusal {
             return Err(AgentsError::InvalidConfig(match kind {
                 "mode" => format!(
                     "unknown mode '{}' for provider '{}' (known: {})",
                     bound_echo_key(value),
                     self.provider,
-                    bound_known_values(&values)
+                    known
                 ),
                 "thought_level" => format!(
                     "unknown thinkingOptionId '{}' for provider '{}' \
                      (advertised thought_level values: {})",
                     bound_echo_key(value),
                     self.provider,
-                    bound_known_values(&values)
+                    known
                 ),
                 _ => format!(
                     "unknown model '{}' for provider '{}' (known: {})",
                     bound_echo_key(value),
                     self.provider,
-                    bound_known_values(&values)
+                    known
                 ),
             }));
         }
@@ -1861,10 +1875,11 @@ impl AcpSession {
             return Err(AgentsError::provider(
                 &self.provider,
                 format!(
-                    "ACP agent did not apply {kind} '{value}' via \
+                    "ACP agent did not apply {kind} '{}' via \
                      session/set_config_option (reported current: {}); \
                      the selection was not stamped",
-                    reported.as_deref().unwrap_or("none")
+                    bound_echo_key(value),
+                    bound_echo_key(reported.as_deref().unwrap_or("none"))
                 ),
             ));
         }
@@ -1883,36 +1898,41 @@ impl AcpSession {
         let Some(thinking) = thinking.filter(|id| !id.trim().is_empty()) else {
             return Ok(());
         };
-        let (advertised, values) = {
+        // Borrowed membership, as in `set_config_option`.
+        let (advertised, refusal) = {
             let options = self.config_options.lock().unwrap();
             match find_thought_option(&options) {
-                Some(option) => (
-                    true,
-                    option
-                        .values
-                        .iter()
-                        .map(|(value, _, _)| value.clone())
-                        .collect::<Vec<_>>(),
-                ),
-                None => (false, Vec::new()),
+                Some(option) => {
+                    let known = (!option.values.is_empty()
+                        && !option.values.iter().any(|(value, _, _)| value == thinking))
+                    .then(|| {
+                        bound_known_values(
+                            option.values.iter().map(|(value, _, _)| value.as_str()),
+                            option.values.len(),
+                        )
+                    });
+                    (true, known)
+                }
+                None => (false, None),
             }
         };
         if !advertised {
             return Err(AgentsError::InvalidConfig(format!(
-                "thinkingOptionId '{thinking}' is not supported by provider '{}' \
+                "thinkingOptionId '{}' is not supported by provider '{}' \
                  (the ACP agent does not advertise a thought_level config \
                  option): remove thinkingOptionId or choose a provider \
                  that supports it (docs/providers.md capability matrix)",
+                bound_echo_key(thinking),
                 self.provider
             )));
         }
-        if !values.is_empty() && !values.iter().any(|value| value == thinking) {
+        if let Some(known) = refusal {
             return Err(AgentsError::InvalidConfig(format!(
                 "unknown thinkingOptionId '{}' for provider '{}' \
                  (advertised thought_level values: {})",
                 bound_echo_key(thinking),
                 self.provider,
-                bound_known_values(&values)
+                known
             )));
         }
         if self.current_value("thought_level").as_deref() != Some(thinking) {
@@ -2706,12 +2726,12 @@ mod tests {
         let values: Vec<String> = (0..512)
             .map(|i| format!("value-{i}-{}", "x".repeat(200)))
             .collect();
-        let echoed = bound_known_values(&values);
+        let echoed = bound_known_values(values.iter().map(String::as_str), values.len());
         assert!(echoed.ends_with("and 496 more"), "{echoed}");
         assert!(!echoed.contains("value-511"), "{echoed}");
         assert!(echoed.len() < 4096, "echo bounded: {} bytes", echoed.len());
         assert_eq!(
-            bound_known_values(&["build".to_string(), "plan".to_string()]),
+            bound_known_values(["build", "plan"].into_iter(), 2),
             "build, plan"
         );
 
