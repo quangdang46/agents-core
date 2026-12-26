@@ -863,6 +863,31 @@ pub(crate) fn claim_turn<'a>(
     Ok(TurnClaim(active))
 }
 
+/// Whether `target` is one component of a batch-joined
+/// prompt (`"a\nb"` dispatched as one turn for queued
+/// rows a and b): the joined text is not the target, but
+/// a newline-separated component is. Rewind resolution
+/// uses this to refuse instead of falling back to a
+/// later unique exact match — cutting that later turn
+/// would keep the batch turn the target actually rode
+/// in. Returns the component count (the timeline
+/// ordinal span the joined message covers) when it
+/// matches.
+pub(crate) fn joined_component_span(text: &str, target: &str) -> Option<usize> {
+    if text == target || !text.contains('\n') {
+        return None;
+    }
+    let mut components = 0usize;
+    let mut found = false;
+    for component in text.split('\n') {
+        components += 1;
+        if component == target {
+            found = true;
+        }
+    }
+    found.then_some(components)
+}
+
 /// Classify a raw JSON-RPC error from a resume/load call:
 /// only a definitive "that session/thread is gone" (or the
 /// load method itself unsupported) is a stale handle the

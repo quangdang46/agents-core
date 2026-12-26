@@ -758,9 +758,26 @@ fn persistence_from_state(provider: &str, state: &Value) -> Option<PersistenceHa
 /// at a guessed point.
 fn resolve_fork_entry(messages: &[(String, String)], target: &RewindTarget) -> Result<String> {
     if let Some(ordinal) = target.ordinal {
+        // Batch-joined prompt covering the target ordinal
+        // with the target as a component: refuse instead
+        // of falling back to a later unique exact match
+        // (same flaw as Codex rewind, loop 80).
+        for (index, (_, text)) in messages.iter().enumerate() {
+            if let Some(span) = crate::common::joined_component_span(text, &target.text) {
+                if (index..index + span).contains(&ordinal) {
+                    return Err(AgentsError::RewindNotApplied);
+                }
+            }
+        }
         if let Some((entry_id, text)) = messages.get(ordinal) {
             if text == &target.text {
                 return Ok(entry_id.clone());
+            }
+            // Ordinal identity is a joined prompt that is
+            // not the target: history diverged, a later
+            // unique match is not the same prompt.
+            if text.contains('\n') {
+                return Err(AgentsError::RewindNotApplied);
             }
         }
     }
@@ -2165,6 +2182,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(handle.session_id, "s1");
+    }
+
+    #[test]
+    fn fork_entry_batch_component_refuses_not_fallback() {
+        let messages = vec![
+            ("e1".to_string(), "a\nb".to_string()),
+            ("e2".to_string(), "b".to_string()),
+        ];
+        let target = |ordinal: usize| RewindTarget {
+            message_id: "m".into(),
+            text: "b".into(),
+            ordinal: Some(ordinal),
+        };
+        assert!(matches!(
+            resolve_fork_entry(&messages, &target(0)),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        assert!(matches!(
+            resolve_fork_entry(&messages, &target(1)),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        assert_eq!(resolve_fork_entry(&messages, &target(2)).unwrap(), "e2");
     }
 
     #[test]
