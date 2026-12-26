@@ -192,6 +192,13 @@ impl AcpConfigOption {
 /// container slack, mirroring `retained_len_capped` in core.
 const MAX_CONFIG_OPTIONS: usize = 64;
 const MAX_CONFIG_VALUES: usize = 512;
+/// Visited-entry cap for one select's flatten walk: the
+/// value cap alone does not bound the walk, because group
+/// and invalid/oversize entries never fill `out` — a frame
+/// of millions of them was traversed whole. 8192 leaves
+/// generous slack over 512 retained values for groups and
+/// dropped entries in a legitimate select.
+const MAX_CONFIG_VISITED_ENTRIES: usize = 8192;
 const MAX_CONFIG_DEPTH: usize = 8;
 const MAX_CONFIG_STRING_BYTES: usize = 1024;
 const MAX_PERMISSION_OPTIONS: usize = 64;
@@ -224,48 +231,80 @@ fn retained_entry_bytes(
         .saturating_add(retained_option_string_bytes(description))
 }
 
-fn flatten_select_values(options: &[Value], out: &mut Vec<(String, String, Option<String>)>) {
-    flatten_select_values_at(options, out, 0);
-}
-
-fn flatten_select_values_at(
+/// Flatten one select's grouped entries into retained
+/// `(value, label, description)` rows, charging each
+/// entry against the aggregate retained budget *before*
+/// cloning it: flattening first cloned up to 512 entries
+/// per option and only then dropped the ones the budget
+/// refused. The retained set and order are unchanged —
+/// the first [`MAX_CONFIG_VALUES`] valid entries are
+/// considered in advertised order, entries that do not
+/// fit drop without cloning, and smaller later entries
+/// may still fit — and the walk itself stops after
+/// [`MAX_CONFIG_VISITED_ENTRIES`] visited entries.
+fn flatten_select_values(
     options: &[Value],
-    out: &mut Vec<(String, String, Option<String>)>,
-    depth: usize,
-) {
-    if depth > MAX_CONFIG_DEPTH {
-        return;
+    used: &mut usize,
+) -> Vec<(String, String, Option<String>)> {
+    struct Walk<'a> {
+        used: &'a mut usize,
+        valid_seen: usize,
+        visited: usize,
+        out: Vec<(String, String, Option<String>)>,
     }
-    for entry in options {
-        if out.len() >= MAX_CONFIG_VALUES {
+    fn walk(options: &[Value], depth: usize, state: &mut Walk<'_>) {
+        if depth > MAX_CONFIG_DEPTH {
             return;
         }
-        if let Some(group) = entry.get("options").and_then(|v| v.as_array()) {
-            flatten_select_values_at(group, out, depth + 1);
-            continue;
+        for entry in options {
+            if state.valid_seen >= MAX_CONFIG_VALUES || state.visited >= MAX_CONFIG_VISITED_ENTRIES
+            {
+                return;
+            }
+            state.visited += 1;
+            if let Some(group) = entry.get("options").and_then(|v| v.as_array()) {
+                walk(group, depth + 1, state);
+                continue;
+            }
+            let Some(value) = entry
+                .get("value")
+                .or_else(|| entry.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|value| value.len() <= MAX_CONFIG_STRING_BYTES)
+            else {
+                continue;
+            };
+            state.valid_seen += 1;
+            let label = entry
+                .get("name")
+                .or_else(|| entry.get("label"))
+                .and_then(|v| v.as_str())
+                .filter(|label| label.len() <= MAX_CONFIG_STRING_BYTES)
+                .unwrap_or(value);
+            let description = entry
+                .get("description")
+                .and_then(|v| v.as_str())
+                .filter(|description| description.len() <= MAX_CONFIG_STRING_BYTES);
+            let charge = retained_entry_bytes(256, value, label, description);
+            if state.used.saturating_add(charge) > MAX_CONFIG_RETAINED_BYTES {
+                continue;
+            }
+            *state.used += charge;
+            state.out.push((
+                value.to_string(),
+                label.to_string(),
+                description.map(str::to_string),
+            ));
         }
-        let Some(value) = entry
-            .get("value")
-            .or_else(|| entry.get("id"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
-        };
-        let Some(value) = bounded_config_string(value) else {
-            continue;
-        };
-        let label = entry
-            .get("name")
-            .or_else(|| entry.get("label"))
-            .and_then(|v| v.as_str())
-            .and_then(bounded_config_string)
-            .unwrap_or_else(|| value.clone());
-        let description = entry
-            .get("description")
-            .and_then(|v| v.as_str())
-            .and_then(bounded_config_string);
-        out.push((value, label, description));
     }
+    let mut state = Walk {
+        used,
+        valid_seen: 0,
+        visited: 0,
+        out: Vec::new(),
+    };
+    walk(options, 0, &mut state);
+    state.out
 }
 
 /// Raw `(id, category)` of a config option as the retained
@@ -349,18 +388,10 @@ pub fn parse_config_options(result: &Value) -> Vec<AcpConfigOption> {
             continue;
         }
         used += header;
-        let mut flattened = Vec::new();
-        if let Some(entries) = option.get("options").and_then(|v| v.as_array()) {
-            flatten_select_values(entries, &mut flattened);
-        }
-        let mut values = Vec::new();
-        for entry in flattened {
-            let charge = retained_entry_bytes(256, &entry.0, &entry.1, entry.2.as_deref());
-            if used.saturating_add(charge) <= MAX_CONFIG_RETAINED_BYTES {
-                used += charge;
-                values.push(entry);
-            }
-        }
+        let values = match option.get("options").and_then(|v| v.as_array()) {
+            Some(entries) => flatten_select_values(entries, &mut used),
+            None => Vec::new(),
+        };
         retained.push((
             index,
             AcpConfigOption {
@@ -2727,6 +2758,70 @@ mod tests {
         let parsed = parse_permission_options(&params);
         assert_eq!(parsed.len(), MAX_PERMISSION_OPTIONS);
         assert!(parsed[0].name.len() <= 4096 + 64);
+    }
+
+    #[test]
+    fn flatten_charges_before_clone_and_caps_visited() {
+        // Budget refusal drops the entry without cloning,
+        // a smaller later entry still fits, order holds.
+        let big = serde_json::json!({
+            "value": "v".repeat(MAX_CONFIG_STRING_BYTES),
+            "name": "l".repeat(MAX_CONFIG_STRING_BYTES),
+            "description": "d".repeat(MAX_CONFIG_STRING_BYTES),
+        });
+        let small = serde_json::json!({ "value": "a", "name": "A" });
+        let small_charge = retained_entry_bytes(256, "a", "A", None);
+        let mut used = MAX_CONFIG_RETAINED_BYTES - small_charge;
+        let values = flatten_select_values(&[big.clone(), small.clone(), small.clone()], &mut used);
+        assert_eq!(values, vec![("a".to_string(), "A".to_string(), None)]);
+        assert_eq!(used, MAX_CONFIG_RETAINED_BYTES);
+
+        // Over-budget valid entries still count toward the
+        // 512 considered: a fitting entry after 512 refused
+        // ones is not retained (the pre-budget flatten
+        // capped at the first 512, then filtered).
+        let mut used = MAX_CONFIG_RETAINED_BYTES - small_charge;
+        let mut entries: Vec<Value> = (0..MAX_CONFIG_VALUES).map(|_| big.clone()).collect();
+        entries.push(small.clone());
+        assert!(flatten_select_values(&entries, &mut used).is_empty());
+
+        // Visited cap: invalid/group entries that never
+        // fill the output still stop the walk.
+        let mut used = 0;
+        let mut entries: Vec<Value> = (0..MAX_CONFIG_VISITED_ENTRIES)
+            .map(|_| serde_json::json!({ "nope": true }))
+            .collect();
+        entries.push(small.clone());
+        assert!(flatten_select_values(&entries, &mut used).is_empty());
+        let mut used = 0;
+        let mut entries: Vec<Value> = (0..MAX_CONFIG_VISITED_ENTRIES - 1)
+            .map(|_| serde_json::json!({ "nope": true }))
+            .collect();
+        entries.push(small);
+        assert_eq!(flatten_select_values(&entries, &mut used).len(), 1);
+
+        // Grouped entries flatten in advertised order,
+        // label falls back to value, oversize label drops
+        // to the fallback instead of dropping the entry.
+        let mut used = 0;
+        let values = flatten_select_values(
+            &[
+                serde_json::json!({ "options": [
+                    { "value": "g1" },
+                    { "value": "g2", "name": "x".repeat(MAX_CONFIG_STRING_BYTES + 1) },
+                ]}),
+                serde_json::json!({ "id": "top", "label": "Top" }),
+            ],
+            &mut used,
+        );
+        assert_eq!(
+            values,
+            vec![
+                ("g1".to_string(), "g1".to_string(), None),
+                ("g2".to_string(), "g2".to_string(), None),
+                ("top".to_string(), "Top".to_string(), None),
+            ]
+        );
     }
 
     /// Retained charge of parsed options, mirroring the
