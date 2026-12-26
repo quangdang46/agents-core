@@ -1981,8 +1981,7 @@ impl AgentSession for CodexSession {
                 Duration::from_secs(30),
             )
             .await?;
-        let turns = thread_turn_user_texts(&read);
-        let (cut_index, turn_id) = resolve_rewind_turn(&turns, target)?;
+        let (cut_index, turn_id) = resolve_rewind_turn(&read, target)?;
         // Fork before the target turn: the fork keeps every turn
         // before it and drops the target and everything after
         // (proven on codex-cli 0.164, including the first turn,
@@ -2032,16 +2031,7 @@ impl AgentSession for CodexSession {
                 Duration::from_secs(30),
             )
             .await?;
-        let fork_turns = thread_turn_user_texts(&verify);
-        let expected: Vec<&str> = turns[..cut_index]
-            .iter()
-            .map(|(_, texts)| texts.first().map(String::as_str).unwrap_or(""))
-            .collect();
-        let actual: Vec<&str> = fork_turns
-            .iter()
-            .map(|(_, texts)| texts.first().map(String::as_str).unwrap_or(""))
-            .collect();
-        if actual != expected {
+        if !verify_fork_history(&read, &verify, Some(cut_index)) {
             return Err(AgentsError::RewindNotApplied);
         }
         *self.thread_id.lock().unwrap() = new_thread_id.clone();
@@ -2072,7 +2062,6 @@ impl AgentSession for CodexSession {
                 Duration::from_secs(30),
             )
             .await?;
-        let turns = thread_turn_user_texts(&read);
         // No `beforeTurnId`: clone the whole thread. The parent
         // session keeps its thread; verify the fork history equals
         // the full history before handing out its handle.
@@ -2115,14 +2104,7 @@ impl AgentSession for CodexSession {
                 Duration::from_secs(30),
             )
             .await?;
-        let fork_turns = thread_turn_user_texts(&verify);
-        let texts = |turns: &[(String, Vec<String>)]| -> Vec<String> {
-            turns
-                .iter()
-                .map(|(_, t)| t.first().cloned().unwrap_or_default())
-                .collect()
-        };
-        if texts(&fork_turns) != texts(&turns) {
+        if !verify_fork_history(&read, &verify, None) {
             return Err(AgentsError::provider(
                 &self.provider_id,
                 "thread/fork history does not match the source thread",
@@ -2135,83 +2117,141 @@ impl AgentSession for CodexSession {
     }
 }
 
-/// `(turn_id, user_message_texts)` per turn from a `thread/read`
-/// result, in thread order. A turn can carry several user messages
-/// (steer); the first is the turn's prompt.
-pub fn thread_turn_user_texts(read: &Value) -> Vec<(String, Vec<String>)> {
-    let Some(turns) = read
-        .get("thread")
+/// Turns of a `thread/read` result, borrowed: resolution
+/// and fork verification walk the `Value` in place
+/// instead of cloning every turn id and user text (a
+/// long thread's history duplicated per rewind/fork).
+fn thread_turns(read: &Value) -> &[Value] {
+    read.get("thread")
         .and_then(|t| t.get("turns"))
         .and_then(|t| t.as_array())
-    else {
-        return Vec::new();
-    };
-    turns
-        .iter()
-        .filter_map(|turn| {
-            let id = turn.get("id")?.as_str()?.to_string();
-            let texts = turn
-                .get("items")
-                .and_then(|i| i.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("userMessage"))
-                        .map(|i| {
-                            i.get("content")
-                                .and_then(|c| c.as_array())
-                                .map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter(|p| {
-                                            p.get("type").and_then(|v| v.as_str()) == Some("text")
-                                        })
-                                        .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join("")
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some((id, texts))
-        })
-        .collect()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
-/// Resolve a rewind target to `(turn_index, turn_id)`: the turn
-/// whose first user message is the target. Ordinal + exact text
-/// first (Pi's algorithm), unique exact match as fallback. A
-/// target that is a steered (non-first) user message inside a
-/// turn, or a component of a batch-joined prompt at its
-/// ordinal, cannot be cut at turn granularity without also
-/// dropping prompts the timeline keeps, so it refuses instead
-/// of falling back to a later unique exact match.
-pub fn resolve_rewind_turn(
-    turns: &[(String, Vec<String>)],
-    target: &RewindTarget,
-) -> Result<(usize, String)> {
-    // User-message ordinal counts every user message, steered
-    // ones included, matching the timeline ordinal.
+/// Id-bearing turns in thread order, with their filtered
+/// index (turns without a string id are skipped, as the
+/// old collecting walk skipped them).
+fn id_turns(read: &Value) -> impl Iterator<Item = (usize, &str, &Value)> {
+    thread_turns(read)
+        .iter()
+        .filter_map(|turn| Some((turn.get("id")?.as_str()?, turn)))
+        .enumerate()
+        .map(|(index, (id, turn))| (index, id, turn))
+}
+
+/// A turn's userMessage items in order (a turn can carry
+/// several: steer; the first is the turn's prompt).
+fn turn_user_items(turn: &Value) -> impl Iterator<Item = &Value> {
+    turn.get("items")
+        .and_then(|i| i.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("userMessage"))
+}
+
+/// A userMessage item's text content parts, borrowed;
+/// the message text is their concatenation.
+fn user_text_parts(item: &Value) -> impl Iterator<Item = &str> {
+    item.get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("type").and_then(|v| v.as_str()) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+}
+
+/// Streaming concatenation equality: the item's parts
+/// joined equal `target`, without materializing the join.
+fn user_text_eq(item: &Value, target: &str) -> bool {
+    let mut offset = 0usize;
+    for part in user_text_parts(item) {
+        if target.as_bytes().get(offset..offset + part.len()) != Some(part.as_bytes()) {
+            return false;
+        }
+        offset += part.len();
+    }
+    offset == target.len()
+}
+
+fn user_text_has_newline(item: &Value) -> bool {
+    user_text_parts(item).any(|part| part.contains('\n'))
+}
+
+/// Two items' concatenated texts are equal, streamed
+/// byte-wise (`None` reads as the empty text, matching
+/// a turn with no user message).
+fn user_texts_equal(a: Option<&Value>, b: Option<&Value>) -> bool {
+    fn bytes(item: Option<&Value>) -> impl Iterator<Item = u8> + '_ {
+        item.into_iter()
+            .flat_map(user_text_parts)
+            .flat_map(|part| part.bytes())
+    }
+    bytes(a).eq(bytes(b))
+}
+
+/// Fork verification shared by rewind and fork_current:
+/// the fork holds exactly the source turns before `cut`
+/// (all of them when `cut` is `None`), first user text
+/// per turn, compared borrowed.
+fn verify_fork_history(source: &Value, fork: &Value, cut: Option<usize>) -> bool {
+    let expected: Vec<Option<&Value>> = id_turns(source)
+        .take(cut.unwrap_or(usize::MAX))
+        .map(|(_, _, turn)| turn_user_items(turn).next())
+        .collect();
+    let actual: Vec<Option<&Value>> = id_turns(fork)
+        .map(|(_, _, turn)| turn_user_items(turn).next())
+        .collect();
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| user_texts_equal(*a, *b))
+}
+
+/// Resolve a rewind target to `(turn_index, turn_id)`:
+/// the turn whose first user message is the target.
+/// Ordinal + exact text first (Pi's algorithm), unique
+/// exact match as fallback. A target that is a steered
+/// (non-first) user message inside a turn, or a
+/// component of a batch-joined prompt at its ordinal,
+/// cannot be cut at turn granularity without also
+/// dropping prompts the timeline keeps, so it refuses
+/// instead of falling back to a later unique exact
+/// match. Borrowed: the turn id is a slice of `read`,
+/// and an over-cap matched id refuses
+/// (`RewindNotApplied`) instead of being echoed into
+/// the fork request.
+pub fn resolve_rewind_turn<'a>(read: &'a Value, target: &RewindTarget) -> Result<(usize, &'a str)> {
+    // User-message ordinal counts every user message,
+    // steered ones included, matching the timeline
+    // ordinal.
     let mut ordinal = 0usize;
-    let mut first_matches: Vec<usize> = Vec::new();
+    let mut first_matches: Vec<(usize, &str)> = Vec::new();
     let mut steered_match = false;
-    // The message sitting at the target ordinal is not the
-    // target but is batch-joined / non-first: the ordinal
-    // identity diverged from the provider history, so a
-    // later unique exact match is not evidence this is
-    // the same prompt.
+    // The message sitting at the target ordinal is not
+    // the target but is batch-joined / non-first: the
+    // ordinal identity diverged from the provider
+    // history, so a later unique exact match is not
+    // evidence this is the same prompt.
     let mut ordinal_mismatch = false;
     // The target rode inside a batch-joined prompt whose
     // ordinal span covers the target ordinal: it cannot
-    // be cut at turn granularity (see
-    // `joined_component_span`), and a later exact match
-    // is a different prompt with the same text.
+    // be cut at turn granularity, and a later exact
+    // match is a different prompt with the same text.
     let mut batch_match = false;
-    for (index, (_, texts)) in turns.iter().enumerate() {
-        for (position, text) in texts.iter().enumerate() {
-            if let Some(span) = crate::common::joined_component_span(text, &target.text) {
+    let matched = |index: usize, id: &'a str| -> Result<(usize, &'a str)> {
+        if agents_core::provider_id_within_cap(id) {
+            Ok((index, id))
+        } else {
+            Err(AgentsError::RewindNotApplied)
+        }
+    };
+    for (index, turn_id, turn) in id_turns(read) {
+        for (position, item) in turn_user_items(turn).enumerate() {
+            if let Some(span) =
+                crate::common::joined_component_span_parts(user_text_parts(item), &target.text)
+            {
                 if target
                     .ordinal
                     .is_some_and(|o| (ordinal..ordinal + span).contains(&o))
@@ -2219,16 +2259,18 @@ pub fn resolve_rewind_turn(
                     batch_match = true;
                 }
             }
-            if text == &target.text {
+            if user_text_eq(item, &target.text) {
                 if target.ordinal == Some(ordinal) {
                     if position == 0 && !batch_match {
-                        return Ok((index, turns[index].0.clone()));
+                        return matched(index, turn_id);
                     }
                     steered_match = true;
                 } else if position == 0 {
-                    first_matches.push(index);
+                    first_matches.push((index, turn_id));
                 }
-            } else if target.ordinal == Some(ordinal) && (position > 0 || text.contains('\n')) {
+            } else if target.ordinal == Some(ordinal)
+                && (position > 0 || user_text_has_newline(item))
+            {
                 ordinal_mismatch = true;
             }
             ordinal += 1;
@@ -2238,7 +2280,7 @@ pub fn resolve_rewind_turn(
         return Err(AgentsError::RewindNotApplied);
     }
     match first_matches.len() {
-        1 => Ok((first_matches[0], turns[first_matches[0]].0.clone())),
+        1 => matched(first_matches[0].0, first_matches[0].1),
         0 => Err(AgentsError::RewindMessageNotFound {
             message_id: target.message_id.clone(),
         }),
@@ -3428,9 +3470,12 @@ done
     #[test]
     fn rewind_turn_resolution_matches_real_shapes() {
         // thread/read includeTurns shape verified on codex-cli 0.164.
+        // Multi-part content concatenates ("al"+"pha").
         let read = json!({ "thread": { "turns": [
             { "id": "turn-1", "items": [
-                { "type": "userMessage", "content": [{ "type": "text", "text": "alpha" }] },
+                { "type": "userMessage", "content": [
+                    { "type": "text", "text": "al" },
+                    { "type": "text", "text": "pha" } ] },
                 { "type": "agentMessage", "text": "stored" } ] },
             { "id": "turn-2", "items": [
                 { "type": "userMessage", "content": [{ "type": "text", "text": "beta" }] },
@@ -3438,48 +3483,51 @@ done
             { "id": "turn-3", "items": [
                 { "type": "userMessage", "content": [{ "type": "text", "text": "beta" }] } ] },
         ] } });
-        let turns = thread_turn_user_texts(&read);
-        assert_eq!(turns.len(), 3);
         let target = |text: &str, ordinal: Option<usize>| RewindTarget {
             message_id: "m".into(),
             text: text.into(),
             ordinal,
         };
         assert_eq!(
-            resolve_rewind_turn(&turns, &target("alpha", Some(0))).unwrap(),
-            (0, "turn-1".to_string())
+            resolve_rewind_turn(&read, &target("alpha", Some(0))).unwrap(),
+            (0, "turn-1")
         );
         // Duplicate text disambiguated by ordinal (steered counts).
         assert_eq!(
-            resolve_rewind_turn(&turns, &target("beta", Some(3))).unwrap(),
-            (2, "turn-3".to_string())
+            resolve_rewind_turn(&read, &target("beta", Some(3))).unwrap(),
+            (2, "turn-3")
         );
         assert!(matches!(
-            resolve_rewind_turn(&turns, &target("beta", None)),
+            resolve_rewind_turn(&read, &target("beta", None)),
             Err(AgentsError::RewindAmbiguous { matches: 2 })
         ));
         // Steered message cannot be cut at turn granularity.
         assert!(matches!(
-            resolve_rewind_turn(&turns, &target("steered", Some(2))),
+            resolve_rewind_turn(&read, &target("steered", Some(2))),
             Err(AgentsError::RewindNotApplied)
         ));
         assert!(matches!(
-            resolve_rewind_turn(&turns, &target("nope", Some(9))),
+            resolve_rewind_turn(&read, &target("nope", Some(9))),
             Err(AgentsError::RewindMessageNotFound { .. })
         ));
         // Ordinal out of range with no batch/steer divergence
         // still falls back to the unique exact match.
         assert_eq!(
-            resolve_rewind_turn(&turns, &target("alpha", Some(9))).unwrap(),
-            (0, "turn-1".to_string())
+            resolve_rewind_turn(&read, &target("alpha", Some(9))).unwrap(),
+            (0, "turn-1")
         );
-        // Batch-joined first turn: `b` rode inside `a\nb`
-        // at ordinal 0; the later unique `b` turn is a
-        // different prompt and must not be cut instead.
-        let batch = vec![
-            ("turn-1".to_string(), vec!["a\nb".to_string()]),
-            ("turn-2".to_string(), vec!["b".to_string()]),
-        ];
+        // Batch-joined first turn (parts split across the
+        // join): `b` rode inside `a\nb` at ordinal 0; the
+        // later unique `b` turn is a different prompt and
+        // must not be cut instead.
+        let batch = json!({ "thread": { "turns": [
+            { "id": "turn-1", "items": [
+                { "type": "userMessage", "content": [
+                    { "type": "text", "text": "a\n" },
+                    { "type": "text", "text": "b" } ] } ] },
+            { "id": "turn-2", "items": [
+                { "type": "userMessage", "content": [{ "type": "text", "text": "b" }] } ] },
+        ] } });
         assert!(matches!(
             resolve_rewind_turn(&batch, &target("b", Some(0))),
             Err(AgentsError::RewindNotApplied)
@@ -3494,8 +3542,30 @@ done
         // still resolves by unique exact match.
         assert_eq!(
             resolve_rewind_turn(&batch, &target("b", Some(2))).unwrap(),
-            (1, "turn-2".to_string())
+            (1, "turn-2")
         );
+        // Over-cap matched turn id refuses instead of
+        // being echoed into the fork request.
+        let over = "x".repeat(agents_core::MAX_PROVIDER_ID_BYTES + 1);
+        let huge = json!({ "thread": { "turns": [
+            { "id": over, "items": [
+                { "type": "userMessage", "content": [{ "type": "text", "text": "alpha" }] } ] },
+        ] } });
+        assert!(matches!(
+            resolve_rewind_turn(&huge, &target("alpha", Some(0))),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        // Fork verification is borrowed and shared: exact
+        // prefix for a cut, full history for fork_current.
+        let fork_prefix = json!({ "thread": { "turns": [
+            { "id": "f1", "items": [
+                { "type": "userMessage", "content": [
+                    { "type": "text", "text": "alpha" } ] } ] },
+        ] } });
+        assert!(verify_fork_history(&read, &fork_prefix, Some(1)));
+        assert!(!verify_fork_history(&read, &fork_prefix, Some(2)));
+        assert!(!verify_fork_history(&read, &fork_prefix, None));
+        assert!(verify_fork_history(&read, &read, None));
     }
 
     #[tokio::test]

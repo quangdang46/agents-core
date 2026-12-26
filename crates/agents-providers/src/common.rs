@@ -874,18 +874,58 @@ pub(crate) fn claim_turn<'a>(
 /// ordinal span the joined message covers) when it
 /// matches.
 pub(crate) fn joined_component_span(text: &str, target: &str) -> Option<usize> {
-    if text == target || !text.contains('\n') {
-        return None;
-    }
-    let mut components = 0usize;
+    joined_component_span_parts([text], target)
+}
+
+/// [`joined_component_span`] over streamed text parts
+/// (a user message's content parts concatenate): no
+/// joined string is materialized, however large the
+/// parts are.
+pub(crate) fn joined_component_span_parts<'a>(
+    parts: impl IntoIterator<Item = &'a str>,
+    target: &str,
+) -> Option<usize> {
+    let target = target.as_bytes();
+    let mut components = 1usize;
     let mut found = false;
-    for component in text.split('\n') {
-        components += 1;
-        if component == target {
-            found = true;
+    let mut has_newline = false;
+    // Current component's prefix match against the target.
+    let mut comp_offset = 0usize;
+    let mut comp_match = true;
+    // Whole concatenated text's match against the target.
+    let mut whole_offset = 0usize;
+    let mut whole_match = true;
+    for part in parts {
+        for &byte in part.as_bytes() {
+            if byte == b'\n' {
+                has_newline = true;
+                if comp_match && comp_offset == target.len() {
+                    found = true;
+                }
+                components += 1;
+                comp_offset = 0;
+                comp_match = true;
+            } else if comp_match {
+                if target.get(comp_offset) == Some(&byte) {
+                    comp_offset += 1;
+                } else {
+                    comp_match = false;
+                }
+            }
+            if whole_match {
+                if target.get(whole_offset) == Some(&byte) {
+                    whole_offset += 1;
+                } else {
+                    whole_match = false;
+                }
+            }
         }
     }
-    found.then_some(components)
+    if comp_match && comp_offset == target.len() {
+        found = true;
+    }
+    let whole_eq = whole_match && whole_offset == target.len();
+    (has_newline && !whole_eq && found).then_some(components)
 }
 
 /// Classify a raw JSON-RPC error from a resume/load call:
