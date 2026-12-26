@@ -221,6 +221,11 @@ pub struct PiTransport {
     /// A write dropped mid-frame (or failed) poisoned stdin
     /// (see `jsonrpc.rs`): later sends refuse, child killed.
     write_poisoned: Arc<AtomicBool>,
+    /// Test-only count of writes started under the stdin
+    /// lock, so abort-mid-write tests condition-wait on the
+    /// writer actually being mid-frame (see `jsonrpc.rs`).
+    #[cfg(test)]
+    writes_started: std::sync::atomic::AtomicUsize,
     detached: Arc<Semaphore>,
     /// Bounded stderr tail of the child (see
     /// `process::stderr_suffix`): process-ended errors append
@@ -294,6 +299,8 @@ impl PiTransport {
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             write_poisoned: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            writes_started: std::sync::atomic::AtomicUsize::new(0),
             detached: Arc::new(Semaphore::new(crate::MAX_DETACHED_SENDS)),
             stderr_tail,
             _child: Arc::new(Mutex::new(Some(child))),
@@ -664,6 +671,8 @@ impl PiTransport {
         let stdin = guard.as_mut().ok_or_else(|| {
             AgentsError::provider(&self.provider_id, "Pi process stdin is closed")
         })?;
+        #[cfg(test)]
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         let poisoned = self.write_poisoned.clone();
         let closed = self.closed.clone();
         let child = self._child.clone();
@@ -2390,23 +2399,18 @@ done
             let transport = transport.clone();
             tokio::spawn(async move { transport.request(json!({ "type": "hang" }), None).await })
         };
-        for _ in 0..200 {
-            if transport.pending.lock().unwrap().len() == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(transport.pending.lock().unwrap().len(), 1);
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        crate::wait_until(
+            || transport.pending.lock().unwrap().len() == 1,
+            "hang request never registered pending",
+        )
+        .await;
         hang.abort();
         assert!(hang.await.unwrap_err().is_cancelled());
-        for _ in 0..200 {
-            if transport.pending.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(transport.pending.lock().unwrap().is_empty());
+        crate::wait_until(
+            || transport.pending.lock().unwrap().is_empty(),
+            "dropped request leaked its pending entry",
+        )
+        .await;
         // Duplicate: the next generated id is already in flight.
         let next = transport.next_id.load(Ordering::SeqCst).to_string();
         let (tx, _rx) = oneshot::channel();
@@ -3380,13 +3384,12 @@ for line in sys.stdin:
             let transport = transport.clone();
             tokio::spawn(async move { transport.request(json!({ "type": "hang" }), None).await })
         };
-        for _ in 0..200 {
-            if transport.pending.lock().unwrap().len() == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(transport.pending.lock().unwrap().len(), 1);
+        crate::wait_until(
+            || transport.pending.lock().unwrap().len() == 1,
+            "hang request never registered pending",
+        )
+        .await;
+        let writes = transport.writes_started.load(Ordering::SeqCst);
         let big = "y".repeat(1024 * 1024);
         let writer = {
             let transport = transport.clone();
@@ -3396,7 +3399,11 @@ for line in sys.stdin:
                     .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        crate::wait_until(
+            || transport.writes_started.load(Ordering::SeqCst) > writes,
+            "big write never started",
+        )
+        .await;
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
         assert!(transport.write_poisoned.load(Ordering::SeqCst));
