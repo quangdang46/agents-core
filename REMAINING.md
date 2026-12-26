@@ -1,10 +1,42 @@
 # Remaining work
 
-Updated 2026-12-26; main is `550f32c` (loop 73 merged PR #897-#905) and loop 74 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `b11a9bc` (loop 74 merged PR #906-#914) and loop 75 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 75 (2026-12-26, 8 units + docs, stacked on main
+  `b11a9bc` PR #914; loop 74 merged PR #906-#914):
+  move-not-clone sweep — host `host.settings.set` moves
+  params/settings out of the frame (`Map::remove`) with a
+  borrowed 64 KiB pre-cap (exact -32602) and the write
+  returning settings for the echo; routed MCP calls take
+  `&mut args` and move large string fields into forwarded
+  params (validators borrowed first, small fields stay);
+  initial settings resolve from a source-only entry clone,
+  reload takes the fresh entry/settings, seeding caps
+  borrowed before cloning and clears the seed once a
+  stored value wins (stored-wins over-cap starts
+  preserved); initialize declarations measure with the
+  capped counting walk (early abort, no key clones) and
+  deserialize entries/worktree borrowed; MCP config args
+  deserialize borrowed, routed options take/extend,
+  schedule target takes its large fields with exact
+  errors preserved; `plugin.list` measures a borrowed
+  info view against the remaining BoundedRows budget
+  before materializing a row, usage listing borrows ids;
+  auth flock tests condition-wait on gated-store entries
+  plus try_lock (guarded/password/server_info), provider
+  tests condition-wait jsonrpc writes, transport waiters,
+  claude close-queued running, and process marker-cancel.
+  Tests 2236 passed / 0 failed / 2 ignored measured full
+  workspace at stack head before docs; fmt CI 35-crate
+  list clean every branch, clippy `--workspace
+  --all-targets -D warnings` clean. Backlog: JSONL
+  wholeTurns window (owner confirmation), daemon
+  post-claim abort / RPC abort counters, provider sleep
+  deflake remaining clusters, registry scan cap (owner),
+  owner list unchanged.
 - Loop 74 (2026-12-26, 8 units + docs, stacked on main
   `550f32c` PR #905; loop 73 merged PR #897-#905, real
   4-provider gate PASS on its head): routed MCP normalize
