@@ -9833,6 +9833,15 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             }
+            // HashSet dedupe: the entry cap is 1024 and each
+            // name is frame-sized until the core normalizes
+            // it, so the linear scan compared every pair of
+            // long names (quadratic in bytes, not just count).
+            // Borrowed keys, first occurrence wins, request
+            // order and the non-string error position are
+            // unchanged.
+            let mut seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(raw.len());
             let mut names: Vec<String> = Vec::new();
             for entry in raw {
                 let Some(name) = entry.as_str() else {
@@ -9844,7 +9853,7 @@ async fn dispatch_admitted_inner_impl(
                     );
                     return;
                 };
-                if !names.iter().any(|existing| existing == name) {
+                if seen.insert(name) {
                     names.push(name.to_string());
                 }
             }
