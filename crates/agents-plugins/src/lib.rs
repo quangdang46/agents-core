@@ -2162,14 +2162,17 @@ struct PluginProcess {
     /// `initialize`; ordinary requests do not take it.
     lifecycle: Mutex<()>,
     /// Test-only counts of tasks currently queued on the
-    /// lifecycle / stdin locks (see `lock_lifecycle` /
-    /// `lock_stdin`): queue-ordering tests condition-wait on
-    /// a caller actually reaching the queue instead of
-    /// sleeping a fixed delay and assuming it arrived.
+    /// lifecycle / stdin / inner locks (see
+    /// `lock_lifecycle` / `lock_stdin` / `lock_inner`):
+    /// queue-ordering tests condition-wait on a caller
+    /// actually reaching the queue instead of sleeping a
+    /// fixed delay and assuming it arrived.
     #[cfg(test)]
     lifecycle_waiters: AtomicUsize,
     #[cfg(test)]
     stdin_waiters: AtomicUsize,
+    #[cfg(test)]
+    inner_waiters: AtomicUsize,
     /// Current spawn generation, bumped on every spawn and
     /// every shutdown transition. Readers, pending requests,
     /// stdin writes, and host callbacks carry the generation
@@ -2266,6 +2269,16 @@ impl PluginProcess {
         self.stdin.lock().await
     }
 
+    /// Acquire the inner lock, counted in `inner_waiters`
+    /// while queued in tests (see `lock_lifecycle`). The
+    /// `try_lock` / `blocking_lock` paths stay uncounted:
+    /// they never queue on the async lock.
+    async fn lock_inner(&self) -> tokio::sync::MutexGuard<'_, ProcessInner> {
+        #[cfg(test)]
+        let _waiter = WaiterGuard::new(&self.inner_waiters);
+        self.inner.lock().await
+    }
+
     /// Lock `pending`, recovering from poison instead of
     /// panicking: a panic while holding it must not turn every
     /// later guard drop / drain into a second panic.
@@ -2338,7 +2351,7 @@ impl PluginProcess {
     /// so a failed plugin is visible instead of vanishing.
     async fn mark_failed(&self, error: &str) {
         {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.lock_inner().await;
             inner.status = PluginStatus::Failed;
             self.running_generation.store(0, Ordering::SeqCst);
             inner.last_error = Some(bounded_plugin_error(error));
@@ -2351,7 +2364,7 @@ impl PluginProcess {
     /// and requests would write into a dead stdin.
     async fn refresh_status(&self) -> PluginStatus {
         let (status, crash_pid, pending) = {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.lock_inner().await;
             let mut crash_pid = None;
             let mut pending = Vec::new();
             if inner.status == PluginStatus::Running {
@@ -2384,7 +2397,7 @@ impl PluginProcess {
 
     async fn info(&self) -> PluginInfo {
         self.refresh_status().await;
-        let inner = self.inner.lock().await;
+        let inner = self.lock_inner().await;
         let mut granted: Vec<String> = self.granted.iter().cloned().collect();
         granted.sort();
         PluginInfo {
@@ -2687,6 +2700,8 @@ impl PluginManager {
             lifecycle_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             stdin_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            inner_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -2876,6 +2891,8 @@ impl PluginManager {
                         lifecycle_waiters: AtomicUsize::new(0),
                         #[cfg(test)]
                         stdin_waiters: AtomicUsize::new(0),
+                        #[cfg(test)]
+                        inner_waiters: AtomicUsize::new(0),
                         generation: AtomicU64::new(0),
                         running_generation: AtomicU64::new(0),
                         terminal: AtomicBool::new(false),
@@ -2904,8 +2921,7 @@ impl PluginManager {
     /// generic not-running.
     async fn load_failure_error(process: &Arc<PluginProcess>) -> PluginError {
         let stored = process
-            .inner
-            .lock()
+            .lock_inner()
             .await
             .last_error
             .clone()
@@ -2939,7 +2955,7 @@ impl PluginManager {
         // generation, so the old reader is stale from here on
         // even if that grandchild escaped the group kill.
         let has_previous = {
-            let inner = process.inner.lock().await;
+            let inner = process.lock_inner().await;
             inner.child.is_some() || inner.pid.is_some() || !process.lock_pending().is_empty()
         } || process.lock_stdin().await.is_some();
         if has_previous {
@@ -2950,7 +2966,7 @@ impl PluginManager {
             // not `Running` until declarations are validated:
             // hooks and tool calls must not reach a plugin that
             // has not finished initializing.
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             inner.declarations = Arc::new(DeclaredSet::default());
             inner.status = PluginStatus::Stopped;
             process.running_generation.store(0, Ordering::SeqCst);
@@ -3046,7 +3062,7 @@ impl PluginManager {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (generation, cleared_pending) = {
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             // Take the stdin lock before publishing this
             // generation or its pid anywhere: a wedged writer
             // from the previous generation may still hold the
@@ -3158,7 +3174,7 @@ impl PluginManager {
                             // generation's blanks drop whole.
                             if p.generation.load(Ordering::SeqCst) == generation {
                                 {
-                                    let mut inner = p.inner.lock().await;
+                                    let mut inner = p.lock_inner().await;
                                     if p.generation.load(Ordering::SeqCst) == generation {
                                         inner.malformed_lines += 1;
                                     }
@@ -3367,7 +3383,7 @@ impl PluginManager {
             worktree_manager,
             providers,
         };
-        let mut inner = process.inner.lock().await;
+        let mut inner = process.lock_inner().await;
         if process.generation.load(Ordering::SeqCst) != generation {
             // Superseded while initializing (defensive: the
             // lifecycle lock should prevent it). Never apply
@@ -3492,7 +3508,7 @@ impl PluginManager {
         processes.sort_by(|a, b| a.id.cmp(&b.id));
         for process in processes {
             process.refresh_status().await;
-            let inner = process.inner.lock().await;
+            let inner = process.lock_inner().await;
             let mut granted: Vec<&str> = process.granted.iter().map(String::as_str).collect();
             granted.sort_unstable();
             let view = PluginInfoView {
@@ -3624,7 +3640,7 @@ impl PluginManager {
     /// plugin that changes its declarations on respawn is
     /// still gated by the new set.
     async fn declaration_snapshot(process: &Arc<PluginProcess>) -> (bool, Arc<DeclaredSet>) {
-        let inner = process.inner.lock().await;
+        let inner = process.lock_inner().await;
         if inner.status == PluginStatus::Running {
             (true, Arc::clone(&inner.declarations))
         } else if let Some(last_known) = &inner.last_known {
@@ -3637,7 +3653,7 @@ impl PluginManager {
     /// Current declarations, for the authoritative check after
     /// `ensure_running`.
     async fn current_declarations(process: &Arc<PluginProcess>) -> Arc<DeclaredSet> {
-        Arc::clone(&process.inner.lock().await.declarations)
+        Arc::clone(&process.lock_inner().await.declarations)
     }
 
     async fn ensure_running(&self, process: &Arc<PluginProcess>) -> Result<()> {
@@ -3679,7 +3695,7 @@ impl PluginManager {
         // Restart budget + backoff: a crash-looping plugin
         // fails fast instead of respawning on every call.
         {
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             let now = Instant::now();
             while inner
                 .auto_restarts
@@ -3973,7 +3989,7 @@ impl PluginManager {
                 continue;
             }
             let mut source_ids: Vec<String> = {
-                let inner = process.inner.lock().await;
+                let inner = process.lock_inner().await;
                 let sources = match status {
                     PluginStatus::Running => &inner.declarations.usage_sources,
                     PluginStatus::Crashed | PluginStatus::Failed => match &inner.last_known {
@@ -5282,7 +5298,7 @@ impl PluginManager {
             if !process.granted.contains(HOOK_REQUIRED_PERMISSION) {
                 continue;
             }
-            let inner = process.inner.lock().await;
+            let inner = process.lock_inner().await;
             if inner.status == PluginStatus::Running
                 && inner.declarations.hooks.iter().any(|h| h == hook)
             {
@@ -5477,7 +5493,7 @@ impl PluginManager {
             // on the lifecycle lock — leaves it running as-is.
             Self::claim_commit_guard(&process.id, commit_guard.as_ref(), "restart")?;
             process.terminal.store(false, Ordering::SeqCst);
-            process.inner.lock().await.auto_restarts.clear();
+            process.lock_inner().await.auto_restarts.clear();
             // The old generation's exposures die with it; clear
             // before teardown so an in-flight open cannot promote
             // its reservation into the new generation.
@@ -5790,6 +5806,8 @@ impl PluginManager {
             lifecycle_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             stdin_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            inner_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -6415,7 +6433,7 @@ async fn request_process(
         .as_ref()
         .is_some_and(|(tag, _, _)| Some(*tag) == generation);
     let (id, rx, generation) = {
-        let mut inner = process.inner.lock().await;
+        let mut inner = process.lock_inner().await;
         let current = process.generation.load(Ordering::SeqCst);
         // `generation: Some` is the initialize request for a
         // generation that is not `Running` yet; ordinary
@@ -7561,7 +7579,7 @@ async fn emit_hook_to_plugins(
             continue;
         }
         let declared = {
-            let inner = process.inner.lock().await;
+            let inner = process.lock_inner().await;
             inner.status == PluginStatus::Running
                 && inner.declarations.hooks.iter().any(|h| h == hook)
         };
@@ -7732,7 +7750,7 @@ async fn shutdown_process_inner_locked(
     process.running_generation.store(0, Ordering::SeqCst);
     let generation = process.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (mut child, pid, pending) = {
-        let mut inner = process.inner.lock().await;
+        let mut inner = process.lock_inner().await;
         inner.status = PluginStatus::Stopped;
         let pending: Vec<Pending> = process.drain_pending();
         (inner.child.take(), inner.pid, pending)
@@ -7814,7 +7832,7 @@ async fn shutdown_process_inner_locked(
     // (the stored pid is cleared by the next shutdown's
     // generation check if this one never reaches it).
     abort_guard.disarm();
-    let mut inner = process.inner.lock().await;
+    let mut inner = process.lock_inner().await;
     if process.generation.load(Ordering::SeqCst) == generation {
         inner.pid = None;
     }
@@ -7834,7 +7852,7 @@ async fn shutdown_process_inner_locked(
 async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, kill_reason: Option<&str>) {
     if let Some(reason) = kill_reason {
         let taken = {
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             if process.generation.load(Ordering::SeqCst) != generation {
                 None
             } else {
@@ -7865,7 +7883,7 @@ async fn reader_exited(process: &Arc<PluginProcess>, generation: u64, kill_reaso
         .as_ref()
         .is_some_and(|(tag, _, _)| *tag == generation);
     let (crash_pid, mut crash_child, pending) = {
-        let mut inner = process.inner.lock().await;
+        let mut inner = process.lock_inner().await;
         if process.generation.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -8035,7 +8053,7 @@ async fn write_line(
 /// generation that stopped (or crashed) without a successor
 /// must not dispatch either.
 async fn generation_running(process: &Arc<PluginProcess>, generation: u64) -> bool {
-    let inner = process.inner.lock().await;
+    let inner = process.lock_inner().await;
     process.generation.load(Ordering::SeqCst) == generation && inner.status == PluginStatus::Running
 }
 
@@ -8060,7 +8078,7 @@ async fn handle_plugin_line(
             // Reader already failed to parse this line;
             // reparse only to name the error for the log.
             let e = serde_json::from_str::<Value>(line).unwrap_err();
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             if process.generation.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -8077,7 +8095,7 @@ async fn handle_plugin_line(
     let malformed = |process: &Arc<PluginProcess>| {
         let process = process.clone();
         async move {
-            let mut inner = process.inner.lock().await;
+            let mut inner = process.lock_inner().await;
             if process.generation.load(Ordering::SeqCst) == generation {
                 inner.malformed_lines += 1;
             }
@@ -8148,7 +8166,7 @@ async fn handle_plugin_line(
         // host services (or write settings) from a generation
         // that may still fail initialization.
         let (current, running) = {
-            let inner = process.inner.lock().await;
+            let inner = process.lock_inner().await;
             (
                 process.generation.load(Ordering::SeqCst) == generation,
                 inner.status == PluginStatus::Running,
@@ -8568,7 +8586,8 @@ for line in sys.stdin:
         if mode == "bad-provider-docs-url":
             result["providers"] = [{"id":"acme","label":"Acme","docsUrl":"http://example.test/docs","requiredPermissions":[]}]
         if mode in ("grandchild", "grandchild-ignore-shutdown"):
-            subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
+            gc = subprocess.Popen(["sh", "-c", "sleep 1; touch grandchild-marker"])
+            open("grandchild-pid", "w").write(str(gc.pid))
         if mode.startswith("worktree"):
             result["capabilities"].append("worktree")
             result["worktreeManager"] = {"hasRemove":True,"hasRestore":False,"requiredPermissions":["workspace.write"]}
@@ -10248,6 +10267,55 @@ for line in sys.stdin:
         .await;
     }
 
+    /// Await `fut` with a deadline: a lifecycle/shutdown
+    /// await that wedges fails the test naming the step
+    /// instead of hanging the suite until the CI timeout.
+    async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not settle within 10s"))
+    }
+
+    /// Wait until at least `expected` tasks are queued on
+    /// the process's inner lock.
+    async fn wait_inner_waiters(process: &PluginProcess, expected: usize) {
+        wait_until("inner waiter queueing", || {
+            process.inner_waiters.load(Ordering::SeqCst) >= expected
+        })
+        .await;
+    }
+
+    /// Wait until the plugin's recorded grandchild pid is
+    /// dead. The grandchild modes write `grandchild-pid`
+    /// before the initialize reply, so the pid is known
+    /// once start returns; a group-killed grandchild dies
+    /// at once, while an orphaned one lives until its
+    /// marker lands (~1s) and then exits — either way the
+    /// marker assert after this wait is decided, without
+    /// sleeping a fixed negative delay. Non-Unix has no
+    /// pid probe, so it keeps the fixed wait past the
+    /// marker deadline.
+    async fn wait_grandchild_dead(dir: &tempfile::TempDir) {
+        #[cfg(unix)]
+        {
+            let pid: i32 = std::fs::read_to_string(dir.path().join("grandchild-pid"))
+                .expect("grandchild pid recorded at initialize")
+                .trim()
+                .parse()
+                .expect("grandchild pid parses");
+            wait_until("grandchild exit", || {
+                // SAFETY: signal 0 only probes existence.
+                unsafe { libc::kill(pid, 0) != 0 }
+            })
+            .await;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+        }
+    }
+
     async fn wait_for_spawn_count(dir: &tempfile::TempDir, expected: usize) {
         let started = Instant::now();
         while spawn_count(dir) != expected {
@@ -10750,15 +10818,22 @@ for line in sys.stdin:
                 .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
                 .await
         });
-        // Request is with the plugin (it sleeps 0.8s before
-        // calling back); hold `inner` so the callback blocks.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Request registered (the plugin sleeps 0.8s before
+        // calling back); hold `inner` so the callback task
+        // blocks at its gate, and wait until it is provably
+        // queued there before bumping the generation.
+        wait_until("tool call pending", || process.lock_pending().len() == 1).await;
         let inner = process.inner.lock().await;
         assert_eq!(inner.status, PluginStatus::Running);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        wait_inner_waiters(&process, 1).await;
         process.generation.fetch_add(2, Ordering::SeqCst);
         drop(inner);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The callback task settles (its slot permit
+        // returns) without dispatching.
+        wait_until("host callback task settling", || {
+            process.host_callback_slots.available_permits() == MAX_HOST_CALLBACK_TASKS
+        })
+        .await;
         assert_eq!(
             host.0.load(Ordering::SeqCst),
             0,
@@ -10780,13 +10855,16 @@ for line in sys.stdin:
                 .call_tool("test-plugin", "hostcall", json!({}), &perms(&[]))
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_until("tool call pending", || process.lock_pending().len() == 1).await;
         let inner = process.inner.lock().await;
         assert_eq!(inner.status, PluginStatus::Running);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        wait_inner_waiters(&process, 1).await;
         process.generation.fetch_add(2, Ordering::SeqCst);
         drop(inner);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_until("host callback task settling", || {
+            process.host_callback_slots.available_permits() == MAX_HOST_CALLBACK_TASKS
+        })
+        .await;
         assert_eq!(
             manager.settings("test-plugin").await.unwrap(),
             json!({}),
@@ -12573,8 +12651,8 @@ for line in sys.stdin:
         let dir = write_plugin("grandchild", &["workspace.read"]);
         let manager = PluginManager::new(None, None);
         manager.start_plugin(dir.path(), None).await.unwrap();
-        manager.shutdown_all().await;
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        within("shutdown_all", manager.shutdown_all()).await;
+        wait_grandchild_dead(&dir).await;
         assert!(
             !dir.path().join("grandchild-marker").exists(),
             "grandchild survived shutdown group kill"
@@ -12654,7 +12732,7 @@ for line in sys.stdin:
             "disarmed guard killed a published child"
         );
         kill_process_group(child.id());
-        let _ = child.wait().await;
+        let _ = within("published child exit", child.wait()).await;
     }
 
     #[tokio::test]
@@ -12760,6 +12838,8 @@ for line in sys.stdin:
             lifecycle_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             stdin_waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            inner_waiters: AtomicUsize::new(0),
             generation: AtomicU64::new(1),
             running_generation: AtomicU64::new(0),
             terminal: AtomicBool::new(false),
@@ -12903,12 +12983,15 @@ for line in sys.stdin:
         }
         assert_eq!(process.lock_pending().len(), 1);
         call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(within("aborted call", call)
+            .await
+            .unwrap_err()
+            .is_cancelled());
         assert!(
             process.lock_pending().is_empty(),
             "cancelled request leaked its pending entry"
         );
-        manager.shutdown_all().await;
+        within("shutdown_all", manager.shutdown_all()).await;
     }
 
     #[tokio::test]
@@ -12933,7 +13016,10 @@ for line in sys.stdin:
         }
         assert_eq!(spawned_pids(&dir).len(), 1, "initialize never began");
         start.abort();
-        assert!(start.await.unwrap_err().is_cancelled());
+        assert!(within("aborted start", start)
+            .await
+            .unwrap_err()
+            .is_cancelled());
         let info = &manager.list().await[0];
         assert_eq!(info.status, PluginStatus::Failed, "{info:?}");
         assert!(
@@ -12946,20 +13032,27 @@ for line in sys.stdin:
         assert_no_live_spawned_pids(&dir).await;
         // Explicit restart respawns (second initialize is fast)
         // and the new generation is fully usable.
-        let info = manager.restart("test-plugin").await.unwrap();
+        let info = within(
+            "restart after aborted start",
+            manager.restart("test-plugin"),
+        )
+        .await
+        .unwrap();
         assert_eq!(info.status, PluginStatus::Running);
         assert_eq!(spawn_count(&dir), 2);
-        let result = manager
-            .call_tool(
+        let result = within(
+            "tool call after aborted start",
+            manager.call_tool(
                 "test-plugin",
                 "echo",
                 json!({"after": true}),
                 &perms(&["workspace.read"]),
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["echo"]["after"], true);
-        manager.shutdown_all().await;
+        within("shutdown_all", manager.shutdown_all()).await;
         assert_no_live_spawned_pids(&dir).await;
     }
 
@@ -12985,16 +13078,24 @@ for line in sys.stdin:
         }
         assert_eq!(manager.shutdown_active.load(Ordering::SeqCst), 1);
         shutdown.abort();
-        assert!(shutdown.await.unwrap_err().is_cancelled());
+        assert!(within("aborted shutdown_all", shutdown)
+            .await
+            .unwrap_err()
+            .is_cancelled());
         assert_eq!(
             manager.shutdown_active.load(Ordering::SeqCst),
             0,
             "aborted shutdown_all leaked shutdown_active"
         );
         let other = write_plugin_with_id("echo", &["workspace.read"], "other-plugin");
-        let info = manager.start_plugin(other.path(), None).await.unwrap();
+        let info = within(
+            "start after aborted shutdown_all",
+            manager.start_plugin(other.path(), None),
+        )
+        .await
+        .unwrap();
         assert_eq!(info.status, PluginStatus::Running);
-        manager.shutdown_all().await;
+        within("shutdown_all", manager.shutdown_all()).await;
         assert_eq!(manager.shutdown_active.load(Ordering::SeqCst), 0);
     }
 
@@ -13033,8 +13134,11 @@ for line in sys.stdin:
             }
             assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
             task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            tokio::time::sleep(Duration::from_millis(1600)).await;
+            assert!(within("aborted shutdown task", task)
+                .await
+                .unwrap_err()
+                .is_cancelled());
+            wait_grandchild_dead(&dir).await;
             assert!(
                 !dir.path().join("grandchild-marker").exists(),
                 "grandchild survived aborted {}",
@@ -13042,7 +13146,7 @@ for line in sys.stdin:
             );
             // The manager is still usable and a follow-up
             // shutdown completes (no child left to kill).
-            manager.shutdown_all().await;
+            within("follow-up shutdown_all", manager.shutdown_all()).await;
         }
     }
 
@@ -14161,9 +14265,20 @@ for line in sys.stdin:
                     }
                 })
             };
-            while !blocker_started.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            // RAII release: any panic below (a deadline, an
+            // assert) must free the occupied blocking thread
+            // instead of wedging runtime shutdown on it.
+            struct ReleaseBlockerOnDrop(Arc<AtomicBool>);
+            impl Drop for ReleaseBlockerOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
             }
+            let _release_blocker = ReleaseBlockerOnDrop(blocker_release.clone());
+            wait_until("blocking-pool blocker starting", || {
+                blocker_started.load(Ordering::SeqCst)
+            })
+            .await;
             let start = {
                 let manager = manager.clone();
                 let path = dir.path().to_path_buf();
@@ -14174,11 +14289,18 @@ for line in sys.stdin:
                 })
             };
             // Registration visible, seeding still queued on
-            // the occupied blocking pool.
+            // the occupied blocking pool. Bounded: a start
+            // that never registers fails here instead of
+            // polling forever.
+            let registration_deadline = Instant::now() + Duration::from_secs(10);
             let process = loop {
                 if let Ok(process) = manager.get("test-plugin").await {
                     break process;
                 }
+                assert!(
+                    Instant::now() < registration_deadline,
+                    "start never registered the plugin"
+                );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
             let stop = {
@@ -14201,21 +14323,24 @@ for line in sys.stdin:
             let stop_finished_during_seed = stop.is_finished();
             let terminal_during_seed = process.terminal.load(Ordering::SeqCst);
             blocker_release.store(true, Ordering::SeqCst);
-            blocker.await.unwrap();
-            let info = start.await.unwrap().unwrap();
+            within("blocking-pool blocker", blocker).await.unwrap();
+            let info = within("start during seeding", start)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
                 !stop_finished_during_seed,
                 "stop completed during start seeding (terminal yet about to spawn)"
             );
             assert!(!terminal_during_seed);
             assert_eq!(info.status, PluginStatus::Running);
-            let info = stop.await.unwrap().unwrap();
+            let info = within("queued stop", stop).await.unwrap().unwrap();
             assert_eq!(info.status, PluginStatus::Stopped);
             assert!(process.terminal.load(Ordering::SeqCst));
             assert_eq!(manager.list().await[0].status, PluginStatus::Stopped);
             assert_eq!(spawn_count(&dir), 1);
             assert_no_live_spawned_pids(&dir).await;
-            manager.shutdown_all().await;
+            within("shutdown_all", manager.shutdown_all()).await;
         });
     }
 
