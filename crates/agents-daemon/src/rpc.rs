@@ -2202,18 +2202,24 @@ fn forge_rpc_gate(msg_type: &str, body: &Value) -> Result<(), String> {
     // Caller strings ride into forge CLI argv: cap
     // them at the gate (repo is capped inside
     // `validate_forge_repo`, incl. poll targets).
-    if let Some(title) = req_str(body, "title") {
+    // Borrowed throughout: the gate validates frame-sized
+    // values, so cloning each one first doubled the peak
+    // for exactly the inputs it exists to refuse. Null
+    // reads as absent, as `req_str` read it; wrong types
+    // already refused above.
+    let field_str = |field: &str| body.get(field).and_then(|v| v.as_str());
+    if let Some(title) = field_str("title") {
         agents_core::forge::validate_forge_field_cap(
             "title",
-            &title,
+            title,
             agents_core::forge::MAX_FORGE_TITLE_BYTES,
         )?;
     }
     for field in ["body", "comment"] {
-        if let Some(text) = req_str(body, field) {
+        if let Some(text) = field_str(field) {
             agents_core::forge::validate_forge_field_cap(
                 field,
-                &text,
+                text,
                 agents_core::forge::MAX_FORGE_BODY_BYTES,
             )?;
         }
@@ -2226,20 +2232,20 @@ fn forge_rpc_gate(msg_type: &str, body: &Value) -> Result<(), String> {
         }
     }
     forge_checkout_cwd_gate(msg_type, body)?;
-    if let Some(repo) = req_str(body, "repo") {
-        agents_core::forge::validate_forge_repo(forge, &repo)?;
+    if let Some(repo) = field_str("repo") {
+        agents_core::forge::validate_forge_repo(forge, repo)?;
     }
     if let Some(number) = body.get("number") {
         if number.as_u64().map(|n| n == 0).unwrap_or(true) {
             return Err("forge 'number' must be a positive integer".to_string());
         }
     }
-    if let Some(host) = req_str(body, "host") {
-        agents_core::forge::validate_forge_host(forge, &host)?;
+    if let Some(host) = field_str("host") {
+        agents_core::forge::validate_forge_host(forge, host)?;
     }
     for field in ["method", "state"] {
-        if let Some(value) = req_str(body, field) {
-            agents_core::forge::validate_forge_enum_field(field, &value)?;
+        if let Some(value) = field_str(field) {
+            agents_core::forge::validate_forge_enum_field(field, value)?;
         }
     }
     if let Some(targets) = body.get("targets") {
@@ -11420,7 +11426,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11439,7 +11445,7 @@ async fn dispatch_admitted_inner_impl(
                 out,
                 request_id,
                 "forge.github.pull_request",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| c.pull_request_view(&repo, number),
             )
             .await;
@@ -11449,7 +11455,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11465,7 +11471,7 @@ async fn dispatch_admitted_inner_impl(
                 out,
                 request_id,
                 "forge.github.pull_request.facts",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| Ok(json!({ "forgeSpecific": c.pull_request_facts(&repo, number)? })),
             )
             .await;
@@ -11508,7 +11514,7 @@ async fn dispatch_admitted_inner_impl(
                 out,
                 request_id,
                 "forge.github.pull_request.poll",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| {
                     let now_unix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -11550,7 +11556,10 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;
             }
-            let (Some(repo), Some(title)) = (req_str(body, "repo"), req_str(body, "title")) else {
+            let (Some(repo), Some(title)) = (
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
+                req_str_capped(body, "title", agents_core::forge::MAX_FORGE_TITLE_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -11559,13 +11568,14 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let text = req_str(body, "body").unwrap_or_default();
+            let text = req_str_capped(body, "body", agents_core::forge::MAX_FORGE_BODY_BYTES)
+                .unwrap_or_default();
             forge_rpc(
                 session,
                 out,
                 request_id,
                 "forge.github.issue.create",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| Ok(json!({ "url": c.create_issue(&repo, &title, &text)? })),
             )
             .await;
@@ -11575,7 +11585,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11586,13 +11596,13 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let comment = req_str(body, "comment");
+            let comment = req_str_capped(body, "comment", agents_core::forge::MAX_FORGE_BODY_BYTES);
             forge_rpc(
                 session,
                 out,
                 request_id,
                 "forge.github.issue.close",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| {
                     c.close_issue(&repo, number, comment.as_deref())?;
                     Ok(json!({ "closed": true, "number": number }))
@@ -11606,7 +11616,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11617,7 +11627,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let method = req_str(body, "method").unwrap_or_else(|| "merge".to_string());
+            let method = req_str_capped(body, "method", agents_core::forge::MAX_FORGE_ENUM_BYTES)
+                .unwrap_or_else(|| "merge".to_string());
             let Some(delete_branch) = opt_bool_or_err(body, "deleteBranch", false, out, request_id)
             else {
                 return;
@@ -11627,7 +11638,7 @@ async fn dispatch_admitted_inner_impl(
                 out,
                 request_id,
                 "forge.github.pull_request.merge",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| {
                     c.merge_pull_request(&repo, number, &method, delete_branch)?;
                     Ok(json!({ "merged": true, "number": number }))
@@ -11641,9 +11652,13 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number), Some(cwd)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
-                req_str(body, "cwd"),
+                req_str_capped(
+                    body,
+                    "cwd",
+                    agents_core::forge::MAX_FORGE_CHECKOUT_CWD_BYTES,
+                ),
             ) else {
                 err(
                     out,
@@ -11658,7 +11673,7 @@ async fn dispatch_admitted_inner_impl(
                 out,
                 request_id,
                 "forge.github.pull_request.checkout",
-                req_str(body, "host"),
+                req_str_capped(body, "host", agents_core::forge::MAX_FORGE_HOST_BYTES),
                 move |c| {
                     c.checkout_pull_request(&repo, number, std::path::Path::new(&cwd))?;
                     Ok(json!({ "checkedOut": true, "number": number, "cwd": cwd }))
@@ -11671,7 +11686,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11703,7 +11718,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11727,7 +11742,10 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;
             }
-            let (Some(repo), Some(title)) = (req_str(body, "repo"), req_str(body, "title")) else {
+            let (Some(repo), Some(title)) = (
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
+                req_str_capped(body, "title", agents_core::forge::MAX_FORGE_TITLE_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -11736,7 +11754,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let text = req_str(body, "body").unwrap_or_default();
+            let text = req_str_capped(body, "body", agents_core::forge::MAX_FORGE_BODY_BYTES)
+                .unwrap_or_default();
             gitlab_rpc(
                 session,
                 out,
@@ -11751,7 +11770,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11787,9 +11806,13 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number), Some(cwd)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
-                req_str(body, "cwd"),
+                req_str_capped(
+                    body,
+                    "cwd",
+                    agents_core::forge::MAX_FORGE_CHECKOUT_CWD_BYTES,
+                ),
             ) else {
                 err(
                     out,
@@ -11816,7 +11839,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11848,7 +11871,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11872,7 +11895,10 @@ async fn dispatch_admitted_inner_impl(
             if !require_any(session, out, request_id, &[PERM_WORKSPACE_WRITE]).await {
                 return;
             }
-            let (Some(repo), Some(title)) = (req_str(body, "repo"), req_str(body, "title")) else {
+            let (Some(repo), Some(title)) = (
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
+                req_str_capped(body, "title", agents_core::forge::MAX_FORGE_TITLE_BYTES),
+            ) else {
                 err(
                     out,
                     request_id,
@@ -11881,7 +11907,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let text = req_str(body, "body").unwrap_or_default();
+            let text = req_str_capped(body, "body", agents_core::forge::MAX_FORGE_BODY_BYTES)
+                .unwrap_or_default();
             gitea_rpc(
                 session,
                 out,
@@ -11896,7 +11923,7 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
             ) else {
                 err(
@@ -11907,7 +11934,8 @@ async fn dispatch_admitted_inner_impl(
                 );
                 return;
             };
-            let style = req_str(body, "method").unwrap_or_else(|| "merge".to_string());
+            let style = req_str_capped(body, "method", agents_core::forge::MAX_FORGE_ENUM_BYTES)
+                .unwrap_or_else(|| "merge".to_string());
             let Some(delete_branch) = opt_bool_or_err(body, "deleteBranch", false, out, request_id)
             else {
                 return;
@@ -11930,9 +11958,13 @@ async fn dispatch_admitted_inner_impl(
                 return;
             }
             let (Some(repo), Some(number), Some(cwd)) = (
-                req_str(body, "repo"),
+                req_str_capped(body, "repo", agents_core::forge::MAX_FORGE_REPO_BYTES),
                 body.get("number").and_then(|v| v.as_u64()),
-                req_str(body, "cwd"),
+                req_str_capped(
+                    body,
+                    "cwd",
+                    agents_core::forge::MAX_FORGE_CHECKOUT_CWD_BYTES,
+                ),
             ) else {
                 err(
                     out,
@@ -13221,6 +13253,43 @@ mod bounds_tests {
             &json!({ "cwd": 123 })
         )
         .is_ok());
+    }
+
+    #[test]
+    fn forge_rpc_gate_borrowed_caps_and_precedence() {
+        // Oversize values refuse at the gate with the
+        // field's cap error and no echo; validation order
+        // is unchanged (title/body caps before repo/host).
+        let msg = "forge.github.issue.create.request";
+        let over_title = "t".repeat(agents_core::forge::MAX_FORGE_TITLE_BYTES + 1);
+        let err = forge_rpc_gate(msg, &json!({ "repo": "not a repo!", "title": over_title }))
+            .unwrap_err();
+        assert!(err.contains("title"), "{err}");
+        assert!(!err.contains(&"t".repeat(100)), "title echoed: {err}");
+        let at_cap = "t".repeat(agents_core::forge::MAX_FORGE_TITLE_BYTES);
+        assert!(forge_rpc_gate(msg, &json!({ "repo": "owner/repo", "title": at_cap })).is_ok());
+        let over_body = "b".repeat(agents_core::forge::MAX_FORGE_BODY_BYTES + 1);
+        let err = forge_rpc_gate(
+            msg,
+            &json!({ "repo": "owner/repo", "title": "ok", "body": over_body }),
+        )
+        .unwrap_err();
+        assert!(err.contains("body"), "{err}");
+        let over_host = "h".repeat(agents_core::forge::MAX_FORGE_HOST_BYTES + 1);
+        let err = forge_rpc_gate(
+            "forge.github.pull_request.request",
+            &json!({ "repo": "owner/repo", "number": 1, "host": over_host }),
+        )
+        .unwrap_err();
+        assert!(err.contains("host"), "{err}");
+        assert!(!err.contains(&"h".repeat(100)), "host echoed: {err}");
+        let over_method = "m".repeat(agents_core::forge::MAX_FORGE_ENUM_BYTES + 1);
+        let err = forge_rpc_gate(
+            "forge.github.pull_request.merge.request",
+            &json!({ "repo": "owner/repo", "number": 1, "method": over_method }),
+        )
+        .unwrap_err();
+        assert!(err.contains("method"), "{err}");
     }
 
     #[test]
