@@ -1,10 +1,35 @@
 # Remaining work
 
-Updated 2026-12-26; main is `649578e` (loop 76 merged PR #924-#932) and loop 77 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
+Updated 2026-12-26; main is `af3b04b` (loop 77 merged PR #933-#940 and docs #942) and loop 78 is stacked on it. Check this file and `PORTING_STATUS.md` before re-auditing
 from scratch.
 
 ## Current state
 
+- Loop 78 (2026-12-26, 8 units + docs, stacked on main
+  `af3b04b` PR #942; loop 77 merged PR #933-#940 and docs
+  #942): single-workspace lookup instead of cloning the
+  workspace listing; plugin declaration-error and
+  tool-argument error name echoes capped/bounded;
+  canonical config patches borrowed instead of cloned;
+  provider override ids selected capped without a full
+  sort (the loop 77 select_nth backlog); plugin tests wait
+  on observable state instead of fixed sleeps; an
+  always-on `finish_notices_settled` counter (RAII guard
+  in the notify spawn, public accessor) lets the
+  finish-notice negative tests baseline-wait for
+  settlement instead of sleeping; status-doc
+  present-tense tails refreshed to loop 77 merged/main
+  `af3b04b` with REMAINING.md/PORTING_STATUS.md added to
+  the Rust CI path triggers and a drift guard forbidding
+  the stale tail markers. Tests 2251 passed /
+  0 failed / 2 ignored measured full workspace at head;
+  fmt CI 35-crate list clean every branch, clippy
+  `--workspace --all-targets -D warnings` clean at head.
+  Backlog: plugins waiter gauge,
+  turn-gate waiters, config in-place merge, JSONL
+  wholeTurns window (owner confirmation), registry scan
+  cap (owner over-cap call), owner list otherwise
+  unchanged.
 - Loop 77 (2026-12-26, 8 units + docs, stacked on main
   `649578e` PR #932; loop 76 merged PR #924-#932):
   workspace labels.set dedupes with a borrowed HashSet
@@ -38,7 +63,8 @@ from scratch.
   0 failed / 2 ignored measured full workspace at code
   head `75addf6` before docs; fmt CI 35-crate list clean
   every branch, clippy `--workspace --all-targets
-  -D warnings` clean at head. Backlog: provider
+  -D warnings` clean at head.
+  Backlog: provider
   overrides select_nth, JSONL wholeTurns window (owner
   confirmation), registry scan cap (owner), remaining
   provider/daemon sleep clusters, owner list unchanged.
@@ -1607,9 +1633,9 @@ from scratch.
   committed.
 - Main is `af3b04b` (loop 77 merged PR #933-#940 and docs
   #942; loop 76 merged PR #924-#932).
-- Tests: 2247 passed / 0 failed / 2 ignored (measured full
-  workspace at loop 77 code head `75addf6` before its docs
-  unit).
+- Tests: measured count in the Loop 78 bullet above
+  (loop 77 measured 2247 passed / 0 failed / 2 ignored at
+  code head `75addf6` before its docs unit).
   Contract tests: 410 passed / 2 ignored (measured loop 10).
   Clippy runs in CI as an advisory job (`continue-on-error`);
   the workspace is clippy-clean at the pinned toolchain and
