@@ -2206,6 +2206,7 @@ impl OpenCodeClient {
             server: self.server.clone(),
             cwd: config.cwd.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
@@ -2507,6 +2508,7 @@ pub struct OpenCodeSession {
     server: Option<std::sync::Arc<OpenCodeServer>>,
     cwd: String,
     cancelled: Arc<AtomicBool>,
+    interrupt_epoch: crate::common::InterruptEpoch,
     closed: Arc<AtomicBool>,
     /// Server death observed mid-turn (event stream ended /
     /// connection failed): the cached http endpoint (port +
@@ -3557,6 +3559,7 @@ impl AgentSession for OpenCodeSession {
         // without disturbing the turn in flight. The guard
         // releases on every exit (manual clears below stay as
         // belt-and-braces for the reader task lifetime).
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "OpenCode")?;
         self.cancelled.store(false, Ordering::SeqCst);
         // Respawn a dead serve before the turn instead of
@@ -3666,6 +3669,31 @@ impl AgentSession for OpenCodeSession {
             session_id: session_id.clone(),
             server: self.server.clone(),
         };
+        // Interrupt landed during setup (claim /
+        // ensure-server-alive / prompt-body resolve /
+        // event-stream open): settle canceled before the
+        // prompt POST is ever polled, instead of posting
+        // the prompt and aborting the turn it started.
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            run_guard.abort_reader();
+            self.active.store(false, Ordering::SeqCst);
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            let result = Ok(AgentRunResult {
+                session_id: session_id.clone(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
+            run_guard.disarm();
+            return result;
+        }
         // The blocking /message call runs in the background while the
         // SSE stream is drained on this task.
         let message_path = session_path(&session_id, "/message");
@@ -3983,6 +4011,7 @@ impl AgentSession for OpenCodeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) {
             self.abort_turn_bounded(&self.session_id()).await;
@@ -3995,6 +4024,7 @@ impl AgentSession for OpenCodeSession {
         // Unblock a run waiting on a silent event stream; if a
         // turn is active, abort it bounded (reaping a wedged
         // serve child) instead of leaving it running unseen.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) {
             self.abort_turn_bounded(&self.session_id()).await;
@@ -4202,6 +4232,7 @@ mod tests {
             server: None,
             cwd: "/tmp".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
@@ -4270,6 +4301,7 @@ mod tests {
             server: None,
             cwd: "/tmp".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(true),
@@ -4350,6 +4382,7 @@ mod tests {
             server: None,
             cwd: "/tmp".into(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             dead: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(active),
@@ -6006,6 +6039,105 @@ server.serve_forever()
             paths.lock().unwrap().iter().any(|p| p.contains("/abort")),
             "abort sent: {:?}",
             paths.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_event_stream_setup_never_posts_prompt() {
+        // The first /event open is delayed when interrupt
+        // lands during setup: the turn must settle canceled
+        // with no POST /message ever sent, and an idle
+        // interrupt afterwards must not cancel the next
+        // turn (which posts exactly one prompt).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = paths.clone();
+        let event_opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let event_opens_task = event_opens.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let paths = paths_task.clone();
+                let event_opens = event_opens_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    paths.lock().unwrap().push(path.clone());
+                    if path == "/event" {
+                        if event_opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else if path.contains("/message") {
+                        let body =
+                            r#"{"info":{"id":"msg_1"},"parts":[{"type":"text","text":"Hello"}]}"#;
+                        let _ = socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+        let session = std::sync::Arc::new(test_session(port, "build", false));
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run_tx = tx.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &run_tx).await });
+        crate::wait_until(
+            || paths.lock().unwrap().iter().any(|p| p == "/event"),
+            "event stream open never reached mock",
+        )
+        .await;
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("setup-interrupted turn must settle")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled, "{result:?}");
+        assert!(
+            !paths.lock().unwrap().iter().any(|p| p.contains("/message")),
+            "prompt POST sent after setup interrupt: {:?}",
+            paths.lock().unwrap()
+        );
+        // Idle interrupt does not cancel the next turn.
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("next turn must settle")
+            .unwrap();
+        assert!(!result.canceled, "{result:?}");
+        assert_eq!(result.final_text, "Hello");
+        assert_eq!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.contains("/message"))
+                .count(),
+            1,
+            "exactly the next turn posted a prompt"
         );
     }
 

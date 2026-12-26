@@ -1422,6 +1422,7 @@ impl ClaudeClient {
             child: Arc::new(Mutex::new(None)),
             lines: Arc::new(Mutex::new(None)),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: AtomicBool::new(false),
             running: AtomicBool::new(false),
             respawn_needed: Arc::new(AtomicBool::new(false)),
@@ -1581,6 +1582,7 @@ pub struct ClaudeSession {
     child: Arc<Mutex<Option<Child>>>,
     lines: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<ClaudeLine>>>>,
     cancelled: AtomicBool,
+    interrupt_epoch: crate::common::InterruptEpoch,
     closed: AtomicBool,
     running: AtomicBool,
     respawn_needed: Arc<AtomicBool>,
@@ -1984,6 +1986,7 @@ impl AgentSession for ClaudeSession {
         // or the steer count under the turn in flight. The
         // guard releases `running` on every exit; the manual
         // clear after the outcome stays for steer visibility.
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.running, &self.provider_id, "Claude")?;
         self.ensure_process().await?;
         // Close raced ensure/respawn: do not clear the
@@ -1996,6 +1999,35 @@ impl AgentSession for ClaudeSession {
                 self.provider_id.clone(),
                 "session is closed",
             ));
+        }
+        // Interrupt landed during setup (claim / spawn /
+        // respawn): settle canceled without sending the
+        // prompt. The epoch check must precede the
+        // `cancelled` reset below, which would otherwise
+        // swallow that interrupt and run the prompt anyway.
+        // The spawned child stays idle and reusable.
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            self.pending_steers.store(0, Ordering::SeqCst);
+            let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let turn_id = crate::unique_turn_id(&self.provider_id, turn_no);
+            let _ = events.send(AgentStreamEvent::TurnStarted {
+                provider: self.provider_id.clone(),
+                turn_id: Some(turn_id.clone()),
+            });
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
         }
         self.cancelled.store(false, Ordering::SeqCst);
         // A steer count left over from a previous turn (e.g.
@@ -2399,6 +2431,7 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -2409,6 +2442,7 @@ impl AgentSession for ClaudeSession {
         // canceled, not proceed: the run loop's cancelled
         // checks are the prompt-send gate, and clearing is
         // rechecked against `closed` in `run`.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         // Closing stdin lets Claude exit cleanly (proven); kill the
         // group as backstop so no child leaks.
@@ -3529,6 +3563,77 @@ done
                 .await
                 .expect("respawned turn must not hang")
                 .unwrap();
+        assert_eq!(result.final_text, "hello");
+        session.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_setup_settles_canceled_without_prompt() {
+        // The turn claims, then blocks in setup
+        // (`ensure_process` on the stdin lock held here)
+        // when interrupt lands. The `cancelled` reset after
+        // setup used to swallow it and send the prompt; the
+        // epoch check must settle canceled with no prompt
+        // written, and the session stays usable — including
+        // after an idle interrupt, which must not cancel
+        // the next turn.
+        use agents_core::provider::AgentSessionConfig;
+        let dir = std::env::temp_dir().join(format!("claude-setup-int-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompts = dir.join("prompts.log");
+        let script = crate::write_mock_script(
+            &dir,
+            "claude",
+            &r#"#!/bin/sh
+while IFS= read -r line; do
+  echo "$line" >> __PROMPTS__
+  echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"sess-setup"}'
+done
+"#
+            .replace("__PROMPTS__", &prompts.to_string_lossy()),
+        );
+        let client = ClaudeClient::with_command(script, Vec::new());
+        let config = AgentSessionConfig {
+            provider: "claude".into(),
+            cwd: "/tmp".into(),
+            ..Default::default()
+        };
+        let session = client.make_session(&config, None).unwrap();
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let stdin_guard = session.stdin.lock().await;
+        let run_session = session.clone();
+        let run_tx = tx.clone();
+        let run = tokio::spawn(async move { run_session.run("setup prompt", &run_tx).await });
+        crate::wait_until(
+            || session.running.load(Ordering::SeqCst),
+            "turn never claimed",
+        )
+        .await;
+        session.interrupt().await.unwrap();
+        drop(stdin_guard);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("setup-interrupted turn must settle")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled, "{result:?}");
+        assert!(
+            !prompts.exists(),
+            "prompt sent after setup interrupt: {:?}",
+            std::fs::read_to_string(&prompts)
+        );
+        // Interrupt after settle (idle) does not cancel the
+        // next turn.
+        session.interrupt().await.unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), session.run("hi", &tx))
+                .await
+                .expect("next turn must settle")
+                .unwrap();
+        assert!(!result.canceled, "{result:?}");
         assert_eq!(result.final_text, "hello");
         session.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

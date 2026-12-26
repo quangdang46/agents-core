@@ -936,6 +936,7 @@ impl PiClient {
             transport,
             events: Arc::new(Mutex::new(Some(events))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
@@ -1060,6 +1061,7 @@ pub struct PiSession {
     transport: Arc<PiTransport>,
     events: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<PiEvent>>>>,
     cancelled: AtomicBool,
+    interrupt_epoch: crate::common::InterruptEpoch,
     closed: AtomicBool,
     /// A `run` turn is executing (steer/fork guards).
     active: AtomicBool,
@@ -1476,6 +1478,7 @@ impl AgentSession for PiSession {
         // concurrent run must not reset `cancelled` under the
         // turn already executing. The guard clears `active` on
         // every exit path.
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "Pi")?;
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1497,6 +1500,26 @@ impl AgentSession for PiSession {
         .ok_or_else(|| {
             AgentsError::provider(&self.provider_id, "Pi session already has a running turn")
         })?;
+        // Interrupt landed after the claim, before the
+        // prompt dispatch: settle canceled without sending
+        // the prompt request.
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            incoming.restore();
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.session_id.lock().unwrap().clone().unwrap_or_default(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         // Pi acks the prompt on acceptance (data.disposition);
         // agent_settled marks the real end of the turn, after
         // retries/compaction/steering drain. A "handled"
@@ -1754,6 +1777,7 @@ impl AgentSession for PiSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1762,6 +1786,7 @@ impl AgentSession for PiSession {
         self.closed.store(true, Ordering::SeqCst);
         // A turn in flight settles canceled, not as a
         // provider failure from the shutdown kill.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         self.transport.shutdown().await;
         Ok(())
@@ -3547,6 +3572,7 @@ for line in sys.stdin:
             transport,
             events: Arc::new(Mutex::new(Some(events))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
@@ -3588,6 +3614,7 @@ for line in sys.stdin:
             transport,
             events: Arc::new(Mutex::new(Some(events))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
