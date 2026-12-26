@@ -1233,41 +1233,49 @@ fn check_object<'a>(value: &'a Value, path: &str) -> Result<Option<&'a Map<Strin
 /// secret-named or `env`/`headers` value carrying the sentinel
 /// is refused, wherever it sits in the patch. Omit unchanged
 /// secret entries instead.
-fn reject_redaction_sentinel_map(map: &Map<String, Value>, path: &str) -> Result<()> {
+/// The path rides as a borrowed segment stack, joined
+/// only when an error actually names it: the previous
+/// shape cloned/formatted the full dotted path for every
+/// key at every level, so a deep or wide patch paid
+/// O(depth) string work per node on the happy path.
+fn reject_redaction_sentinel_map<'a>(
+    map: &'a Map<String, Value>,
+    path: &mut Vec<&'a str>,
+) -> Result<()> {
     for (key, entry) in map {
-        let child = if path.is_empty() {
-            key.clone()
-        } else {
-            format!("{path}.{key}")
-        };
+        path.push(key.as_str());
         let env_map = matches!(key.as_str(), "env" | "headers" | "environment");
         if crate::redact::is_secret_key(key) && entry.as_str() == Some(REDACTED) {
             return Err(AgentsError::InvalidConfig(format!(
-                "config patch field '{child}' carries the redaction \
+                "config patch field '{}' carries the redaction \
                          sentinel; omit unchanged secret entries instead of \
-                         writing the redacted value back"
+                         writing the redacted value back",
+                path.join(".")
             )));
         }
         if env_map {
             if let Some(env) = entry.as_object() {
                 for (name, env_value) in env {
                     if env_value.as_str() == Some(REDACTED) {
+                        path.push(name.as_str());
                         return Err(AgentsError::InvalidConfig(format!(
-                            "config patch field '{child}.{name}' carries \
+                            "config patch field '{}' carries \
                                      the redaction sentinel; omit unchanged env \
                                      entries instead of writing the redacted \
-                                     value back"
+                                     value back",
+                            path.join(".")
                         )));
                     }
                 }
             }
         }
-        reject_redaction_sentinel(entry, &child)?;
+        reject_redaction_sentinel(entry, path)?;
+        path.pop();
     }
     Ok(())
 }
 
-fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
+fn reject_redaction_sentinel<'a>(value: &'a Value, path: &mut Vec<&'a str>) -> Result<()> {
     match value {
         Value::Object(map) => reject_redaction_sentinel_map(map, path),
         Value::Array(items) => {
@@ -1281,7 +1289,7 @@ fn reject_redaction_sentinel(value: &Value, path: &str) -> Result<()> {
 }
 
 fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
-    reject_redaction_sentinel_map(patch, "")?;
+    reject_redaction_sentinel_map(patch, &mut Vec::new())?;
     for (key, value) in patch {
         match key.as_str() {
             "version" => {
@@ -2681,6 +2689,50 @@ mod tests {
         assert!(std::fs::read_to_string(home.path().join("config.json"))
             .unwrap()
             .contains("sk-secret"));
+    }
+
+    /// Sentinel path stack: the joined path in the refusal
+    /// is exact at depth — through nested objects, an
+    /// `env` map, and an array (no index segment, as
+    /// before) — and segments pop between siblings, so a
+    /// secret after a deep clean subtree names only its
+    /// own path.
+    #[test]
+    fn redaction_sentinel_deep_path_exact() {
+        let patch = json!({"future": {"a": {"b": {"c": {"env": {"TOKEN_X": REDACTED}}}}}});
+        let err = validate_patch(patch.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "config patch field 'future.a.b.c.env.TOKEN_X' carries the redaction sentinel"
+            ),
+            "{err}"
+        );
+        let patch = json!({"future": {"list": [{"deep": {"apiKey": REDACTED}}]}});
+        let err = validate_patch(patch.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "config patch field 'future.list.deep.apiKey' carries the redaction sentinel"
+            ),
+            "{err}"
+        );
+        let patch = json!({"future": {
+            "aaa": {"bbb": {"ccc": {"note": "clean"}}},
+            "apiKey": REDACTED,
+        }});
+        let err = validate_patch(patch.as_object().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("config patch field 'future.apiKey' carries"),
+            "{err}"
+        );
+        // A deep clean patch passes (stack fully unwound).
+        let patch = json!({"future": {"a": {"b": {"env": {"K": "v"}, "note": "ok"}}}});
+        assert!(validate_patch(patch.as_object().unwrap()).is_ok());
     }
 
     #[test]
