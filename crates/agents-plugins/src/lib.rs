@@ -728,6 +728,33 @@ pub struct PluginSettingsStore {
     dir: PathBuf,
 }
 
+/// Borrowed settings admission: object shape plus the
+/// 64 KiB compact serialized cap, with the exact `-32602`
+/// errors [`PluginSettingsStore::set`] reports. Callers
+/// holding settings inside a larger owned tree (host
+/// callback params, an initial-settings seed) run this on
+/// the borrowed subtree before moving/cloning it out, so an
+/// over-cap value is refused without ever being copied.
+fn validate_plugin_settings_borrowed(plugin_id: &str, settings: &Value) -> Result<()> {
+    if !settings.is_object() {
+        return Err(PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: "settings must be a JSON object".to_string(),
+        });
+    }
+    if agents_core::serialized_len_capped(settings, MAX_PLUGIN_SETTINGS_BYTES)
+        > MAX_PLUGIN_SETTINGS_BYTES
+    {
+        return Err(PluginError::Rpc {
+            plugin: plugin_id.to_string(),
+            code: -32602,
+            message: format!("settings exceed {MAX_PLUGIN_SETTINGS_BYTES} byte limit"),
+        });
+    }
+    Ok(())
+}
+
 impl PluginSettingsStore {
     pub fn new(core_home: &Path) -> Self {
         PluginSettingsStore {
@@ -788,13 +815,6 @@ impl PluginSettingsStore {
     /// Replace the whole settings object. Must be a JSON object
     /// within the size cap; written atomically, mode 0600.
     pub fn set(&self, plugin_id: &str, settings: &Value) -> Result<()> {
-        if !settings.is_object() {
-            return Err(PluginError::Rpc {
-                plugin: plugin_id.to_string(),
-                code: -32602,
-                message: "settings must be a JSON object".to_string(),
-            });
-        }
         // Charge the compact serialized length (counting
         // writer, traversal aborted past the cap) before any
         // pretty render allocates: a settings object already
@@ -805,16 +825,12 @@ impl PluginSettingsStore {
         // nested values past their compact length), and a
         // serialize failure propagates instead of writing an
         // empty file as success.
+        validate_plugin_settings_borrowed(plugin_id, settings)?;
         let over_cap = || PluginError::Rpc {
             plugin: plugin_id.to_string(),
             code: -32602,
             message: format!("settings exceed {MAX_PLUGIN_SETTINGS_BYTES} byte limit"),
         };
-        if agents_core::serialized_len_capped(settings, MAX_PLUGIN_SETTINGS_BYTES)
-            > MAX_PLUGIN_SETTINGS_BYTES
-        {
-            return Err(over_cap());
-        }
         let text =
             to_string_pretty_capped(settings, MAX_PLUGIN_SETTINGS_BYTES).map_err(|e| match e {
                 PrettyRenderError::OverCap => over_cap(),
@@ -852,7 +868,10 @@ impl PluginSettingsStore {
     /// [`Self::get_async`]). Whole-object replace semantics
     /// are unchanged; the atomic rename keeps concurrent
     /// readers from seeing a torn file.
-    pub async fn set_async(&self, plugin_id: &str, settings: Value) -> Result<()> {
+    /// Returns the written settings so callers echoing them
+    /// (host `host.settings.set`, operator RPC) move the
+    /// value back out instead of cloning it before the write.
+    pub async fn set_async(&self, plugin_id: &str, settings: Value) -> Result<Value> {
         self.set_async_if(plugin_id, settings, || true).await
     }
 
@@ -867,7 +886,7 @@ impl PluginSettingsStore {
         plugin_id: &str,
         settings: Value,
         still_current: impl FnOnce() -> bool + Send + 'static,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let store = self.clone();
         let plugin_id = plugin_id.to_string();
         tokio::task::spawn_blocking(move || {
@@ -877,7 +896,8 @@ impl PluginSettingsStore {
                     message: "plugin generation superseded".to_string(),
                 });
             }
-            store.set(&plugin_id, &settings)
+            store.set(&plugin_id, &settings)?;
+            Ok(settings)
         })
         .await
         .expect("plugin settings write task panicked")
@@ -2660,7 +2680,7 @@ impl PluginManager {
     async fn seed_initial_settings(&self, process: &Arc<PluginProcess>) -> Result<()> {
         if let (Some(store), Some(seed)) = (&self.settings, &process.initial_settings) {
             if !store.exists(&process.id) {
-                store.set_async(&process.id, seed.clone()).await?;
+                let _ = store.set_async(&process.id, seed.clone()).await?;
             }
         }
         Ok(())
@@ -3372,8 +3392,8 @@ impl PluginManager {
             plugin: plugin_id.to_string(),
             message: "plugin settings storage unavailable (no core home)".to_string(),
         })?;
-        match epoch {
-            None => store.set_async(plugin_id, settings.clone()).await?,
+        let settings = match epoch {
+            None => store.set_async(plugin_id, settings).await?,
             Some(epoch) => {
                 // `set_async_if` reports a refused predicate
                 // as NotRunning (its host-callback shape);
@@ -3382,7 +3402,7 @@ impl PluginManager {
                 let refused = Arc::new(AtomicBool::new(false));
                 let refused_in_closure = refused.clone();
                 let result = store
-                    .set_async_if(plugin_id, settings.clone(), move || {
+                    .set_async_if(plugin_id, settings, move || {
                         let current = epoch.is_current();
                         refused_in_closure.store(!current, Ordering::SeqCst);
                         current
@@ -3395,9 +3415,9 @@ impl PluginManager {
                             .to_string(),
                     });
                 }
-                result?;
+                result?
             }
-        }
+        };
         Ok(settings)
     }
 
@@ -7809,7 +7829,7 @@ async fn handle_plugin_line(
     if process.generation.load(Ordering::SeqCst) != generation {
         return;
     }
-    let value: Value = match parsed {
+    let mut value: Value = match parsed {
         Some(v) => v,
         None => {
             // Reader already failed to parse this line;
@@ -7860,9 +7880,21 @@ async fn handle_plugin_line(
         return;
     }
     let id = value.get("id").cloned();
-    if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
+    // Method is capped at 128 bytes by the envelope check
+    // above; owning it lets `params` move out of the frame
+    // tree instead of cloning the whole subtree (a
+    // `host.settings.set` settings object rode that clone,
+    // then cloned again for the echo).
+    let method_owned = value
+        .get("method")
+        .and_then(|m| m.as_str())
+        .map(str::to_string);
+    if let Some(method) = method_owned.as_deref() {
         // Plugin → host request or notification.
-        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let mut params = value
+            .as_object_mut()
+            .and_then(|object| object.remove("params"))
+            .unwrap_or(Value::Null);
         if id.is_none() {
             if method == "plugin.log" || method == "plugin.event" {
                 if !params.is_object() {
@@ -7951,21 +7983,42 @@ async fn handle_plugin_line(
                         }
                     }
                     Some(store) => {
-                        let value = params.get("settings").cloned().unwrap_or(Value::Null);
-                        // The generation/Running recheck runs
-                        // inside the blocking closure, immediately
-                        // before the write: a stop/restart while
-                        // the write sat in the blocking queue must
-                        // not let the stale settings change land.
-                        let callback_process = process.clone();
-                        store
-                            .set_async_if(&process.id, value.clone(), move || {
-                                callback_process.generation.load(Ordering::SeqCst) == generation
-                                    && callback_process.inner.blocking_lock().status
-                                        == PluginStatus::Running
-                            })
-                            .await
-                            .map(|()| json!({ "settings": value }))
+                        // Borrowed 64 KiB pre-cap on the
+                        // settings subtree before it moves out
+                        // of params: an over-cap (or non-object)
+                        // value refuses with the exact -32602
+                        // `set` reports, never copied first.
+                        match validate_plugin_settings_borrowed(
+                            &process.id,
+                            params.get("settings").unwrap_or(&Value::Null),
+                        ) {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                let value = params
+                                    .as_object_mut()
+                                    .and_then(|object| object.remove("settings"))
+                                    .unwrap_or(Value::Null);
+                                // The generation/Running recheck
+                                // runs inside the blocking closure,
+                                // immediately before the write: a
+                                // stop/restart while the write sat
+                                // in the blocking queue must not
+                                // let the stale settings change
+                                // land. The write returns the
+                                // settings for the echo, so no
+                                // echo clone is kept either.
+                                let callback_process = process.clone();
+                                store
+                                    .set_async_if(&process.id, value, move || {
+                                        callback_process.generation.load(Ordering::SeqCst)
+                                            == generation
+                                            && callback_process.inner.blocking_lock().status
+                                                == PluginStatus::Running
+                                    })
+                                    .await
+                                    .map(|settings| json!({ "settings": settings }))
+                            }
+                        }
                     }
                 };
                 match result {
@@ -8900,6 +8953,32 @@ for line in sys.stdin:
         assert!(!first.is_current(), "predecessor revived by successor");
         manager.shutdown_all().await;
         assert!(!second.is_current(), "generation current past shutdown");
+    }
+
+    #[test]
+    fn settings_borrowed_precap_exact_errors() {
+        // The host-callback pre-cap runs borrowed on the
+        // params subtree and must refuse with the exact
+        // -32602 shape/message `set` reports, before the
+        // value moves out of params.
+        for (value, message) in [
+            (json!([1]), "settings must be a JSON object"),
+            (
+                json!({ "blob": "x".repeat(MAX_PLUGIN_SETTINGS_BYTES) }),
+                "settings exceed 65536 byte limit",
+            ),
+        ] {
+            match validate_plugin_settings_borrowed("test-plugin", &value).unwrap_err() {
+                PluginError::Rpc {
+                    code, message: got, ..
+                } => {
+                    assert_eq!(code, -32602);
+                    assert_eq!(got, message);
+                }
+                other => panic!("expected -32602 Rpc refusal, got {other:?}"),
+            }
+        }
+        validate_plugin_settings_borrowed("test-plugin", &json!({ "theme": "dark" })).unwrap();
     }
 
     #[test]
