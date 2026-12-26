@@ -4318,22 +4318,24 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                let log = log_task.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    log.lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
-                    let _ = socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-                            )
-                            .as_bytes(),
+                // Sequential handling: a later sentinel
+                // request is logged only after every earlier
+                // connection, so negative wire assertions can
+                // order on the sentinel instead of sleeping.
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                log_task
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
                         )
-                        .await;
-                });
+                        .as_bytes(),
+                    )
+                    .await;
             }
         });
         (port, log)
@@ -4807,8 +4809,9 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(session.get_pending_permissions().len(), 1);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(log.lock().unwrap().is_empty(), "refusal hit the wire");
+        // No wire assertion yet: the deny below is the
+        // sentinel — a refusal that hit the wire would be
+        // logged ahead of it (sequential recording server).
 
         session
             .respond_to_permission(
@@ -4823,7 +4826,11 @@ mod tests {
             .unwrap();
         assert!(session.get_pending_permissions().is_empty());
         let wire = log.lock().unwrap().join("\n");
-        assert!(wire.contains("POST /permission/perm-1/reply"), "{wire}");
+        assert_eq!(
+            wire.matches("POST /permission/perm-1/reply").count(),
+            1,
+            "refusal hit the wire ahead of the sentinel: {wire}"
+        );
         assert!(
             wire.contains(r#"{"reply":"reject","message":"use the safe path"}"#),
             "{wire}"
@@ -4835,14 +4842,21 @@ mod tests {
         let (port, log) = recording_server(204).await;
         let session = test_session(port, "build", false);
         assert!(!session.steer_active_turn("too soon", "t").await.unwrap());
-        // Give a wrongly-sent request a chance to land.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(log.lock().unwrap().is_empty(), "idle steer hit the wire");
+        // The active steer below is the sentinel: an idle
+        // steer that hit the wire would be logged ahead of
+        // it (sequential recording server).
         session.active.store(true, Ordering::SeqCst);
         assert!(session.steer_active_turn("more", "t").await.unwrap());
         let wire = log.lock().unwrap().join("\n");
-        assert!(wire.contains("POST /session/ses_1/prompt_async"), "{wire}");
-        assert!(wire.contains("more"), "{wire}");
+        assert_eq!(
+            wire.matches("POST /session/ses_1/prompt_async").count(),
+            1,
+            "idle steer hit the wire ahead of the sentinel: {wire}"
+        );
+        assert!(
+            wire.contains("more") && !wire.contains("too soon"),
+            "{wire}"
+        );
     }
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -5364,25 +5378,24 @@ server.serve_forever()
                     let Ok((mut socket, _)) = squatter.accept().await else {
                         return;
                     };
-                    let log = log.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 8192];
-                        let n = socket.read(&mut buf).await.unwrap_or(0);
-                        log.lock()
-                            .unwrap()
-                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                        let body = r#"{"healthy":true}"#;
-                        let _ = socket
-                            .write_all(
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                    body.len(),
-                                    body
-                                )
-                                .as_bytes(),
+                    // Sequential: the sentinel connection is
+                    // logged only after any earlier one.
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    log.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let body = r#"{"healthy":true}"#;
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
                             )
-                            .await;
-                    });
+                            .as_bytes(),
+                        )
+                        .await;
                 }
             })
         };
@@ -5445,11 +5458,36 @@ server.serve_forever()
         .unwrap();
         assert_ne!(http.port, squatter_port);
         assert!(http.password.is_some());
-        // Give any misdirected request a moment to land.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            squatter_log.lock().unwrap().is_empty(),
-            "squatter received: {:?}",
+        // Sentinel: a marked request to the squatter is
+        // logged (sequential handler) only after any
+        // misdirected startup request, so ordering — not a
+        // sleep — proves the squatter saw nothing else.
+        {
+            let mut sentinel = tokio::net::TcpStream::connect(("127.0.0.1", squatter_port))
+                .await
+                .unwrap();
+            sentinel
+                .write_all(b"GET /sentinel HTTP/1.1\r\nHost: squatter\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sentinel.read(&mut buf).await;
+        }
+        crate::wait_until(
+            || {
+                squatter_log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.contains("/sentinel"))
+            },
+            "sentinel never reached squatter",
+        )
+        .await;
+        assert_eq!(
+            squatter_log.lock().unwrap().len(),
+            1,
+            "squatter received more than the sentinel: {:?}",
             squatter_log.lock().unwrap()
         );
         let serve_log = std::fs::read_to_string(&log_path).unwrap();
