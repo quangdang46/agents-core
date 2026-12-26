@@ -6965,6 +6965,26 @@ fn json_type_matches(value: &Value, name: &str) -> bool {
     }
 }
 
+/// The first 16 names in sorted order, each echo-capped,
+/// joined for an error message. Partial selection instead
+/// of sorting the whole set: the caller may hand over
+/// arbitrarily many argument/property names and only the
+/// first 16 sorted are ever shown. Names come from JSON
+/// object keys, so they are unique and the selected set is
+/// exactly the 16 smallest.
+fn join_first_sorted_names(mut names: Vec<&str>) -> String {
+    if names.len() > 16 {
+        names.select_nth_unstable(15);
+        names.truncate(16);
+    }
+    names.sort_unstable();
+    names
+        .iter()
+        .map(|name| echo_capped(name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Host-side check of one tool call's arguments against the
 /// declared `inputSchema` subset: every `required` key
 /// present, no unknown keys when `additionalProperties` is
@@ -6995,43 +7015,31 @@ fn validate_tool_arguments(
         for name in required.iter().filter_map(Value::as_str) {
             if !arguments.contains_key(name) {
                 return Err(invalid(format!(
-                    "tool '{}' requires argument '{name}'",
-                    tool.name
+                    "tool '{}' requires argument '{}'",
+                    echo_capped(&tool.name),
+                    echo_capped(name)
                 )));
             }
         }
     }
     let properties = schema.get("properties").and_then(Value::as_object);
     if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-        let mut unknown: Vec<&str> = arguments
+        let unknown: Vec<&str> = arguments
             .keys()
             .map(String::as_str)
             .filter(|name| !properties.is_some_and(|properties| properties.contains_key(*name)))
             .collect();
         if !unknown.is_empty() {
-            unknown.sort_unstable();
             let known = match properties {
                 Some(properties) if !properties.is_empty() => {
-                    let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
-                    names.sort_unstable();
-                    names
-                        .iter()
-                        .take(16)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    join_first_sorted_names(properties.keys().map(String::as_str).collect())
                 }
                 _ => "none".to_string(),
             };
             return Err(invalid(format!(
                 "unknown argument(s) for tool '{}': {} (known: {known})",
-                tool.name,
-                unknown
-                    .iter()
-                    .take(16)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                echo_capped(&tool.name),
+                join_first_sorted_names(unknown)
             )));
         }
     }
@@ -7050,9 +7058,14 @@ fn validate_tool_arguments(
                 .any(|expected| json_type_matches(value, expected))
             {
                 return Err(invalid(format!(
-                    "argument '{name}' for tool '{}' must be {}, got {}",
-                    tool.name,
-                    names.join(" or "),
+                    "argument '{}' for tool '{}' must be {}, got {}",
+                    echo_capped(name),
+                    echo_capped(&tool.name),
+                    names
+                        .iter()
+                        .map(|expected| echo_capped(expected))
+                        .collect::<Vec<_>>()
+                        .join(" or "),
                     json_type_name(value)
                 )));
             }
@@ -13207,6 +13220,101 @@ for line in sys.stdin:
         })));
         assert!(check(&empty, json!({})).is_ok());
         assert!(check(&empty, json!({"bogus": 1})).is_err());
+    }
+
+    #[test]
+    fn tool_argument_errors_bound_many_and_huge_names() {
+        // 100 unknown keys against 100 known properties:
+        // the error names only the first 16 of each in
+        // sorted order (partial selection, not a full
+        // sort), and huge names are echo-capped wherever
+        // they surface: unknown/known lists, the required
+        // argument, and the type-mismatch argument.
+        let tool = |schema: Value| PluginToolDefinition {
+            name: "echo".to_string(),
+            description: String::new(),
+            input_schema: Some(schema),
+            required_permissions: Vec::new(),
+        };
+        let properties: serde_json::Map<String, Value> = (0..100)
+            .map(|i| (format!("known-{i:03}"), json!({"type": "string"})))
+            .collect();
+        let strict = tool(json!({
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": false
+        }));
+        // Insert unknown keys in reverse order so sorted
+        // output cannot be insertion order by accident.
+        let arguments: serde_json::Map<String, Value> = (0..100)
+            .rev()
+            .map(|i| (format!("unknown-{i:03}"), json!(i)))
+            .collect();
+        let err = validate_tool_arguments("test-plugin", &strict, &Value::Object(arguments))
+            .unwrap_err()
+            .to_string();
+        for i in 0..16 {
+            assert!(err.contains(&format!("unknown-{i:03}")), "{err}");
+            assert!(err.contains(&format!("known-{i:03}")), "{err}");
+        }
+        for i in [16, 50, 99] {
+            assert!(!err.contains(&format!("unknown-{i:03}")), "{err}");
+            assert!(!err.contains(&format!("known-{i:03}")), "{err}");
+        }
+        assert!(
+            err.find("unknown-000").unwrap() < err.find("unknown-015").unwrap(),
+            "unknown names sorted: {err}"
+        );
+        assert!(
+            err.find("known-000").unwrap() < err.find("known-015").unwrap(),
+            "known names sorted: {err}"
+        );
+
+        // Huge names: 100 unknown keys of 1k chars each
+        // still produce a bounded error (16 capped echoes
+        // per list at most).
+        let huge_properties: serde_json::Map<String, Value> = (0..100)
+            .map(|i| {
+                (
+                    format!("known-{i:03}-{}", "k".repeat(1_000)),
+                    json!({"type": "string"}),
+                )
+            })
+            .collect();
+        let huge_strict = tool(json!({
+            "type": "object",
+            "properties": huge_properties,
+            "additionalProperties": false
+        }));
+        let huge_arguments: serde_json::Map<String, Value> = (0..100)
+            .map(|i| (format!("unknown-{i:03}-{}", "u".repeat(1_000)), json!(i)))
+            .collect();
+        let err =
+            validate_tool_arguments("test-plugin", &huge_strict, &Value::Object(huge_arguments))
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains(&"u".repeat(300)), "unknown echo capped");
+        assert!(!err.contains(&"k".repeat(300)), "known echo capped");
+        assert!(err.len() < 9_000, "error bounded: {} bytes", err.len());
+
+        // Required and type-mismatch names are capped too.
+        let huge = "x".repeat(10_000);
+        let required = tool(json!({"type": "object", "required": [huge.clone()]}));
+        let err = validate_tool_arguments("test-plugin", &required, &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(&huge) && err.len() < 1_000, "{err}");
+        let typed = tool(json!({
+            "type": "object",
+            "properties": {huge.clone(): {"type": "string"}}
+        }));
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(huge.clone(), json!(42));
+        let err = validate_tool_arguments("test-plugin", &typed, &Value::Object(arguments))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(&huge) && err.len() < 1_000, "{err}");
+        assert!(err.contains("must be string, got integer"), "{err}");
     }
 
     #[tokio::test]
