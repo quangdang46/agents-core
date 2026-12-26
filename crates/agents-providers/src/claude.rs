@@ -1432,6 +1432,7 @@ impl ClaudeClient {
             writes_started: std::sync::atomic::AtomicUsize::new(0),
             reader_dead_generation: Arc::new(AtomicU64::new(0)),
             pending_steers: Arc::new(AtomicU64::new(0)),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(
                 config
@@ -1599,6 +1600,7 @@ pub struct ClaudeSession {
     /// IO error / parse refusal / channel gone).
     reader_dead_generation: Arc<AtomicU64>,
     pending_steers: Arc<AtomicU64>,
+    steer_gate: crate::common::SteerGate,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Catalog default a clear (`set_model(None)`) returns
@@ -1988,6 +1990,9 @@ impl AgentSession for ClaudeSession {
         // clear after the outcome stays for steer visibility.
         let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.running, &self.provider_id, "Claude")?;
+        // Steer gate: setup until the turn loop owns the
+        // lines receiver below; guard idles it on exit.
+        let _steer_turn = self.steer_gate.begin_setup();
         self.ensure_process().await?;
         // Close raced ensure/respawn: do not clear the
         // `cancelled` close set, do not emit TurnStarted or
@@ -2060,6 +2065,10 @@ impl AgentSession for ClaudeSession {
                 "Claude session already has a running turn",
             )
         })?;
+        // Turn loop owns the lines receiver and dispatches
+        // the prompt inside the outcome block: steers may
+        // enter from here.
+        self.steer_gate.mark_active();
         let outcome = async {
             let mut mapper = ClaudeLineMapper::new(self.session_id.lock().unwrap().clone())
                 .with_task_state(self.task_state.lock().unwrap().clone());
@@ -2255,7 +2264,23 @@ impl AgentSession for ClaudeSession {
                             }
                             results_left -= 1;
                             if results_left == 0 {
-                                let steers = self.pending_steers.swap(0, Ordering::SeqCst);
+                                // Swap under the steer gate: a
+                                // steer either incremented
+                                // before the swap (counted,
+                                // folded below) or arrives
+                                // after the closing flip and
+                                // refuses — never increments
+                                // into a turn that already
+                                // decided to settle.
+                                let steers = {
+                                    let _gate = self.steer_gate.lock().await;
+                                    let steers =
+                                        self.pending_steers.swap(0, Ordering::SeqCst);
+                                    if steers == 0 {
+                                        self.steer_gate.close();
+                                    }
+                                    steers
+                                };
                                 if steers == 0 {
                                     break;
                                 }
@@ -2298,6 +2323,10 @@ impl AgentSession for ClaudeSession {
             Ok::<_, AgentsError>((mapper, segments, interrupt_expired))
         }
         .await;
+        // Settle flip through the gate (error/cancel exits
+        // included): in-flight steer wire finishes first,
+        // later steers refuse.
+        self.steer_gate.begin_closing().await;
         self.running.store(false, Ordering::SeqCst);
         lines.restore();
         let (mapper, segments, interrupt_expired) = match outcome {
@@ -2404,13 +2433,16 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        // `running` is claimed before the child spawns; steer
-        // only once the turn loop owns the lines receiver, or
-        // the steer write races process startup.
-        if !self.running.load(Ordering::SeqCst)
-            || self.cancelled.load(Ordering::SeqCst)
-            || self.lines.lock().unwrap().is_some()
-        {
+        // Gate check + pending count + write under one
+        // hold, against the result swap in the run loop:
+        // idle/setup/closing refuse (setup is before the
+        // turn loop owns the lines receiver, so the write
+        // would race process startup), as do
+        // cancelled/closed under the same hold.
+        let Some(_gate) = self.steer_gate.lock_active().await else {
+            return Ok(false);
+        };
+        if self.cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
             return Ok(false);
         }
         // Claude queues a user message sent mid-turn as the next
@@ -2431,12 +2463,14 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.steer_gate.close();
         self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     async fn close(&self) -> Result<()> {
+        self.steer_gate.close();
         self.closed.store(true, Ordering::SeqCst);
         // A turn in flight (or still respawning) must settle
         // canceled, not proceed: the run loop's cancelled

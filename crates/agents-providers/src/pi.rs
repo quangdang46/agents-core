@@ -940,6 +940,7 @@ impl PiClient {
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(effective_model),
             default_model: crate::common::default_model(&self.models),
@@ -1068,6 +1069,7 @@ pub struct PiSession {
     /// Process state no longer matches the parent handle
     /// (fork switch-back failed): evict, never reuse.
     dead: Arc<AtomicBool>,
+    steer_gate: crate::common::SteerGate,
     turn_counter: AtomicU64,
     model: Mutex<Option<String>>,
     /// Configured catalog default a clear returns to
@@ -1480,6 +1482,9 @@ impl AgentSession for PiSession {
         // every exit path.
         let interrupt_epoch = self.interrupt_epoch.capture();
         let _turn_claim = crate::common::claim_turn(&self.active, &self.provider_id, "Pi")?;
+        // Steer gate: setup until the prompt ack below;
+        // guard returns it to idle on every exit.
+        let _steer_turn = self.steer_gate.begin_setup();
         self.cancelled.store(false, Ordering::SeqCst);
         let turn_no = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let turn_id = crate::unique_turn_id("pi", turn_no);
@@ -1586,6 +1591,14 @@ impl AgentSession for PiSession {
                 Ok(())
             }
             Ok(_) => {
+                // Prompt dispatched and acked `started`:
+                // steers may enter unless the turn already
+                // settled ahead of the ack or was cancelled.
+                if !settled && !self.cancelled.load(Ordering::SeqCst) {
+                    self.steer_gate.mark_active();
+                } else {
+                    self.steer_gate.close();
+                }
                 while !settled {
                     if self.cancelled.load(Ordering::SeqCst) {
                         // Esc semantics: clear queued steer/follow-up
@@ -1691,6 +1704,10 @@ impl AgentSession for PiSession {
                 }
             }
         };
+        // Settle flip through the gate: an in-flight steer
+        // wire finishes first, later steers refuse instead
+        // of queueing into a settled turn.
+        self.steer_gate.begin_closing().await;
         // Refresh the persistence handle: the session file is
         // only guaranteed to exist after the first turn. Drain
         // queued events while awaiting so a post-turn flood
@@ -1755,11 +1772,18 @@ impl AgentSession for PiSession {
     }
 
     async fn steer_active_turn(&self, prompt: &str, _expected_turn_id: &str) -> Result<bool> {
-        // Idle guard: Pi would queue an idle steer into a turn
-        // nobody is streaming (its output/settled would leak
-        // into the next real turn). Refuse without sending;
-        // the caller queues instead.
-        if !self.active.load(Ordering::SeqCst) {
+        // Gate check + wire under one hold: idle/setup/
+        // closing refuse without sending (Pi would queue
+        // an idle steer into a turn nobody streams; during
+        // setup the steer frame could beat the prompt).
+        // Cancelled/closed/dead refuse under the hold.
+        let Some(_gate) = self.steer_gate.lock_active().await else {
+            return Ok(false);
+        };
+        if self.cancelled.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+            || self.dead.load(Ordering::SeqCst)
+        {
             return Ok(false);
         }
         // Pi steers by sending a follow-up prompt into the live turn.
@@ -1777,12 +1801,14 @@ impl AgentSession for PiSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.steer_gate.close();
         self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     async fn close(&self) -> Result<()> {
+        self.steer_gate.close();
         self.closed.store(true, Ordering::SeqCst);
         // A turn in flight settles canceled, not as a
         // provider failure from the shutdown kill.
@@ -2692,8 +2718,21 @@ done
         assert!(err.to_string().contains("turn is running"), "{err}");
         let frames = std::fs::read_to_string(&log).unwrap();
         assert!(!frames.contains(r#""type":"clone""#), "{frames}");
-        // Active steer: sent once, settles the turn.
-        assert!(session.steer_active_turn("more", "t").await.unwrap());
+        // Active steer: sent once, settles the turn. A
+        // steer landing in Setup (prompt ack not yet
+        // processed) refuses without wire, so retry the
+        // refused steer until the gate opens.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if session.steer_active_turn("more", "t").await.unwrap() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "steer gate never opened"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let result = run.await.unwrap().unwrap();
         assert_eq!(result.final_text, "working");
         assert!(!session.is_turn_active());
@@ -3576,6 +3615,7 @@ for line in sys.stdin:
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,
@@ -3618,6 +3658,7 @@ for line in sys.stdin:
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             dead: Arc::new(AtomicBool::new(false)),
+            steer_gate: crate::common::SteerGate::new(),
             turn_counter: AtomicU64::new(0),
             model: Mutex::new(None),
             default_model: None,

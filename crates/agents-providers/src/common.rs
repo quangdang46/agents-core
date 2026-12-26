@@ -726,6 +726,129 @@ impl InterruptEpoch {
     }
 }
 
+/// Steer phase for one session turn (loop 80). `active` /
+/// `running` claim flags flip at turn claim, long before
+/// the prompt reaches the wire, and stay set while the
+/// turn settles: a steer admitted on the flag alone could
+/// land during setup (queued ahead of / instead of the
+/// prompt), after interrupt/close, or after the result
+/// that was supposed to fold it. The gate names the
+/// windows explicitly:
+///
+/// * `Idle` — no turn; steer refuses.
+/// * `Setup` — turn claimed, prompt not yet dispatched;
+///   steer refuses (the caller queues instead).
+/// * `Active` — prompt dispatched, turn live; steer may
+///   send, holding the gate lock across check + wire so
+///   the settle flip cannot interleave.
+/// * `Closing` — interrupt/close landed or the run loop
+///   is settling; steer refuses.
+///
+/// The run loop flips `Active -> Closing` through
+/// [`SteerGate::begin_closing`], which waits out an
+/// in-flight steer wire; interrupt/close flip
+/// synchronously via [`SteerGate::close`] so new steers
+/// refuse at once. The turn guard returns the gate to
+/// `Idle` on every run exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerPhase {
+    Idle,
+    Setup,
+    Active,
+    Closing,
+}
+
+#[derive(Debug)]
+pub(crate) struct SteerGate {
+    lock: tokio::sync::Mutex<()>,
+    phase: Mutex<SteerPhase>,
+}
+
+impl Default for SteerGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SteerGate {
+    pub(crate) fn new() -> Self {
+        SteerGate {
+            lock: tokio::sync::Mutex::new(()),
+            phase: Mutex::new(SteerPhase::Idle),
+        }
+    }
+
+    pub(crate) fn phase(&self) -> SteerPhase {
+        *self.phase.lock().unwrap()
+    }
+
+    fn set(&self, phase: SteerPhase) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    /// Claim the gate for a new turn (`Idle -> Setup`).
+    /// Declare the guard after the turn claim so it drops
+    /// (back to `Idle`) before the claim releases.
+    pub(crate) fn begin_setup(&self) -> SteerTurnGuard<'_> {
+        self.set(SteerPhase::Setup);
+        SteerTurnGuard(self)
+    }
+
+    /// Prompt dispatched: `Setup -> Active`. A gate an
+    /// interrupt/close already flipped to `Closing` stays
+    /// closing — the turn settles canceled instead.
+    pub(crate) fn mark_active(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase == SteerPhase::Setup {
+            *phase = SteerPhase::Active;
+        }
+    }
+
+    /// Interrupt/close: refuse new steers synchronously.
+    /// An in-flight steer already holding the lock keeps
+    /// its wire; the settle flip orders after it.
+    pub(crate) fn close(&self) {
+        let mut phase = self.phase.lock().unwrap();
+        if matches!(*phase, SteerPhase::Setup | SteerPhase::Active) {
+            *phase = SteerPhase::Closing;
+        }
+    }
+
+    /// Settle flip: wait out an in-flight steer wire,
+    /// then `Active|Setup -> Closing` so no steer can
+    /// start after the run loop stopped folding them.
+    pub(crate) async fn begin_closing(&self) {
+        let _guard = self.lock.lock().await;
+        self.close();
+    }
+
+    /// Hold the gate across a steer check + wire send.
+    /// `None` unless the turn is `Active`.
+    pub(crate) async fn lock_active(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.lock.lock().await;
+        (self.phase() == SteerPhase::Active).then_some(guard)
+    }
+
+    /// Hold the gate for a settle-side decision that must
+    /// not interleave a steer (Claude's pending-steer
+    /// result swap): the caller reads/swaps its counter
+    /// and calls [`SteerGate::close`] under the lock when
+    /// no steer is outstanding.
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+}
+
+/// Returns the gate to `Idle` when the run exits, on
+/// every path (early setup errors included).
+pub(crate) struct SteerTurnGuard<'a>(&'a SteerGate);
+
+impl Drop for SteerTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(SteerPhase::Idle);
+    }
+}
+
 pub(crate) fn claim_turn<'a>(
     active: &'a AtomicBool,
     provider: &str,
@@ -1444,6 +1567,51 @@ mod turn_claim_tests {
         assert!(epoch.changed_since(captured));
         // The next run captures the new epoch and proceeds.
         assert!(!epoch.changed_since(epoch.capture()));
+    }
+
+    #[tokio::test]
+    async fn steer_gate_phases_and_settle_flip() {
+        let gate = Arc::new(SteerGate::new());
+        assert_eq!(gate.phase(), SteerPhase::Idle);
+        assert!(gate.lock_active().await.is_none());
+        let turn = gate.begin_setup();
+        assert_eq!(gate.phase(), SteerPhase::Setup);
+        assert!(gate.lock_active().await.is_none(), "setup steer refused");
+        gate.mark_active();
+        let steer = gate.lock_active().await.expect("active steer admitted");
+        // The settle flip waits out the in-flight steer wire.
+        let closing = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.begin_closing().await }
+        });
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                &mut Box::pin(async { closing.is_finished() })
+            )
+            .await
+            .map(|finished| !finished)
+            .unwrap_or(true),
+            "settle flip must wait for the steer wire"
+        );
+        drop(steer);
+        closing.await.unwrap();
+        assert_eq!(gate.phase(), SteerPhase::Closing);
+        assert!(gate.lock_active().await.is_none(), "closing steer refused");
+        drop(turn);
+        assert_eq!(gate.phase(), SteerPhase::Idle);
+        // Interrupt during setup: mark_active must not
+        // resurrect a closing gate.
+        let turn = gate.begin_setup();
+        gate.close();
+        gate.mark_active();
+        assert_eq!(gate.phase(), SteerPhase::Closing);
+        assert!(gate.lock_active().await.is_none());
+        drop(turn);
+        assert_eq!(gate.phase(), SteerPhase::Idle);
+        // Close while idle is a no-op for the next turn.
+        gate.close();
+        assert_eq!(gate.phase(), SteerPhase::Idle);
     }
 
     #[test]

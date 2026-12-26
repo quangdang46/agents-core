@@ -1416,6 +1416,11 @@ impl AgentSession for MspSession {
         // the queue (provider audit 2026-12-13). An active turn
         // here is the turn to steer.
         // TS steers by starting a turn with ifBusy "steer".
+        // Cancelled/closed refuse: steering a turn being
+        // torn down would start work nobody streams.
+        if self.cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
         let active = self.active_turn_id.lock().unwrap().clone();
         match active {
             Some(_active) => {
@@ -1433,7 +1438,32 @@ impl AgentSession for MspSession {
                     )
                     .await;
                 match started {
-                    Ok(_) => Ok(true),
+                    Ok(started) => {
+                        // `started` is not a clean steer: the
+                        // server had no live turn to fold
+                        // into and began a new one. The
+                        // prompt was accepted either way, so
+                        // reporting cannot-steer would queue
+                        // a duplicate; log it and adopt the
+                        // new native turn id (capped) so
+                        // interrupt names the live turn.
+                        match started.get("disposition").and_then(Value::as_str) {
+                            Some("steered") | None => {}
+                            Some(other) => {
+                                eprintln!(
+                                    "warning: MSP steer disposition '{other}' for session {}; prompt accepted as a new turn, not folded",
+                                    self.native_id
+                                );
+                                if let Ok(Some(turn_id)) =
+                                    msp_capped_id(started.get("turnId"), "steer turnId")
+                                {
+                                    *self.native_turn_id.lock().unwrap() =
+                                        Some(turn_id.to_string());
+                                }
+                            }
+                        }
+                        Ok(true)
+                    }
                     Err(_) => Ok(false),
                 }
             }
