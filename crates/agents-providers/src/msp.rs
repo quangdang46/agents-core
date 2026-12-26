@@ -2387,7 +2387,10 @@ done
                 err.to_string().len() < 256,
                 "{field}: error echoes the value: {err}"
             );
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Ordering, not a sleep: the mock logs
+            // `subscribe` before answering it, and a
+            // wrongly-sent subscribe is awaited by create —
+            // so it would already be in the log here.
             let logged = std::fs::read_to_string(&log).unwrap_or_default();
             assert!(
                 logged.contains("start") && !logged.contains("subscribe"),
@@ -2476,7 +2479,11 @@ done
                 "{case}: oversize turn id retained"
             );
             if case == "nextCursor" {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Ordering, not a sleep: the mock logs
+                // `page` before answering, and a wrongly-sent
+                // second page is awaited by the run loop —
+                // it would already be counted here (and the
+                // run would not have errored above).
                 let logged = std::fs::read_to_string(&log).unwrap_or_default();
                 assert_eq!(
                     logged.matches("page").count(),

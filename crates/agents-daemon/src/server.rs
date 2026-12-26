@@ -1078,6 +1078,8 @@ impl Daemon {
                 registry: registry.clone(),
                 notifications: Mutex::new(NotificationState::default()),
                 agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+                #[cfg(test)]
+                notification_entered: std::sync::atomic::AtomicUsize::new(0),
             })),
             Some(self.core.home().clone()),
         );
@@ -2547,6 +2549,12 @@ struct DaemonPluginHost {
     /// `host.agent.list` byte budget; tests inject a small
     /// one to prove the early stop without a 64 MiB listing.
     agent_list_byte_budget: usize,
+    /// Test-only count of notification dispatches entered,
+    /// so stale-generation tests condition-wait on the
+    /// dispatch queueing behind the session lock instead of
+    /// sleeping a fixed window.
+    #[cfg(test)]
+    notification_entered: std::sync::atomic::AtomicUsize,
 }
 
 impl DaemonPluginHost {
@@ -2562,6 +2570,8 @@ impl DaemonPluginHost {
             level,
             dedupe_key,
         } = parse_notification_params(plugin_id, params)?;
+        #[cfg(test)]
+        self.notification_entered.fetch_add(1, Ordering::SeqCst);
         // Collect recipients first: the registry and session
         // locks are the awaits a stop/restart/crash can land
         // behind, and nothing may commit (dedupe, rate, or
@@ -3081,6 +3091,8 @@ mod bind_policy_tests {
             registry: Arc::new(Mutex::new(HashMap::new())),
             notifications: Mutex::new(NotificationState::default()),
             agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+            #[cfg(test)]
+            notification_entered: std::sync::atomic::AtomicUsize::new(0),
         };
         let listed = host
             .handle("p", "host.agent.list", json!({}), validity.clone())
@@ -3122,6 +3134,8 @@ mod bind_policy_tests {
             registry: Arc::new(Mutex::new(HashMap::new())),
             notifications: Mutex::new(NotificationState::default()),
             agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+            #[cfg(test)]
+            notification_entered: std::sync::atomic::AtomicUsize::new(0),
         };
         let validity = agents_plugins::PluginGenerationValidity::from_predicate(|| true);
         let hostile = "h".repeat(100_000);
@@ -3263,6 +3277,8 @@ mod bind_policy_tests {
             registry,
             notifications: Mutex::new(NotificationState::default()),
             agent_list_byte_budget: MAX_HOST_AGENT_LIST_BYTES,
+            #[cfg(test)]
+            notification_entered: std::sync::atomic::AtomicUsize::new(0),
         });
         let params = json!({ "title": "Build done", "dedupeKey": "build-1" });
         let current = Arc::new(AtomicBool::new(true));
@@ -3281,7 +3297,16 @@ mod bind_policy_tests {
                     .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Dispatch entered and queues behind the held
+        // session lock; then the generation ends.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while host.notification_entered.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dispatch never entered"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         current.store(false, Ordering::SeqCst);
         drop(session_lock);
         let err = dispatch.await.unwrap().unwrap_err();
