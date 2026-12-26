@@ -1151,6 +1151,8 @@ impl Daemon {
             // host-link and plugin readers so JSON expansion
             // is bounded in total, not per surface.
             global_inbound: agents_core::parse_budget::shared_parse_budget(),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
 
         // One fan-out task: core events -> admitted, subscribed sockets.

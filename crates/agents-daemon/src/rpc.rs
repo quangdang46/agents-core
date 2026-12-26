@@ -1219,6 +1219,28 @@ pub const MAX_GLOBAL_LONG_RPCS: usize = 64;
 /// queue before clearing exposures or stopping terminally
 /// (see `agents_core::CommitGuard`).
 ///
+/// Test-only detached-commit counters, scoped per
+/// [`RpcContext`] (parallel tests each own a context, so
+/// counts never cross tests): `waiters` counts detached
+/// units that started, `claims` counts gate claim attempts
+/// inside them, `finished` counts detached units that ran
+/// to completion. Abort/flock tests condition-wait on these
+/// instead of fixed sleeps, which could abort before the
+/// unit queued (vacuous pass) or assert before the detached
+/// unit had its chance to (not) commit.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DetachedCommitCounters {
+    pub waiters: std::sync::atomic::AtomicUsize,
+    pub claims: std::sync::atomic::AtomicUsize,
+    pub finished: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static DETACHED_COUNTERS: Arc<DetachedCommitCounters>;
+}
+
 /// Handler-side guard: dropping it (handler return, abort, or
 /// disconnect) cancels a still-pending detached commit and is
 /// a no-op once the commit point was claimed.
@@ -1241,9 +1263,38 @@ where
     Fut: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    #[cfg(test)]
+    let counters = DETACHED_COUNTERS.try_with(|c| c.clone()).ok();
+    #[cfg(test)]
+    let gate = CommitGate::with_claim_hook(counters.as_ref().map(|counters| {
+        let counters = counters.clone();
+        Arc::new(move || {
+            counters
+                .claims
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }) as Arc<dyn Fn() + Send + Sync>
+    }));
+    #[cfg(not(test))]
     let gate = CommitGate::new();
     let _cancel_on_drop = CancelCommitOnDrop(gate.clone());
-    tokio::spawn(op(gate)).await
+    let op = op(gate);
+    tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(counters) = &counters {
+            counters
+                .waiters
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let result = op.await;
+        #[cfg(test)]
+        if let Some(counters) = &counters {
+            counters
+                .finished
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    })
+    .await
 }
 
 /// [`run_detached_commit`] with the epoch snapshot captured
@@ -1688,6 +1739,9 @@ pub struct RpcContext {
     /// Daemon-wide inbound parse/dispatch budget (see
     /// `MAX_GLOBAL_INBOUND_BYTES`).
     pub global_inbound: Arc<GlobalInbound>,
+    /// See [`DetachedCommitCounters`].
+    #[cfg(test)]
+    pub(crate) commit_counters: Arc<DetachedCommitCounters>,
 }
 
 /// Writer that refuses past `cap` bytes, so serializing a
@@ -6822,6 +6876,30 @@ async fn dispatch_admitted(
 }
 
 async fn dispatch_admitted_inner(
+    ctx: &RpcContext,
+    session: &Arc<Mutex<SessionState>>,
+    out: &Out,
+    msg_type: &str,
+    request_id: Option<&str>,
+    body: &Value,
+) {
+    // Test-only: scope this context's detached-commit
+    // counters so `run_detached_commit` units started by
+    // this dispatch report waiter/claim/finished counts.
+    #[cfg(test)]
+    {
+        return DETACHED_COUNTERS
+            .scope(
+                ctx.commit_counters.clone(),
+                dispatch_admitted_inner_impl(ctx, session, out, msg_type, request_id, body),
+            )
+            .await;
+    }
+    #[cfg(not(test))]
+    dispatch_admitted_inner_impl(ctx, session, out, msg_type, request_id, body).await
+}
+
+async fn dispatch_admitted_inner_impl(
     ctx: &RpcContext,
     session: &Arc<Mutex<SessionState>>,
     out: &Out,
@@ -12847,6 +12925,8 @@ mod bounds_tests {
                 global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
                 global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
                 global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+                #[cfg(test)]
+                commit_counters: Default::default(),
             }
         }
         // Assembled fake, shaped `id.secret` so the credential
@@ -13589,6 +13669,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let session = Arc::new(Mutex::new(SessionState::default()));
         let out = Out::channel(1 << 20).out;
@@ -13662,6 +13744,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let lock_path = agents_fs::file_lock::lock_path_for(&auth.store_path());
         let held = agents_fs::file_lock::FileLock::try_acquire(&lock_path)
@@ -13801,6 +13885,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let conn_id = Uuid::new_v4();
         let session = Arc::new(Mutex::new(SessionState {
@@ -13967,6 +14053,8 @@ mod bounds_tests {
                 global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
                 global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
                 global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+                #[cfg(test)]
+                commit_counters: Default::default(),
             }
         }
         async fn register(
@@ -14273,6 +14361,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let session = Arc::new(Mutex::new(SessionState {
             authenticated: true,
@@ -15019,6 +15109,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         // Held git endpoint: accept and keep the sockets open
         // without speaking the git protocol.
@@ -15343,6 +15435,8 @@ mod bounds_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(global_slots)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         }
     }
 
@@ -15424,21 +15518,38 @@ mod bounds_tests {
         let epoch = agents_core::AuthorityEpochSnapshot::capture(Arc::new(
             std::sync::atomic::AtomicU64::new(0),
         ));
-        let handler = tokio::spawn(run_detached_commit(move |gate| {
-            apply_daemon_config_update(
-                update_ctx,
-                json!({"agents": {"providers": {"claude": {"label": "Nope"}}}}),
-                gate,
-                epoch,
-            )
-        }));
-        // Let the detached task reach the lock wait.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let finished = counter(&ctx.commit_counters.finished);
+        let handler = tokio::spawn(DETACHED_COUNTERS.scope(
+            ctx.commit_counters.clone(),
+            run_detached_commit(move |gate| {
+                apply_daemon_config_update(
+                    update_ctx,
+                    json!({"agents": {"providers": {"claude": {"label": "Nope"}}}}),
+                    gate,
+                    epoch,
+                )
+            }),
+        ));
+        // The detached unit started and queues behind the
+        // lock (its claim is inside the flock past it).
+        wait_detached(
+            &ctx.commit_counters.waiters,
+            waiters,
+            "config update never queued",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(lock_guard);
-        // Give the detached task its chance to (not) commit.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The detached unit ran to completion: its claim
+        // refused, so nothing patched.
+        wait_detached(
+            &ctx.commit_counters.finished,
+            finished,
+            "config update never finished",
+        )
+        .await;
         let view = ctx.core.daemon_config_view_async().await.unwrap();
         assert!(
             view.config["agents"]["providers"]["claude"]["label"].is_null(),
@@ -15542,6 +15653,20 @@ mod bounds_tests {
             assert!(std::time::Instant::now() < deadline, "{what}");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// Condition-wait on a detached-commit counter passing
+    /// `baseline` (snapshot before spawning the handler).
+    async fn wait_detached(counter: &std::sync::atomic::AtomicUsize, baseline: usize, what: &str) {
+        wait_until(
+            || async { counter.load(std::sync::atomic::Ordering::SeqCst) > baseline },
+            what,
+        )
+        .await;
+    }
+
+    fn counter(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn wait_for_slots(ctx: &RpcContext, available: usize, inbound_used: usize) {
@@ -16151,6 +16276,8 @@ mod bounds_tests {
         let held =
             agents_fs::file_lock::FileLock::acquire(&lock_path, std::time::Duration::from_secs(1))
                 .unwrap();
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let finished = counter(&ctx.commit_counters.finished);
         let handler = {
             let (ctx, session) = (ctx.clone(), session.clone());
             let out = Out::channel(1 << 20).out;
@@ -16167,13 +16294,23 @@ mod bounds_tests {
                 .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_detached(
+            &ctx.commit_counters.waiters,
+            waiters,
+            "host.remove never queued",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        // Give the detached unit its chance to (not) commit:
-        // its claim inside the flock must refuse.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The detached unit finished: its claim inside the
+        // flock refused, so nothing removed.
+        wait_detached(
+            &ctx.commit_counters.finished,
+            finished,
+            "host.remove never finished",
+        )
+        .await;
         assert_eq!(
             ctx.hosts.list_async().await.unwrap().len(),
             1,
@@ -16608,32 +16745,60 @@ mod bounds_tests {
 
         // Workspace title aborted during the registry flock.
         let held = hold_workspace_flock(home.path());
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "workspace.title.set.request",
             json!({ "workspaceId": workspace.workspace_id, "title": "revoked" }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_detached(
+            &ctx.commit_counters.waiters,
+            waiters,
+            "detached unit queued",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.finished,
+            finished,
+            "detached unit finished",
+        )
+        .await;
         assert_eq!(ctx.core.list_workspaces(true).await[0].title, None);
 
         // Agent metadata aborted during the record flock.
         let held = hold_record_flock(&record_path);
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "agent.metadata.update.request",
             json!({ "agentId": record.id, "metadata": { "k": "v" } }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_detached(
+            &ctx.commit_counters.waiters,
+            waiters,
+            "detached unit queued",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.finished,
+            finished,
+            "detached unit finished",
+        )
+        .await;
         assert!(ctx
             .core
             .snapshot_async(&record.id)
@@ -16646,30 +16811,53 @@ mod bounds_tests {
         // Delete aborted during the record flock (pre-claim):
         // the agent survives.
         let held = hold_record_flock(&record_path);
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "agent.delete.request",
             json!({ "agentId": record.id }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_detached(
+            &ctx.commit_counters.waiters,
+            waiters,
+            "detached unit queued",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.finished,
+            finished,
+            "detached unit finished",
+        )
+        .await;
         assert!(ctx.core.snapshot_async(&record.id).await.is_some());
 
         // Mode post-claim abort: the claim precedes the
         // provider apply, the persist queues on the record
         // flock, and the detached unit still persists.
         let held = hold_record_flock(&record_path);
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "agent.mode.set.request",
             json!({ "agentId": record.id, "modeId": "plan" }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.claims,
+            claims,
+            "detached unit never claimed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
@@ -16690,13 +16878,22 @@ mod bounds_tests {
 
         // Model post-claim abort: same detached persist.
         let held = hold_record_flock(&record_path);
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "agent.model.set.request",
             json!({ "agentId": record.id, "modelId": "mock-9" }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.claims,
+            claims,
+            "detached unit never claimed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
@@ -16713,13 +16910,22 @@ mod bounds_tests {
         // teardown, the record save queues on the flock, and
         // the detached teardown still archives.
         let held = hold_record_flock(&record_path);
+        let waiters = counter(&ctx.commit_counters.waiters);
+        let claims = counter(&ctx.commit_counters.claims);
+        let finished = counter(&ctx.commit_counters.finished);
+        let _ = (waiters, claims, finished);
         let handler = spawn_rpc(
             &ctx,
             &session,
             "agent.archive.request",
             json!({ "agentId": record.id }),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_detached(
+            &ctx.commit_counters.claims,
+            claims,
+            "detached unit never claimed",
+        )
+        .await;
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(held);
@@ -16837,15 +17043,15 @@ mod bounds_tests {
             )
             .unwrap()
         };
-        async fn settle() {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
-
         // workspace.create aborted/evicted while the record
         // queues on the registry flock: no workspace.
         for abort in [true, false] {
             let session = fresh_session();
             let held = hold_workspace_flock(home.path());
+            let waiters = counter(&ctx.commit_counters.waiters);
+            let claims = counter(&ctx.commit_counters.claims);
+            let finished = counter(&ctx.commit_counters.finished);
+            let _ = (waiters, claims, finished);
             let handler = spawn_rpc(
                 &ctx,
                 &session,
@@ -16856,12 +17062,22 @@ mod bounds_tests {
                     "kind": "directory",
                 }),
             );
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            wait_detached(
+                &ctx.commit_counters.waiters,
+                waiters,
+                "detached unit queued",
+            )
+            .await;
             if abort {
                 handler.abort();
                 assert!(handler.await.unwrap_err().is_cancelled());
                 drop(held);
-                settle().await;
+                wait_detached(
+                    &ctx.commit_counters.finished,
+                    finished,
+                    "detached unit never finished",
+                )
+                .await;
             } else {
                 evict_session_state(&session).await;
                 drop(held);
@@ -16884,17 +17100,31 @@ mod bounds_tests {
                 std::time::Duration::from_secs(1),
             )
             .unwrap();
+            let waiters = counter(&ctx.commit_counters.waiters);
+            let claims = counter(&ctx.commit_counters.claims);
+            let finished = counter(&ctx.commit_counters.finished);
+            let _ = (waiters, claims, finished);
             let handler = spawn_rpc(
                 &ctx,
                 &session,
                 "workspace.archive.request",
                 json!({ "workspaceId": workspace.workspace_id }),
             );
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            wait_detached(
+                &ctx.commit_counters.waiters,
+                waiters,
+                "detached unit queued",
+            )
+            .await;
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
             drop(held);
-            settle().await;
+            wait_detached(
+                &ctx.commit_counters.finished,
+                finished,
+                "detached unit never finished",
+            )
+            .await;
             assert!(!ctx.core.list_workspaces(true).await[0].is_archived());
             assert!(
                 ctx.core
@@ -16915,13 +17145,22 @@ mod bounds_tests {
         {
             let session = fresh_session();
             let held = hold_workspace_flock(home.path());
+            let waiters = counter(&ctx.commit_counters.waiters);
+            let claims = counter(&ctx.commit_counters.claims);
+            let finished = counter(&ctx.commit_counters.finished);
+            let _ = (waiters, claims, finished);
             let handler = spawn_rpc(
                 &ctx,
                 &session,
                 "workspace.archive.request",
                 json!({ "workspaceId": workspace.workspace_id }),
             );
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            wait_detached(
+                &ctx.commit_counters.claims,
+                claims,
+                "detached unit never claimed",
+            )
+            .await;
             evict_session_state(&session).await;
             drop(held);
             handler.await.unwrap();
@@ -16964,18 +17203,32 @@ mod bounds_tests {
         ] {
             let session = fresh_session();
             let held = hold_workspace_flock(home.path());
+            let waiters = counter(&ctx.commit_counters.waiters);
+            let claims = counter(&ctx.commit_counters.claims);
+            let finished = counter(&ctx.commit_counters.finished);
+            let _ = (waiters, claims, finished);
             let handler = spawn_rpc(
                 &ctx,
                 &session,
                 msg_type,
                 json!({ "workspaceId": workspace.workspace_id }),
             );
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            wait_detached(
+                &ctx.commit_counters.waiters,
+                waiters,
+                "detached unit queued",
+            )
+            .await;
             if abort {
                 handler.abort();
                 assert!(handler.await.unwrap_err().is_cancelled());
                 drop(held);
-                settle().await;
+                wait_detached(
+                    &ctx.commit_counters.finished,
+                    finished,
+                    "detached unit never finished",
+                )
+                .await;
             } else {
                 evict_session_state(&session).await;
                 drop(held);
@@ -17058,6 +17311,10 @@ mod bounds_tests {
             let root = home.path().join("worktrees").join(slug);
             let session = fresh_session();
             let held = hold_workspace_flock(home.path());
+            let waiters = counter(&ctx.commit_counters.waiters);
+            let claims = counter(&ctx.commit_counters.claims);
+            let finished = counter(&ctx.commit_counters.finished);
+            let _ = (waiters, claims, finished);
             let handler = spawn_rpc(
                 &ctx,
                 &session,
@@ -18196,6 +18453,8 @@ mod hostlink_daemon_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         async fn dispatch(ctx: &RpcContext, permissions: &[&str], body: Value) -> Value {
             let session = Arc::new(Mutex::new(SessionState {
@@ -18322,6 +18581,8 @@ mod hostlink_daemon_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let session = Arc::new(Mutex::new(SessionState {
             authenticated: true,
@@ -18409,6 +18670,8 @@ mod hostlink_daemon_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let producer = "route:principal-a:server-a:producer-a".to_string();
         let session = Arc::new(Mutex::new(SessionState {
@@ -18599,6 +18862,8 @@ mod hostlink_daemon_tests {
             global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
             global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
             global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+            #[cfg(test)]
+            commit_counters: Default::default(),
         };
         let session = Arc::new(Mutex::new(SessionState {
             authenticated: true,

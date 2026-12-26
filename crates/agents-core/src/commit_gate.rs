@@ -53,25 +53,48 @@ enum CommitPhase {
 /// whatever lock/flock serializes the durable write.
 pub struct CommitGate {
     phase: Mutex<CommitPhase>,
+    /// Optional claim-attempt observer. The daemon's tests
+    /// attach one (via `run_detached_commit`) so abort-timing
+    /// tests can condition-wait on a claim actually being
+    /// attempted instead of sleeping a fixed window that can
+    /// pass vacuously; production gates carry `None`.
+    on_claim: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CommitGate {
     pub fn new() -> Arc<Self> {
+        Self::with_claim_hook(None)
+    }
+
+    /// [`Self::new`] with a claim-attempt observer (see the
+    /// `on_claim` field).
+    pub fn with_claim_hook(on_claim: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(CommitGate {
             phase: Mutex::new(CommitPhase::Pending),
+            on_claim,
         })
+    }
+
+    fn note_claim_attempt(&self) {
+        if let Some(hook) = &self.on_claim {
+            hook();
+        }
     }
 
     /// Claim the commit point. `false` when the handler was
     /// aborted before the commit point: nothing may commit.
     pub fn claim(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        if *phase == CommitPhase::Pending {
-            *phase = CommitPhase::Committing;
-            true
-        } else {
-            false
-        }
+        let claimed = {
+            let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            if *phase == CommitPhase::Pending {
+                *phase = CommitPhase::Committing;
+                true
+            } else {
+                false
+            }
+        };
+        self.note_claim_attempt();
+        claimed
     }
 
     /// Claim for a [`CommitGuard`]: the first claim moves
@@ -81,15 +104,19 @@ impl CommitGate {
     /// unit whose session was evicted between commit
     /// points). `false` only when cancelled before any claim.
     fn claim_or_check(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
-        match *phase {
-            CommitPhase::Pending => {
-                *phase = CommitPhase::Committing;
-                true
+        let claimed = {
+            let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            match *phase {
+                CommitPhase::Pending => {
+                    *phase = CommitPhase::Committing;
+                    true
+                }
+                CommitPhase::Committing => true,
+                CommitPhase::Cancelled => false,
             }
-            CommitPhase::Committing => true,
-            CommitPhase::Cancelled => false,
-        }
+        };
+        self.note_claim_attempt();
+        claimed
     }
 
     fn is_cancelled(&self) -> bool {
