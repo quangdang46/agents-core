@@ -6,6 +6,43 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 77 (2026-12-26, 8 units + docs, stacked on main
+  `649578e` PR #932; loop 76 merged PR #924-#932):
+  workspace labels.set dedupes with a borrowed HashSet
+  in the RPC and a key-to-display HashMap in core
+  (error precedence and order preserved, no quadratic
+  pair scan or per-name catalog key recomputation);
+  password-set and hello password candidates pre-cap
+  borrowed by length (env exact length, else 72-byte
+  bcrypt bound) with missing/wrong-type/managed_by_env/
+  oversize/current-required/limiter-then-incorrect
+  precedence and failure recording preserved; RPC id
+  fields (agent/workspace/schedule/registration/
+  message/plugin and kin) cap borrowed at 256 bytes via
+  req_str_capped, provider/mode at the 8 KiB core bound,
+  pairing code at its existing 4096; forge gate
+  validates borrowed and forge handlers cap repo/host/
+  title/body/comment/method/cwd at the forge constants;
+  SQLite unknown-type rows warn sanitized once plus an
+  aggregate summary, mirroring JSONL; ACP config-option
+  flatten charges the retained budget before cloning
+  (retained set/order preserved, over-budget valid
+  entries still count toward 512) and caps visited
+  entries at 8192; CLI display_field caps at 8192 bytes
+  plus truncation marker (display_text uncapped) and
+  plugin install/hook eprintln and error echoes
+  sanitize untrusted ids/refs/paths/keys; Rust CI
+  triggers on README/SECURITY/PORTING with a guard test,
+  and manifest requirements parse borrowed, trimmed and
+  capped at 256 bytes, unknown keys refused without
+  echo, ranges still not enforced. Tests 2247 passed /
+  0 failed / 2 ignored measured full workspace at code
+  head `75addf6` before docs; fmt CI 35-crate list clean
+  every branch, clippy `--workspace --all-targets
+  -D warnings` clean at head. Backlog: provider
+  overrides select_nth, JSONL wholeTurns window (owner
+  confirmation), registry scan cap (owner), remaining
+  provider/daemon sleep clusters, owner list unchanged.
 - Loop 76 (2026-12-26, 8 units + docs, stacked on main
   `8823a71` PR #923; loop 75 merged PR #915-#923):
   hostname pattern list bounded (256 entries, 253 bytes
