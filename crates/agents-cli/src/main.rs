@@ -10320,6 +10320,17 @@ mod cli_doc_tests {
         // glossary/docker/schedule/OpenCode claims stay.
         let rust_yml = include_str!("../../../.github/workflows/rust.yml");
         assert_eq!(rust_yml.matches("- \"docs/**\"").count(), 2);
+        // Root docs the drift tests pin must trigger the
+        // workflow on both push and pull_request, or a
+        // README/SECURITY/PORTING-only change merges
+        // without the tests that read them ever running.
+        for path in ["README.md", "SECURITY.md", "PORTING.md"] {
+            assert_eq!(
+                rust_yml.matches(&format!("- \"{path}\"")).count(),
+                2,
+                "rust.yml trigger for {path}"
+            );
+        }
         let glossary = include_str!("../../../docs/glossary.md");
         assert!(!glossary.contains("source.kind"));
         assert!(glossary.contains("`workspace.create.request` `kind` field"));

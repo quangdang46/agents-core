@@ -60,6 +60,10 @@ pub const MAX_MANIFEST_PERMISSION_ENTRY_BYTES: usize = 128;
 pub const MAX_MANIFEST_ICON_BYTES: usize = 2048;
 /// Cap on manifest `build` commands.
 pub const MAX_MANIFEST_BUILD_COMMANDS: usize = 16;
+/// Cap on one manifest `requirements` value, in bytes
+/// after trimming. A version range is a short string;
+/// anything longer is planted bulk in a retained manifest.
+pub const MAX_MANIFEST_REQUIREMENT_BYTES: usize = 256;
 
 /// A plugin id: lowercase, starts with a letter, letters/digits/dashes,
 /// at most [`MAX_PLUGIN_ID_CHARS`] chars.
@@ -412,6 +416,53 @@ fn trimmed_non_empty(value: &Value) -> Option<String> {
     }
 }
 
+/// Parse manifest `requirements` borrowed: strict keys
+/// (`agents-core`, legacy alias `paseo`, `app`), values
+/// trimmed and capped, `null` absent. Unknown keys refuse
+/// without echoing the key — the serde derive echoed it
+/// unbounded into the error, and cloned the whole object
+/// to do so. The declared ranges are not enforced
+/// against this build's version; this only bounds the
+/// retained shape.
+fn parse_plugin_requirements(value: &Value) -> Result<PluginRequirements, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "plugin manifest: 'requirements' must be an object".to_string())?;
+    let mut parsed = PluginRequirements::default();
+    let mut seen_core = false;
+    for (key, raw) in obj {
+        let slot = match key.as_str() {
+            "agents-core" | "paseo" => {
+                if seen_core {
+                    return Err(
+                        "plugin manifest: 'requirements' sets the core requirement twice"
+                            .to_string(),
+                    );
+                }
+                seen_core = true;
+                &mut parsed.agents
+            }
+            "app" => &mut parsed.app,
+            _ => return Err("plugin manifest: 'requirements' has an unknown key".to_string()),
+        };
+        if raw.is_null() {
+            continue;
+        }
+        let field = if key == "app" { "app" } else { "agents-core" };
+        let trimmed = raw
+            .as_str()
+            .map(js_trim)
+            .filter(|text| !text.is_empty() && text.len() <= MAX_MANIFEST_REQUIREMENT_BYTES);
+        let Some(trimmed) = trimmed else {
+            return Err(format!(
+                "plugin manifest: 'requirements.{field}' must be a non-empty string of at most {MAX_MANIFEST_REQUIREMENT_BYTES} bytes"
+            ));
+        };
+        *slot = Some(trimmed.to_string());
+    }
+    Ok(parsed)
+}
+
 /// Validate a parsed manifest value against the TS zod rules and return the
 /// normalized manifest (trimmed strings, as zod's `.trim()` produces).
 /// Unknown top-level keys are ignored (the TS schema is not strict there);
@@ -521,9 +572,7 @@ pub fn validate_plugin_manifest(value: &Value) -> Result<PluginManifest, String>
     }
 
     if let Some(reqs) = obj.get("requirements") {
-        let parsed: PluginRequirements = serde_json::from_value(reqs.clone())
-            .map_err(|e| format!("plugin manifest: invalid 'requirements': {e}"))?;
-        manifest.requirements = Some(parsed);
+        manifest.requirements = Some(parse_plugin_requirements(reqs)?);
     }
 
     if let Some(build) = obj.get("build") {
@@ -762,6 +811,49 @@ mod tests {
         ] {
             assert!(parse_plugin_manifest(raw).is_err(), "should reject: {raw}");
         }
+    }
+
+    #[test]
+    fn manifest_requirements_trimmed_capped_no_key_echo() {
+        // Trimmed storage, alias parity, null absent.
+        let manifest = parse_plugin_manifest(
+            r#"{"id":"ok","requirements":{"paseo":"  >=0.18  ","app":null}}"#,
+        )
+        .unwrap();
+        let reqs = manifest.requirements.unwrap();
+        assert_eq!(reqs.agents.as_deref(), Some(">=0.18"));
+        assert_eq!(reqs.app, None);
+        let manifest =
+            parse_plugin_manifest(r#"{"id":"ok","requirements":{"agents-core":">=1"}}"#).unwrap();
+        assert_eq!(
+            manifest.requirements.unwrap().agents.as_deref(),
+            Some(">=1")
+        );
+        // At cap passes, over cap / blank / wrong type /
+        // non-object / duplicate alias refuse.
+        let at_cap = "x".repeat(MAX_MANIFEST_REQUIREMENT_BYTES);
+        assert!(
+            validate_plugin_manifest(&json!({"id": "ok", "requirements": {"app": at_cap}})).is_ok()
+        );
+        for value in [
+            json!({"id": "ok", "requirements": {"app": "x".repeat(MAX_MANIFEST_REQUIREMENT_BYTES + 1)}}),
+            json!({"id": "ok", "requirements": {"app": "   "}}),
+            json!({"id": "ok", "requirements": {"app": 42}}),
+            json!({"id": "ok", "requirements": ">=1"}),
+            json!({"id": "ok", "requirements": {"agents-core": ">=1", "paseo": ">=2"}}),
+            json!({"id": "ok", "requirements": {"agents-core": null, "paseo": ">=2"}}),
+        ] {
+            assert!(validate_plugin_manifest(&value).is_err(), "{value}");
+        }
+        // Unknown keys refuse without echoing the key,
+        // however hostile or long it is.
+        let hostile_key = format!("evil\u{1b}\r\n{}", "k".repeat(100_000));
+        let mut reqs = serde_json::Map::new();
+        reqs.insert(hostile_key, json!(true));
+        let err = validate_plugin_manifest(&json!({"id": "ok", "requirements": reqs})).unwrap_err();
+        assert!(!err.contains('\u{1b}') && !err.contains('\r'), "{err}");
+        assert!(err.len() < 200, "key echoed: {}", err.len());
+        assert!(err.contains("unknown key"), "{err}");
     }
 
     #[test]
