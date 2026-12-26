@@ -6562,7 +6562,8 @@ fn validate_declared_name(plugin_id: &str, field: &str, name: &str) -> Result<()
         return Err(invalid_declaration(
             plugin_id,
             format!(
-                "{field} '{name}' must be 1..={MAX_DECLARED_NAME_CHARS} chars of [A-Za-z0-9._-], starting alphanumeric"
+                "{field} '{}' must be 1..={MAX_DECLARED_NAME_CHARS} chars of [A-Za-z0-9._-], starting alphanumeric",
+                echo_capped(name)
             ),
         ));
     }
@@ -6637,20 +6638,27 @@ fn validate_required_permissions(
         if !agents_host::session_authorization::is_daemon_permission(permission) {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("{field}.requiredPermissions names unknown permission '{permission}'"),
+                format!(
+                    "{field}.requiredPermissions names unknown permission '{}'",
+                    echo_capped(permission)
+                ),
             ));
         }
         if !seen.insert(permission) {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("{field}.requiredPermissions lists '{permission}' twice"),
+                format!(
+                    "{field}.requiredPermissions lists '{}' twice",
+                    echo_capped(permission)
+                ),
             ));
         }
         if !requested.contains(permission) {
             return Err(invalid_declaration(
                 plugin_id,
                 format!(
-                    "{field}.requiredPermissions '{permission}' is not requested in the manifest"
+                    "{field}.requiredPermissions '{}' is not requested in the manifest",
+                    echo_capped(permission)
                 ),
             ));
         }
@@ -6684,7 +6692,10 @@ fn parse_name_list(plugin_id: &str, value: &Value, field: &str, cap: usize) -> R
         let Some(name) = item.as_str() else {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("{field} entry {item} is not a string"),
+                format!(
+                    "{field} entry is not a string, got {}",
+                    json_type_name(item)
+                ),
             ));
         };
         validate_declared_name(plugin_id, field, name)?;
@@ -6714,7 +6725,10 @@ fn reject_null_fields(plugin_id: &str, field: &str, entry: &Value) -> Result<()>
         if value.is_null() {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("{field}.{key} must not be null; omit the field instead"),
+                format!(
+                    "{field}.{} must not be null; omit the field instead",
+                    echo_capped(key)
+                ),
             ));
         }
     }
@@ -6753,7 +6767,13 @@ fn parse_declaration_collection<T: DeserializeOwned>(
         // so the entry tree is read in place instead of
         // cloned whole (inputSchema included) per entry.
         let parsed: T = T::deserialize(item).map_err(|e| {
-            invalid_declaration(plugin_id, format!("{field}[{index}] is invalid: {e}"))
+            invalid_declaration(
+                plugin_id,
+                format!(
+                    "{field}[{index}] is invalid: {}",
+                    echo_capped(&e.to_string())
+                ),
+            )
         })?;
         out.push(parsed);
     }
@@ -6770,7 +6790,7 @@ fn check_unique_ids<'a>(
         if !seen.insert(id) {
             return Err(invalid_declaration(
                 plugin_id,
-                format!("{field} declares duplicate id '{id}'"),
+                format!("{field} declares duplicate id '{}'", echo_capped(id)),
             ));
         }
     }
@@ -6842,7 +6862,10 @@ fn validate_tool_input_schema(plugin_id: &str, field: &str, schema: &Value) -> R
             let Some(property) = property.as_object() else {
                 return Err(invalid_declaration(
                     plugin_id,
-                    format!("{field}.inputSchema.properties.'{name}' must be an object"),
+                    format!(
+                        "{field}.inputSchema.properties.'{}' must be an object",
+                        echo_capped(name)
+                    ),
                 ));
             };
             if let Some(declared) = property.get("type") {
@@ -6856,7 +6879,8 @@ fn validate_tool_input_schema(plugin_id: &str, field: &str, schema: &Value) -> R
                     return Err(invalid_declaration(
                         plugin_id,
                         format!(
-                            "{field}.inputSchema.properties.'{name}'.type must be one of {} (or an array of them, listed once)",
+                            "{field}.inputSchema.properties.'{}'.type must be one of {} (or an array of them, listed once)",
+                            echo_capped(name),
                             KNOWN_JSON_TYPES.join(", ")
                         ),
                     ));
@@ -6881,7 +6905,10 @@ fn validate_tool_input_schema(plugin_id: &str, field: &str, schema: &Value) -> R
                 if !seen.insert(name) {
                     return Err(invalid_declaration(
                         plugin_id,
-                        format!("{field}.inputSchema.required lists '{name}' twice"),
+                        format!(
+                            "{field}.inputSchema.required lists '{}' twice",
+                            echo_capped(name)
+                        ),
                     ));
                 }
                 names.push(name);
@@ -6903,7 +6930,8 @@ fn validate_tool_input_schema(plugin_id: &str, field: &str, schema: &Value) -> R
                 return Err(invalid_declaration(
                     plugin_id,
                     format!(
-                        "{field}.inputSchema.required '{name}' is not in properties but additionalProperties is false"
+                        "{field}.inputSchema.required '{}' is not in properties but additionalProperties is false",
+                        echo_capped(name)
                     ),
                 ));
             }
@@ -7266,7 +7294,13 @@ fn parse_initialize_declarations(
             reject_null_fields(plugin_id, "worktreeManager", entry)?;
             let manager: PluginWorktreeManager = PluginWorktreeManager::deserialize(entry)
                 .map_err(|e| {
-                    invalid_declaration(plugin_id, format!("worktreeManager is invalid: {e}"))
+                    invalid_declaration(
+                        plugin_id,
+                        format!(
+                            "worktreeManager is invalid: {}",
+                            echo_capped(&e.to_string())
+                        ),
+                    )
                 })?;
             validate_required_permissions(
                 plugin_id,
@@ -12293,6 +12327,92 @@ for line in sys.stdin:
         // A non-object result is invalid, not an empty declaration set.
         for value in [json!([]), json!("x"), Value::Null] {
             assert!(parse_declared(&value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn initialize_declaration_errors_bound_huge_names() {
+        // Every declaration error that echoes a
+        // plugin-supplied name/key (or a serde error naming
+        // one) caps the echo at 256 bytes: a 10k-char name
+        // must not come back whole in the startup error.
+        // The non-string name-list entry reports its JSON
+        // type instead of the value at all.
+        let huge = "x".repeat(10_000);
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut case = |label: &'static str, mutate: &dyn Fn(&mut Value)| {
+            let mut value = valid_declarations();
+            mutate(&mut value);
+            cases.push((label, value));
+        };
+        case("declared name", &|v| {
+            v["tools"][0]["name"] = json!(huge.clone())
+        });
+        case("unknown permission", &|v| {
+            v["tools"][0]["requiredPermissions"] = json!([huge.clone()])
+        });
+        case("name-list non-string entry", &|v| {
+            v["capabilities"] = json!([[huge.clone()]])
+        });
+        case("null field key", &|v| {
+            v["tools"][0][huge.clone()] = Value::Null
+        });
+        case("duplicate id", &|v| {
+            v["tools"] = json!([
+                {"name": huge.clone(), "requiredPermissions": []},
+                {"name": huge.clone(), "requiredPermissions": []}
+            ])
+        });
+        case("schema property non-object", &|v| {
+            v["tools"][0]["inputSchema"] =
+                json!({"type": "object", "properties": {huge.clone(): "string"}})
+        });
+        case("schema property bad type", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "properties": {huge.clone(): {"type": "str"}}
+            })
+        });
+        case("schema required duplicate", &|v| {
+            v["tools"][0]["inputSchema"] =
+                json!({"type": "object", "required": [huge.clone(), huge.clone()]})
+        });
+        case("schema required not in properties", &|v| {
+            v["tools"][0]["inputSchema"] = json!({
+                "type": "object",
+                "properties": {},
+                "required": [huge.clone()],
+                "additionalProperties": false
+            })
+        });
+        case("collection serde error", &|v| {
+            v["tools"][0][huge.clone()] = json!(1)
+        });
+        case("worktreeManager serde error", &|v| {
+            v["worktreeManager"][huge.clone()] = json!(1)
+        });
+
+        for (label, value) in &cases {
+            let err = parse_declared(value)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: invalid declarations parsed successfully"));
+            let message = err.to_string();
+            assert!(
+                !message.contains(&huge),
+                "{label}: error echoes the whole huge name ({} bytes)",
+                message.len()
+            );
+            assert!(
+                message.len() < 1_000,
+                "{label}: error is {} bytes, not bounded: {message}",
+                message.len()
+            );
+            if *label == "name-list non-string entry" {
+                assert!(
+                    message.contains("got array"),
+                    "{label}: type name reported instead of value: {message}"
+                );
+            }
         }
     }
 
