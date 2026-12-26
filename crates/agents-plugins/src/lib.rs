@@ -649,6 +649,38 @@ pub struct PluginInfo {
     pub last_error: Option<String>,
 }
 
+/// Borrowed [`PluginInfo`] view with the identical wire
+/// shape: a bounded listing (`plugin.list` through
+/// BoundedRows) measures this view against the remaining
+/// budget before materializing anything, so a row that
+/// cannot fit refuses without cloning every declaration
+/// into a `PluginInfo` and then a `Value` tree. Only the
+/// directory display string and the sorted grant list are
+/// built; declarations are slices of the retained set.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfoView<'a> {
+    pub id: &'a str,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub directory: String,
+    pub status: PluginStatus,
+    pub granted_permissions: Vec<&'a str>,
+    pub tools: &'a [PluginToolDefinition],
+    pub hooks: &'a [String],
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub usage_sources: &'a [PluginUsageSource],
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub tunnel_providers: &'a [PluginTunnelProvider],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_manager: Option<&'a PluginWorktreeManager>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub providers: &'a [PluginProviderContribution],
+    pub restart_count: u64,
+    pub malformed_lines: u64,
+    pub last_error: Option<&'a str>,
+}
+
 pub const MAX_PLUGIN_SETTINGS_BYTES: usize = 64 * 1024;
 
 /// Why rendering a capped pretty document failed: the
@@ -3364,6 +3396,48 @@ impl PluginManager {
         }
     }
 
+    /// Borrowed-view form of [`Self::visit_infos`]: the
+    /// visitor measures/serializes each
+    /// [`PluginInfoView`] in place (under the process's
+    /// inner lock, so the declarations cannot change
+    /// mid-measure) and stops by returning false. A
+    /// bounded caller pre-checks the remaining budget on
+    /// the view and only materializes a `Value` for rows
+    /// that fit.
+    pub async fn visit_info_views(&self, mut visit: impl FnMut(&PluginInfoView<'_>) -> bool) {
+        let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
+        processes.sort_by(|a, b| a.id.cmp(&b.id));
+        for process in processes {
+            process.refresh_status().await;
+            let inner = process.inner.lock().await;
+            let mut granted: Vec<&str> = process.granted.iter().map(String::as_str).collect();
+            granted.sort_unstable();
+            let view = PluginInfoView {
+                id: &process.id,
+                name: process.manifest.as_ref().and_then(|m| m.name.as_deref()),
+                description: process
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.description.as_deref()),
+                directory: process.directory.display().to_string(),
+                status: inner.status,
+                granted_permissions: granted,
+                tools: &inner.declarations.tools,
+                hooks: &inner.declarations.hooks,
+                usage_sources: &inner.declarations.usage_sources,
+                tunnel_providers: &inner.declarations.tunnel_providers,
+                worktree_manager: inner.declarations.worktree_manager.as_ref(),
+                providers: &inner.declarations.providers,
+                restart_count: process.restart_count.load(Ordering::SeqCst),
+                malformed_lines: inner.malformed_lines,
+                last_error: inner.last_error.as_deref(),
+            };
+            if !visit(&view) {
+                break;
+            }
+        }
+    }
+
     pub async fn logs(&self, id: &str) -> Result<Vec<String>> {
         let p = self.get(id).await?;
         let lines = p.logs.lock().unwrap().lines.iter().cloned().collect();
@@ -3799,7 +3873,12 @@ impl PluginManager {
         // reshuffled reports (and check side effects) per process.
         let mut processes: Vec<_> = self.plugins.lock().await.values().cloned().collect();
         processes.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut targets: Vec<(String, String)> = Vec::new();
+        // Targets carry the process handle (plugin id
+        // borrowed from it) plus the source id: cloning
+        // every usage-source declaration just to read its
+        // id, then cloning both ids per check and again
+        // for the budget closure, was pure listing churn.
+        let mut targets: Vec<(Arc<PluginProcess>, String)> = Vec::new();
         for process in processes {
             // Reap-check first: a leader that exited while a
             // grandchild holds stdout open still reads `Running`
@@ -3810,37 +3889,39 @@ impl PluginManager {
             if process.terminal.load(Ordering::SeqCst) {
                 continue;
             }
-            let mut sources = {
+            let mut source_ids: Vec<String> = {
                 let inner = process.inner.lock().await;
-                match status {
-                    PluginStatus::Running => inner.declarations.usage_sources.clone(),
+                let sources = match status {
+                    PluginStatus::Running => &inner.declarations.usage_sources,
                     PluginStatus::Crashed | PluginStatus::Failed => match &inner.last_known {
-                        Some(last_known) => last_known.usage_sources.clone(),
+                        Some(last_known) => &last_known.usage_sources,
                         None => continue,
                     },
                     PluginStatus::Stopped => continue,
-                }
+                };
+                sources.iter().map(|source| source.id.clone()).collect()
             };
-            sources.sort_by(|a, b| a.id.cmp(&b.id));
-            for source in sources {
-                targets.push((process.id.clone(), source.id));
+            source_ids.sort_unstable();
+            for source_id in source_ids {
+                targets.push((process.clone(), source_id));
             }
         }
         // Bounded concurrency, order preserved by slot. Each
-        // future owns its ids; it is not polled (so it cannot
-        // authorize, respawn, or write) until a slot frees.
+        // future borrows its ids from `targets`; it is not
+        // polled (so it cannot authorize, respawn, or
+        // write) until a slot frees.
         // The bool marks a successful report (a report may
         // itself carry an `error` key): only reports are
         // charged against the aggregate retained budget.
         let checks: Vec<_> = targets
             .iter()
-            .map(|(plugin_id, source_id)| {
-                let plugin_id = plugin_id.clone();
-                let source_id = source_id.clone();
+            .map(|(process, source_id)| {
+                let plugin_id = process.id.as_str();
+                let source_id = source_id.as_str();
                 let authority = authority.clone();
                 async move {
                     match self
-                        .check_usage_gated(&plugin_id, &source_id, caller_permissions, authority)
+                        .check_usage_gated(plugin_id, source_id, caller_permissions, authority)
                         .await
                     {
                         Ok(report) => (report, true),
@@ -3864,20 +3945,20 @@ impl PluginManager {
         // the listing accumulates at most the budget plus
         // the bounded in-flight reports — never one 1 MiB
         // report per source across every plugin.
-        let budget_targets = targets.clone();
         let mut retained_bytes = 0usize;
         let results = run_bounded_until(
             checks,
             MAX_CONCURRENT_USAGE_CHECKS,
             Some(deadline),
-            move |slot, (value, is_report)| {
+            |slot, (value, is_report)| {
                 if !is_report {
                     return (value, false);
                 }
                 let remaining = MAX_PLUGIN_USAGE_LIST_RETAINED_BYTES - retained_bytes;
                 let charged = agents_core::retained_len_capped(&value, remaining);
                 if charged > remaining {
-                    let (plugin_id, source_id) = &budget_targets[slot];
+                    let (process, source_id) = &targets[slot];
+                    let plugin_id = process.id.as_str();
                     return (
                         json!({
                             "pluginId": plugin_id,
@@ -3899,10 +3980,10 @@ impl PluginManager {
         targets
             .into_iter()
             .zip(results)
-            .map(|((plugin_id, source_id), result)| {
+            .map(|((process, source_id), result)| {
                 result.map(|(value, _is_report)| value).unwrap_or_else(|| {
                     json!({
-                        "pluginId": plugin_id,
+                        "pluginId": process.id,
                         "sourceId": source_id,
                         "error": format!(
                             "usage check timed out: list deadline ({}ms) exceeded",
@@ -9079,6 +9160,30 @@ for line in sys.stdin:
             to_string_pretty_capped(&value, rendered.len() - 1),
             Err(PrettyRenderError::OverCap)
         ));
+    }
+
+    #[tokio::test]
+    async fn info_view_matches_info_wire_shape() {
+        // The borrowed listing view must serialize byte-
+        // identically to the owned PluginInfo, or the
+        // BoundedRows pre-check would price a different row
+        // than the one materialized.
+        let dir = write_plugin("echo", &["workspace.read"]);
+        let manager = PluginManager::new(None, None);
+        manager.start_plugin(dir.path(), None).await.unwrap();
+        let infos = manager.list().await;
+        let mut views = Vec::new();
+        manager
+            .visit_info_views(|view| {
+                views.push(serde_json::to_value(view).unwrap());
+                true
+            })
+            .await;
+        assert_eq!(views.len(), infos.len());
+        for (view, info) in views.iter().zip(&infos) {
+            assert_eq!(*view, serde_json::to_value(info).unwrap());
+        }
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]
