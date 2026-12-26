@@ -4533,7 +4533,7 @@ fn password_identity(epoch_digest: Option<String>) -> Authenticated {
 /// `None` and waits as before.
 async fn verify_password_limited(
     ctx: &RpcContext,
-    candidate: String,
+    candidate: Option<String>,
     peer_ip: Option<std::net::IpAddr>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(bool, Option<String>), ()> {
@@ -4552,7 +4552,16 @@ async fn verify_password_limited(
     // concurrency cap and the backoff alike.
     let (ok, epoch) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (ok, epoch) = auth.verify_password_with_epoch(&candidate);
+        // `None` is a borrowed-length known-incorrect
+        // candidate (see `password_candidate`): it still
+        // took the limiter above and records its failure
+        // below, in the same order as a verified miss, but
+        // no frame-sized string was cloned to reach here
+        // and no bcrypt runs for it.
+        let (ok, epoch) = match &candidate {
+            Some(candidate) => auth.verify_password_with_epoch(candidate),
+            None => (false, auth.password_epoch()),
+        };
         // Rotation race: password changed/removed while
         // bcrypt verified — the proof is stale, do not
         // admit on it (and record it as the failure it is).
@@ -4572,6 +4581,17 @@ async fn verify_password_limited(
     // old digest, so the tick evicts it instead of the
     // session silently adopting the new epoch unproved.
     Ok((ok, crate::auth::AuthManager::digest_password_epoch(&epoch)))
+}
+
+/// Borrowed pre-cap for a password candidate: clone only
+/// a length that could match (env exact length, else the
+/// 72-byte bcrypt bound); anything else is the
+/// known-incorrect `None` [`verify_password_limited`]
+/// still throttles and records.
+fn password_candidate(ctx: &RpcContext, candidate: &str) -> Option<String> {
+    ctx.auth
+        .password_candidate_len_could_match(candidate.len())
+        .then(|| candidate.to_string())
 }
 
 async fn session_peer_ip(session: &Arc<Mutex<SessionState>>) -> Option<std::net::IpAddr> {
@@ -4898,7 +4918,7 @@ async fn handle_hello(
             };
             match verify_password_limited(
                 ctx,
-                password.to_string(),
+                password_candidate(ctx, password),
                 session_peer_ip(session).await,
                 session_limiter_deadline(session).await,
             )
@@ -5039,7 +5059,9 @@ async fn handle_hello(
                 BearerCredentialStep::PasswordFallback => {
                     match verify_password_limited(
                         ctx,
-                        token,
+                        ctx.auth
+                            .password_candidate_len_could_match(token.len())
+                            .then_some(token),
                         session_peer_ip(session).await,
                         session_limiter_deadline(session).await,
                     )
@@ -5746,9 +5768,14 @@ async fn handle_password_set(
         );
         return;
     };
-    let new_password: Option<String> = match password_value {
+    // Borrowed until the caps below pass: a frame-sized
+    // new password must not clone before `managed_by_env`
+    // or the 72-byte check refuses it. Error precedence is
+    // unchanged: missing, then wrong type, then
+    // managed_by_env, then empty/oversize.
+    let new_password: Option<&str> = match password_value {
         Value::Null => None,
-        Value::String(p) => Some(p.clone()),
+        Value::String(p) => Some(p.as_str()),
         _ => {
             err(
                 out,
@@ -5768,7 +5795,7 @@ async fn handle_password_set(
         );
         return;
     }
-    if let Some(p) = &new_password {
+    if let Some(p) = new_password {
         if p.is_empty() || p.len() > crate::auth::MAX_PASSWORD_BYTES {
             err(
                 out,
@@ -5792,7 +5819,7 @@ async fn handle_password_set(
     // concurrent rotation.
     let password_epoch = ctx.auth.password_epoch();
     if password_epoch.is_some() && auth_kind.as_deref() != Some("localCredential") {
-        let Some(current) = req_str(body, "currentPassword") else {
+        let Some(current) = body.get("currentPassword").and_then(|v| v.as_str()) else {
             err(
                 out,
                 request_id,
@@ -5801,7 +5828,20 @@ async fn handle_password_set(
             );
             return;
         };
-        match verify_password_limited(ctx, current, session_peer_ip(session).await, None).await {
+        // Oversize current passwords are known-incorrect
+        // borrowed (stored passwords fit 72 bytes;
+        // env-managed refused above): the limiter still
+        // runs first (`throttled` beats `incorrect_password`)
+        // and the failure still records, without cloning
+        // the frame-sized candidate.
+        match verify_password_limited(
+            ctx,
+            password_candidate(ctx, current),
+            session_peer_ip(session).await,
+            None,
+        )
+        .await
+        {
             Err(()) => {
                 err(out, request_id, "throttled", "too many auth attempts");
                 return;
@@ -5813,7 +5853,7 @@ async fn handle_password_set(
             Ok((true, _)) => {}
         }
     }
-    let hash = match &new_password {
+    let hash = match new_password {
         Some(p) => {
             // bcrypt hashing is deliberately expensive and was
             // the one unbounded bcrypt surface (verify/pairing
@@ -5838,7 +5878,7 @@ async fn handle_password_set(
                 );
                 return;
             };
-            let p = p.clone();
+            let p = p.to_string();
             match tokio::task::spawn_blocking(move || {
                 let _hash_permit = hash_permit;
                 AuthManager::hash_password(&p)
@@ -17577,7 +17617,7 @@ mod bounds_tests {
         let verify = {
             let ctx = ctx.clone();
             tokio::spawn(async move {
-                verify_password_limited(&ctx, "wrong".to_string(), None, None).await
+                verify_password_limited(&ctx, Some("wrong".to_string()), None, None).await
             })
         };
         // Abort only once the blocking closure is actually
@@ -18639,6 +18679,132 @@ mod hostlink_daemon_tests {
             "{accepted}"
         );
         assert!(auth.password_configured());
+    }
+
+    #[tokio::test]
+    async fn password_set_precap_preserves_error_precedence() {
+        // Borrowed caps must not reorder refusals: missing
+        // beats wrong-type beats managed_by_env beats
+        // oversize-new beats current-required beats
+        // incorrect-current, and an oversize current still
+        // records its limiter failure.
+        fn make_ctx(home: &std::path::Path, auth: Arc<AuthManager>) -> RpcContext {
+            let hosts = Arc::new(agents_core::HostRegistry::new(home));
+            RpcContext {
+                core: AgentsCore::new(agents_core::CoreConfig::new(home.to_path_buf())),
+                server_id: "srv-test".to_string(),
+                hostname: "host-test".to_string(),
+                auth,
+                auth_required: true,
+                registry: Arc::new(Mutex::new(HashMap::new())),
+                plugins: Arc::new(agents_plugins::PluginManager::new(
+                    None,
+                    Some(home.to_path_buf()),
+                )),
+                skills: Arc::new(agents_core::SkillsController::new(
+                    home.to_path_buf(),
+                    home,
+                    &home.join("skills-source"),
+                )),
+                host_links: Arc::new(crate::host_link::HostLinkManager::new(
+                    hosts.clone(),
+                    "srv-test".to_string(),
+                )),
+                hosts,
+                forge_poll_budget: Arc::new(std::sync::Mutex::new(
+                    agents_core::forge_github::PollBudget::default(),
+                )),
+                config_update_lock: Arc::new(Mutex::new(())),
+                eviction_lock: Arc::new(Mutex::new(())),
+                global_long_rpc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LONG_RPCS)),
+                global_outbound: GlobalOutbound::new(MAX_GLOBAL_OUTBOUND_QUEUED_BYTES),
+                global_inbound: GlobalInbound::new(MAX_GLOBAL_INBOUND_BYTES),
+                #[cfg(test)]
+                commit_counters: Default::default(),
+            }
+        }
+        fn session(auth_kind: &str) -> Arc<Mutex<SessionState>> {
+            Arc::new(Mutex::new(SessionState {
+                authenticated: true,
+                auth_kind: Some(auth_kind.to_string()),
+                permissions: [
+                    PERM_DAEMON_MANAGE.to_string(),
+                    PERM_ACCESS_MANAGE.to_string(),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }))
+        }
+        async fn set_password(
+            ctx: &RpcContext,
+            session: &Arc<Mutex<SessionState>>,
+            body: Value,
+        ) -> Value {
+            let mut channel = Out::channel(1 << 20);
+            dispatch_admitted(
+                ctx,
+                session,
+                &channel.out,
+                "daemon.auth.password.set.request",
+                Some("req-1"),
+                &body,
+            )
+            .await;
+            match tokio::time::timeout(std::time::Duration::from_secs(60), channel.rx.recv()).await
+            {
+                Ok(Some(Outbound::Text(text))) => serde_json::from_str(&text).unwrap(),
+                other => panic!("expected password.set reply, got {other:?}"),
+            }
+        }
+        let oversize = "x".repeat(crate::auth::MAX_PASSWORD_BYTES + 1);
+
+        // Env-managed: oversize new still answers
+        // managed_by_env; wrong type still beats it.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(
+            home.path().to_path_buf(),
+            Some("env-secret".to_string()),
+        ));
+        let ctx = make_ctx(home.path(), auth);
+        let local = session("localCredential");
+        let reply = set_password(&ctx, &local, json!({ "password": oversize })).await;
+        assert_eq!(reply["error"]["code"], "managed_by_env", "{reply}");
+        let reply = set_password(&ctx, &local, json!({ "password": 42 })).await;
+        assert_eq!(reply["error"]["code"], "invalid_password", "{reply}");
+        let reply = set_password(&ctx, &local, json!({})).await;
+        assert_eq!(reply["error"]["code"], "invalid_request", "{reply}");
+
+        // Stored password, password session: oversize new
+        // beats the current-password proof; a missing
+        // current beats an incorrect one; an oversize
+        // current is incorrect and records the failure.
+        let home = tempfile::tempdir().unwrap();
+        let auth = Arc::new(AuthManager::new(home.path().to_path_buf(), None));
+        auth.set_password_hash(Some(AuthManager::hash_password("correct horse").unwrap()))
+            .unwrap();
+        let ctx = make_ctx(home.path(), auth.clone());
+        let pw = session("password");
+        let reply = set_password(&ctx, &pw, json!({ "password": oversize })).await;
+        assert_eq!(reply["error"]["code"], "invalid_password", "{reply}");
+        let reply = set_password(&ctx, &pw, json!({ "password": "new-secret" })).await;
+        assert_eq!(
+            reply["error"]["code"], "current_password_required",
+            "{reply}"
+        );
+        let failures = auth.password_limiter.consecutive_failures();
+        let reply = set_password(
+            &ctx,
+            &pw,
+            json!({ "password": "new-secret", "currentPassword": oversize }),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], "incorrect_password", "{reply}");
+        assert_eq!(
+            auth.password_limiter.consecutive_failures(),
+            failures + 1,
+            "oversize current must record its limiter failure"
+        );
     }
 
     #[tokio::test]
