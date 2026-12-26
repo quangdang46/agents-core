@@ -134,7 +134,11 @@ pub struct DaemonConfigStore {
     /// effective launch config is the default one. Mutex: a
     /// live provider-registry reload advances the providers
     /// subtree so `get` stops reporting it restart-required.
-    launch: Mutex<Value>,
+    /// `Arc` so a patch clones the snapshot handle, not the
+    /// document; advancing it copy-on-writes via
+    /// `Arc::make_mut`, so a patch in flight keeps the
+    /// snapshot it started with.
+    launch: Mutex<Arc<Value>>,
     /// Serializes this instance; the flock in
     /// `update_json_atomic` serializes across processes (and
     /// across store instances in one process, e.g. the core's
@@ -148,7 +152,7 @@ impl DaemonConfigStore {
         let launch = read_raw_file(&path).unwrap_or_else(|_| Value::Object(Map::new()));
         DaemonConfigStore {
             path,
-            launch: Mutex::new(launch),
+            launch: Mutex::new(Arc::new(launch)),
             lock: Mutex::new(()),
         }
     }
@@ -205,7 +209,7 @@ impl DaemonConfigStore {
             .and_then(|agents| agents.get("providers"))
             .cloned();
         let mut launch = self.launch.lock().unwrap();
-        if let Some(launch_map) = launch.as_object_mut() {
+        if let Some(launch_map) = Arc::make_mut(&mut launch).as_object_mut() {
             let agents = launch_map
                 .entry("agents".to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -290,47 +294,65 @@ impl DaemonConfigStore {
             Duration::from_secs(10),
             Value::Object(Map::new()),
             move |current| {
-                let Some(current_map) = current.as_object() else {
+                // Merge in place into the reloaded document
+                // instead of cloning it whole and comparing
+                // for dirtiness afterwards. Safe for the
+                // file: `update_json_atomic` writes only
+                // when this closure returns `Ok` with
+                // `dirty`, so an error below discards the
+                // mutated in-memory document and leaves
+                // `config.json` byte-for-byte unchanged.
+                // Error precedence is unchanged: result cap,
+                // then typed parse, then the claim guard,
+                // then the write.
+                let Some(current_map) = current.as_object_mut() else {
                     return Err(AgentsError::InvalidConfig(
                         "config.json is not a JSON object; refusing to overwrite it".into(),
                     ));
                 };
-                let mut next = current_map.clone();
                 let mut changed = PathCollector::default();
-                merge_patch(&mut next, &patch, &mut Vec::new(), &mut changed);
+                merge_patch(current_map, &patch, &mut Vec::new(), &mut changed);
                 // A canonical-key patch retires the legacy alias
                 // spelling in the file, so the two never coexist
                 // (the typed parse reads them as one field).
+                // Alias retirement alone is dirty even when
+                // the canonical value was already as patched.
+                let mut alias_removed = false;
                 if patch
                     .get("daemon")
                     .and_then(Value::as_object)
                     .is_some_and(|daemon| daemon.contains_key("hostnames"))
                 {
-                    if let Some(daemon) = next.get_mut("daemon").and_then(Value::as_object_mut) {
-                        daemon.remove("allowedHosts");
+                    if let Some(daemon) = current.get_mut("daemon").and_then(Value::as_object_mut) {
+                        alias_removed |= daemon.remove("allowedHosts").is_some();
                     }
                 }
                 if patch.contains_key("pluginsEnabled") {
-                    next.remove("plugins_enabled");
+                    if let Some(map) = current.as_object_mut() {
+                        alias_removed |= map.remove("plugins_enabled").is_some();
+                    }
                 }
-                let next_value = Value::Object(next);
                 // Early result cap, before the typed parse
                 // and the read-view/diff walks: a small
                 // patch on a near-cap stored document must not
                 // pay those copies just to be refused by the
                 // write cap after them.
-                check_config_bytes(&next_value, "patch result")?;
+                check_config_bytes(current, "patch result")?;
                 // The result must still parse as the typed
                 // config. This also refuses unrelated patches
                 // while a hand-edited known field is malformed:
                 // a patch that fixes the field parses and lands,
                 // anything else leaves the file untouched.
-                <DaemonConfig as serde::Deserialize>::deserialize(&next_value).map_err(|e| {
+                <DaemonConfig as serde::Deserialize>::deserialize(&*current).map_err(|e| {
                     AgentsError::InvalidConfig(format!(
                         "config patch would leave config.json invalid: {e}"
                     ))
                 })?;
-                let dirty = &next_value != current;
+                // Dirtiness from the merge itself: the
+                // collector records every mutation (omitted
+                // paths included), alias retirement is
+                // tracked above — no whole-document compare.
+                let dirty = changed.total() > 0 || alias_removed;
                 // Omitted changed paths were never retained,
                 // so they cannot be classified after the
                 // fact: both lists carry the truncation
@@ -340,27 +362,26 @@ impl DaemonConfigStore {
                     changed
                         .paths
                         .iter()
-                        .filter(|path| is_live_path(path, &next_value)),
+                        .filter(|path| is_live_path(path, current)),
                     changed.omitted,
                 );
                 let stored_no_consumer = join_paths_bounded(
                     changed
                         .paths
                         .iter()
-                        .filter(|path| is_stored_no_consumer_path(path, &next_value)),
+                        .filter(|path| is_stored_no_consumer_path(path, current)),
                     changed.omitted,
                 );
                 let result = ConfigPatchResult {
-                    config: read_view(&next_value),
+                    config: read_view(current),
                     applied,
-                    restart_required: restart_required_paths(&launch, &next_value),
+                    restart_required: restart_required_paths(&launch, current),
                     stored_no_consumer,
                 };
                 // Commit point: claim gate + epoch inside the
                 // flock, after validation, before the patched
                 // document replaces the stored one.
                 claim_guard(guard.as_ref())?;
-                *current = next_value;
                 Ok((result, dirty))
             },
         )
@@ -1070,11 +1091,14 @@ fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
 }
 
 fn normalize_for_diff(raw: &Value) -> Value {
-    let normalized = serde_json::from_value::<DaemonConfig>(raw.clone())
+    // Borrowed typed parse: no whole-document clone on
+    // the success path (the fallback clone is only for a
+    // document the typed config refuses).
+    let mut normalized = <DaemonConfig as serde::Deserialize>::deserialize(raw)
         .ok()
         .and_then(|config| serde_json::to_value(config).ok())
         .unwrap_or_else(|| raw.clone());
-    let mut normalized = prune_empty_objects(normalized);
+    prune_empty_objects(&mut normalized);
     // Top-level `relay` is an RPC patch shape, never an
     // effective stored path; a hand-written one must not read
     // as a pending restart change.
@@ -1084,15 +1108,15 @@ fn normalize_for_diff(raw: &Value) -> Value {
     normalized
 }
 
-fn prune_empty_objects(value: Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, prune_empty_objects(value)))
-                .filter(|(_, value)| !matches!(value, Value::Object(inner) if inner.is_empty()))
-                .collect(),
-        ),
-        other => other,
+/// Drop empty objects in place (removals leave them
+/// behind; they are not a change). Arrays are not
+/// entered, matching the previous rebuilding prune.
+fn prune_empty_objects(value: &mut Value) {
+    if let Value::Object(map) = value {
+        for inner in map.values_mut() {
+            prune_empty_objects(inner);
+        }
+        map.retain(|_, inner| !matches!(inner, Value::Object(inner) if inner.is_empty()));
     }
 }
 
@@ -2982,5 +3006,145 @@ mod tests {
         );
         assert_eq!(result.stored_no_consumer, ["daemon.futureKnob"]);
         assert!(result.restart_required.is_empty());
+    }
+
+    /// In-place merge dirtiness: a patch that changes
+    /// nothing (same values, absent removal, empty
+    /// object) must not rewrite the file — the seeded
+    /// compact formatting would not survive a rewrite.
+    #[test]
+    fn no_op_patch_does_not_rewrite_file() {
+        let home = tempfile::tempdir().unwrap();
+        let original = r#"{"version":1,"daemon":{"appendSystemPrompt":"hi"},"agents":{"idleRuntimeCleanup":false}}"#;
+        let store = store_with(home.path(), Some(original));
+        let result = store
+            .apply_patch(&json!({
+                "daemon": {"appendSystemPrompt": "hi", "listen": null},
+                "agents": {"idleRuntimeCleanup": false},
+                "worktrees": {},
+            }))
+            .unwrap();
+        assert!(result.applied.is_empty(), "{:?}", result.applied);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            original,
+            "no-op patch rewrote config"
+        );
+    }
+
+    /// Alias retirement alone is dirty: patching the
+    /// canonical key to its already-stored value still
+    /// removes the legacy spelling from the file.
+    #[test]
+    fn alias_retirement_alone_rewrites_file() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(r#"{"daemon":{"hostnames":[".example.com"],"allowedHosts":[".example.com"]}}"#),
+        );
+        store
+            .apply_patch(&json!({"daemon": {"hostnames": [".example.com"]}}))
+            .unwrap();
+        let file = stored(home.path());
+        assert_eq!(file["daemon"]["hostnames"], json!([".example.com"]));
+        assert!(file["daemon"].get("allowedHosts").is_none(), "{file}");
+
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(
+            home.path(),
+            Some(r#"{"pluginsEnabled":true,"plugins_enabled":true}"#),
+        );
+        store.apply_patch(&json!({"pluginsEnabled": true})).unwrap();
+        let file = stored(home.path());
+        assert_eq!(file["pluginsEnabled"], true);
+        assert!(file.get("plugins_enabled").is_none(), "{file}");
+    }
+
+    /// Error precedence inside the flock closure, with
+    /// the in-place merge already applied to the
+    /// in-memory document: result cap before typed parse
+    /// before claim guard, and the file byte-identical
+    /// after every refusal.
+    #[test]
+    fn patch_error_precedence_cap_then_typed_then_guard() {
+        use crate::commit_gate::{AuthorityEpochSnapshot, CommitGate};
+        use std::sync::atomic::AtomicU64;
+
+        let refused_guard = || {
+            let gate = CommitGate::new();
+            gate.cancel_if_pending();
+            Some(CommitGuard::new(
+                gate,
+                AuthorityEpochSnapshot::capture(Arc::new(AtomicU64::new(0))),
+            ))
+        };
+
+        // Cap + typed-invalid + refused guard: cap wins.
+        let home = tempfile::tempdir().unwrap();
+        let seeded = json!({
+            "daemon": {
+                "appendSystemPrompt": "x".repeat(MAX_CONFIG_PATCH_BYTES - 4096),
+                "git": {"maxProcessesPerSecond": "64"},
+            }
+        })
+        .to_string();
+        let store = store_with(home.path(), Some(&seeded));
+        let err = store
+            .apply_patch_gated(
+                &json!({"daemon": {"futureKnob": "y".repeat(8192)}}),
+                refused_guard(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("config patch result exceeds"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            seeded
+        );
+
+        // Typed-invalid + refused guard: typed wins.
+        let home = tempfile::tempdir().unwrap();
+        let seeded = r#"{"daemon":{"git":{"maxProcessesPerSecond":"64"}}}"#;
+        let store = store_with(home.path(), Some(seeded));
+        let err = store
+            .apply_patch_gated(
+                &json!({"daemon": {"appendSystemPrompt": "x"}}),
+                refused_guard(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("config patch would leave config.json invalid"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            seeded
+        );
+
+        // Valid patch + refused guard: guard wins, no write.
+        let home = tempfile::tempdir().unwrap();
+        let seeded = r#"{"version":1}"#;
+        let store = store_with(home.path(), Some(seeded));
+        let err = store
+            .apply_patch_gated(
+                &json!({"daemon": {"appendSystemPrompt": "x"}}),
+                refused_guard(),
+            )
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "permission_denied", "{err}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.json")).unwrap(),
+            seeded
+        );
+    }
+
+    #[test]
+    fn prune_empty_objects_in_place() {
+        let mut value = json!({"a": {"b": {}}, "c": 1, "d": [{"e": {}}], "f": {}});
+        prune_empty_objects(&mut value);
+        assert_eq!(value, json!({"c": 1, "d": [{"e": {}}]}));
     }
 }
