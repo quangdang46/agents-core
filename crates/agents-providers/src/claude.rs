@@ -3405,7 +3405,7 @@ done
         // holds. The reader must backpressure instead of
         // accumulating, and the next turn drains the backlog and
         // completes with its own result.
-        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        use agents_core::provider::AgentSessionConfig;
         let dir = std::env::temp_dir().join(format!("claude-flood-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3437,12 +3437,24 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
+        let session = client.make_session(&config, None).unwrap();
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "hello");
-        // Idle flood fills the bounded channel and blocks.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Idle flood fills the bounded lines channel.
+        crate::wait_until(
+            || {
+                session
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|rx| rx.len() >= crate::TRANSPORT_INCOMING_CAPACITY)
+                    .unwrap_or(false)
+            },
+            "idle flood never filled the lines channel",
+        )
+        .await;
         // A prompt far larger than the stdin pipe buffer: the
         // send must drain stdout concurrently or it deadlocks
         // against the flooding child that is not reading stdin.
@@ -3527,7 +3539,7 @@ done
         // The child answers the first turn, then exits while
         // idle. The next turn must respawn (with --resume) and
         // succeed, not fail on the dead child's pipe/EOF.
-        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        use agents_core::provider::AgentSessionConfig;
         let dir = std::env::temp_dir().join(format!("claude-idle-death-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3561,12 +3573,16 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
+        let session = client.make_session(&config, None).unwrap();
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "hello");
-        // Let the idle exit land so try_wait can observe it.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The idle exit landed: the reader observed EOF.
+        crate::wait_until(
+            || session.reader_dead_generation.load(Ordering::SeqCst) != 0,
+            "idle death never observed by the reader",
+        )
+        .await;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             session.run("hi again", &tx),
@@ -3721,7 +3737,7 @@ done
         // its assistant+result sit in the lines channel. The
         // next prompt must settle with its own answer, not the
         // wakeup segment.
-        use agents_core::provider::{AgentClient, AgentSessionConfig};
+        use agents_core::provider::AgentSessionConfig;
         let dir = std::env::temp_dir().join(format!("claude-wakeup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3751,12 +3767,25 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
+        let session = client.make_session(&config, None).unwrap();
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = session.run("hi", &tx).await.unwrap();
         assert_eq!(result.final_text, "hello");
-        // Let the wakeup backlog land in the channel.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The wakeup backlog (init + assistant + result)
+        // landed in the lines channel.
+        crate::wait_until(
+            || {
+                session
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|rx| rx.len() >= 3)
+                    .unwrap_or(false)
+            },
+            "wakeup backlog never landed",
+        )
+        .await;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             session.run("hi again", &tx),

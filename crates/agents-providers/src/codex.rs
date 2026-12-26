@@ -3725,9 +3725,21 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
-        // Idle: let the flood fill the bounded queue and block.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let session = client.create_inner(&config).await.unwrap();
+        // Idle flood fills the bounded incoming queue.
+        crate::wait_until(
+            || {
+                session
+                    .incoming
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|rx| rx.len() >= crate::TRANSPORT_INCOMING_CAPACITY)
+                    .unwrap_or(false)
+            },
+            "idle flood never filled the incoming queue",
+        )
+        .await;
         let (tx, _rx) = agents_core::agent_event_channel();
         let result = timeout(Duration::from_secs(15), session.run("hi", &tx))
             .await

@@ -1271,49 +1271,8 @@ impl AcpClient {
     }
 }
 
-#[async_trait]
-impl AgentClient for AcpClient {
-    fn provider(&self) -> &str {
-        &self.spec.id
-    }
-
-    fn capabilities(&self) -> &AgentCapabilityFlags {
-        &self.capabilities
-    }
-
-    fn capabilities_snapshot(&self) -> AgentCapabilityFlags {
-        self.learned_capabilities
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| self.capabilities.clone())
-    }
-
-    fn validate_mcp_servers(
-        &self,
-        servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
-    ) -> Result<()> {
-        // ACP mcpServers carries stdio/http/sse + headers,
-        // but has no alwaysLoad field: reject, never drop.
-        agents_core::provider::validate_mcp_servers_for_format(
-            &self.spec.id,
-            agents_core::provider::McpServerFormat::Acp,
-            servers,
-        )?;
-        // http/sse additionally need the agent's
-        // `mcpCapabilities` advertisement, learned at
-        // `initialize`: unknown pre-spawn passes through
-        // (create/resume re-check against the fresh spawn
-        // before `session/new`/`session/load`), a learned
-        // unadvertised transport rejects here, before any
-        // record is persisted or process spawned.
-        if let Some((mcp_http, mcp_sse)) = *self.learned_mcp_transports.lock().unwrap() {
-            validate_mcp_transports(&self.spec.id, servers, mcp_http, mcp_sse)?;
-        }
-        Ok(())
-    }
-
-    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+impl AcpClient {
+    async fn create_inner(&self, config: &AgentSessionConfig) -> Result<Arc<AcpSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
@@ -1399,6 +1358,53 @@ impl AgentClient for AcpClient {
             return Err(e);
         }
         Ok(session)
+    }
+}
+
+#[async_trait]
+impl AgentClient for AcpClient {
+    fn provider(&self) -> &str {
+        &self.spec.id
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        &self.capabilities
+    }
+
+    fn capabilities_snapshot(&self) -> AgentCapabilityFlags {
+        self.learned_capabilities
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.capabilities.clone())
+    }
+
+    fn validate_mcp_servers(
+        &self,
+        servers: Option<&HashMap<String, agents_core::provider::McpServerConfig>>,
+    ) -> Result<()> {
+        // ACP mcpServers carries stdio/http/sse + headers,
+        // but has no alwaysLoad field: reject, never drop.
+        agents_core::provider::validate_mcp_servers_for_format(
+            &self.spec.id,
+            agents_core::provider::McpServerFormat::Acp,
+            servers,
+        )?;
+        // http/sse additionally need the agent's
+        // `mcpCapabilities` advertisement, learned at
+        // `initialize`: unknown pre-spawn passes through
+        // (create/resume re-check against the fresh spawn
+        // before `session/new`/`session/load`), a learned
+        // unadvertised transport rejects here, before any
+        // record is persisted or process spawned.
+        if let Some((mcp_http, mcp_sse)) = *self.learned_mcp_transports.lock().unwrap() {
+            validate_mcp_transports(&self.spec.id, servers, mcp_http, mcp_sse)?;
+        }
+        Ok(())
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        Ok(self.create_inner(config).await?)
     }
 
     async fn resume_session(
@@ -4933,9 +4939,21 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
-        // Idle: let the flood fill both bounded queues and block.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let session = client.create_inner(&config).await.unwrap();
+        // Idle flood fills the bounded incoming queue.
+        crate::wait_until(
+            || {
+                session
+                    .incoming
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|rx| rx.len() >= crate::TRANSPORT_INCOMING_CAPACITY)
+                    .unwrap_or(false)
+            },
+            "idle flood never filled the incoming queue",
+        )
+        .await;
         let (tx, mut rx) = agents_core::agent_event_channel();
         let collector = tokio::spawn(async move {
             let mut timelines = 0usize;

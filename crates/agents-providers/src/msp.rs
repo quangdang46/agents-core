@@ -485,17 +485,8 @@ fn validate_msp_mode(mode_id: Option<&str>) -> Result<()> {
     }
 }
 
-#[async_trait]
-impl AgentClient for MspClient {
-    fn provider(&self) -> &str {
-        "muse"
-    }
-
-    fn capabilities(&self) -> &AgentCapabilityFlags {
-        msp_caps()
-    }
-
-    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+impl MspClient {
+    async fn create_inner(&self, config: &AgentSessionConfig) -> Result<Arc<MspSession>> {
         self.validate_provider_options(config.provider_options.as_ref())?;
         self.validate_system_prompt(config.system_prompt.as_deref())?;
         self.validate_mcp_servers(config.mcp_servers.as_ref())?;
@@ -591,6 +582,21 @@ impl AgentClient for MspClient {
             ),
             backfill_timeout: crate::SETUP_RPC_TIMEOUT,
         }))
+    }
+}
+
+#[async_trait]
+impl AgentClient for MspClient {
+    fn provider(&self) -> &str {
+        "muse"
+    }
+
+    fn capabilities(&self) -> &AgentCapabilityFlags {
+        msp_caps()
+    }
+
+    async fn create_session(&self, config: &AgentSessionConfig) -> Result<Arc<dyn AgentSession>> {
+        Ok(self.create_inner(config).await?)
     }
 
     async fn resume_session(
@@ -1921,15 +1927,15 @@ while IFS= read -r line; do
     *'"method":"session/start"'*)
       id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
       printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"session\":{{\"sessionId\":\"muse-sess-1\"}},\"viewCursor\":\"cur-1\"}}}}"
+      ;;
+    *'"method":"view/subscribe"'*)
+      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
       i=0
       while [ $i -lt 3000 ]; do
         printf '%s\n' '{{"jsonrpc":"2.0","method":"session/tokenUsage","params":{{"sessionId":"muse-sess-1"}}}}'
         i=$((i+1))
       done
-      ;;
-    *'"method":"view/subscribe"'*)
-      id=$(printf '%s' "$line" | grep -o '"id":[^,}}]*' | sed 's/"id"://')
-      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
       ;;
     *'"method":"turn/start"'*)
       count=$((count+1))
@@ -1965,8 +1971,22 @@ done
             cwd: "/tmp".into(),
             ..Default::default()
         };
-        let session = client.create_session(&config).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let session = client.create_inner(&config).await.unwrap();
+        // Idle flood (after view/subscribe) fills the
+        // bounded incoming queue; acceptance queues behind it.
+        crate::wait_until(
+            || {
+                session
+                    .incoming
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|rx| rx.len() >= crate::TRANSPORT_INCOMING_CAPACITY)
+                    .unwrap_or(false)
+            },
+            "idle flood never filled the incoming queue",
+        )
+        .await;
         let (tx, _rx) = agents_core::agent_event_channel();
         let first = timeout(Duration::from_secs(15), session.run("hi", &tx))
             .await
