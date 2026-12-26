@@ -42,7 +42,7 @@ use crate::workspace::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -2309,21 +2309,126 @@ struct TurnLimits {
     idle_deadline_ms: u64,
 }
 
+/// Backstop re-check cadence for a turn parked at the
+/// turn gate. Every state change the gate recheck reads
+/// wakes waiters explicitly — permit release, interrupt,
+/// stop's generation bump, registry-replace eviction, and
+/// a turn-limit change — so this only covers a wakeup
+/// path nobody wired (or a future one): a queued turn
+/// re-checks eventually instead of parking forever, at a
+/// cadence far too long to act as the wakeup mechanism.
+const TURN_GATE_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Admission gate bounding concurrent provider turns
-/// across all agents (loop 59 M1). Permits are counted
-/// under a short mutex; waiters park on `notify` and
-/// re-check, so a permit release admits the next queued
-/// turn without a thundering herd on the state lock.
+/// across all agents (loop 59 M1). Admission is FIFO:
+/// every turn takes a ticket on arrival and only the
+/// first `cap - in_flight` tickets may admit, so a later
+/// arrival cannot jump a queued turn when a permit frees
+/// (and a canceled head ticket abandons its place and
+/// wakes the next). Waiters park on `notify`; the
+/// notified future is pinned and enabled before the
+/// recheck and the admission check, so a wakeup landing
+/// anywhere in that window is either observed by the
+/// recheck/check or delivered to the parked waiter —
+/// never lost between the check and the park.
 struct TurnGate {
-    in_flight: std::sync::Mutex<usize>,
+    state: std::sync::Mutex<TurnGateState>,
     notify: tokio::sync::Notify,
+    /// Turns currently parked in `acquire_turn_permit`,
+    /// so gate tests condition-wait on a queued turn
+    /// actually reaching the park instead of sleeping.
+    #[cfg(test)]
+    waiters: AtomicUsize,
+}
+
+#[derive(Default)]
+struct TurnGateState {
+    in_flight: usize,
+    queue: VecDeque<u64>,
+    next_ticket: u64,
 }
 
 impl TurnGate {
     fn new() -> Self {
         TurnGate {
-            in_flight: std::sync::Mutex::new(0),
+            state: std::sync::Mutex::new(TurnGateState::default()),
             notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            waiters: AtomicUsize::new(0),
+        }
+    }
+
+    /// Take a FIFO ticket on arrival at the gate.
+    fn take_ticket(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        ticket
+    }
+
+    /// Admit `ticket` when a slot is free and it is among
+    /// the first `cap - in_flight` queued tickets.
+    fn try_admit(&self, ticket: u64, cap: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let available = cap.saturating_sub(state.in_flight);
+        let Some(position) = state.queue.iter().position(|queued| *queued == ticket) else {
+            return false;
+        };
+        if position >= available {
+            return false;
+        }
+        state.queue.remove(position);
+        state.in_flight += 1;
+        true
+    }
+
+    /// Drop a queued ticket (canceled, evicted, stale
+    /// epoch, or the acquiring future was aborted) and
+    /// wake the queue: the next ticket may now be within
+    /// the admissible window.
+    fn abandon(&self, ticket: u64) {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            match state.queue.iter().position(|queued| *queued == ticket) {
+                Some(position) => {
+                    state.queue.remove(position);
+                    true
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Wake parked waiters to re-check gate state (a
+    /// permit freed, or interrupt / stop / eviction /
+    /// limit change moved what their recheck reads).
+    fn wake(&self) {
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.waiters.load(Ordering::SeqCst)
+    }
+}
+
+/// One queued turn's FIFO ticket; dropping it while
+/// still armed (canceled return, abort) abandons the
+/// place in line. Admission disarms it.
+struct TurnTicket {
+    gate: Arc<TurnGate>,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for TurnTicket {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.abandon(self.ticket);
         }
     }
 }
@@ -2337,10 +2442,51 @@ struct TurnPermit {
 impl Drop for TurnPermit {
     fn drop(&mut self) {
         {
-            let mut in_flight = self.gate.in_flight.lock().unwrap();
-            *in_flight = in_flight.saturating_sub(1);
+            let mut state = self.gate.state.lock().unwrap();
+            state.in_flight = state.in_flight.saturating_sub(1);
         }
-        self.gate.notify.notify_waiters();
+        self.gate.wake();
+    }
+}
+
+/// RAII parked-waiter count for gate tests: increments
+/// on park, decrements on wake or abort-drop alike.
+#[cfg(test)]
+struct TurnGateWaiter {
+    gate: Arc<TurnGate>,
+}
+
+#[cfg(test)]
+impl TurnGateWaiter {
+    fn new(gate: &Arc<TurnGate>) -> Self {
+        gate.waiters.fetch_add(1, Ordering::SeqCst);
+        TurnGateWaiter { gate: gate.clone() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TurnGateWaiter {
+    fn drop(&mut self) {
+        self.gate.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Park one gate waiter until `notified` fires or the
+/// backstop elapses. The caller pins and enables
+/// `notified` before its recheck/admission checks, so a
+/// wakeup in that window completes this park at once
+/// instead of being lost.
+async fn park_turn_gate(
+    gate: &Arc<TurnGate>,
+    notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) {
+    #[cfg(test)]
+    let _waiter = TurnGateWaiter::new(gate);
+    #[cfg(not(test))]
+    let _ = gate;
+    tokio::select! {
+        _ = notified => {}
+        _ = tokio::time::sleep(TURN_GATE_BACKSTOP) => {}
     }
 }
 
@@ -4530,6 +4676,14 @@ impl AgentsCore {
             }
             evicted
         };
+        if !evicted.is_empty() {
+            // A queued turn on an evicted session settles
+            // canceled now, not when a permit frees: its
+            // gate recheck reads the sessions map, which
+            // no longer holds the session. Before the
+            // close await, which can take its time.
+            self.wake_turn_gate();
+        }
         close_sessions_parallel(evicted).await;
         self.prune_retired_clients().await;
     }
@@ -6033,6 +6187,9 @@ impl AgentsCore {
             state.phase = CoreLifecycle::Stopping;
             state.generation = state.generation.wrapping_add(1);
         }
+        // Queued gate waiters abandon on the stale epoch
+        // now instead of parking until a permit frees.
+        self.wake_turn_gate();
         // Wake the periodic workers out of their sleeps so
         // they exit now; a tick/sweep already running finishes
         // under its generation rechecks, as before. A restart
@@ -10057,7 +10214,7 @@ impl AgentsCore {
         // Post-permit recheck (loop 63): stop or a registry
         // replace can close/evict this turn's session while
         // it queues at the gate — or between the gate's last
-        // poll and admission — and the machine alone does not
+        // recheck and admission — and the machine alone does not
         // move for either. Spawning on that session ran the
         // provider on a closed transport and settled
         // (persist + publish) after stop returned.
@@ -11095,6 +11252,10 @@ impl AgentsCore {
         self.inner
             .turn_idle_deadline_ms
             .store(idle_deadline_ms, Ordering::SeqCst);
+        // A raised cap admits queued turns now; without
+        // the wake they would park until a permit frees
+        // or the backstop elapses.
+        self.wake_turn_gate();
     }
 
     /// Recheck a gate-queued turn's right to start its
@@ -11144,11 +11305,13 @@ impl AgentsCore {
     /// interrupted, its session evicted/closed, or its
     /// start epoch superseded while queued (the caller
     /// rechecks to tell the stale-epoch abandon apart from
-    /// the canceled settle). The recheck polls on a short
-    /// cadence because none of interrupt / stop / registry
-    /// replace wakes gate waiters — and a queued turn whose
-    /// session is already gone must not hold its op lock
-    /// until a wedged permit holder releases.
+    /// the canceled settle). Admission is FIFO by ticket
+    /// (see [`TurnGate`]). Interrupt, stop, registry
+    /// replace, a limit change, and permit release all
+    /// wake waiters, so a queued turn whose session is
+    /// gone does not hold its op lock until a wedged
+    /// permit holder releases; the park's long backstop
+    /// only covers an unwired wakeup path.
     async fn acquire_turn_permit(
         &self,
         id: &str,
@@ -11157,32 +11320,47 @@ impl AgentsCore {
         session: &Arc<dyn AgentSession>,
     ) -> Option<TurnPermit> {
         let gate = self.inner.turn_gate.clone();
+        let mut ticket = TurnTicket {
+            ticket: gate.take_ticket(),
+            gate: gate.clone(),
+            armed: true,
+        };
         loop {
+            // Pin + enable before the recheck and the
+            // admission check: a wakeup landing during
+            // either is delivered to this future (the park
+            // below then returns at once and re-checks),
+            // and one landing before the enable is observed
+            // by the recheck/admission check that follows
+            // it. Enabling only at the park — after the
+            // checks — lost wakeups in between and needed
+            // the old 25ms poll to recover.
+            let notified = gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !matches!(
                 self.recheck_turn_gate(id, turn_generation, generation, session)
                     .await,
                 TurnGateRecheck::Live
             ) {
+                // Ticket drop abandons the FIFO place and
+                // wakes the next queued turn.
                 return None;
             }
             let cap = self.turn_limits().max_concurrent_turns.max(1);
-            let admitted = {
-                let mut in_flight = gate.in_flight.lock().unwrap();
-                if *in_flight < cap {
-                    *in_flight += 1;
-                    true
-                } else {
-                    false
-                }
-            };
-            if admitted {
-                return Some(TurnPermit { gate });
+            if gate.try_admit(ticket.ticket, cap) {
+                ticket.armed = false;
+                return Some(TurnPermit { gate: gate.clone() });
             }
-            tokio::select! {
-                _ = gate.notify.notified() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-            }
+            park_turn_gate(&gate, notified).await;
         }
+    }
+
+    /// Wake turn-gate waiters: interrupt / stop /
+    /// registry-replace eviction / a limit change moved
+    /// state their recheck or admission reads.
+    fn wake_turn_gate(&self) {
+        self.inner.turn_gate.wake();
     }
 
     /// True while this turn has an unanswered
@@ -12299,6 +12477,10 @@ impl AgentsCore {
                 return Ok(target.was_active());
             }
         };
+        // Wake gate waiters: a turn queued behind the cap
+        // rechecks its machine now and settles canceled
+        // instead of parking until a permit frees.
+        self.wake_turn_gate();
         // The provider session is ground truth for a live turn:
         // a machine settled early (prior interrupt) or a turn
         // the machine never saw must not report false.
@@ -32516,6 +32698,8 @@ mod turn_event_budget_tests {
         max_concurrent: AtomicUsize,
         released: AtomicUsize,
         notify: tokio::sync::Notify,
+        /// Prompts in provider-start order (FIFO gate test).
+        started_prompts: std::sync::Mutex<Vec<String>>,
     }
 
     struct BlockingSession {
@@ -32541,10 +32725,15 @@ mod turn_event_budget_tests {
         }
         async fn run(
             &self,
-            _prompt: &str,
+            prompt: &str,
             _events: &crate::provider::AgentEventSink,
         ) -> Result<AgentRunResult> {
             self.active.store(true, Ordering::SeqCst);
+            self.state
+                .started_prompts
+                .lock()
+                .unwrap()
+                .push(prompt.to_string());
             let slot = self.state.started.fetch_add(1, Ordering::SeqCst) + 1;
             let current = self.state.current.fetch_add(1, Ordering::SeqCst) + 1;
             self.state
@@ -32658,6 +32847,10 @@ mod turn_event_budget_tests {
         }
     }
 
+    fn turn_gate_waiters(core: &AgentsCore) -> usize {
+        core.inner.turn_gate.waiter_count()
+    }
+
     async fn wait_until<F: Fn() -> bool>(what: &str, cond: F) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !cond() {
@@ -32704,7 +32897,10 @@ mod turn_event_budget_tests {
             state.started.load(Ordering::SeqCst) >= 2
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until("third turn parked at gate", || {
+            turn_gate_waiters(&core) == 1
+        })
+        .await;
         assert_eq!(
             state.started.load(Ordering::SeqCst),
             2,
@@ -32770,7 +32966,10 @@ mod turn_event_budget_tests {
                 .unwrap_or(false)
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until("queued turn parked at gate", || {
+            turn_gate_waiters(&core) == 1
+        })
+        .await;
         assert_eq!(state.started.load(Ordering::SeqCst), 1);
         // Aborting the queued turn: it settles canceled
         // and its provider run never starts.
@@ -32850,7 +33049,10 @@ mod turn_event_budget_tests {
                 .unwrap_or(false)
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until("queued turn parked at gate", || {
+            turn_gate_waiters(&core) == 1
+        })
+        .await;
         assert_eq!(state.started.load(Ordering::SeqCst), 1);
         // Stop closes both sessions while B queues and A
         // still holds the only permit.
@@ -32934,7 +33136,10 @@ mod turn_event_budget_tests {
                 .unwrap_or(false)
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        wait_until("queued turn parked at gate", || {
+            turn_gate_waiters(&core) == 1
+        })
+        .await;
         assert_eq!(state.started.load(Ordering::SeqCst), 1);
         // Removing the provider evicts B's idle queued
         // session; A's mid-turn session stays.
@@ -32966,6 +33171,182 @@ mod turn_event_budget_tests {
         let result_a = handle_a.await.unwrap().unwrap();
         assert_eq!(result_a.final_text, "ok");
         core.stop().await.unwrap();
+    }
+
+    /// FIFO admission: queued turns admit in arrival
+    /// order when permits free, one slot at a time.
+    #[tokio::test]
+    async fn turn_gate_admits_queued_turns_fifo() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(1, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let spawn_turn = |core: &Arc<AgentsCore>, id: &str, prompt: &'static str| {
+            let core = core.clone();
+            let id = id.to_string();
+            tokio::spawn(async move { core.run_agent(&id, prompt).await })
+        };
+        let handle_a = spawn_turn(&core, &ids[0], "a");
+        wait_until("first turn started", || {
+            state.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // Queue b, then c: waiter count pins arrival order.
+        let handle_b = spawn_turn(&core, &ids[1], "b");
+        wait_until("b parked at gate", || turn_gate_waiters(&core) == 1).await;
+        let handle_c = spawn_turn(&core, &ids[2], "c");
+        wait_until("c parked at gate", || turn_gate_waiters(&core) == 2).await;
+        // Freeing the only slot admits b, not c.
+        state.released.store(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        wait_until("b admitted", || state.started.load(Ordering::SeqCst) == 2).await;
+        wait_until("c still parked", || turn_gate_waiters(&core) == 1).await;
+        assert_eq!(
+            *state.started_prompts.lock().unwrap(),
+            ["a", "b"],
+            "queued turns admit in arrival order"
+        );
+        state.released.store(2, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        wait_until("c admitted", || state.started.load(Ordering::SeqCst) == 3).await;
+        state.released.store(3, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        for handle in [handle_a, handle_b, handle_c] {
+            assert_eq!(handle.await.unwrap().unwrap().final_text, "ok");
+        }
+        assert_eq!(*state.started_prompts.lock().unwrap(), ["a", "b", "c"]);
+        core.stop().await.unwrap();
+    }
+
+    /// Raising the cap wakes a queued turn: admission
+    /// inputs are wakeup sources too, not just permit
+    /// release (the old poll picked limit changes up).
+    #[tokio::test]
+    async fn turn_gate_limit_raise_wakes_queued_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(BlockingState::default());
+        let core = Arc::new(AgentsCore::new(CoreConfig::new(home.path().to_path_buf())));
+        core.register_provider(Arc::new(BlockingClient {
+            state: state.clone(),
+            flags: Default::default(),
+        }))
+        .await;
+        core.start().await.unwrap();
+        core.set_turn_limits(1, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let record = core
+                .create_agent(AgentSessionConfig {
+                    provider: "mock".into(),
+                    cwd: home.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(record.id);
+        }
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        let core_a = core.clone();
+        let handle_a = tokio::spawn(async move { core_a.run_agent(&a, "go").await });
+        wait_until("first turn started", || {
+            state.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let core_b = core.clone();
+        let handle_b = tokio::spawn(async move { core_b.run_agent(&b, "go").await });
+        wait_until("queued turn parked at gate", || {
+            turn_gate_waiters(&core) == 1
+        })
+        .await;
+        // No permit frees; the raised cap alone admits b.
+        core.set_turn_limits(2, MAX_TURN_EVENTS, MAX_TURN_BYTES, TURN_IDLE_DEADLINE_MS);
+        wait_until("queued turn admitted on limit raise", || {
+            state.started.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        state.released.store(2, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        assert_eq!(handle_a.await.unwrap().unwrap().final_text, "ok");
+        assert_eq!(handle_b.await.unwrap().unwrap().final_text, "ok");
+        core.stop().await.unwrap();
+    }
+
+    /// Ticket-window rules, deterministically: only the
+    /// first `cap - in_flight` tickets admit, an abandoned
+    /// ticket frees its place, and a permit drop reopens
+    /// the window.
+    #[test]
+    fn turn_gate_fifo_ticket_window() {
+        let gate = Arc::new(TurnGate::new());
+        let (t1, t2, t3) = (gate.take_ticket(), gate.take_ticket(), gate.take_ticket());
+        assert!(
+            !gate.try_admit(t2, 1),
+            "second ticket cannot jump the first"
+        );
+        assert!(gate.try_admit(t1, 1));
+        assert!(!gate.try_admit(t3, 1), "cap reached");
+        gate.abandon(t2);
+        assert!(!gate.try_admit(t3, 1), "cap still reached after abandon");
+        drop(TurnPermit { gate: gate.clone() });
+        assert!(gate.try_admit(t3, 1), "permit drop reopens the window");
+
+        // Cap 2: both window tickets admit, the third waits.
+        let gate = Arc::new(TurnGate::new());
+        let (t1, t2, t3) = (gate.take_ticket(), gate.take_ticket(), gate.take_ticket());
+        assert!(!gate.try_admit(t3, 2));
+        assert!(gate.try_admit(t2, 2));
+        assert!(gate.try_admit(t1, 2));
+        assert!(!gate.try_admit(t3, 2));
+    }
+
+    /// Paused time: a wakeup delivered after pin+enable
+    /// completes the park with no clock advance (no poll
+    /// to rescue a lost wakeup), and an unwoken park ends
+    /// only at the long backstop.
+    #[tokio::test(start_paused = true)]
+    async fn turn_gate_park_wakes_on_notify_without_poll() {
+        let gate = Arc::new(TurnGate::new());
+        let start = tokio::time::Instant::now();
+        let notified = gate.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        gate.wake();
+        park_turn_gate(&gate, notified).await;
+        assert!(
+            start.elapsed() < TURN_GATE_BACKSTOP,
+            "notify woke the park without time passing: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(gate.waiter_count(), 0);
+
+        let start = tokio::time::Instant::now();
+        let notified = gate.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        park_turn_gate(&gate, notified).await;
+        assert!(
+            start.elapsed() >= TURN_GATE_BACKSTOP,
+            "unwoken park waits out the backstop, not a poll: {:?}",
+            start.elapsed()
+        );
     }
 
     /// Paced mock for the per-turn total budget (loop 59
