@@ -2,11 +2,49 @@
 //! (`packages/server/src/server/agent/provider-options.ts`).
 //! Zod validation stays TS; merge/path formatting are ported.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-fn is_plain_object(v: &Value) -> bool {
-    v.as_object().is_some()
+/// Merge `over` into `merged` in place: plain objects on
+/// both sides recurse into the existing entry, everything
+/// else (arrays, scalars, `null`, object-over-scalar)
+/// replaces. The previous shape cloned the existing
+/// subtree at every level (`merged.get(key).cloned()` then
+/// a recursive merge that cloned it again), so a deep
+/// options tree paid a full subtree copy per level on top
+/// of the one base clone the borrowed signature needs.
+fn merge_map_into(merged: &mut Map<String, Value>, over: &Map<String, Value>) {
+    for (key, value) in over {
+        match (merged.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(over_map)) => {
+                merge_map_into(existing, over_map);
+            }
+            _ => {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Owned twin of [`merge_map_into`]: `over` entries move
+/// into `merged` through the entry API, so a caller that
+/// already owns both sides (the core adapter, which builds
+/// `Value`s from its `HashMap`s) pays no second clone
+/// layer inside the merge.
+fn merge_map_owned(merged: &mut Map<String, Value>, over: Map<String, Value>) {
+    for (key, value) in over {
+        match merged.entry(key) {
+            serde_json::map::Entry::Occupied(mut entry) => match (entry.get_mut(), value) {
+                (Value::Object(existing), Value::Object(over_map)) => {
+                    merge_map_owned(existing, over_map);
+                }
+                (slot, value) => *slot = value,
+            },
+            serde_json::map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+        }
+    }
 }
 
 pub fn merge_provider_options(base: Option<&Value>, over: Option<&Value>) -> Option<Value> {
@@ -15,19 +53,29 @@ pub fn merge_provider_options(base: Option<&Value>, over: Option<&Value>) -> Opt
     }
     let mut merged = match base {
         Some(Value::Object(m)) => m.clone(),
-        _ => serde_json::Map::new(),
+        _ => Map::new(),
     };
     if let Some(Value::Object(m)) = over {
-        for (key, value) in m {
-            let previous = merged.get(key).cloned();
-            let merged_value = match (previous.as_ref(), value) {
-                (Some(p), v) if is_plain_object(p) && is_plain_object(v) => {
-                    merge_provider_options(previous.as_ref(), Some(v)).unwrap_or(v.clone())
-                }
-                _ => value.clone(),
-            };
-            merged.insert(key.clone(), merged_value);
-        }
+        merge_map_into(&mut merged, m);
+    }
+    Some(Value::Object(merged))
+}
+
+/// [`merge_provider_options`] for owned inputs: the base
+/// map is merged into directly and `over` values move, so
+/// neither side is cloned. Same result for every input
+/// shape, including non-object sides (treated as empty)
+/// and both-absent (`None`).
+pub fn merge_provider_options_owned(base: Option<Value>, over: Option<Value>) -> Option<Value> {
+    if base.is_none() && over.is_none() {
+        return None;
+    }
+    let mut merged = match base {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    if let Some(Value::Object(m)) = over {
+        merge_map_owned(&mut merged, m);
     }
     Some(Value::Object(merged))
 }
@@ -91,4 +139,91 @@ pub fn non_live_changed_keys(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Deep merge equality: three-plus levels, untouched
+    /// siblings kept, arrays/scalars/`null` replace,
+    /// object-over-scalar and scalar-over-object swap, and
+    /// the owned path produces the identical document.
+    #[test]
+    fn deep_merge_equality_borrowed_and_owned() {
+        let base = json!({
+            "l1": {
+                "l2": { "keep": 1, "swap": { "old": true }, "list": [1, 2] },
+                "scalar": 5,
+                "cleared": "default",
+            },
+            "top": "base",
+        });
+        let over = json!({
+            "l1": {
+                "l2": { "swap": "flat", "list": [3], "added": { "deep": [true] } },
+                "scalar": { "now": "object" },
+                "cleared": null,
+            },
+            "extra": 2,
+        });
+        let expected = json!({
+            "l1": {
+                "l2": {
+                    "keep": 1,
+                    "swap": "flat",
+                    "list": [3],
+                    "added": { "deep": [true] },
+                },
+                "scalar": { "now": "object" },
+                "cleared": null,
+            },
+            "top": "base",
+            "extra": 2,
+        });
+        assert_eq!(
+            merge_provider_options(Some(&base), Some(&over)),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            merge_provider_options_owned(Some(base), Some(over)),
+            Some(expected)
+        );
+    }
+
+    /// Non-object and absent sides keep their historical
+    /// shapes on both paths.
+    #[test]
+    fn merge_absent_and_non_object_sides() {
+        assert_eq!(merge_provider_options(None, None), None);
+        assert_eq!(merge_provider_options_owned(None, None), None);
+        for (base, over, expected) in [
+            (None, Some(json!({ "a": 1 })), json!({ "a": 1 })),
+            (Some(json!({ "a": 1 })), None, json!({ "a": 1 })),
+            (
+                Some(json!("scalar")),
+                Some(json!({ "a": 1 })),
+                json!({ "a": 1 }),
+            ),
+            (Some(json!({ "a": 1 })), Some(json!([1])), json!({ "a": 1 })),
+            (None, Some(json!("scalar")), json!({})),
+            (
+                Some(json!({ "a": { "b": 1 } })),
+                Some(json!({})),
+                json!({ "a": { "b": 1 } }),
+            ),
+        ] {
+            assert_eq!(
+                merge_provider_options(base.as_ref(), over.as_ref()),
+                Some(expected.clone()),
+                "borrowed {base:?} / {over:?}"
+            );
+            assert_eq!(
+                merge_provider_options_owned(base, over),
+                Some(expected),
+                "owned"
+            );
+        }
+    }
 }

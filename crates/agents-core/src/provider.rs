@@ -1846,9 +1846,12 @@ pub fn merge_provider_options(
     let to_value = |map: Option<&HashMap<String, Value>>| {
         map.map(|m| Value::Object(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
     };
-    let merged = agents_provider_model::provider_options::merge_provider_options(
-        to_value(base).as_ref(),
-        to_value(over).as_ref(),
+    // The `to_value` maps are already owned clones of the
+    // borrowed inputs; move them into the kernel merge so
+    // it does not clone both sides a second time.
+    let merged = agents_provider_model::provider_options::merge_provider_options_owned(
+        to_value(base),
+        to_value(over),
     )?;
     match merged {
         Value::Object(map) if !map.is_empty() => Some(map.into_iter().collect()),

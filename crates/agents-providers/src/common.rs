@@ -232,17 +232,20 @@ pub(crate) fn validate_mode(
     if modes.iter().any(|mode| mode.id == mode_id) {
         return Ok(());
     }
+    // Bound the echo (catalog mode ids can be numerous and
+    // long, the requested id is caller data); small lists
+    // render exactly as before.
     let known = if modes.is_empty() {
         "none".to_string()
     } else {
-        modes
-            .iter()
-            .map(|mode| mode.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        agents_core::provider::bound_echo_keys(
+            modes.iter().map(|mode| mode.id.as_str()),
+            modes.len(),
+        )
     };
     Err(AgentsError::InvalidConfig(format!(
-        "unknown mode '{mode_id}' for provider '{provider}' (known: {known})"
+        "unknown mode '{}' for provider '{provider}' (known: {known})",
+        agents_core::provider::bound_echo_key(mode_id)
     )))
 }
 
@@ -1386,6 +1389,37 @@ impl<R> Drop for ReceiverGuard<R> {
 #[cfg(test)]
 mod turn_claim_tests {
     use super::*;
+
+    /// Known-mode echo bound: 512 long mode ids collapse to
+    /// the capped list plus `and N more`; a small list
+    /// keeps the exact historical message.
+    #[test]
+    fn validate_mode_bounds_512_known_values() {
+        let modes: Vec<AgentMode> = (0..512)
+            .map(|i| mode(&format!("mode-{i}-{}", "x".repeat(200)), "M", None))
+            .collect();
+        let err = validate_mode("acp", &modes, Some("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("and 496 more"), "{err}");
+        assert!(!err.contains("mode-511"), "{err}");
+        assert!(err.len() < 4096, "echo bounded: {} bytes", err.len());
+        let small = vec![mode("default", "Default", None), mode("plan", "Plan", None)];
+        let err = validate_mode("mock", &small, Some("paln"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: unknown mode 'paln' for provider 'mock' (known: default, plan)"
+        );
+        let err = validate_mode("mock", &[], Some("paln"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: unknown mode 'paln' for provider 'mock' (known: none)"
+        );
+    }
 
     #[test]
     fn second_claim_refused_until_guard_drops() {
