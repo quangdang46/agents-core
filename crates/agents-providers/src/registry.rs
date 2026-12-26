@@ -570,14 +570,21 @@ fn registry_with_discovered_claude_models(
         registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
     }
     let mut ids: Vec<&String> = overrides.keys().collect();
-    ids.sort();
     if ids.len() > MAX_PROVIDER_OVERRIDES {
         eprintln!(
             "provider overrides exceed {MAX_PROVIDER_OVERRIDES} entries ({} configured); excess entries are not registered",
             ids.len()
         );
+        // Partition instead of sorting every configured id:
+        // after select_nth_unstable(255) the first 256 slots
+        // hold exactly the lexicographically smallest 256
+        // ids (keys are unique), so truncating and sorting
+        // only that prefix preserves the old selection and
+        // registration order.
+        ids.select_nth_unstable(MAX_PROVIDER_OVERRIDES - 1);
         ids.truncate(MAX_PROVIDER_OVERRIDES);
     }
+    ids.sort();
     for id in ids {
         let over = &overrides[id];
         if !valid_custom_id(id) {
@@ -2801,5 +2808,10 @@ mod tests {
             .collect();
         let registry = registry_with_overrides(&overrides);
         assert!(registry.listing_ids().len() <= MAX_PROVIDER_OVERRIDES + 32);
+        // The cap keeps the 256 lexicographically smallest
+        // ids: p255 (the 256th) is in, p256 is excess.
+        let listing = registry.listing_ids();
+        assert!(listing.iter().any(|id| id == "p255"), "{listing:?}");
+        assert!(!listing.iter().any(|id| id == "p256"), "{listing:?}");
     }
 }
