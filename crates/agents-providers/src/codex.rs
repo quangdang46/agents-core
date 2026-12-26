@@ -2184,8 +2184,10 @@ pub fn thread_turn_user_texts(read: &Value) -> Vec<(String, Vec<String>)> {
 /// whose first user message is the target. Ordinal + exact text
 /// first (Pi's algorithm), unique exact match as fallback. A
 /// target that is a steered (non-first) user message inside a
-/// turn cannot be cut at turn granularity without also dropping
-/// the turn prompt the timeline keeps, so it refuses.
+/// turn, or a component of a batch-joined prompt at its
+/// ordinal, cannot be cut at turn granularity without also
+/// dropping prompts the timeline keeps, so it refuses instead
+/// of falling back to a later unique exact match.
 pub fn resolve_rewind_turn(
     turns: &[(String, Vec<String>)],
     target: &RewindTarget,
@@ -2195,22 +2197,44 @@ pub fn resolve_rewind_turn(
     let mut ordinal = 0usize;
     let mut first_matches: Vec<usize> = Vec::new();
     let mut steered_match = false;
+    // The message sitting at the target ordinal is not the
+    // target but is batch-joined / non-first: the ordinal
+    // identity diverged from the provider history, so a
+    // later unique exact match is not evidence this is
+    // the same prompt.
+    let mut ordinal_mismatch = false;
+    // The target rode inside a batch-joined prompt whose
+    // ordinal span covers the target ordinal: it cannot
+    // be cut at turn granularity (see
+    // `joined_component_span`), and a later exact match
+    // is a different prompt with the same text.
+    let mut batch_match = false;
     for (index, (_, texts)) in turns.iter().enumerate() {
         for (position, text) in texts.iter().enumerate() {
+            if let Some(span) = crate::common::joined_component_span(text, &target.text) {
+                if target
+                    .ordinal
+                    .is_some_and(|o| (ordinal..ordinal + span).contains(&o))
+                {
+                    batch_match = true;
+                }
+            }
             if text == &target.text {
                 if target.ordinal == Some(ordinal) {
-                    if position == 0 {
+                    if position == 0 && !batch_match {
                         return Ok((index, turns[index].0.clone()));
                     }
                     steered_match = true;
                 } else if position == 0 {
                     first_matches.push(index);
                 }
+            } else if target.ordinal == Some(ordinal) && (position > 0 || text.contains('\n')) {
+                ordinal_mismatch = true;
             }
             ordinal += 1;
         }
     }
-    if steered_match {
+    if steered_match || batch_match || ordinal_mismatch {
         return Err(AgentsError::RewindNotApplied);
     }
     match first_matches.len() {
@@ -3443,6 +3467,35 @@ done
             resolve_rewind_turn(&turns, &target("nope", Some(9))),
             Err(AgentsError::RewindMessageNotFound { .. })
         ));
+        // Ordinal out of range with no batch/steer divergence
+        // still falls back to the unique exact match.
+        assert_eq!(
+            resolve_rewind_turn(&turns, &target("alpha", Some(9))).unwrap(),
+            (0, "turn-1".to_string())
+        );
+        // Batch-joined first turn: `b` rode inside `a\nb`
+        // at ordinal 0; the later unique `b` turn is a
+        // different prompt and must not be cut instead.
+        let batch = vec![
+            ("turn-1".to_string(), vec!["a\nb".to_string()]),
+            ("turn-2".to_string(), vec!["b".to_string()]),
+        ];
+        assert!(matches!(
+            resolve_rewind_turn(&batch, &target("b", Some(0))),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        // Component ordinal inside the batch span (b is the
+        // second queued row) refuses the same way.
+        assert!(matches!(
+            resolve_rewind_turn(&batch, &target("b", Some(1))),
+            Err(AgentsError::RewindNotApplied)
+        ));
+        // The later `b` itself (ordinal past the span)
+        // still resolves by unique exact match.
+        assert_eq!(
+            resolve_rewind_turn(&batch, &target("b", Some(2))).unwrap(),
+            (1, "turn-2".to_string())
+        );
     }
 
     #[tokio::test]
