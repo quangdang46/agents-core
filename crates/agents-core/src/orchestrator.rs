@@ -988,9 +988,18 @@ fn validate_known_mode(
     validate_optional_setting(mode_id, "modeId")?;
     if let Some(mode_id) = mode_id {
         if !known_modes.is_empty() && !known_modes.iter().any(|m| m == mode_id) {
+            // Bound the echo: the known list is catalog data
+            // (an ACP agent can advertise hundreds of long
+            // mode ids) and the requested id is caller data;
+            // joining either whole built an unbounded error.
+            // Small lists render exactly as before.
             return Err(AgentsError::InvalidConfig(format!(
-                "unknown mode '{mode_id}' for provider '{provider}' (known: {})",
-                known_modes.join(", ")
+                "unknown mode '{}' for provider '{provider}' (known: {})",
+                crate::provider::bound_echo_key(mode_id),
+                crate::provider::bound_echo_keys(
+                    known_modes.iter().map(String::as_str),
+                    known_modes.len(),
+                )
             )));
         }
     }
@@ -25854,6 +25863,30 @@ mod schedule_safety_tests {
 mod start_mode_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// Known-mode echo bound: 512 long catalog ids collapse
+    /// to the capped list plus `and N more`, and a small
+    /// list keeps the exact historical message.
+    #[test]
+    fn validate_known_mode_bounds_512_known_values() {
+        let known: Vec<String> = (0..512)
+            .map(|i| format!("mode-{i}-{}", "x".repeat(200)))
+            .collect();
+        let err = validate_known_mode("acp", &known, Some("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("and 496 more"), "{err}");
+        assert!(!err.contains("mode-511"), "{err}");
+        assert!(err.len() < 4096, "echo bounded: {} bytes", err.len());
+        let small = vec!["default".to_string(), "plan".to_string()];
+        let err = validate_known_mode("mock", &small, Some("paln"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: unknown mode 'paln' for provider 'mock' (known: default, plan)"
+        );
+    }
 
     /// Provider client that only counts session creations and
     /// turns, so a test can prove startup ran no recovery turn.

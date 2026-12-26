@@ -21,9 +21,9 @@
 
 use crate::jsonrpc::{JsonRpcIncoming, JsonRpcTransport};
 use agents_core::provider::{
-    AgentCapabilityFlags, AgentClient, AgentEventSink, AgentModelDefinition,
-    AgentPermissionRequest, AgentPermissionResponse, AgentRunResult, AgentSession,
-    AgentSessionConfig, AgentStreamEvent, AgentUsage, ProviderCatalog,
+    bound_echo_key, bound_echo_keys, AgentCapabilityFlags, AgentClient, AgentEventSink,
+    AgentModelDefinition, AgentPermissionRequest, AgentPermissionResponse, AgentRunResult,
+    AgentSession, AgentSessionConfig, AgentStreamEvent, AgentUsage, ProviderCatalog,
 };
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
@@ -655,6 +655,15 @@ fn permission_option_side(kind: &str) -> Option<bool> {
     }
 }
 
+/// Advertised config-option values for one error, bounded
+/// like every other known-values echo: an ACP agent can
+/// advertise hundreds of long values, and joining them
+/// whole built an unbounded error (and log line). Small
+/// lists render exactly as the plain join did.
+fn bound_known_values(values: &[String]) -> String {
+    bound_echo_keys(values.iter().map(String::as_str), values.len())
+}
+
 /// Validate a permission response against the options the
 /// agent actually offered, before the pending request is
 /// removed: a deny `message` has no ACP outcome shape to
@@ -680,22 +689,23 @@ fn validate_permission_response(
         options.and_then(|options| options.iter().find(|option| option.option_id == selected));
     let Some(option) = offered else {
         let known = match options {
-            Some(options) if !options.is_empty() => options
-                .iter()
-                .map(|option| option.option_id.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
+            Some(options) if !options.is_empty() => bound_echo_keys(
+                options.iter().map(|option| option.option_id.as_str()),
+                options.len(),
+            ),
             _ => "none".to_string(),
         };
         return Err(AgentsError::InvalidConfig(format!(
-            "unknown selectedActionId '{selected}' for provider '{provider}' permission response (offered: {known}); the request is still pending"
+            "unknown selectedActionId '{}' for provider '{provider}' permission response (offered: {known}); the request is still pending",
+            bound_echo_key(selected)
         )));
     };
     if let Some(side) = permission_option_side(&option.kind) {
         if side != approve {
             return Err(AgentsError::InvalidConfig(format!(
-                "selectedActionId '{selected}' is a '{}' option and contradicts behavior '{}' for provider '{provider}'; the request is still pending",
-                option.kind,
+                "selectedActionId '{}' is a '{}' option and contradicts behavior '{}' for provider '{provider}'; the request is still pending",
+                bound_echo_key(selected),
+                bound_echo_key(&option.kind),
                 if approve { "allow" } else { "deny" },
             )));
         }
@@ -1803,20 +1813,23 @@ impl AcpSession {
         if !values.is_empty() && !values.iter().any(|declared| declared == value) {
             return Err(AgentsError::InvalidConfig(match kind {
                 "mode" => format!(
-                    "unknown mode '{value}' for provider '{}' (known: {})",
+                    "unknown mode '{}' for provider '{}' (known: {})",
+                    bound_echo_key(value),
                     self.provider,
-                    values.join(", ")
+                    bound_known_values(&values)
                 ),
                 "thought_level" => format!(
-                    "unknown thinkingOptionId '{value}' for provider '{}' \
+                    "unknown thinkingOptionId '{}' for provider '{}' \
                      (advertised thought_level values: {})",
+                    bound_echo_key(value),
                     self.provider,
-                    values.join(", ")
+                    bound_known_values(&values)
                 ),
                 _ => format!(
-                    "unknown model '{value}' for provider '{}' (known: {})",
+                    "unknown model '{}' for provider '{}' (known: {})",
+                    bound_echo_key(value),
                     self.provider,
-                    values.join(", ")
+                    bound_known_values(&values)
                 ),
             }));
         }
@@ -1895,10 +1908,11 @@ impl AcpSession {
         }
         if !values.is_empty() && !values.iter().any(|value| value == thinking) {
             return Err(AgentsError::InvalidConfig(format!(
-                "unknown thinkingOptionId '{thinking}' for provider '{}' \
+                "unknown thinkingOptionId '{}' for provider '{}' \
                  (advertised thought_level values: {})",
+                bound_echo_key(thinking),
                 self.provider,
-                values.join(", ")
+                bound_known_values(&values)
             )));
         }
         if self.current_value("thought_level").as_deref() != Some(thinking) {
@@ -2682,6 +2696,62 @@ impl AgentSession for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Known-values / offered-options echo bound: 512 long
+    /// advertised values (and 512 offered permission
+    /// options) collapse to the capped list plus `and N
+    /// more`; small lists keep the exact historical text.
+    #[test]
+    fn known_values_and_permission_options_bound_512() {
+        let values: Vec<String> = (0..512)
+            .map(|i| format!("value-{i}-{}", "x".repeat(200)))
+            .collect();
+        let echoed = bound_known_values(&values);
+        assert!(echoed.ends_with("and 496 more"), "{echoed}");
+        assert!(!echoed.contains("value-511"), "{echoed}");
+        assert!(echoed.len() < 4096, "echo bounded: {} bytes", echoed.len());
+        assert_eq!(
+            bound_known_values(&["build".to_string(), "plan".to_string()]),
+            "build, plan"
+        );
+
+        let options: Vec<PermissionOption> = (0..512)
+            .map(|i| PermissionOption {
+                option_id: format!("opt-{i}-{}", "y".repeat(200)),
+                kind: "allow_once".into(),
+                name: "Allow".into(),
+            })
+            .collect();
+        let response = AgentPermissionResponse::Allow {
+            selected_action_id: Some("nope".into()),
+            updated_input: None,
+        };
+        let err = validate_permission_response("acp", Some(&options), &response)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("and 496 more"), "{err}");
+        assert!(!err.contains("opt-511"), "{err}");
+        assert!(err.len() < 4096, "echo bounded: {} bytes", err.len());
+        let small = vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                kind: "allow_once".into(),
+                name: "Allow".into(),
+            },
+            PermissionOption {
+                option_id: "deny".into(),
+                kind: "reject_once".into(),
+                name: "Deny".into(),
+            },
+        ];
+        let err = validate_permission_response("acp", Some(&small), &response)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: unknown selectedActionId 'nope' for provider 'acp' permission response (offered: allow, deny); the request is still pending"
+        );
+    }
 
     #[test]
     fn discovered_modes_publish_unknown_is_unattended() {
