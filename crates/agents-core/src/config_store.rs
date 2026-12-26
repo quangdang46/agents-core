@@ -296,7 +296,7 @@ impl DaemonConfigStore {
                     ));
                 };
                 let mut next = current_map.clone();
-                let mut changed: Vec<ConfigPath> = Vec::new();
+                let mut changed = PathCollector::default();
                 merge_patch(&mut next, &patch, &mut Vec::new(), &mut changed);
                 // A canonical-key patch retires the legacy alias
                 // spelling in the file, so the two never coexist
@@ -331,15 +331,24 @@ impl DaemonConfigStore {
                     ))
                 })?;
                 let dirty = &next_value != current;
+                // Omitted changed paths were never retained,
+                // so they cannot be classified after the
+                // fact: both lists carry the truncation
+                // marker (with the total omitted count) so
+                // neither reads as complete.
                 let applied = join_paths_bounded(
                     changed
+                        .paths
                         .iter()
                         .filter(|path| is_live_path(path, &next_value)),
+                    changed.omitted,
                 );
                 let stored_no_consumer = join_paths_bounded(
                     changed
+                        .paths
                         .iter()
                         .filter(|path| is_stored_no_consumer_path(path, &next_value)),
+                    changed.omitted,
                 );
                 let result = ConfigPatchResult {
                     config: read_view(&next_value),
@@ -635,26 +644,66 @@ fn insert_mapped(
 /// amplify into gigabytes of path clones).
 type ConfigPath = Vec<Arc<str>>;
 
-/// Total joined bytes one path list (applied /
-/// restart-required / stored-no-consumer) may retain. Past
-/// the budget, remaining paths are counted, not joined, and
-/// a truncation marker names the omission — a partial list
-/// must never read as complete.
+/// Charged bytes one path list (applied /
+/// restart-required / stored-no-consumer) may retain.
+/// Past the budget, remaining paths are counted, not
+/// retained, and a truncation marker names the omission
+/// — a partial list must never read as complete.
 const MAX_JOINED_PATH_BYTES: usize = 1024 * 1024;
 
-fn join_paths_bounded<'a>(paths: impl Iterator<Item = &'a ConfigPath>) -> Vec<String> {
-    let mut joined: Vec<String> = Vec::new();
-    let mut retained = 0usize;
-    let mut omitted = 0usize;
-    for path in paths {
-        let len = path.iter().map(|s| s.len()).sum::<usize>() + path.len().saturating_sub(1);
-        if retained.saturating_add(len) > MAX_JOINED_PATH_BYTES {
-            omitted += 1;
-            continue;
+/// Budgeted collector for config leaf paths. The bound
+/// is charged at collection time, before a path is
+/// pushed — not at join time, when every leaf's path vec
+/// is already retained: a deep prefix over many leaves
+/// otherwise amplifies a capped document into an
+/// unbounded `Vec<ConfigPath>` (each entry a heap vec of
+/// segment slots) before the joined list is ever
+/// bounded. The charge covers the joined string the
+/// path will become, its segment slots, and the vec /
+/// string headers, so retained memory stays within the
+/// budget. Collection never stops the walk that feeds
+/// it (merge and diff continue; only reporting is
+/// truncated): an over-budget path increments `omitted`
+/// and later, smaller paths may still fit.
+#[derive(Default)]
+struct PathCollector {
+    paths: Vec<ConfigPath>,
+    retained: usize,
+    omitted: usize,
+}
+
+impl PathCollector {
+    fn push(&mut self, path: &ConfigPath) {
+        let joined_len = path.iter().map(|s| s.len()).sum::<usize>() + path.len().saturating_sub(1);
+        let charge = joined_len
+            + path.len() * std::mem::size_of::<Arc<str>>()
+            + std::mem::size_of::<ConfigPath>()
+            + std::mem::size_of::<String>();
+        if self.retained.saturating_add(charge) > MAX_JOINED_PATH_BYTES {
+            self.omitted += 1;
+            return;
         }
-        retained += len;
-        joined.push(path.iter().map(|s| &**s).collect::<Vec<_>>().join("."));
+        self.retained += charge;
+        self.paths.push(path.clone());
     }
+
+    /// Retained + omitted: whether the walk reported any
+    /// path at all, even one the budget refused.
+    fn total(&self) -> usize {
+        self.paths.len() + self.omitted
+    }
+}
+
+/// Join retained paths for reporting: sorted, deduped,
+/// truncation marker last when the collector omitted
+/// paths. Under budget this is exactly the full list.
+fn join_paths_bounded<'a>(
+    paths: impl Iterator<Item = &'a ConfigPath>,
+    omitted: usize,
+) -> Vec<String> {
+    let mut joined: Vec<String> = paths
+        .map(|path| path.iter().map(|s| &**s).collect::<Vec<_>>().join("."))
+        .collect();
     joined.sort();
     joined.dedup();
     if omitted > 0 {
@@ -670,14 +719,14 @@ fn merge_patch(
     target: &mut Map<String, Value>,
     patch: &Map<String, Value>,
     path: &mut ConfigPath,
-    changed: &mut Vec<ConfigPath>,
+    changed: &mut PathCollector,
 ) {
     for (key, value) in patch {
         path.push(Arc::from(key.as_str()));
         match value {
             Value::Null => {
                 if target.remove(key).is_some() {
-                    changed.push(path.clone());
+                    changed.push(path);
                 }
             }
             Value::Object(patch_obj) => match target.get_mut(key) {
@@ -689,11 +738,11 @@ fn merge_patch(
                     // subtree first so a patch of pure removals
                     // does not materialize empty objects.
                     let mut subtree = Map::new();
-                    let before = changed.len();
+                    let before = changed.total();
                     merge_patch(&mut subtree, patch_obj, path, changed);
                     if !subtree.is_empty() || target.contains_key(key) {
-                        if changed.len() == before {
-                            changed.push(path.clone());
+                        if changed.total() == before {
+                            changed.push(path);
                         }
                         target.insert(key.clone(), Value::Object(subtree));
                     }
@@ -701,7 +750,7 @@ fn merge_patch(
             },
             _ => {
                 if target.get(key) != Some(value) {
-                    changed.push(path.clone());
+                    changed.push(path);
                     target.insert(key.clone(), value.clone());
                 }
             }
@@ -983,13 +1032,14 @@ fn is_stored_no_consumer_path(path: &[Arc<str>], doc: &Value) -> bool {
 /// document (the read view's mirrored relay default is not
 /// stored and is not listed).
 fn stored_no_consumer_paths(raw: &Value) -> Vec<String> {
-    let mut leaves = Vec::new();
-    collect_leaves(raw, &mut Vec::new(), &mut leaves);
-    join_paths_bounded(
-        leaves
-            .iter()
-            .filter(|path| is_stored_no_consumer_path(path, raw)),
-    )
+    // Filter during collection: only stored-no-consumer
+    // leaves are charged against the budget, so unrelated
+    // leaves cannot crowd them out or inflate the marker.
+    let mut leaves = PathCollector::default();
+    collect_leaves(raw, &mut Vec::new(), &mut leaves, &|path| {
+        is_stored_no_consumer_path(path, raw)
+    });
+    join_paths_bounded(leaves.paths.iter(), leaves.omitted)
 }
 
 /// Startup-only leaf paths where `current` differs from the
@@ -998,21 +1048,25 @@ fn stored_no_consumer_paths(raw: &Value) -> Vec<String> {
 /// alias) is not a change, and empty objects left by removals
 /// do not count.
 fn restart_required_paths(launch: &Value, current: &Value) -> Vec<String> {
-    let mut leaves = Vec::new();
+    // Filter during collection, as in
+    // `stored_no_consumer_paths`: only restart-required
+    // leaves charge the budget and count as omitted.
+    let mut leaves = PathCollector::default();
     diff_leaves(
         &normalize_for_diff(launch),
         &normalize_for_diff(current),
         &mut Vec::new(),
         &mut leaves,
-    );
-    join_paths_bounded(leaves.iter().filter(|path| {
-        !is_live_path(path, current)
+        &|path| {
+            !is_live_path(path, current)
                 && !is_stored_no_consumer_path(path, current)
                 // A field stored-no-consumer under the launch
                 // base stays out even if the entry (and its
                 // `extends`) was removed since.
                 && !is_stored_no_consumer_path(path, launch)
-    }))
+        },
+    );
+    join_paths_bounded(leaves.paths.iter(), leaves.omitted)
 }
 
 fn normalize_for_diff(raw: &Value) -> Value {
@@ -1046,7 +1100,8 @@ fn diff_leaves(
     launch: &Value,
     current: &Value,
     path: &mut ConfigPath,
-    leaves: &mut Vec<ConfigPath>,
+    leaves: &mut PathCollector,
+    keep: &dyn Fn(&[Arc<str>]) -> bool,
 ) {
     match (launch, current) {
         (Value::Object(a), Value::Object(b)) => {
@@ -1057,31 +1112,40 @@ fn diff_leaves(
                 }
                 path.push(Arc::from(key.as_str()));
                 match (a.get(key), b.get(key)) {
-                    (Some(x), Some(y)) => diff_leaves(x, y, path, leaves),
-                    (Some(x), None) | (None, Some(x)) => collect_leaves(x, path, leaves),
+                    (Some(x), Some(y)) => diff_leaves(x, y, path, leaves, keep),
+                    (Some(x), None) | (None, Some(x)) => collect_leaves(x, path, leaves, keep),
                     (None, None) => {}
                 }
                 path.pop();
             }
         }
         _ => {
-            if launch != current {
-                leaves.push(path.clone());
+            if launch != current && keep(path) {
+                leaves.push(path);
             }
         }
     }
 }
 
-fn collect_leaves(value: &Value, path: &mut ConfigPath, leaves: &mut Vec<ConfigPath>) {
+fn collect_leaves(
+    value: &Value,
+    path: &mut ConfigPath,
+    leaves: &mut PathCollector,
+    keep: &dyn Fn(&[Arc<str>]) -> bool,
+) {
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (key, inner) in map {
                 path.push(Arc::from(key.as_str()));
-                collect_leaves(inner, path, leaves);
+                collect_leaves(inner, path, leaves, keep);
                 path.pop();
             }
         }
-        _ => leaves.push(path.clone()),
+        _ => {
+            if keep(path) {
+                leaves.push(path);
+            }
+        }
     }
 }
 
@@ -2801,5 +2865,122 @@ mod tests {
             "{:?}",
             paths.last()
         );
+    }
+
+    #[test]
+    fn path_collector_charges_before_push_and_counts_omitted() {
+        let big: ConfigPath = vec![Arc::from("x".repeat(600_000).as_str())];
+        let mut collector = PathCollector::default();
+        collector.push(&big);
+        collector.push(&big);
+        // Over budget: counted, not retained — and a later
+        // small path still fits (collection continues).
+        collector.push(&vec![Arc::from("a")]);
+        assert_eq!(collector.paths.len(), 2);
+        assert_eq!(collector.omitted, 1);
+        assert_eq!(collector.total(), 3);
+        assert!(collector.retained <= MAX_JOINED_PATH_BYTES);
+        let joined = join_paths_bounded(collector.paths.iter(), collector.omitted);
+        assert_eq!(joined.len(), 3);
+        assert_eq!(joined[0], "a", "sorted order unchanged");
+        assert_eq!(joined[2], "… (truncated: 1 more paths)");
+
+        // Under budget: full list, sorted/deduped, no marker.
+        let mut collector = PathCollector::default();
+        collector.push(&vec![Arc::from("daemon"), Arc::from("listen")]);
+        collector.push(&vec![Arc::from("daemon"), Arc::from("appendSystemPrompt")]);
+        collector.push(&vec![Arc::from("daemon"), Arc::from("listen")]);
+        assert_eq!(
+            join_paths_bounded(collector.paths.iter(), collector.omitted),
+            ["daemon.appendSystemPrompt", "daemon.listen"]
+        );
+    }
+
+    /// Deep prefix over many leaves, through a real patch:
+    /// every reported list stays within the charged
+    /// budget with a truncation marker, the merge itself
+    /// still lands every leaf, and a normal patch reports
+    /// exactly as before.
+    #[test]
+    fn deep_wide_patch_path_lists_bounded_merge_continues() {
+        fn deep_wide() -> Value {
+            let mut bottom = Map::new();
+            for i in 0..2000 {
+                bottom.insert(format!("leaf{i}"), json!(1));
+            }
+            let mut value = Value::Object(bottom);
+            for _ in 0..40 {
+                let mut map = Map::new();
+                map.insert("x".repeat(64), value);
+                value = Value::Object(map);
+            }
+            value
+        }
+        fn leaf_count(mut value: &Value) -> usize {
+            for _ in 0..40 {
+                value = value.get("x".repeat(64).as_str()).unwrap();
+            }
+            value.as_object().unwrap().len()
+        }
+        fn assert_bounded(paths: &[String], what: &str) {
+            let total: usize = paths.iter().map(String::len).sum();
+            assert!(total <= MAX_JOINED_PATH_BYTES + 64, "{what}: {total}");
+            assert!(
+                paths.last().is_some_and(|p| p.contains("truncated")),
+                "{what}: {:?}",
+                paths.last()
+            );
+        }
+
+        // Stored-no-consumer subtree (daemon.relay.*).
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let result = store
+            .apply_patch(&json!({"daemon": {"relay": deep_wide()}}))
+            .unwrap();
+        assert_bounded(&result.stored_no_consumer, "patch stored");
+        assert!(
+            result.restart_required.is_empty(),
+            "stored leaves never charge the restart list: {:?}",
+            result.restart_required.last()
+        );
+        // Omitted changed paths cannot be classified, so
+        // the applied list carries the marker too instead
+        // of reading as complete.
+        assert_eq!(result.applied.len(), 1, "{:?}", result.applied);
+        assert!(result.applied[0].contains("truncated"));
+        assert_eq!(
+            leaf_count(&stored(home.path())["daemon"]["relay"]),
+            2000,
+            "merge lands every leaf past the reporting budget"
+        );
+        assert_bounded(&store.get().unwrap().stored_no_consumer, "get stored");
+
+        // Startup-only subtree (unknown top-level section):
+        // the restart list is bounded the same way.
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let result = store
+            .apply_patch(&json!({"futureSection": deep_wide()}))
+            .unwrap();
+        assert_bounded(&result.restart_required, "patch restart");
+        assert_eq!(leaf_count(&stored(home.path())["futureSection"]), 2000);
+        assert_bounded(&store.get().unwrap().restart_required, "get restart");
+
+        // Normal patch under budget: exact lists, no marker.
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let result = store
+            .apply_patch(&json!({
+                "daemon": {"appendSystemPrompt": "hi", "futureKnob": 3},
+                "agents": {"idleRuntimeCleanup": false},
+            }))
+            .unwrap();
+        assert_eq!(
+            result.applied,
+            ["agents.idleRuntimeCleanup", "daemon.appendSystemPrompt"]
+        );
+        assert_eq!(result.stored_no_consumer, ["daemon.futureKnob"]);
+        assert!(result.restart_required.is_empty());
     }
 }
