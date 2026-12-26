@@ -1876,6 +1876,28 @@ impl BoundedRows {
         self.capacity
     }
 
+    /// Remaining serialized row capacity (capacity minus
+    /// rows already accepted and their separator).
+    fn remaining(&self) -> usize {
+        let separator = usize::from(!self.rows.is_empty());
+        self.capacity
+            .saturating_sub(self.serialized_used.saturating_add(separator))
+    }
+
+    /// Borrowed-row form of [`Self::push`]: measure the
+    /// borrowed view against the remaining budget first
+    /// (capped counting walk, early abort) and only
+    /// materialize the `Value` tree for a row that fits —
+    /// an over-capacity row refuses without cloning its
+    /// declarations into a tree that is then dropped.
+    fn push_serialized<T: serde::Serialize>(&mut self, row: &T) -> RowPush {
+        let remaining = self.remaining();
+        if agents_core::serialized_len_capped(row, remaining) > remaining {
+            return RowPush::OverCapacity;
+        }
+        self.push(serde_json::to_value(row).unwrap_or(Value::Null))
+    }
+
     fn push(&mut self, row: Value) -> RowPush {
         let separator = usize::from(!self.rows.is_empty());
         let remaining = self
@@ -11775,10 +11797,13 @@ async fn dispatch_admitted_inner(
             if !require_any(session, out, request_id, &[PERM_DAEMON_READ]).await {
                 return;
             }
-            // Rows charged one at a time (BoundedRows):
-            // materializing every PluginInfo plus its
-            // Value tree first let parallel daemon.read
-            // callers clone all declarations uncharged.
+            // Rows charged one at a time (BoundedRows) over
+            // borrowed info views: each view is measured
+            // against the remaining budget before any
+            // PluginInfo/Value materialization, so parallel
+            // daemon.read callers cannot clone all
+            // declarations uncharged or build a tree for a
+            // row that cannot fit.
             let mut rows = BoundedRows::new(
                 out,
                 ctx.global_inbound.clone(),
@@ -11788,8 +11813,8 @@ async fn dispatch_admitted_inner(
             );
             let mut outcome = RowPush::Accepted;
             ctx.plugins
-                .visit_infos(|info| {
-                    outcome = rows.push(serde_json::to_value(info).unwrap_or(Value::Null));
+                .visit_info_views(|view| {
+                    outcome = rows.push_serialized(view);
                     outcome == RowPush::Accepted
                 })
                 .await;
