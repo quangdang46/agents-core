@@ -15,7 +15,7 @@ use agents_core::{
     RuntimeInfo, TimelineItem, TimelineKind,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn timeline_event(
@@ -684,6 +684,42 @@ pub(crate) struct TurnClaim<'a>(&'a AtomicBool);
 impl Drop for TurnClaim<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Interrupt epoch for one session: bumped by every
+/// `interrupt()` / `close()`, captured by `run()` at the
+/// turn claim, and rechecked after provider setup
+/// (process spawn/respawn, server-alive, event-stream
+/// open) before the prompt is dispatched.
+///
+/// The `cancelled` bool alone cannot carry this: `run`
+/// resets it for the new turn, so an interrupt landing
+/// during setup — after the claim, before the reset or
+/// before the prompt send — was cleared by the reset and
+/// the prompt ran anyway. The epoch is never reset: an
+/// interrupt after the previous turn settled is captured
+/// by the next run and does not cancel it, while one
+/// landing after the capture changes the epoch and the
+/// run settles canceled without sending the prompt.
+#[derive(Default)]
+pub(crate) struct InterruptEpoch(AtomicU64);
+
+impl InterruptEpoch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn bump(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn capture(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn changed_since(&self, captured: u64) -> bool {
+        self.capture() != captured
     }
 }
 
@@ -1358,6 +1394,22 @@ mod turn_claim_tests {
         assert!(claim_turn(&active, "p", "P").is_err());
         drop(claim);
         assert!(claim_turn(&active, "p", "P").is_ok());
+    }
+
+    #[test]
+    fn interrupt_epoch_only_post_capture_bump_counts() {
+        let epoch = InterruptEpoch::new();
+        // Interrupt before the run captures (e.g. after the
+        // previous turn settled): captured, not a cancel.
+        epoch.bump();
+        let captured = epoch.capture();
+        assert!(!epoch.changed_since(captured));
+        // Interrupt after the capture (during setup): the
+        // run must settle canceled before dispatch.
+        epoch.bump();
+        assert!(epoch.changed_since(captured));
+        // The next run captures the new epoch and proceeds.
+        assert!(!epoch.changed_since(epoch.capture()));
     }
 
     #[test]

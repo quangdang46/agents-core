@@ -1266,6 +1266,7 @@ impl AcpClient {
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: learned.close,
@@ -1611,6 +1612,7 @@ pub struct AcpSession {
     transport: Arc<AcpTransport>,
     incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
+    interrupt_epoch: crate::common::InterruptEpoch,
     cancel_notified: AtomicBool,
     closed: Arc<AtomicBool>,
     supports_close: bool,
@@ -2236,6 +2238,7 @@ impl AgentSession for AcpSession {
         // marks the session dead (closed + child killed +
         // pending cleared/answered cancelled) instead of
         // dropping the receiver and wedging the slot empty.
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let abandon_transport = self.transport.clone();
         let abandon_pending = self.pending_permissions.clone();
         let abandon_requests = self.server_requests.clone();
@@ -2263,6 +2266,33 @@ impl AgentSession for AcpSession {
             provider: self.provider.clone(),
             turn_id: Some(turn_id.clone()),
         });
+        // Interrupt landed after the claim, before the
+        // prompt dispatch: settle canceled without sending
+        // session/prompt. (ACP has no setup await in `run`;
+        // the check still closes the concurrent-interrupt
+        // window the `cancelled` reset above would swallow.)
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            incoming.restore();
+            self.pending_permissions.lock().unwrap().clear();
+            for (_, (id, _)) in self.server_requests.drain() {
+                self.transport
+                    .respond_detached(id, json!({ "outcome": { "outcome": "cancelled" } }));
+            }
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.session_id.clone(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         let session_id = self.session_id.clone();
         let prompt_value = json!({
             "sessionId": session_id,
@@ -2430,6 +2460,7 @@ impl AgentSession for AcpSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         // Answer outstanding permission requests as cancelled, then
         // notify `session/cancel`; the running turn resolves as
@@ -2456,6 +2487,7 @@ impl AgentSession for AcpSession {
         }
         // A turn in flight settles canceled, not as a
         // provider failure from the kill below.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         // `session/close` when the agent advertised it (OpenCode keeps
         // the saved session for later load); otherwise just kill the
@@ -3004,6 +3036,7 @@ mod tests {
             transport: Arc::new(AcpTransport { inner: transport }),
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
@@ -3114,6 +3147,7 @@ mod tests {
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
@@ -3169,6 +3203,7 @@ mod tests {
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
@@ -3616,6 +3651,7 @@ done
             transport: Arc::new(AcpTransport { inner: transport }),
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,
@@ -5312,6 +5348,7 @@ done
             transport: Arc::new(AcpTransport { inner: transport }),
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             cancel_notified: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
             supports_close: false,

@@ -714,6 +714,7 @@ impl CodexClient {
             respawn_needed: AtomicBool::new(false),
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
@@ -987,6 +988,7 @@ pub struct CodexSession {
     respawn_needed: AtomicBool,
     incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
+    interrupt_epoch: crate::common::InterruptEpoch,
     closed: Arc<AtomicBool>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     native_turn_id: Arc<Mutex<Option<String>>>,
@@ -1173,6 +1175,7 @@ impl AgentSession for CodexSession {
         // marks the session dead (closed + child killed +
         // active/pending cleared) instead of dropping the
         // receiver and wedging the slot empty.
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let abandon_transport = self.transport.clone();
         let abandon_pending = self.pending_permissions.clone();
         let abandon_closed = self.closed.clone();
@@ -1248,6 +1251,30 @@ impl AgentSession for CodexSession {
                 turn_id: Some(turn_id),
             });
             return Err(error);
+        }
+        // Interrupt landed during setup (claim / mode-change
+        // respawn): settle canceled without sending
+        // turn/start, instead of starting the turn and only
+        // then interrupting it. Restore the receiver and
+        // clear the active marker like the closed path.
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            incoming.restore();
+            *self.active_turn_id.lock().unwrap() = None;
+            *self.native_turn_id.lock().unwrap() = None;
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: self.provider_id.clone(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.thread_id.lock().unwrap().clone(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
         }
         let thread_id = self.thread_id.lock().unwrap().clone();
         let model = self.model.lock().unwrap().clone();
@@ -1764,6 +1791,7 @@ impl AgentSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1774,6 +1802,7 @@ impl AgentSession for CodexSession {
         // canceled, not proceed to turn/start; `run`
         // rechecks `closed` before turn/start and the loop's
         // cancelled checks cover acceptance afterwards.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         self.transport().kill_child();
         Ok(())
@@ -2213,6 +2242,7 @@ mod tests {
             respawn_needed: AtomicBool::new(false),
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
@@ -2311,6 +2341,94 @@ done
         assert!(session.cancelled.load(Ordering::SeqCst));
         assert!(!turns.exists(), "turn/start sent into closed session");
         assert_pid_dead(grandchild, "close during delayed respawn").await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_respawn_settles_canceled_without_turn_start() {
+        // Mode-change respawn is delayed in `initialize`
+        // when interrupt lands: the turn must settle
+        // canceled without sending turn/start (not start
+        // the turn and then interrupt it), and an idle
+        // interrupt afterwards must not cancel the next
+        // turn.
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("spawns");
+        let turns = dir.path().join("turns.log");
+        let script = crate::write_mock_script(
+            dir.path(),
+            "mock.sh",
+            &format!(
+                r#"#!/bin/sh
+n=0
+[ -f {count} ] && n=$(cat {count})
+n=$((n+1))
+echo $n > {count}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | grep -o '[0-9]*')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ $n -ge 2 ]; then sleep 1; fi
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"thread/resume"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *'"method":"turn/start"'*)
+      echo turn >> {turns}
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"t1\"}}}}}}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thread-1","turn":{{"id":"t1","status":"completed","items":[]}}}}}}'
+      ;;
+  esac
+done
+"#,
+                count = count.display(),
+                turns = turns.display()
+            ),
+        );
+        let (transport, incoming) = JsonRpcTransport::spawn(&script, &[], "/tmp", "codex-test")
+            .await
+            .unwrap();
+        crate::wait_until(
+            || std::fs::read_to_string(&count).is_ok_and(|n| n.trim() == "1"),
+            "initial child never recorded itself",
+        )
+        .await;
+        let mut session = test_session(transport, incoming);
+        session.binary = script;
+        session.respawn_needed.store(true, Ordering::SeqCst);
+        let session = Arc::new(session);
+        let (tx, _rx) = agents_core::agent_event_channel();
+        let run_session = session.clone();
+        let run_tx = tx.clone();
+        let run = tokio::spawn(async move { run_session.run("hi", &run_tx).await });
+        // Respawn successor spawned and inside its delayed
+        // initialize.
+        crate::wait_until(
+            || std::fs::read_to_string(&count).is_ok_and(|n| n.trim() == "2"),
+            "respawn successor never spawned",
+        )
+        .await;
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("setup-interrupted turn must settle")
+            .unwrap()
+            .unwrap();
+        assert!(result.canceled, "{result:?}");
+        assert!(!turns.exists(), "turn/start sent after setup interrupt");
+        // Idle interrupt does not cancel the next turn.
+        session.interrupt().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), session.run("hi", &tx))
+            .await
+            .expect("next turn must settle")
+            .unwrap();
+        assert!(!result.canceled, "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&turns).unwrap().lines().count(),
+            1,
+            "exactly the next turn started"
+        );
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

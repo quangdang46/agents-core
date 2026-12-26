@@ -569,6 +569,7 @@ impl MspClient {
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
@@ -695,6 +696,7 @@ impl AgentClient for MspClient {
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
@@ -733,6 +735,7 @@ pub struct MspSession {
     transport: Arc<MspTransport>,
     incoming: Arc<Mutex<Option<crate::transport_channel::ByteBoundedReceiver<JsonRpcIncoming>>>>,
     cancelled: AtomicBool,
+    interrupt_epoch: crate::common::InterruptEpoch,
     closed: Arc<AtomicBool>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     native_turn_id: Arc<Mutex<Option<String>>>,
@@ -1076,6 +1079,7 @@ impl AgentSession for MspSession {
         // marks the session dead (closed + child killed +
         // active ids cleared) instead of dropping the
         // receiver and wedging the slot empty.
+        let interrupt_epoch = self.interrupt_epoch.capture();
         let abandon_transport = self.transport.clone();
         let abandon_closed = self.closed.clone();
         let abandon_active = self.active_turn_id.clone();
@@ -1099,6 +1103,29 @@ impl AgentSession for MspSession {
             provider: "muse".to_string(),
             turn_id: Some(turn_id.clone()),
         });
+        // Interrupt landed after the claim, before the
+        // turn/start dispatch: settle canceled without
+        // sending it (and without killing the child the
+        // pre-acceptance cancel path below would kill).
+        if self.interrupt_epoch.changed_since(interrupt_epoch) {
+            incoming.restore();
+            *self.active_turn_id.lock().unwrap() = None;
+            *self.native_turn_id.lock().unwrap() = None;
+            let _ = events.send(AgentStreamEvent::TurnCanceled {
+                provider: "muse".to_string(),
+                reason: "cancelled".into(),
+                turn_id: Some(turn_id),
+            });
+            return Ok(AgentRunResult {
+                session_id: self.native_id.clone(),
+                final_text: String::new(),
+                usage: None,
+                timeline_count: 0,
+                canceled: true,
+                error: None,
+                code: None,
+            });
+        }
         // Acceptance is awaited concurrently with incoming
         // processing in the loop below (same flood residual as
         // Codex): awaiting it without consuming incoming strands
@@ -1415,6 +1442,7 @@ impl AgentSession for MspSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1423,6 +1451,7 @@ impl AgentSession for MspSession {
         self.closed.store(true, Ordering::SeqCst);
         // A turn in flight settles canceled, not as a
         // provider failure from the shutdown kill.
+        self.interrupt_epoch.bump();
         self.cancelled.store(true, Ordering::SeqCst);
         self.transport.kill_child();
         Ok(())
@@ -2104,6 +2133,7 @@ done
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
@@ -2508,6 +2538,7 @@ done
             transport,
             incoming: Arc::new(Mutex::new(Some(incoming))),
             cancelled: AtomicBool::new(false),
+            interrupt_epoch: crate::common::InterruptEpoch::new(),
             closed: Arc::new(AtomicBool::new(false)),
             active_turn_id: Arc::new(Mutex::new(None)),
             native_turn_id: Arc::new(Mutex::new(None)),
