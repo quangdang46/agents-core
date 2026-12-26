@@ -10826,8 +10826,20 @@ mod tests {
                 .map(String::as_str),
             Some("false")
         );
+        let baseline = core.finish_notices_settled();
         core.run_agent(&quiet_id, "work").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Wait until the opted-out child's finish notice has
+        // actually settled (skipped), not a fixed delay: the
+        // negative outcome leaves nothing else to poll.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while core.finish_notices_settled() <= baseline {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finish notice never settled ({} <= baseline {baseline})",
+                core.finish_notices_settled()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(
             core.queued_messages(&parent.id).await.is_empty(),
             "no finish notice queued for opted-out child"

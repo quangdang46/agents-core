@@ -3222,6 +3222,15 @@ struct Inner {
     queue_versions: std::sync::Mutex<HashMap<String, u64>>,
     queue_version_counter: AtomicU64,
     queue_epoch: String,
+    /// Finish notices whose spawned dispatch has settled
+    /// (queued, run, refused, or skipped on any early-return
+    /// path), counted by [`FinishNoticeSettledGuard`] on
+    /// drop. Always on, not a test seam: it is the
+    /// observable a caller (or test) waits on to know a
+    /// notice landed instead of sleeping a fixed delay and
+    /// hoping. Monotonic for the life of the core; compare
+    /// against a baseline taken before the triggering turn.
+    pub finish_notices_settled: AtomicU64,
     /// Prompt receipts claimed by this process
     /// `(namespace, scope_id, key)`. A `dispatching` receipt in
     /// this set is a live in-process dispatch (a duplicate is
@@ -3416,6 +3425,23 @@ impl Drop for Inner {
                 token.signal();
             }
         }
+    }
+}
+
+/// Counts one spawned finish-notice dispatch as settled on
+/// drop, so every exit from the spawn — queued, run,
+/// refused, stale generation, missing/archived/opted-out
+/// parent, panic, or abort — advances
+/// `Inner::finish_notices_settled` exactly once.
+struct FinishNoticeSettledGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for FinishNoticeSettledGuard {
+    fn drop(&mut self) {
+        self.inner
+            .finish_notices_settled
+            .fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -3915,6 +3941,7 @@ impl AgentsCore {
                 queue_versions: std::sync::Mutex::new(HashMap::new()),
                 queue_version_counter: AtomicU64::new(0),
                 queue_epoch: uuid::Uuid::new_v4().simple().to_string(),
+                finish_notices_settled: AtomicU64::new(0),
                 receipt_claims: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 #[cfg(test)]
                 fail_next_steer_receipt_transition: AtomicBool::new(false),
@@ -10883,6 +10910,16 @@ impl AgentsCore {
         self.publish_agent_stream_event(agent_id, event);
     }
 
+    /// Finish notices whose spawned dispatch has settled so
+    /// far (see `Inner::finish_notices_settled`). Take a
+    /// baseline before a turn that should notify a parent,
+    /// then wait for this to pass it: that wait covers the
+    /// negative outcomes (skipped/refused) too, which leave
+    /// no queue entry or timeline row to poll.
+    pub fn finish_notices_settled(&self) -> u64 {
+        self.inner.finish_notices_settled.load(Ordering::SeqCst)
+    }
+
     /// Finish notice to the parent, dispatched in a spawned
     /// task: an idle parent gets a turn at once, a running
     /// parent gets the notice queued behind its live turn.
@@ -10903,6 +10940,11 @@ impl AgentsCore {
         let core = self.clone();
         let child_id = child_id.to_string();
         tokio::spawn(async move {
+            // Settled on every exit path below, including
+            // the early returns: the guard counts on drop.
+            let _settled_guard = FinishNoticeSettledGuard {
+                inner: core.inner.clone(),
+            };
             if !core.is_current_generation(generation) {
                 return;
             }
@@ -28277,6 +28319,22 @@ mod start_mode_tests {
         (core, parent, child)
     }
 
+    /// Wait (5s deadline) until a finish notice dispatched
+    /// after `baseline` has settled. The baseline is taken
+    /// before the triggering turn/notice, so a notice that
+    /// settles before the wait starts still counts.
+    async fn wait_until_finish_notice_settled(core: &AgentsCore, baseline: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while core.finish_notices_settled() <= baseline {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "finish notice never settled ({} <= baseline {baseline})",
+                core.finish_notices_settled()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn finish_notice_skips_missing_and_archived_parent_without_ghost_queue() {
         let home = tempfile::tempdir().unwrap();
@@ -28294,8 +28352,9 @@ mod start_mode_tests {
             })
             .await;
         }
+        let baseline = core.finish_notices_settled();
         core.run_agent(&child.id, "hi").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until_finish_notice_settled(&core, baseline).await;
         assert!(
             core.queued_messages(&parent.id).await.is_empty(),
             "archived parent must not queue a finish notice"
@@ -28310,8 +28369,9 @@ mod start_mode_tests {
         // Parent gone entirely: a missing parent used to read
         // as "running" and mint the same ghost queue + row.
         core.delete_agent(&parent.id).await.unwrap();
+        let baseline = core.finish_notices_settled();
         core.run_agent(&child.id, "again").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until_finish_notice_settled(&core, baseline).await;
         assert!(
             !core.inner.queues.lock().await.contains_key(&parent.id),
             "missing parent must not mint a queue entry"
@@ -28362,8 +28422,9 @@ mod start_mode_tests {
         // A superseded epoch's notice (stop+restart landed
         // between the child's settle and the spawn running)
         // queues nothing in the live epoch.
+        let baseline = core.finish_notices_settled();
         core.notify_parent_finished(&child.id, true, generation.wrapping_add(1));
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until_finish_notice_settled(&core, baseline).await;
         assert!(
             core.queued_messages(&parent.id).await.is_empty(),
             "stale-generation notice must not queue"
@@ -28428,8 +28489,9 @@ mod start_mode_tests {
         }
         let cursor_before = core.queue_cursor(&parent.id);
         let generation = core.current_generation().unwrap();
+        let baseline = core.finish_notices_settled();
         core.notify_parent_finished(&child.id, true, generation);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_until_finish_notice_settled(&core, baseline).await;
         let queued = core.queued_messages(&parent.id).await;
         assert_eq!(queued.len(), 100);
         assert!(
