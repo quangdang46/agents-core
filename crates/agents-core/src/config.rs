@@ -1055,6 +1055,27 @@ pub const PLUGIN_SOURCE_KEYS: &[&str] = &[
 ];
 
 impl PluginSourceConfig {
+    /// Clone carrying only the fields source resolution
+    /// reads (`source`/`path`/`url`/`ref`/`subdir`/
+    /// `enabled`): the entry cloned into the blocking
+    /// resolve closure must not drag the operator grant,
+    /// the initial-settings object, or unknown-key extras
+    /// (all potentially large) along for a git clone/fetch
+    /// that never looks at them.
+    pub fn source_only_clone(&self) -> Self {
+        PluginSourceConfig {
+            source: self.source.clone(),
+            path: self.path.clone(),
+            url: self.url.clone(),
+            git_ref: self.git_ref.clone(),
+            subdir: self.subdir.clone(),
+            enabled: self.enabled,
+            permissions: None,
+            settings: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
     /// Near-miss unknown keys in this entry, as `(written, suggested)`.
     /// A typo such as `permission: []` or `enable: false` lands in
     /// `extra` and is otherwise ignored: `permissions` stays `None`
