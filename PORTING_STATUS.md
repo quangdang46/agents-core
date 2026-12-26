@@ -26,8 +26,8 @@ this file keeps only facts that are still load-bearing.
   bound_echo_keys/bound_echo_key, small lists unchanged; CLI
   display_list caps at 64 items plus an 'and N more' marker and the
   config redaction-sentinel check carries its path as a borrowed
-  segment stack joined only on error. Full-workspace test count
-  measured at head by the coordinator before ship; fmt CI 35-crate
+  segment stack joined only on error. Tests 2271 passed /
+  0 failed / 2 ignored measured full workspace at head; fmt CI 35-crate
   list clean every branch, clippy clean on touched crates each unit.
   Backlog: steer TOCTOU (opencode/pi/msp/claude), codex rewind
   borrowed, hanging agents_core subprocess / config flock, JSONL
