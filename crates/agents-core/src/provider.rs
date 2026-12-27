@@ -536,7 +536,7 @@ pub fn validate_mcp_servers_for_format(
     names.sort();
     for name in names {
         let server = &servers[name];
-        let key = format!("mcpServers[{name:?}]");
+        let key = format!("mcpServers[{:?}]", bound_echo_key(name));
         if format == McpServerFormat::Unsupported {
             return Err(AgentsError::InvalidConfig(format!(
                 "{key}: mcpServers are not supported by provider '{provider}' \
@@ -1743,14 +1743,14 @@ pub fn validate_thinking_option_catalog(
         return Ok(());
     }
     Err(AgentsError::InvalidConfig(format!(
-        "unknown thinkingOptionId '{thinking}' for provider '{provider}' \
+        "unknown thinkingOptionId '{}' for provider '{provider}' \
          model '{}' (known: {})",
-        selected.id,
-        options
-            .iter()
-            .map(|option| option.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        bound_echo_key(thinking),
+        bound_echo_key(&selected.id),
+        bound_echo_keys(
+            options.iter().map(|option| option.id.as_str()),
+            options.len()
+        )
     )))
 }
 
@@ -2692,6 +2692,11 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("known: low, high"), "{err}");
+        // Caller-supplied ids are bounded in the echo.
+        let long = "x".repeat(4096);
+        let err = check(Some("m1"), &long).unwrap_err().to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 512, "{}", err.len());
         // No model selected: the default-flagged model bounds.
         assert!(check(None, "high").is_ok());
         assert!(check(None, "turbo").is_err());
@@ -3092,6 +3097,14 @@ mod tests {
             err.to_string().contains("mcpServers[\"alpha\"].type"),
             "{err}"
         );
+        // A hostile server name is bounded in the key echo.
+        let long_name = "n".repeat(4096);
+        let servers = HashMap::from([(long_name, stdio(None))]);
+        let err = validate_mcp_servers_for_format("pi", Unsupported, Some(&servers))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 512, "{}", err.len());
     }
 
     #[test]

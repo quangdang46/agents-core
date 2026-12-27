@@ -335,12 +335,13 @@ pub(crate) fn validate_set_mode_overrides(
         .collect::<Vec<_>>()
         .join(", ");
     Err(AgentsError::InvalidConfig(format!(
-        "set_mode '{mode_id}' for provider '{provider}' would not take \
+        "set_mode '{}' for provider '{provider}' would not take \
          effect: {keys} overrides the mode preset (providerOptions win \
          over the mode at create/resume); mode unchanged — choose the \
          mode matching {keys} if one exists, or create a new agent \
          without the overriding option (or clear the provider default) \
-         to switch modes"
+         to switch modes",
+        agents_core::provider::bound_echo_key(mode_id)
     )))
 }
 

@@ -1624,19 +1624,21 @@ async fn resolve_model_body(
         Err(AgentsError::provider(
             provider_id,
             format!(
-                "model '{model}' could not be resolved: no OpenCode serve provider \
+                "model '{}' could not be resolved: no OpenCode serve provider \
                     offers it (/config/providers and /provider checked); use \
                     'provider/model', configure the model on serve, or clear the \
-                    model to use the serve default"
+                    model to use the serve default",
+                agents_core::provider::bound_echo_key(model)
             ),
         ))
     } else {
         Err(AgentsError::provider(
             provider_id,
             format!(
-                "model '{model}' could not be resolved: the serve provider lookup \
+                "model '{}' could not be resolved: the serve provider lookup \
                     failed ({}); use 'provider/model' or clear the model to use the \
                     serve default",
+                agents_core::provider::bound_echo_key(model),
                 lookup_failures.join("; ")
             ),
         ))
