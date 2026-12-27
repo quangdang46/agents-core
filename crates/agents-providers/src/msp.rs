@@ -89,6 +89,18 @@ const COMMAND_MAX_ATTEMPTS: u32 = 3;
 /// and the value is neither stored nor echoed — the error
 /// names the field and the cap, never the value.
 const MAX_MSP_ID_BYTES: usize = agents_core::MAX_PROVIDER_ID_BYTES;
+/// The steer-disposition warning line. Both fields are
+/// server-supplied: bounded + sanitized through `log_field`
+/// so a hostile disposition/session id cannot forge log
+/// lines or flood stderr. Ordinary values render exactly
+/// as before.
+fn steer_disposition_warning(disposition: &str, session_id: &str) -> String {
+    format!(
+        "warning: MSP steer disposition '{}' for session {}; prompt accepted as a new turn, not folded",
+        agents_text::log_sanitize::log_field(disposition),
+        agents_text::log_sanitize::log_field(session_id)
+    )
+}
 
 /// Extract one id/cursor field under [`MAX_MSP_ID_BYTES`]:
 /// `Ok(Some(_))` for a string within the cap, `Ok(None)`
@@ -1450,10 +1462,7 @@ impl AgentSession for MspSession {
                         match started.get("disposition").and_then(Value::as_str) {
                             Some("steered") | None => {}
                             Some(other) => {
-                                eprintln!(
-                                    "warning: MSP steer disposition '{other}' for session {}; prompt accepted as a new turn, not folded",
-                                    self.native_id
-                                );
+                                eprintln!("{}", steer_disposition_warning(other, &self.native_id));
                                 if let Ok(Some(turn_id)) =
                                     msp_capped_id(started.get("turnId"), "steer turnId")
                                 {
@@ -1570,6 +1579,25 @@ impl AgentSession for MspSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_disposition_warning_bounds_and_sanitizes_fields() {
+        // Ordinary values render exactly as before.
+        assert_eq!(
+            steer_disposition_warning("started", "sess-1"),
+            "warning: MSP steer disposition 'started' for session sess-1; prompt accepted as a new turn, not folded"
+        );
+        // Hostile/long server fields cannot forge log lines
+        // or flood stderr.
+        let warning = steer_disposition_warning(
+            &format!("x\u{1b}]8;;http://evil\u{7}\n{}", "y".repeat(4096)),
+            &"s".repeat(4096),
+        );
+        assert!(!warning.contains('\u{1b}'), "{warning}");
+        assert!(!warning.contains('\n'), "{warning}");
+        assert!(warning.contains("[truncated]"), "{warning}");
+        assert!(warning.len() < 1200, "{} bytes", warning.len());
+    }
 
     #[tokio::test]
     async fn catalog_modes_publish_unknown_is_unattended() {

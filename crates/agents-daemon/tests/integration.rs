@@ -8268,7 +8268,18 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
     });
     // Startup really is in flight (initialize entered), and
     // a client can connect and pipeline its hello meanwhile.
-    wait_for_file(&dirs[0].join("pid"), "plugin initialize").await;
+    // Wait for `started`, not `pid`: the plugin creates the
+    // pid file before writing/flushing it, so existence
+    // alone can observe an empty file, and shutdown below
+    // may kill the plugin before the buffered pid lands.
+    // `started` is written only after the pid file closes.
+    wait_for_file(&dirs[0].join("started"), "plugin initialize").await;
+    #[cfg(unix)]
+    let pid: u32 = std::fs::read_to_string(dirs[0].join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("plugin pid written before started marker");
     let url = format!("ws://{addr}");
     let mut client = Client::connect(&url).await;
     client
@@ -8297,14 +8308,7 @@ async fn shutdown_during_plugin_startup_is_prompt_and_cleans_up() {
     assert!(!home.path().join("local-credential").exists());
     assert!(!home.path().join("daemon-listen.json").exists());
     #[cfg(unix)]
-    {
-        let pid: u32 = std::fs::read_to_string(dirs[0].join("pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        wait_pid_dead(pid, "plugin killed on shutdown during startup").await;
-    }
+    wait_pid_dead(pid, "plugin killed on shutdown during startup").await;
 }
 
 #[tokio::test]

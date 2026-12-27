@@ -84,7 +84,8 @@ impl ReceiptState {
             "dispatching" => Ok(ReceiptState::Dispatching),
             "completed" => Ok(ReceiptState::Completed),
             other => Err(StoreError::Message(format!(
-                "unknown agent_request_receipts state '{other}'"
+                "unknown agent_request_receipts state '{}'",
+                agents_text::log_sanitize::log_field_capped(other, crate::MAX_STORE_ECHO_BYTES)
             ))),
         }
     }
@@ -736,6 +737,19 @@ pub(crate) fn claim_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_state_echo_is_capped_and_sanitized() {
+        let err = ReceiptState::parse("bogus").unwrap_err().to_string();
+        assert_eq!(err, "unknown agent_request_receipts state 'bogus'");
+        let err = ReceiptState::parse(&format!("x\u{1b}\n{}", "y".repeat(4096)))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(!err.contains('\n'), "{err}");
+        assert!(err.contains("[truncated]"), "{err}");
+        assert!(err.len() < 256, "{} bytes: {err}", err.len());
+    }
 
     const NOW: &str = "2026-12-13T00:00:00.000Z";
 

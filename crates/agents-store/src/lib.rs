@@ -44,6 +44,51 @@ pub use receipts::{
 pub use store::{ClaimQueueError, SqliteStore};
 pub use timeline::TimelineStore;
 
+/// Byte bound for one stored/caller value echoed in a
+/// corrupt-row or unknown-id error (the `bound_echo_key`
+/// cap the core uses for caller keys).
+pub(crate) const MAX_STORE_ECHO_BYTES: usize = 128;
+
+/// One echoed stored value, truncated past
+/// [`MAX_STORE_ECHO_BYTES`] with its full length named.
+/// Corrupt rows are foreign-writer data of any length:
+/// echoing a state/urgency/id whole built a megabyte error
+/// (and log line) from one column. Below the cap the value
+/// renders exactly as before; `Debug`-quoted call sites
+/// keep their escaping by quoting this bounded form.
+pub(crate) fn bound_store_echo(value: &str) -> String {
+    if value.len() <= MAX_STORE_ECHO_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_STORE_ECHO_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated, {} bytes total]", &value[..end], value.len())
+}
+
+/// Cap a JSON parse error echoed for a corrupt row. Serde
+/// errors can embed the offending value (invalid-type
+/// messages name the string they found), so the rendered
+/// error is bounded like any other stored echo, with a
+/// wider cap so the line/column tail usually survives.
+pub(crate) fn bound_store_parse_error(error: &serde_json::Error) -> String {
+    let rendered = error.to_string();
+    const MAX_PARSE_ECHO_BYTES: usize = 256;
+    if rendered.len() <= MAX_PARSE_ECHO_BYTES {
+        return rendered;
+    }
+    let mut end = MAX_PARSE_ECHO_BYTES;
+    while !rendered.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}…[truncated, {} bytes total]",
+        &rendered[..end],
+        rendered.len()
+    )
+}
+
 /// Apply + verify writer pragmas shared by every module
 /// connection: WAL journal (file-backed only; in-memory is
 /// exempt), synchronous=NORMAL, no autocheckpoint, bounded
