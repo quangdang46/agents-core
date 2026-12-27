@@ -198,30 +198,61 @@ async fn main() {
     // Config entries that could not register as written are
     // logged here and carried as `error` in provider listings;
     // they never silently vanish (docs/custom-providers.md).
-    for diagnostic in registry.diagnostics() {
-        eprintln!(
-            "agents-daemon: warning: agents.providers.{}: {}",
-            diagnostic.provider, diagnostic.error
-        );
+    // Each line is already capped at diagnostic construction;
+    // the count is capped here so a config full of broken
+    // entries cannot flood startup stderr — the rest collapse
+    // into one summary line (every diagnostic still rides in
+    // provider listings).
+    for line in capped_warning_lines(
+        registry.diagnostics().iter().map(|diagnostic| {
+            format!(
+                "agents-daemon: warning: agents.providers.{}: {}",
+                diagnostic.provider, diagnostic.error
+            )
+        }),
+        registry.diagnostics().len(),
+        "provider diagnostic warning(s)",
+    ) {
+        eprintln!("{line}");
     }
     // envPassThrough names that will not reach the provider
     // child: warn once here at daemon startup (registry
     // construction itself is silent — it also runs on every
-    // CLI invocation, where this was pure noise).
-    let mut provider_ids: Vec<&String> = overrides.keys().collect();
-    provider_ids.sort();
-    for provider_id in provider_ids {
+    // CLI invocation, where this was pure noise). Only
+    // providers that will actually run warn: the selected
+    // override set registry construction considered (excess
+    // entries past the cap never took effect), and among
+    // those only the ones still registered (disabled and
+    // diagnostic-only entries spawn no child). Lines are
+    // capped with a summary like the diagnostics above.
+    let mut env_warnings: Vec<String> = Vec::new();
+    let mut env_warning_total = 0usize;
+    for provider_id in agents_providers::selected_provider_override_ids(&overrides) {
+        if registry.get(provider_id).is_none() {
+            continue;
+        }
         let missing = agents_providers::missing_env_pass_through(&overrides[provider_id]);
-        if !missing.is_empty() {
-            eprintln!(
+        if missing.is_empty() {
+            continue;
+        }
+        env_warning_total += 1;
+        if env_warnings.len() < MAX_STARTUP_WARNINGS {
+            env_warnings.push(format!(
                 "agents-daemon: warning: agents.providers.{}: envPassThrough variable(s) will not reach the provider child: {}",
                 agents_text::log_sanitize::sanitize_log_field_capped(provider_id, 256),
                 agents_core::provider::bound_echo_keys(
-                    missing.iter().map(String::as_str),
-                    missing.len()
+                    missing.names.iter().map(String::as_str),
+                    missing.total
                 )
-            );
+            ));
         }
+    }
+    for line in capped_warning_lines(
+        env_warnings.into_iter(),
+        env_warning_total,
+        "envPassThrough warning(s)",
+    ) {
+        eprintln!("{line}");
     }
     core.register_provider_registry(registry).await;
     // The daemon is the home's primary owner: recovery, queue
@@ -255,4 +286,65 @@ async fn main() {
         std::process::exit(e.exit_code());
     }
     eprintln!("agents-daemon: stopped");
+}
+
+/// Startup warning lines shown per warning class before the
+/// rest collapse into one summary line.
+const MAX_STARTUP_WARNINGS: usize = 8;
+
+/// At most [`MAX_STARTUP_WARNINGS`] warning lines, then one
+/// summary line counting the rest without echoing them.
+/// `total` is the full warning count (the iterator may
+/// already be capped by the caller, as the envPassThrough
+/// collection is, so formatting work stays bounded too).
+/// At or under the cap the lines render exactly as before.
+fn capped_warning_lines(
+    lines: impl Iterator<Item = String>,
+    total: usize,
+    noun: &str,
+) -> Vec<String> {
+    let mut shown: Vec<String> = lines.take(MAX_STARTUP_WARNINGS).collect();
+    let hidden = total.saturating_sub(shown.len());
+    if hidden > 0 {
+        shown.push(format!(
+            "agents-daemon: warning: {hidden} more {noun} not shown \
+             ({total} total, first {} shown)",
+            shown.len()
+        ));
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_warnings_capped_with_summary() {
+        let lines = |count: usize| (0..count).map(|i| format!("warning {i}"));
+        // At/under the cap: every line, no summary.
+        assert_eq!(capped_warning_lines(lines(3), 3, "thing(s)").len(), 3);
+        assert_eq!(
+            capped_warning_lines(
+                lines(MAX_STARTUP_WARNINGS),
+                MAX_STARTUP_WARNINGS,
+                "thing(s)"
+            )
+            .len(),
+            MAX_STARTUP_WARNINGS
+        );
+        // Over the cap: first lines plus one summary counting
+        // the rest without echoing them.
+        let shown = capped_warning_lines(lines(100), 100, "thing(s)");
+        assert_eq!(shown.len(), MAX_STARTUP_WARNINGS + 1);
+        assert_eq!(shown[0], "warning 0");
+        let summary = shown.last().unwrap();
+        assert!(summary.contains("92 more thing(s) not shown"), "{summary}");
+        assert!(summary.contains("100 total"), "{summary}");
+        assert!(!shown.iter().any(|line| line.contains("warning 99")));
+        // A caller-capped iterator still summarizes from the
+        // full total.
+        let shown = capped_warning_lines(lines(MAX_STARTUP_WARNINGS), 40, "thing(s)");
+        assert!(shown.last().unwrap().contains("32 more"), "{shown:?}");
+    }
 }
