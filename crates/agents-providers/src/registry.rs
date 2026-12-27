@@ -59,6 +59,24 @@ fn env_pass_through_name_valid(name: &str) -> bool {
 /// password, forge tokens, agent sockets, or database/cloud
 /// credentials.
 fn env_pass_through_refused(name: &str) -> bool {
+    // Prefix refusals compare borrowed: uppercasing first
+    // cloned a config-supplied name of any length just to
+    // check four/five bytes. Exact-name refusals only need
+    // the uppercase copy when the name is short enough to
+    // match one (`GOOGLE_APPLICATION_CREDENTIALS` is the
+    // longest candidate).
+    if name
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AWS_"))
+        || name
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AZURE_"))
+    {
+        return true;
+    }
+    if name.len() > "GOOGLE_APPLICATION_CREDENTIALS".len() {
+        return false;
+    }
     let upper = name.to_ascii_uppercase();
     agents_core::SECRET_ENV_KEYS.contains(&upper.as_str())
         || matches!(
@@ -71,8 +89,34 @@ fn env_pass_through_refused(name: &str) -> bool {
                 | "MONGODB_URI"
                 | "AMQP_URL"
         )
-        || upper.starts_with("AWS_")
-        || upper.starts_with("AZURE_")
+}
+
+/// Retained-name cap for [`MissingEnvPassThrough`]: the
+/// declared list is config data of any length, and every
+/// consumer (doctor JSON, daemon warning) is a diagnosis
+/// surface, not a dump of the config back at the operator.
+pub const MAX_MISSING_ENV_PASS_THROUGH: usize = 64;
+
+/// `envPassThrough` names that will NOT reach the provider
+/// child: the first [`MAX_MISSING_ENV_PASS_THROUGH`] distinct
+/// missing names in config order, plus the full distinct
+/// `total` so callers can say how many more there are
+/// without retaining (or echoing) them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingEnvPassThrough {
+    pub names: Vec<String>,
+    pub total: usize,
+}
+
+impl MissingEnvPassThrough {
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// Missing names past the retained cap.
+    pub fn hidden(&self) -> usize {
+        self.total.saturating_sub(self.names.len())
+    }
 }
 
 /// `envPassThrough` names that will NOT reach the provider
@@ -82,17 +126,20 @@ fn env_pass_through_refused(name: &str) -> bool {
 /// name wins (the child receives that value), so it is not
 /// missing. `provider doctor` reports these instead of
 /// calling a provider `ok` whose key never arrives.
-pub fn missing_env_pass_through(over: &ProviderOverride) -> Vec<String> {
+pub fn missing_env_pass_through(over: &ProviderOverride) -> MissingEnvPassThrough {
     missing_env_pass_through_from(over, |name| std::env::var(name).ok())
 }
 
 fn missing_env_pass_through_from(
     over: &ProviderOverride,
     lookup: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    let mut missing: Vec<String> = Vec::new();
-    // Borrowed dedup: a long envPassThrough list must not
-    // make the contains scan quadratic or clone per name.
+) -> MissingEnvPassThrough {
+    let mut missing = MissingEnvPassThrough::default();
+    // Borrowed dedup and counting: a long envPassThrough
+    // list must not make the contains scan quadratic, clone
+    // per name, or retain past the cap — only the retained
+    // names are cloned, the rest are counted from the
+    // borrowed set.
     let mut seen: HashSet<&str> = HashSet::new();
     for name in &over.env_pass_through {
         if !seen.insert(name.as_str()) {
@@ -107,10 +154,36 @@ fn missing_env_pass_through_from(
             }
         };
         if !delivered {
-            missing.push(name.clone());
+            missing.total += 1;
+            if missing.names.len() < MAX_MISSING_ENV_PASS_THROUGH {
+                missing.names.push(name.clone());
+            }
         }
     }
     missing
+}
+
+/// The override ids registry construction considers: the
+/// lexicographically smallest [`MAX_PROVIDER_OVERRIDES`]
+/// configured ids, sorted. Excess entries are not
+/// registered (and a built-in past the cut keeps its
+/// defaults), so startup warnings must select through here
+/// too instead of warning about entries that never took
+/// effect. Partition instead of sorting every configured
+/// id: after `select_nth_unstable(255)` the first 256 slots
+/// hold exactly the smallest 256 ids (keys are unique), so
+/// truncating and sorting only that prefix preserves the
+/// selection and registration order.
+pub fn selected_provider_override_ids(
+    overrides: &HashMap<String, ProviderOverride>,
+) -> Vec<&String> {
+    let mut ids: Vec<&String> = overrides.keys().collect();
+    if ids.len() > MAX_PROVIDER_OVERRIDES {
+        ids.select_nth_unstable(MAX_PROVIDER_OVERRIDES - 1);
+        ids.truncate(MAX_PROVIDER_OVERRIDES);
+    }
+    ids.sort();
+    ids
 }
 
 fn resolved_env_from(
@@ -602,22 +675,13 @@ fn registry_with_discovered_claude_models(
         };
         registry.register_with_metadata(Arc::new(AcpClient::new(spec)), metadata);
     }
-    let mut ids: Vec<&String> = overrides.keys().collect();
-    if ids.len() > MAX_PROVIDER_OVERRIDES {
+    if overrides.len() > MAX_PROVIDER_OVERRIDES {
         eprintln!(
             "provider overrides exceed {MAX_PROVIDER_OVERRIDES} entries ({} configured); excess entries are not registered",
-            ids.len()
+            overrides.len()
         );
-        // Partition instead of sorting every configured id:
-        // after select_nth_unstable(255) the first 256 slots
-        // hold exactly the lexicographically smallest 256
-        // ids (keys are unique), so truncating and sorting
-        // only that prefix preserves the old selection and
-        // registration order.
-        ids.select_nth_unstable(MAX_PROVIDER_OVERRIDES - 1);
-        ids.truncate(MAX_PROVIDER_OVERRIDES);
     }
-    ids.sort();
+    let ids = selected_provider_override_ids(overrides);
     for id in ids {
         let over = &overrides[id];
         if !valid_custom_id(id) {
@@ -969,7 +1033,7 @@ mod tests {
         // empty/unset/refused/invalid/empty-explicit do not,
         // deduplicated in config order.
         assert_eq!(
-            missing,
+            missing.names,
             vec![
                 "EMPTY_KEY",
                 "MISSING_KEY",
@@ -978,6 +1042,60 @@ mod tests {
                 "EMPTY_EXPLICIT"
             ]
         );
+        assert_eq!(missing.total, 5);
+        assert_eq!(missing.hidden(), 0);
+    }
+
+    #[test]
+    fn missing_env_pass_through_caps_retained_and_counts_borrowed() {
+        // Past the retained cap names are counted, not
+        // cloned/retained; duplicates and delivered names
+        // never consume a retained slot or inflate the total.
+        let mut declared: Vec<String> = vec!["PRESENT_KEY".into()];
+        for i in 0..MAX_MISSING_ENV_PASS_THROUGH + 36 {
+            declared.push(format!("MISSING_{i}"));
+            declared.push(format!("MISSING_{i}"));
+        }
+        declared.push("PRESENT_KEY".into());
+        // A long refused-prefix name is missing without an
+        // uppercase clone of the whole name.
+        declared.push(format!("aws_{}", "x".repeat(4096)));
+        let over = ProviderOverride {
+            env_pass_through: declared,
+            ..Default::default()
+        };
+        let missing = missing_env_pass_through_from(&over, |name| {
+            (name == "PRESENT_KEY").then(|| "tok".to_string())
+        });
+        assert_eq!(missing.names.len(), MAX_MISSING_ENV_PASS_THROUGH);
+        assert_eq!(missing.names[0], "MISSING_0");
+        assert_eq!(
+            missing.names[MAX_MISSING_ENV_PASS_THROUGH - 1],
+            format!("MISSING_{}", MAX_MISSING_ENV_PASS_THROUGH - 1)
+        );
+        assert_eq!(missing.total, MAX_MISSING_ENV_PASS_THROUGH + 37);
+        assert_eq!(missing.hidden(), 37);
+        assert!(!missing.is_empty());
+    }
+
+    #[test]
+    fn selected_override_ids_are_the_smallest_capped_set() {
+        let overrides: HashMap<String, ProviderOverride> = (0..MAX_PROVIDER_OVERRIDES + 44)
+            .map(|i| (format!("p{i:04}"), ProviderOverride::default()))
+            .collect();
+        let ids = selected_provider_override_ids(&overrides);
+        assert_eq!(ids.len(), MAX_PROVIDER_OVERRIDES);
+        assert_eq!(ids[0], "p0000");
+        assert_eq!(
+            ids[MAX_PROVIDER_OVERRIDES - 1],
+            &format!("p{:04}", MAX_PROVIDER_OVERRIDES - 1)
+        );
+        // Below the cap every id is selected, sorted.
+        let small: HashMap<String, ProviderOverride> = ["b", "a"]
+            .into_iter()
+            .map(|id| (id.to_string(), ProviderOverride::default()))
+            .collect();
+        assert_eq!(selected_provider_override_ids(&small), vec!["a", "b"]);
     }
 
     #[tokio::test]

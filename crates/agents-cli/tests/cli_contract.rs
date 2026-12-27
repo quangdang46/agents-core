@@ -2165,6 +2165,75 @@ fn provider_doctor_missing_env_pass_through_not_ok() {
     assert_eq!(doc[0]["missingEnv"], serde_json::json!([]), "{doc}");
 }
 
+/// Doctor `missingEnv` is the retained prefix past the
+/// registry cap; the JSON row shape is unchanged (same keys,
+/// `missingEnv` still a name array) and the held-back count
+/// rides in the error text.
+#[test]
+fn provider_doctor_missing_env_capped_shape_unchanged() {
+    let home = TempHome::new();
+    let script = home.path().join("fake-provider.sh");
+    std::fs::write(&script, "#!/bin/sh\necho fake-provider 1.0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let names: Vec<String> = (0..70)
+        .map(|i| format!("AGENTS_DOCTOR_MISSING_{i}"))
+        .collect();
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({ "agents": { "providers": { "envprov": {
+            "extends": "claude",
+            "command": [script.to_str().unwrap()],
+            "models": ["xxx"],
+            "envPassThrough": names,
+        } } } })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agents"));
+    cmd.arg("--home")
+        .arg(home.path())
+        .args(["--json", "provider", "doctor", "envprov"]);
+    for name in &names {
+        cmd.env_remove(name);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON doc");
+    let row = doc[0].as_object().unwrap();
+    let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "auth",
+            "binary",
+            "error",
+            "missingEnv",
+            "provider",
+            "status",
+            "version"
+        ],
+        "{doc}"
+    );
+    assert_eq!(doc[0]["status"], "missing-env", "{doc}");
+    let missing = doc[0]["missingEnv"].as_array().unwrap();
+    assert_eq!(missing.len(), 64, "{doc}");
+    assert_eq!(missing[0], "AGENTS_DOCTOR_MISSING_0", "{doc}");
+    assert!(
+        doc[0]["error"].as_str().unwrap().contains("and 6 more"),
+        "{doc}"
+    );
+}
+
 /// Doctor must not mask a broken custom-mock/muse config
 /// (diagnostic present, never registered) as ok/catalog-only,
 /// and ls/catalog human output must not claim a missing

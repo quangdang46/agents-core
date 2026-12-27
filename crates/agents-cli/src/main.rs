@@ -6734,6 +6734,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 None => registry.listing_ids(),
             };
             let mut rows = Vec::new();
+            // Full missing-env totals beside the rows: the
+            // JSON row shape is unchanged (retained names in
+            // `missingEnv`, no new field), so the human render
+            // reads the total from here to say how many names
+            // the retained cap held back.
+            let mut missing_env_totals: Vec<usize> = Vec::new();
             let mut any_bad = false;
             // Custom providers resolve their binary from the
             // config override: explicit command first, else the
@@ -6773,7 +6779,12 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 // not reach the child (unset/empty here, invalid,
                 // or a refused daemon secret): the provider
                 // would start without its key and fail auth.
-                let missing_env: Vec<String> = overrides
+                // Retained names are capped in the registry;
+                // `total` carries the full distinct count for
+                // the error text. The doctor JSON shape does
+                // not change: `missingEnv` stays the name
+                // array, now the retained prefix.
+                let missing_env = overrides
                     .get(pid)
                     .map(agents_providers::missing_env_pass_through)
                     .unwrap_or_default();
@@ -6864,8 +6875,13 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                 }
                 let env_error = (!missing_env.is_empty()).then(|| {
                     format!(
-                        "envPassThrough variable(s) will not reach the provider child: {}",
-                        display_list(&missing_env)
+                        "envPassThrough variable(s) will not reach the provider child: {}{}",
+                        display_list(&missing_env.names),
+                        if missing_env.hidden() > 0 {
+                            format!(", and {} more", missing_env.hidden())
+                        } else {
+                            String::new()
+                        }
                     )
                 });
                 let error = match (diagnostic, env_error) {
@@ -6874,17 +6890,18 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                     }
                     (diagnostic, env_error) => diagnostic.or(env_error),
                 };
+                missing_env_totals.push(missing_env.total);
                 rows.push(serde_json::json!({
                     "provider": pid, "status": status, "version": version,
                     "binary": binary_name,
-                    "missingEnv": missing_env,
+                    "missingEnv": missing_env.names,
                     "auth": "not checked", "error": error,
                 }));
             }
             if json_mode {
                 print_json(true, &rows);
             } else {
-                for row in &rows {
+                for (row, missing_total) in rows.iter().zip(&missing_env_totals) {
                     let missing: Vec<&str> = row["missingEnv"]
                         .as_array()
                         .map(|names| names.iter().filter_map(|n| n.as_str()).collect())
@@ -6900,7 +6917,15 @@ async fn run(cli: Cli, home: PathBuf) -> Result<(), agents_core::AgentsError> {
                         if missing.is_empty() {
                             String::new()
                         } else {
-                            format!("  missingEnv={}", display_list(&missing))
+                            format!(
+                                "  missingEnv={}{}",
+                                display_list(&missing),
+                                if *missing_total > missing.len() {
+                                    format!(", and {} more", missing_total - missing.len())
+                                } else {
+                                    String::new()
+                                }
+                            )
                         }
                     );
                 }
