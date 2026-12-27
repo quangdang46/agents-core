@@ -35,8 +35,28 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Buildx with the GitHub Actions cache backend (loop 81):
+      # a plain `docker build` on an ephemeral runner starts
+      # cold every run and recompiles the workspace in the
+      # build stage. cache-from/to type=gha persists layers
+      # between runs; mode=max also exports the intermediate
+      # build stage (mode=min would keep only the final
+      # image's layers and still recompile). load:true puts
+      # the image in the runner's docker store for the
+      # `docker run` checks below (the docker-container
+      # builder does not load it by itself), and push stays
+      # off. ignore-error keeps a read-only cache (fork PR)
+      # from failing a build whose image is fine.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build image (no push)
-        run: docker build -t agents-core:ci .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: agents-core:ci
+          cache-from: type=gha,scope=agents-core-docker
+          cache-to: type=gha,mode=max,scope=agents-core-docker,ignore-error=true
       - name: Image refuses non-loopback bind without auth
         run: |
           if docker run --rm agents-core:ci; then
