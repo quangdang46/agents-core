@@ -942,8 +942,10 @@ impl PluginSettingsStore {
 /// controlled, and a raw ESC/CR/newline in one forges
 /// daemon log lines or drives the operator's terminal.
 /// Output is the bounded single-line field form.
-fn log_field(value: impl std::fmt::Display) -> String {
-    agents_text::log_sanitize::sanitize_log_field(&value.to_string())
+fn log_field(value: &str) -> agents_text::log_sanitize::SanitizedLogField<'_> {
+    // Borrowed capped sink: renders into the caller's
+    // format string without cloning the field first.
+    agents_text::log_sanitize::log_field(value)
 }
 
 fn install_error(plugin_id: &str, message: String) -> PluginError {
@@ -1254,7 +1256,7 @@ fn sweep_orphan_clone_staging(installs: &Path) {
         if pid != std::process::id() && !pid_alive(pid) {
             eprintln!(
                 "plugin install: removing orphaned clone staging {}",
-                log_field(entry.path().display())
+                log_field(&entry.path().to_string_lossy())
             );
             let _ = agents_fs::atomic_file::remove_dir_all_durable(&entry.path());
         }
@@ -1294,7 +1296,7 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
         eprintln!(
             "plugin '{}': removing stale {} (age {age:?})",
             log_field(plugin_id),
-            log_field(lock.display())
+            log_field(&lock.to_string_lossy())
         );
         agents_fs::atomic_file::remove_file_durable(&lock)
             .map_err(|e| install_error(plugin_id, format!("remove stale index.lock: {e}")))?;
@@ -1305,7 +1307,7 @@ fn recover_stale_index_lock(plugin_id: &str, checkout: &Path) -> Result<()> {
             format!(
                 "{} exists (age {age:?}); another git process may be updating the \
                  plugin checkout — retry later, or remove it if no git process is running",
-                log_field(lock.display())
+                log_field(&lock.to_string_lossy())
             ),
         ))
     }
@@ -1576,7 +1578,7 @@ fn install_git_plugin(
                 format!(
                     "installed plugin origin does not match configured url; \
                      remove {} to reinstall",
-                    log_field(checkout.display())
+                    log_field(&checkout.to_string_lossy())
                 ),
             ));
         }
@@ -1591,7 +1593,7 @@ fn install_git_plugin(
                 format!(
                     "installed plugin checkout {} has local modifications; \
                      refusing to update it",
-                    log_field(checkout.display())
+                    log_field(&checkout.to_string_lossy())
                 ),
             ));
         }
@@ -1605,7 +1607,7 @@ fn install_git_plugin(
             plugin_id,
             format!(
                 "plugin install path {} exists and is not a git checkout",
-                log_field(checkout.display())
+                log_field(&checkout.to_string_lossy())
             ),
         ));
     } else {
@@ -1691,7 +1693,7 @@ fn install_git_plugin(
                 format!(
                     "git plugin subdir '{}' resolves outside the checkout ({}); refusing",
                     log_field(subdir),
-                    log_field(resolved.display())
+                    log_field(&resolved.to_string_lossy())
                 ),
             ));
         }
@@ -1701,7 +1703,7 @@ fn install_git_plugin(
             plugin_id,
             format!(
                 "git plugin checkout has no {MANIFEST_FILENAME} at {}",
-                log_field(directory.display())
+                log_field(&directory.to_string_lossy())
             ),
         ));
     }
@@ -7718,9 +7720,9 @@ async fn hook_worker(
             if let Err(e) = result {
                 eprintln!(
                     "daemon: plugin '{}' hook '{}' failed: {}",
-                    log_field(plugin_id),
+                    log_field(&plugin_id),
                     log_field(&job.name),
-                    log_field(&e)
+                    log_field(&e.to_string())
                 );
             }
         }
@@ -10998,7 +11000,7 @@ for line in sys.stdin:
         // helper) must not carry raw ESC/CR/newline or an
         // unbounded echo.
         let hostile = format!("evil\u{1b}]8;;x\u{7}\r\n{}", "x".repeat(100_000));
-        let field = log_field(&hostile);
+        let field = log_field(&hostile).to_string();
         assert!(!field.contains('\u{1b}') && !field.contains('\r') && !field.contains('\n'));
         assert!(field.contains("\\x1b"), "{field}");
         assert!(field.len() < 700, "echo unbounded: {}", field.len());
