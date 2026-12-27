@@ -1893,6 +1893,32 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(home.join("config.json")).unwrap()).unwrap()
     }
 
+    /// Queued proof: wait (30s deadline, not a fixed poll
+    /// count) until a spawned writer holds the store
+    /// mutex, i.e. it is queued on the externally held
+    /// flock and cannot have committed.
+    fn wait_queued_on_flock(store: &Arc<DaemonConfigStore>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if store.lock.try_lock().is_err() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer never queued on the config flock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Bounded join: the spawned writer sends its result
+    /// over mpsc; `recv_timeout` bounds the wait instead
+    /// of an unbounded `join` hanging the suite.
+    fn recv_writer<T>(rx: std::sync::mpsc::Receiver<T>, what: &str) -> T {
+        rx.recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{what} never finished: {e}"))
+    }
+
     #[test]
     fn typed_save_serializes_on_the_patch_flock() {
         // A whole-file typed save must wait for the same flock a
@@ -1904,17 +1930,27 @@ mod tests {
         ));
         let held = agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         )
         .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
         let saver = {
             let store = store.clone();
-            std::thread::spawn(move || store.save_typed(&DaemonConfig::default()))
+            std::thread::spawn(move || {
+                let _ = tx.send(store.save_typed(&DaemonConfig::default()));
+            })
         };
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!saver.is_finished(), "typed save must wait on the flock");
+        // Queued proof instead of a negative sleep: the
+        // saver holds the store mutex and cannot finish
+        // while the flock is held externally.
+        wait_queued_on_flock(&store);
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "typed save must wait on the flock"
+        );
         drop(held);
-        saver.join().unwrap().unwrap();
+        recv_writer(rx, "typed save").unwrap();
+        saver.join().unwrap();
         assert_eq!(stored(home.path())["daemon"]["listen"], "127.0.0.1:6767");
     }
 
@@ -1939,21 +1975,9 @@ mod tests {
         let hold_flock = || {
             agents_fs::file_lock::FileLock::acquire(
                 &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
-                Duration::from_secs(1),
+                Duration::from_secs(30),
             )
             .unwrap()
-        };
-        // Wait until the spawned patch holds the store mutex,
-        // i.e. it is queued on the externally held flock and
-        // has not reached its commit point.
-        let wait_queued = |store: &Arc<DaemonConfigStore>| {
-            for _ in 0..400 {
-                if store.lock.try_lock().is_err() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("gated patch never queued on the config flock");
         };
 
         // Evicted during the flock wait.
@@ -1963,16 +1987,18 @@ mod tests {
             CommitGate::new(),
             AuthorityEpochSnapshot::capture(epoch.clone()),
         ));
+        let (tx, rx) = std::sync::mpsc::channel();
         let patch = std::thread::spawn(move || {
-            patch_store.apply_patch_gated(
+            let _ = tx.send(patch_store.apply_patch_gated(
                 &json!({"daemon": {"appendSystemPrompt": "revoked"}}),
                 patch_guard,
-            )
+            ));
         });
-        wait_queued(&store);
+        wait_queued_on_flock(&store);
         epoch.fetch_add(1, Ordering::SeqCst); // eviction
         drop(external);
-        let err = patch.join().unwrap().unwrap_err();
+        let err = recv_writer(rx, "gated patch").unwrap_err();
+        patch.join().unwrap();
         assert_eq!(err.wire_code(), "permission_denied", "{err}");
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.json")).unwrap(),
@@ -1988,16 +2014,18 @@ mod tests {
             gate.clone(),
             AuthorityEpochSnapshot::capture(epoch.clone()),
         ));
+        let (tx, rx) = std::sync::mpsc::channel();
         let patch = std::thread::spawn(move || {
-            patch_store.apply_patch_gated(
+            let _ = tx.send(patch_store.apply_patch_gated(
                 &json!({"daemon": {"appendSystemPrompt": "aborted"}}),
                 patch_guard,
-            )
+            ));
         });
-        wait_queued(&store);
+        wait_queued_on_flock(&store);
         gate.cancel_if_pending(); // handler abort
         drop(external);
-        let err = patch.join().unwrap().unwrap_err();
+        let err = recv_writer(rx, "gated patch").unwrap_err();
+        patch.join().unwrap();
         assert_eq!(err.wire_code(), "permission_denied", "{err}");
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.json")).unwrap(),
@@ -2032,7 +2060,7 @@ mod tests {
         let store = std::sync::Arc::new(store_with(home.path(), Some(r#"{"version":1}"#)));
         let held = agents_fs::file_lock::FileLock::acquire(
             &agents_fs::file_lock::lock_path_for(&home.path().join("config.json")),
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         )
         .unwrap();
         let patch = {
@@ -2043,15 +2071,29 @@ mod tests {
                     .await
             })
         };
+        // Queued proof: the blocking writer holds the
+        // store mutex, queued on the external flock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while store.lock.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async patch never queued on the flock"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             tokio::time::sleep(Duration::from_millis(100)),
         )
         .await
         .expect("timer must progress while the patch waits on the flock");
         assert!(!patch.is_finished(), "patch must still wait on the flock");
         drop(held);
-        patch.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), patch)
+            .await
+            .expect("async patch never finished")
+            .unwrap()
+            .unwrap();
         assert_eq!(stored(home.path())["daemon"]["appendSystemPrompt"], "async");
     }
 
@@ -2077,8 +2119,16 @@ mod tests {
                     .await
             })
         };
-        first.await.unwrap().unwrap();
-        second.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("first patch never finished")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("second patch never finished")
+            .unwrap()
+            .unwrap();
         let stored = stored(home.path());
         assert_eq!(stored["daemon"]["appendSystemPrompt"], "one");
         assert_eq!(stored["agents"]["idleRuntimeCleanup"], false);

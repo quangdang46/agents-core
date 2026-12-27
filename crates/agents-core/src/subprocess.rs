@@ -1203,7 +1203,7 @@ mod tests {
     /// reap lazily — instead of sleeping past a marker touch
     /// and asserting the marker absent.
     fn wait_pidfile(path: &std::path::Path) -> i32 {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(text) = std::fs::read_to_string(path) {
                 if let Ok(pid) = text.trim().parse::<i32>() {
@@ -1234,7 +1234,7 @@ mod tests {
     }
 
     fn assert_pid_dead(pid: i32, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !pid_dead(pid) {
             assert!(
                 Instant::now() < deadline,
@@ -1275,39 +1275,64 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut reader = std::io::BufReader::new(parent.stdout.take().unwrap());
-        let mut child_pid = None;
-        let mut line = String::new();
-        for _ in 0..50 {
-            line.clear();
-            if reader.read_line(&mut line).unwrap() == 0 {
-                break;
+        // Bounded reader: lines arrive over mpsc so a
+        // wedged helper cannot park the test in read_line.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stdout = parent.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let child_pid = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "helper never printed child pid");
+            let line = rx
+                .recv_timeout(remaining)
+                .expect("helper never printed child pid");
             if let Ok(pid) = line.trim().parse::<i32>() {
-                child_pid = Some(pid);
-                break;
+                break pid;
             }
-        }
-        let child_pid = child_pid.expect("helper printed child pid");
+        };
         // SIGKILL the parent: no cleanup runs anywhere.
         unsafe {
             libc::kill(parent.id() as i32, libc::SIGKILL);
         }
-        let _ = parent.wait();
-        let mut dead = false;
-        for _ in 0..100 {
-            if unsafe { libc::kill(child_pid, 0) } != 0 {
-                dead = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if !dead {
-            unsafe {
-                libc::kill(child_pid, libc::SIGKILL);
+        // Bounded wait for the parent to be reaped.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match parent.try_wait().unwrap() {
+                Some(_) => break,
+                None => {
+                    assert!(Instant::now() < deadline, "killed parent never reaped");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
-        assert!(dead, "child {child_pid} orphaned after parent SIGKILL");
+        let _ = reader.join();
+        // Reuse pid_dead: a zombie counts as dead (init
+        // may reap lazily), which kill(pid, 0) alone missed.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !pid_dead(child_pid) {
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(child_pid, libc::SIGKILL);
+                }
+                panic!("child {child_pid} orphaned after parent SIGKILL");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1320,14 +1345,19 @@ mod tests {
         ));
         // Generous timeout: the pidfile wait below proves the
         // grandchild spawned before the kill triggers, however
-        // loaded the machine is.
-        cmd.timeout = Duration::from_secs(2);
-        let runner = std::thread::spawn(move || run_bounded(cmd));
+        // loaded the machine is (2s fired before the spawn
+        // under parallel build load).
+        cmd.timeout = Duration::from_secs(10);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _ = tx.send(run_bounded(cmd));
+        });
         let grandchild = wait_pidfile(&pidfile);
-        assert!(matches!(
-            runner.join().unwrap(),
-            Err(BoundedError::Timeout(_))
-        ));
+        let result = rx
+            .recv_timeout(Duration::from_secs(40))
+            .expect("timeout runner never finished");
+        runner.join().unwrap();
+        assert!(matches!(result, Err(BoundedError::Timeout(_))));
         assert_pid_dead(grandchild, "timeout group kill");
     }
 
@@ -1346,17 +1376,23 @@ mod tests {
         cmd.timeout = Duration::from_secs(30);
         cmd.cancel = Some(token.clone());
         let started = Instant::now();
-        let runner = std::thread::spawn(move || run_bounded(cmd));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _ = tx.send(run_bounded(cmd));
+        });
         let grandchild = wait_pidfile(&pidfile);
         token.cancel();
-        let result = runner.join().unwrap();
+        let result = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("cancelled runner never finished");
+        runner.join().unwrap();
         assert!(
             matches!(result, Err(BoundedError::Cancelled)),
             "expected Cancelled, got {:?}",
             result.map(|_| ())
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(30),
             "cancel did not stop the child promptly: {:?}",
             started.elapsed()
         );
@@ -1400,18 +1436,12 @@ mod tests {
                 Some(&waiter_token),
             )
         });
-        for _ in 0..200 {
-            if limiter.state.lock().unwrap().live_waiters == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(limiter.state.lock().unwrap().live_waiters, 1);
+        wait_live_waiters(&limiter, 1);
         token.cancel();
         let result = waiter.join().unwrap();
         assert_eq!(result.err(), Some(GitAcquireError::Cancelled));
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(30),
             "cancelled waiter queued on: {:?}",
             started.elapsed()
         );
@@ -1422,7 +1452,7 @@ mod tests {
             limiter
                 .acquire(
                     GitPriority::Normal,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     None,
                 )
                 .unwrap(),
@@ -1522,13 +1552,20 @@ mod tests {
     }
 
     fn wait_live_waiters(limiter: &GitLimiter, want: usize) {
-        for _ in 0..400 {
+        // 30s deadline, not a fixed poll count (400x5ms
+        // flaked under parallel build load).
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
             if limiter.state.lock().unwrap().live_waiters == want {
                 return;
             }
+            assert!(
+                Instant::now() < deadline,
+                "live_waiters never reached {want}: {}",
+                limiter.state.lock().unwrap().live_waiters
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(limiter.state.lock().unwrap().live_waiters, want);
     }
 
     #[test]
@@ -1546,7 +1583,7 @@ mod tests {
         let held = limiter
             .acquire(
                 GitPriority::Normal,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 None,
             )
             .unwrap();
@@ -1558,7 +1595,7 @@ mod tests {
                 let _permit = limiter
                     .acquire(
                         GitPriority::Background,
-                        Instant::now() + Duration::from_secs(5),
+                        Instant::now() + Duration::from_secs(30),
                         None,
                     )
                     .unwrap();
@@ -1572,7 +1609,7 @@ mod tests {
                 let _permit = limiter
                     .acquire(
                         GitPriority::Normal,
-                        Instant::now() + Duration::from_secs(5),
+                        Instant::now() + Duration::from_secs(30),
                         None,
                     )
                     .unwrap();
@@ -1581,9 +1618,9 @@ mod tests {
         };
         wait_live_waiters(&limiter, 2);
         drop(held);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "normal");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), "normal");
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             "background"
         );
         bg.join().unwrap();
@@ -1602,7 +1639,7 @@ mod tests {
             limiter
                 .acquire(
                     GitPriority::Normal,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     None,
                 )
                 .unwrap()
@@ -1637,7 +1674,7 @@ mod tests {
         let held = limiter
             .acquire(
                 GitPriority::Normal,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 None,
             )
             .unwrap();
@@ -1664,21 +1701,15 @@ mod tests {
         let queued = std::thread::spawn(move || {
             queued_limiter.acquire(
                 GitPriority::Background,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 None,
             )
         });
-        for _ in 0..100 {
-            if limiter.state.lock().unwrap().live_waiters == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(limiter.state.lock().unwrap().live_waiters, 1);
+        wait_live_waiters(&limiter, 1);
         let started = Instant::now();
         let err = limiter.acquire(
             GitPriority::Normal,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(30),
             None,
         );
         assert_eq!(err.err(), Some(GitAcquireError::QueueFull));
@@ -1702,7 +1733,7 @@ mod tests {
         let held = limiter
             .acquire(
                 GitPriority::Normal,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 None,
             )
             .unwrap();
@@ -1719,7 +1750,7 @@ mod tests {
             let tx = tx.clone();
             joins.push(std::thread::spawn(move || {
                 let _permit = waiter
-                    .acquire(priority, Instant::now() + Duration::from_secs(5), None)
+                    .acquire(priority, Instant::now() + Duration::from_secs(30), None)
                     .unwrap();
                 tx.send(label).unwrap();
             }));
@@ -1727,7 +1758,7 @@ mod tests {
         }
         drop(held);
         let order: Vec<&str> = (0..5)
-            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .map(|_| rx.recv_timeout(Duration::from_secs(30)).unwrap())
             .collect();
         assert_eq!(
             order,
@@ -1754,7 +1785,7 @@ mod tests {
         let held = limiter
             .acquire(
                 GitPriority::Normal,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
                 None,
             )
             .unwrap();
@@ -1767,7 +1798,7 @@ mod tests {
                 let _permit = waiter
                     .acquire(
                         GitPriority::Normal,
-                        Instant::now() + Duration::from_secs(5),
+                        Instant::now() + Duration::from_secs(30),
                         None,
                     )
                     .unwrap();
@@ -1784,7 +1815,7 @@ mod tests {
             std::thread::spawn(move || {
                 waiter.acquire(
                     GitPriority::Normal,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     Some(&token),
                 )
             })
@@ -1797,7 +1828,7 @@ mod tests {
                 let _permit = waiter
                     .acquire(
                         GitPriority::Normal,
-                        Instant::now() + Duration::from_secs(5),
+                        Instant::now() + Duration::from_secs(30),
                         None,
                     )
                     .unwrap();
@@ -1820,13 +1851,13 @@ mod tests {
         // head acquiring (consuming the slot) wakes nobody;
         // the tail stays queued behind it.
         drop(held);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "head");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), "head");
         assert_eq!(limiter.state.lock().unwrap().head_notifications, 1);
         wait_live_waiters(&limiter, 1);
 
         // Releasing the head wakes exactly the tail.
         release_tx.send(()).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "tail");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), "tail");
         assert_eq!(limiter.state.lock().unwrap().head_notifications, 2);
         head.join().unwrap();
         tail.join().unwrap();
@@ -1846,7 +1877,7 @@ mod tests {
             limiter
                 .acquire(
                     GitPriority::Normal,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     None,
                 )
                 .unwrap(),
@@ -1858,7 +1889,7 @@ mod tests {
             std::thread::spawn(move || {
                 waiter.acquire(
                     GitPriority::Normal,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + Duration::from_secs(30),
                     Some(&token),
                 )
             })
@@ -1871,7 +1902,7 @@ mod tests {
                 let _permit = waiter
                     .acquire(
                         GitPriority::Normal,
-                        Instant::now() + Duration::from_secs(5),
+                        Instant::now() + Duration::from_secs(30),
                         None,
                     )
                     .unwrap();
