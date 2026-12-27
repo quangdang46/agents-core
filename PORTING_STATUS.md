@@ -6,6 +6,49 @@ this file keeps only facts that are still load-bearing.
 
 ## State
 
+- Loop 80 (2026-12-27, 9 units + docs, stacked on main `0a00e3e`;
+  loop 79 merged PR #952-#960): steer admission/promote capture
+  (run generation, active turn id) at the running snapshot and
+  recheck it (plus generation on promote) immediately before the
+  provider steer, a mismatch leaving the row queued on the
+  admitted path instead of steering a successor turn; a common
+  SteerGate (Idle/Setup/Active/Closing) phases OpenCode/Claude/Pi
+  steer (setup/cancelled/closed/dead refuse, gate held across
+  check+wire and Claude's pending-steer swap vs result settle,
+  settle/interrupt/close flip through the gate) and MSP steer
+  refuses cancelled/closed with a `started`/unknown disposition
+  logged and its native turn id adopted, not treated as cleanly
+  steered; Codex/Pi rewind refuses a batch-joined component
+  target instead of falling back to a unique later match, and
+  the Codex resolver is borrowed on the thread/read value
+  (streaming concat equality, borrowed turn id, shared borrowed
+  fork verification, over-cap matched id refuses); three
+  deflakes (aborted dispatch waits for provider run entry,
+  jsonrpc pending cap filled directly with a small-N abort
+  drain, config flock/subprocess/git-limiter tests on 30s
+  deadlines with queued proofs and bounded mpsc joins);
+  provider-selection echoes (thinking/ACP/Claude/mock/MSP/
+  OpenCode model/mode, mcpServers name) join through
+  bound_echo_key(s) with ACP advertised-value membership
+  borrowed under the lock, registry diagnostics are
+  bound/sanitized centrally (provider/error/label/description)
+  with borrowed HashSet dedup for catalog ids and missing-env
+  names and bounded typo/inert/default/extends listings; CLI
+  display_field and plugin log_field render through a borrowed
+  capped SanitizedLogField sink (no clone-before-cap),
+  display_list takes borrowed items into one string, and
+  provider doctor missingEnv renders through display_list.
+  Tests 2278 passed /
+  0 failed / 2 ignored measured full workspace at head; fmt CI
+  35-crate list clean every branch, clippy clean on touched
+  crates each unit and workspace all-targets at head. Real
+  4-provider gate PASS on code head `55e6a75` (Claude Code,
+  Codex, OpenCode, Pi via OpenRouter
+  `recursive/flint-v1.1:free`, exact GATE80-*-OK files,
+  exit 0, error null).
+  Backlog: JSONL wholeTurns window (owner confirmation),
+  registry scan cap (owner over-cap call), owner list
+  otherwise unchanged.
 - Loop 79 (2026-12-26, 8 units + docs, stacked on main `6bde0b4`;
   loop 78 merged PR #943-#951): plugin lifecycle/stdin queue tests
   condition-wait on cfg(test) waiter counters instead of fixed
@@ -1841,10 +1884,10 @@ this file keeps only facts that are still load-bearing.
   stdout carries only the JSON result.
 - Full Rust, headless: 36 crates under root `crates/`, no UI, no
   TypeScript/JavaScript, no separate `rust/` folder.
-- Main is `6bde0b4` (loop 78 merged PR #943-#951;
-  loop 77 merged PR #933-#940 and docs #942).
-- Tests: measured count in the Loop 79 bullet above
-  (loop 78 measured **2251 passed / 0 failed / 2 ignored**
+- Main is `0a00e3e` (loop 79 merged PR #952-#960;
+  loop 78 merged PR #943-#951).
+- Tests: measured count in the Loop 80 bullet above
+  (loop 79 measured **2271 passed / 0 failed / 2 ignored**
   at its head). Real 4-provider gate history,
   precisely: not proven at ship time for loops 45-57, 62,
   63, and the already-merged portion of loop 64; loops
