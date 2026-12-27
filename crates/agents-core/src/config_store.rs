@@ -93,6 +93,72 @@ fn check_config_bytes(value: &Value, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bound one caller-supplied path segment echoed in an
+/// error or a reported path list. Segments are config keys
+/// of any length (the patch/document cap is MiB-sized):
+/// echoing one whole built a MiB error/log line from a key
+/// name alone. At or under the echo cap the segment renders
+/// exactly as before.
+fn bound_config_segment(segment: &str) -> String {
+    // Idempotent: a segment already bounded at construction
+    // (provider/plugin base, env name) passes through the
+    // central `invalid` bound again, and re-truncating it
+    // would eat the marker naming the original length. A
+    // literal segment shaped like a bounded one is already
+    // within the output bound either way.
+    if let Some((prefix, marker)) = segment.split_once("…[truncated, ") {
+        if prefix.len() <= crate::provider::MAX_ECHO_KEY_BYTES && marker.ends_with(" bytes total]")
+        {
+            return segment.to_string();
+        }
+    }
+    crate::provider::bound_echo_key(segment)
+}
+
+/// Bound every segment of a dotted config path echo. The
+/// known prefixes (`daemon.relay`, `agents.providers`, …)
+/// are far under the cap and render unchanged; only a
+/// caller-supplied segment past it truncates, with the
+/// marker naming its full byte length.
+fn bound_config_path(path: &str) -> String {
+    path.split('.')
+        .map(bound_config_segment)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Bound a borrowed segment stack (the redaction-sentinel
+/// walk) without joining it whole first: each segment is
+/// capped, and a deep stack collapses its middle so the
+/// leaf segment — the field the error is about — stays
+/// visible. Short stacks render exactly as the plain join.
+fn bound_config_path_segments(segments: &[&str]) -> String {
+    const MAX_SHOWN_SEGMENTS: usize = 16;
+    if segments.len() <= MAX_SHOWN_SEGMENTS {
+        return segments
+            .iter()
+            .map(|segment| bound_config_segment(segment))
+            .collect::<Vec<_>>()
+            .join(".");
+    }
+    let head = MAX_SHOWN_SEGMENTS / 2;
+    let tail = segments.len() - head;
+    let mut shown: Vec<String> = segments[..head]
+        .iter()
+        .map(|segment| bound_config_segment(segment))
+        .collect();
+    shown.push(format!(
+        "… ({} more segments)",
+        segments.len() - MAX_SHOWN_SEGMENTS
+    ));
+    shown.extend(
+        segments[tail..]
+            .iter()
+            .map(|segment| bound_config_segment(segment)),
+    );
+    shown.join(".")
+}
+
 /// Redacted read view of the persisted config.
 #[derive(Debug, Clone)]
 pub struct ConfigView {
@@ -594,6 +660,7 @@ fn normalize_patch(patch: &Value) -> Result<Cow<'_, Map<String, Value>>> {
         };
         for key in relay.keys() {
             if key != "requireProtectedSecurity" {
+                let key = bound_config_segment(key);
                 return Err(AgentsError::InvalidConfig(format!(
                     "relay.{key} is not a config-RPC path; use daemon.relay.{key}"
                 )));
@@ -722,8 +789,17 @@ fn join_paths_bounded<'a>(
     paths: impl Iterator<Item = &'a ConfigPath>,
     omitted: usize,
 ) -> Vec<String> {
+    // Each segment is echo-bounded: the collector budget
+    // caps the retained total, but one retained path could
+    // still carry a near-budget single segment into the
+    // RPC response. Below-cap paths join exactly as before.
     let mut joined: Vec<String> = paths
-        .map(|path| path.iter().map(|s| &**s).collect::<Vec<_>>().join("."))
+        .map(|path| {
+            path.iter()
+                .map(|segment| bound_config_segment(segment))
+                .collect::<Vec<_>>()
+                .join(".")
+        })
         .collect();
     joined.sort();
     joined.dedup();
@@ -1181,7 +1257,13 @@ fn collect_leaves(
 // ---------------------------------------------------------------------------
 
 fn invalid(path: &str, expected: &str) -> AgentsError {
-    AgentsError::InvalidConfig(format!("config patch field '{path}' must be {expected}"))
+    // Central bound: every validation error names its field
+    // through here, and the path can embed a caller-supplied
+    // provider/plugin id or env name of any length.
+    AgentsError::InvalidConfig(format!(
+        "config patch field '{}' must be {expected}",
+        bound_config_path(path)
+    ))
 }
 
 fn check_bool(value: &Value, path: &str) -> Result<()> {
@@ -1250,7 +1332,7 @@ fn reject_redaction_sentinel_map<'a>(
                 "config patch field '{}' carries the redaction \
                          sentinel; omit unchanged secret entries instead of \
                          writing the redacted value back",
-                path.join(".")
+                bound_config_path_segments(path)
             )));
         }
         if env_map {
@@ -1263,7 +1345,7 @@ fn reject_redaction_sentinel_map<'a>(
                                      the redaction sentinel; omit unchanged env \
                                      entries instead of writing the redacted \
                                      value back",
-                            path.join(".")
+                            bound_config_path_segments(path)
                         )));
                     }
                 }
@@ -1423,7 +1505,8 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
                 if let Some(listen) = value.as_str() {
                     if parse_listen(listen).is_none() {
                         return Err(AgentsError::InvalidConfig(format!(
-                            "config patch field 'daemon.listen' must be host:port, got {listen:?}"
+                            "config patch field 'daemon.listen' must be host:port, got {:?}",
+                            bound_config_segment(listen)
                         )));
                     }
                 }
@@ -1489,7 +1572,10 @@ fn validate_daemon_patch(value: &Value) -> Result<()> {
                                 )?;
                             }
                             for (name, group) in groups {
-                                check_bool(group, &format!("daemon.tools.groups.{name}"))?;
+                                check_bool(
+                                    group,
+                                    &format!("daemon.tools.groups.{}", bound_config_segment(name)),
+                                )?;
                             }
                         }
                     }
@@ -1692,7 +1778,10 @@ fn validate_skill_selection(selection: &Value) -> Result<()> {
 }
 
 fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
-    let base = format!("agents.providers.{id}");
+    // The id segment is bounded once here so every derived
+    // error path (and its happy-path formatting) stays small
+    // however long the configured id is.
+    let base = format!("agents.providers.{}", bound_config_segment(id));
     let Some(provider) = check_object(value, &base)? else {
         return Ok(());
     };
@@ -1716,6 +1805,7 @@ fn validate_provider_patch(id: &str, value: &Value) -> Result<()> {
             "env" => {
                 if let Some(env) = check_object(value, &format!("{base}.env"))? {
                     for (name, entry) in env {
+                        let name = bound_config_segment(name);
                         check_string(entry, &format!("{base}.env.{name}"))?;
                         if entry.as_str() == Some(REDACTED) {
                             return Err(AgentsError::InvalidConfig(format!(
@@ -1797,7 +1887,7 @@ fn validate_plugins_patch(value: &Value) -> Result<()> {
         if id.trim().is_empty() {
             return Err(invalid("plugins", "keyed by non-empty ids"));
         }
-        let base = format!("plugins.{id}");
+        let base = format!("plugins.{}", bound_config_segment(id));
         let Some(plugin) = check_object(plugin, &base)? else {
             continue;
         };
@@ -3241,6 +3331,122 @@ mod tests {
             std::fs::read_to_string(home.path().join("config.json")).unwrap(),
             seeded
         );
+    }
+
+    #[test]
+    fn config_echoes_bound_segments_paths_listen_and_relay() {
+        let home = tempfile::tempdir().unwrap();
+        let store = store_with(home.path(), Some(r#"{"version":1}"#));
+        let long = "x".repeat(4096);
+
+        // Below the cap every echo is byte-identical to the
+        // unbounded rendering.
+        let err = store
+            .apply_patch(&json!({"daemon": {"listen": "not-a-listen"}}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: config patch field 'daemon.listen' must be host:port, got \"not-a-listen\""
+        );
+        let err = store
+            .apply_patch(&json!({"relay": {"enabled": true}}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: relay.enabled is not a config-RPC path; use daemon.relay.enabled"
+        );
+        let err = store
+            .apply_patch(&json!({"agents": {"providers": {"claude": {"enabled": "yes"}}}}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid agent config: config patch field 'agents.providers.claude.enabled' must be a boolean or null"
+        );
+
+        // Provider id segment in a validation path.
+        let err = store
+            .apply_patch(&json!({"agents": {"providers": {long.clone(): {"enabled": "yes"}}}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.contains(".enabled' must be a boolean or null"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+
+        // Plugin id + env name segments.
+        let err = store
+            .apply_patch(&json!({"plugins": {long.clone(): {"enabled": "yes"}}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+        let err = store
+            .apply_patch(&json!({"agents": {"providers": {"claude": {"env": {long.clone(): 1}}}}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".env."), "{err}");
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+
+        // Listen value echo.
+        let err = store
+            .apply_patch(&json!({"daemon": {"listen": long.clone()}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+
+        // Relay key echo (named twice, bounded both times).
+        let err = store
+            .apply_patch(&json!({"relay": {long.clone(): true}}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err.matches("[truncated, 4096 bytes total]").count(),
+            2,
+            "{err}"
+        );
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+
+        // Redaction-sentinel path: a long segment and a deep
+        // stack both bound, leaf segment stays visible.
+        let err = store
+            .apply_patch(&json!({long.clone(): {"apiKey": REDACTED}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.contains(".apiKey' carries"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+        let mut deep = json!({"apiKey": REDACTED});
+        for i in (0..40).rev() {
+            deep = json!({format!("level{i}"): deep});
+        }
+        let err = store.apply_patch(&deep).unwrap_err().to_string();
+        assert!(err.contains("more segments"), "{err}");
+        assert!(err.contains(".apiKey' carries"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+
+        // Reported path lists bound each segment; a normal
+        // path reports exactly as before.
+        let result = store
+            .apply_patch(&json!({long.clone(): 1, "daemon": {"appendSystemPrompt": "hi"}}))
+            .unwrap();
+        assert!(
+            result
+                .restart_required
+                .iter()
+                .any(|path| path.contains("[truncated, 4096 bytes total]")),
+            "{:?}",
+            result.restart_required
+        );
+        assert!(
+            result.restart_required.iter().all(|path| path.len() < 256),
+            "{:?}",
+            result.restart_required
+        );
+        assert_eq!(result.applied, ["daemon.appendSystemPrompt"]);
     }
 
     #[test]
