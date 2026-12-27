@@ -93,7 +93,7 @@ use agents_core::provider::{
 use agents_core::{AgentMode, AgentsError, PersistenceHandle, Result, RuntimeInfo};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -942,8 +942,27 @@ fn generate_server_password() -> String {
     )
 }
 
+/// Caps for `{env:NAME}` diagnosis (loop 81). A project config
+/// is repo-controlled and each source is read up to 1 MiB, so
+/// without caps one config could force unbounded name
+/// allocation, quadratic dedup, retained missing names, and
+/// one stderr warning per name at every spawn. The warning is
+/// best-effort diagnosis only — serve loads the config either
+/// way — so past the caps names are simply not diagnosed.
+/// Name bytes are checked before the character scan, so a
+/// near-1 MiB "name" costs a length check, not a scan or a
+/// clone; real env var names are far below 256 bytes.
+const MAX_ENV_TEMPLATES: usize = 64;
+const MAX_ENV_TEMPLATE_NAME_BYTES: usize = 256;
+const MAX_MISSING_ENV_TEMPLATES: usize = 64;
+const MAX_MISSING_ENV_WARNINGS: usize = 8;
+
 /// `{env:NAME}` templates in an OpenCode config text, in order,
-/// deduplicated. OpenCode substitutes these from the serve
+/// deduplicated, borrowed from the text (no clone per name;
+/// only names retained as missing are cloned, by the caller).
+/// At most [`MAX_ENV_TEMPLATES`] distinct names of at most
+/// [`MAX_ENV_TEMPLATE_NAME_BYTES`] bytes are returned.
+/// OpenCode substitutes these from the serve
 /// child's environment at config load; a name the child does not
 /// receive substitutes empty, which surfaces upstream only as
 /// `Unauthorized: API key required` with no hint which variable
@@ -951,18 +970,23 @@ fn generate_server_password() -> String {
 /// by walking up from the workspace overrode the operator
 /// config's `apiKey` template to a variable the secret-env strip
 /// had removed from the child).
-fn env_templates(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn env_templates(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut rest = text;
-    while let Some(start) = rest.find("{env:") {
+    while out.len() < MAX_ENV_TEMPLATES {
+        let Some(start) = rest.find("{env:") else {
+            break;
+        };
         rest = &rest[start + 5..];
         let Some(end) = rest.find('}') else { break };
         let name = &rest[..end];
         if !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !out.iter().any(|seen| seen == name)
+            && name.len() <= MAX_ENV_TEMPLATE_NAME_BYTES
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && seen.insert(name)
         {
-            out.push(name.to_string());
+            out.push(name);
         }
         rest = &rest[end + 1..];
     }
@@ -1059,7 +1083,9 @@ fn missing_env_template_warning(
 /// the global config under the child's HOME, and project
 /// `opencode.json` files walking up from the workspace —
 /// whose variable the child will not receive, as
-/// `(source, name)` deduplicated by name. Computed at spawn
+/// `(source, name)` deduplicated by name and capped at
+/// [`MAX_MISSING_ENV_TEMPLATES`] retained entries (scanning
+/// stops at the cap). Computed at spawn
 /// (when the child's env is decided) and retained for the
 /// no-progress error hint, so a later daemon-env change
 /// cannot rewrite what the running child actually got.
@@ -1097,17 +1123,29 @@ fn missing_env_templates(cwd: &str, extra_env: &HashMap<String, String>) -> Vec<
         }
         dir = current.parent();
     }
-    let mut missing: Vec<(String, String)> = Vec::new();
-    for (source, text) in &sources {
+    // Borrowed dedup across sources: names borrow from the
+    // source texts, so only the capped retained entries are
+    // cloned into owned strings at the end. A name is marked
+    // seen whether or not the child receives it — receipt
+    // cannot differ between sources within one spawn — so a
+    // received name is also checked only once.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut missing: Vec<(&str, &str)> = Vec::new();
+    'sources: for (source, text) in &sources {
         for name in env_templates(text) {
-            if child_receives_env(&name, extra_env) || missing.iter().any(|(_, seen)| seen == &name)
-            {
+            if missing.len() >= MAX_MISSING_ENV_TEMPLATES {
+                break 'sources;
+            }
+            if !seen.insert(name) || child_receives_env(name, extra_env) {
                 continue;
             }
-            missing.push((source.clone(), name));
+            missing.push((source.as_str(), name));
         }
     }
     missing
+        .into_iter()
+        .map(|(source, name)| (source.to_string(), name.to_string()))
+        .collect()
 }
 
 /// Warn (never auto-pass: a repo-controlled project config
@@ -1123,18 +1161,54 @@ fn warn_missing_env_templates(
     extra_env: &HashMap<String, String>,
     declared: &[String],
 ) {
-    for (source, name) in missing {
-        eprintln!(
-            "{}",
+    for warning in missing_env_template_warnings(missing, extra_env, declared, &|name| {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    }) {
+        eprintln!("{warning}");
+    }
+}
+
+/// The warning lines for [`warn_missing_env_templates`], with
+/// the daemon-environment lookup injected so tests never read
+/// (or mutate) process-global env. At most
+/// [`MAX_MISSING_ENV_WARNINGS`] variables are named; the rest
+/// collapse into one summary line that counts them without
+/// echoing their names, so a config naming many variables
+/// cannot flood stderr at every spawn.
+fn missing_env_template_warnings(
+    missing: &[(String, String)],
+    extra_env: &HashMap<String, String>,
+    declared: &[String],
+    daemon_present: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let declared: HashSet<&str> = declared.iter().map(String::as_str).collect();
+    let mut warnings: Vec<String> = missing
+        .iter()
+        .take(MAX_MISSING_ENV_WARNINGS)
+        .map(|(source, name)| {
             missing_env_template_warning(
                 source,
                 name,
-                declared.iter().any(|d| d == name),
-                std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+                declared.contains(name.as_str()),
+                daemon_present(name),
                 extra_env.get(name).is_some_and(|v| v.is_empty()),
             )
-        );
+        })
+        .collect();
+    if missing.len() > MAX_MISSING_ENV_WARNINGS {
+        warnings.push(format!(
+            concat!(
+                "opencode serve: {} more missing {{env:...}} template variables ",
+                "not shown ({} recorded, first {} shown); each substitutes empty ",
+                "and can cause Unauthorized — declare/set them via ",
+                "envPassThrough or the provider env as above."
+            ),
+            missing.len() - MAX_MISSING_ENV_WARNINGS,
+            missing.len(),
+            MAX_MISSING_ENV_WARNINGS,
+        ));
     }
+    warnings
 }
 
 /// Env var names the serve child is known to be missing a
@@ -1142,19 +1216,34 @@ fn warn_missing_env_templates(
 /// plus known provider API-key names the provider env sets
 /// explicitly empty (which substitutes empty exactly like an
 /// unset template variable). Names only, never values.
+/// Retained names are capped like the missing list itself
+/// ([`MAX_MISSING_ENV_TEMPLATES`] entries of at most
+/// [`MAX_ENV_TEMPLATE_NAME_BYTES`] bytes, deduplicated with a
+/// borrowed set), since this list is retained per server and
+/// echoed into error details.
 fn missing_env_names(
     missing_templates: &[(String, String)],
     extra_env: &HashMap<String, String>,
 ) -> Vec<String> {
-    let mut names: Vec<String> = missing_templates
-        .iter()
-        .map(|(_, name)| name.clone())
-        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for (_, name) in missing_templates {
+        if names.len() >= MAX_MISSING_ENV_TEMPLATES {
+            return names;
+        }
+        if name.len() <= MAX_ENV_TEMPLATE_NAME_BYTES && seen.insert(name.as_str()) {
+            names.push(name.clone());
+        }
+    }
     for (name, value) in extra_env {
+        if names.len() >= MAX_MISSING_ENV_TEMPLATES {
+            break;
+        }
         if value.is_empty()
+            && name.len() <= MAX_ENV_TEMPLATE_NAME_BYTES
             && (agents_core::PROVIDER_API_KEY_ENV_KEYS.contains(&name.as_str())
                 || name.ends_with("_API_KEY"))
-            && !names.contains(name)
+            && seen.insert(name.as_str())
         {
             names.push(name.clone());
         }
@@ -5929,6 +6018,136 @@ server.serve_forever()
             assert!(warning.contains("{env:MY_KEY}"), "{warning}");
             assert!(warning.contains("Unauthorized"), "{warning}");
         }
+    }
+
+    #[test]
+    fn env_templates_capped_by_count_and_name_bytes() {
+        // Name-byte cap: exactly at the cap is kept, one byte
+        // over is skipped (not truncated into a different
+        // variable), and scanning continues past it.
+        let at_cap = "A".repeat(MAX_ENV_TEMPLATE_NAME_BYTES);
+        let over_cap = "B".repeat(MAX_ENV_TEMPLATE_NAME_BYTES + 1);
+        let text = format!("{{env:{over_cap}}}{{env:{at_cap}}}{{env:AFTER}}");
+        assert_eq!(env_templates(&text), vec![at_cap.as_str(), "AFTER"]);
+        // Count cap: distinct names past the cap are not
+        // returned, and duplicates do not consume slots.
+        let mut text = "{env:VAR_0}".repeat(50);
+        for i in 0..MAX_ENV_TEMPLATES + 20 {
+            text.push_str(&format!("{{env:VAR_{i}}}"));
+        }
+        let templates = env_templates(&text);
+        assert_eq!(templates.len(), MAX_ENV_TEMPLATES);
+        assert_eq!(templates.first(), Some(&"VAR_0"));
+        assert_eq!(
+            templates.last(),
+            Some(&format!("VAR_{}", MAX_ENV_TEMPLATES - 1).as_str())
+        );
+    }
+
+    #[test]
+    fn missing_env_templates_capped_and_deduped_across_sources() {
+        let home = tempfile::tempdir().unwrap();
+        let global = home.path().join(".config/opencode");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("opencode.json"),
+            "{env:LOOP81_DUP} {env:LOOP81_HOME_ONLY}",
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut project = "{env:LOOP81_DUP} {env:LOOP81_RECEIVED}".to_string();
+        for i in 0..100 {
+            project.push_str(&format!(" {{env:LOOP81_MISSING_{i}}}"));
+        }
+        std::fs::write(cwd.path().join("opencode.json"), project).unwrap();
+        let extra: HashMap<String, String> = [
+            ("HOME".to_string(), home.path().display().to_string()),
+            ("LOOP81_RECEIVED".to_string(), "present".to_string()),
+        ]
+        .into();
+        let missing = missing_env_templates(&cwd.path().display().to_string(), &extra);
+        // Capped retained list; the duplicate across the
+        // global/project configs is recorded once (from the
+        // first source), and a received name is not missing.
+        assert_eq!(missing.len(), MAX_MISSING_ENV_TEMPLATES);
+        assert_eq!(
+            missing
+                .iter()
+                .filter(|(_, name)| name == "LOOP81_DUP")
+                .count(),
+            1
+        );
+        assert_eq!(missing[0].1, "LOOP81_DUP");
+        assert_eq!(missing[1].1, "LOOP81_HOME_ONLY");
+        assert!(!missing.iter().any(|(_, name)| name == "LOOP81_RECEIVED"));
+        assert!(missing
+            .iter()
+            .all(|(_, name)| name.len() <= MAX_ENV_TEMPLATE_NAME_BYTES));
+        // Retained names for the error hint are capped and
+        // deduplicated the same way, including empty
+        // provider-env API keys past the template list.
+        let names = missing_env_names(
+            &missing,
+            &HashMap::from([
+                ("LOOP81_EXTRA_API_KEY".to_string(), String::new()),
+                ("LOOP81_DUP".to_string(), String::new()),
+            ]),
+        );
+        assert_eq!(names.len(), MAX_MISSING_ENV_TEMPLATES);
+        assert_eq!(names.iter().filter(|name| *name == "LOOP81_DUP").count(), 1);
+    }
+
+    #[test]
+    fn missing_env_warnings_capped_with_summary() {
+        let missing: Vec<(String, String)> = (0..20)
+            .map(|i| ("opencode.json".to_string(), format!("LOOP81_VAR_{i}")))
+            .collect();
+        let extra: HashMap<String, String> = [("LOOP81_VAR_1".to_string(), String::new())].into();
+        let warnings = missing_env_template_warnings(
+            &missing,
+            &extra,
+            &["LOOP81_VAR_0".to_string()],
+            &|name| name == "LOOP81_VAR_2",
+        );
+        // First N named with their per-variable wording
+        // (declared / explicit-empty / stripped), then one
+        // summary that counts the rest without naming them.
+        assert_eq!(warnings.len(), MAX_MISSING_ENV_WARNINGS + 1);
+        assert!(
+            warnings[0].contains("{env:LOOP81_VAR_0}"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("declared in the provider's envPassThrough"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[1].contains("empty value"), "{}", warnings[1]);
+        assert!(
+            warnings[2].contains("stripped as a secret"),
+            "{}",
+            warnings[2]
+        );
+        assert!(
+            warnings[MAX_MISSING_ENV_WARNINGS - 1].contains("{env:LOOP81_VAR_7}"),
+            "{}",
+            warnings[MAX_MISSING_ENV_WARNINGS - 1]
+        );
+        let summary = &warnings[MAX_MISSING_ENV_WARNINGS];
+        assert!(summary.contains("12 more"), "{summary}");
+        assert!(summary.contains("20 recorded"), "{summary}");
+        assert!(!summary.contains("LOOP81_VAR_8"), "{summary}");
+        assert!(!summary.contains("LOOP81_VAR_19"), "{summary}");
+        // At or under the cap there is no summary line.
+        let few = missing_env_template_warnings(
+            &missing[..MAX_MISSING_ENV_WARNINGS],
+            &HashMap::new(),
+            &[],
+            &|_| false,
+        );
+        assert_eq!(few.len(), MAX_MISSING_ENV_WARNINGS);
+        assert!(few.iter().all(|w| !w.contains("more missing")));
     }
 
     #[test]
