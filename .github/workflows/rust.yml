@@ -96,6 +96,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves: PR runs restore main's cache but
+          # must not evict it with per-PR entries (the repo
+          # cache is size-capped and LRU-evicted). A failed
+          # main run still saves what it built, so the retry
+          # does not start cold.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -107,8 +115,47 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1 branch (action hardcodes toolchain 1.100.1)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+        with:
+          # Only main saves: PR runs restore main's cache but
+          # must not evict it with per-PR entries (the repo
+          # cache is size-capped and LRU-evicted). A failed
+          # main run still saves what it built, so the retry
+          # does not start cold.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      # Build and run are separate timed steps (loop 81) so a
+      # slow or timed-out `test` job says which phase ate the
+      # budget: compilation (cache miss / codegen) or test
+      # execution (a hanging or slow test). The run step is
+      # the same `cargo test --workspace --locked` as before
+      # (doctests included) and reuses the binaries the
+      # --no-run step built; the job name stays `test`.
+      - name: Build workspace tests (timed)
+        run: |
+          start=$(date +%s)
+          set +e
+          cargo test --workspace --locked --no-run
+          status=$?
+          elapsed=$(( $(date +%s) - start ))
+          {
+            echo "### Workspace tests"
+            echo ""
+            echo "| Phase | Seconds | Exit |"
+            echo "| --- | ---: | ---: |"
+            echo "| build (--no-run) | $elapsed | $status |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "test build: ${elapsed}s (exit $status)"
+          exit "$status"
+      - name: Run workspace tests (timed)
+        run: |
+          start=$(date +%s)
+          set +e
+          cargo test --workspace --locked
+          status=$?
+          elapsed=$(( $(date +%s) - start ))
+          echo "| run | $elapsed | $status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "test run: ${elapsed}s (exit $status)"
+          exit "$status"
 
   # Split from `test` (loop 71): the no-sqlite check recompiles
   # agents-core under different features and smoke rebuilds the
@@ -123,6 +170,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1 branch (action hardcodes toolchain 1.100.1)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves: PR runs restore main's cache but
+          # must not evict it with per-PR entries (the repo
+          # cache is size-capped and LRU-evicted). A failed
+          # main run still saves what it built, so the retry
+          # does not start cold.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Core builds without the sqlite feature
         run: cargo check -p agents-core --no-default-features --locked
       # Runnable examples, end to end: the embedded example's exact
