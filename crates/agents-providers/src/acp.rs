@@ -947,12 +947,13 @@ fn validate_mcp_transports(
         };
         if !advertised {
             return Err(AgentsError::InvalidConfig(format!(
-                "mcpServers[{name:?}].type: '{transport}' MCP servers are not \
+                "mcpServers[{:?}].type: '{transport}' MCP servers are not \
                  supported by provider '{provider}' (the ACP agent did not \
                  advertise agentCapabilities.mcpCapabilities.{transport} in \
                  initialize, so the server would not be connected): use type \
                  'stdio', or choose a provider that advertises {transport} MCP \
-                 (docs/providers.md capability matrix)"
+                 (docs/providers.md capability matrix)",
+                bound_echo_key(name)
             )));
         }
     }
@@ -2716,6 +2717,29 @@ impl AgentSession for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_transport_error_bounds_server_name() {
+        use agents_core::provider::McpServerConfig;
+        let http = || McpServerConfig::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: None,
+            always_load: None,
+        };
+        // Below the cap the key renders exactly as before.
+        let servers = HashMap::from([("docs".to_string(), http())]);
+        let err = validate_mcp_transports("mock-acp", Some(&servers), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(r#"mcpServers["docs"].type"#), "{err}");
+        // A hostile server name is bounded in the echo.
+        let servers = HashMap::from([("n".repeat(4096), http())]);
+        let err = validate_mcp_transports("mock-acp", Some(&servers), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+        assert!(err.len() < 768, "{} bytes: {err}", err.len());
+    }
 
     /// Known-values / offered-options echo bound: 512 long
     /// advertised values (and 512 offered permission

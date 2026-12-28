@@ -1016,7 +1016,10 @@ done
 
     #[tokio::test]
     async fn detached_send_cap_kills_child_on_excess() {
-        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-cap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "agents-jsonrpc-detached-cap-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "sleep.sh", "#!/bin/sh\nsleep 30\n");
@@ -1203,7 +1206,8 @@ done
         // MAX_PENDING_REQUESTS tasks whose serialized stdin
         // writes raced the wait under load; guard cleanup
         // on abort is proven separately at small N below.
-        let dir = std::env::temp_dir().join(format!("agents-jsonrpc-cap-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("agents-jsonrpc-pending-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = crate::write_mock_script(&dir, "hang.sh", HANG_SCRIPT);

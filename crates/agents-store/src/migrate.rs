@@ -129,6 +129,16 @@ pub fn jsonl_item_to_kernel_row(item: Value) -> Option<Value> {
     row.insert("item".into(), Value::Object(item_obj));
     Some(Value::Object(row))
 }
+/// A migration source path echoed in an error/log line:
+/// bounded + sanitized (a planted file name is foreign
+/// data). Ordinary paths render exactly as `display()`.
+fn bound_path_echo(path: &Path) -> String {
+    agents_text::log_sanitize::log_field_capped(
+        &path.to_string_lossy(),
+        crate::MAX_STORE_ECHO_BYTES * 2,
+    )
+    .to_string()
+}
 
 /// Stream a JSONL timeline file into staging: blank lines skipped,
 /// malformed lines rejected with their line number, each converted
@@ -172,7 +182,7 @@ fn stream_jsonl_to_staging_budgeted(
             return Err(StoreError::Message(format!(
                 "line {} of {} exceeds the {}-byte line cap",
                 index + 1,
-                path.display(),
+                bound_path_echo(path),
                 MAX_JSONL_LINE_BYTES
             )));
         }
@@ -189,21 +199,22 @@ fn stream_jsonl_to_staging_budgeted(
             StoreError::Message(format!(
                 "line {} of {} exceeds the shared JSON parse budget",
                 index,
-                path.display()
+                bound_path_echo(path)
             ))
         })?;
         let item: Value = serde_json::from_str(&line).map_err(|e| {
             StoreError::Message(format!(
-                "invalid JSON on line {} of {}: {e}",
+                "invalid JSON on line {} of {}: {}",
                 index,
-                path.display()
+                bound_path_echo(path),
+                crate::bound_store_parse_error(&e)
             ))
         })?;
         let Some(row) = jsonl_item_to_kernel_row(item) else {
             return Err(StoreError::Message(format!(
                 "line {} of {} has no integer seq",
                 index,
-                path.display()
+                bound_path_echo(path)
             )));
         };
         let seq = row.get("seq").and_then(Value::as_i64).unwrap_or(0);
@@ -215,7 +226,7 @@ fn stream_jsonl_to_staging_budgeted(
             return Err(StoreError::Message(format!(
                 "line {} of {} has corrupt seq {seq}",
                 index,
-                path.display()
+                bound_path_echo(path)
             )));
         }
         let row_json = serde_json::to_string(&row)?;
@@ -286,7 +297,7 @@ pub fn migrate_jsonl_timeline_dir(
         else {
             eprintln!(
                 "warning: skipping timeline file {}: file name is not a valid agent id",
-                path.display()
+                bound_path_echo(&path)
             );
             continue;
         };

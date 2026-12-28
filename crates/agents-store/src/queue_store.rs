@@ -99,7 +99,8 @@ impl QueuedMessageState {
             "queued" => Ok(QueuedMessageState::Queued),
             "dispatching" => Ok(QueuedMessageState::Dispatching),
             other => Err(QueueStoreError::Message(format!(
-                "corrupt queue row: unknown state {other:?}"
+                "corrupt queue row: unknown state {:?}",
+                crate::bound_store_echo(other)
             ))),
         }
     }
@@ -125,7 +126,8 @@ impl QueuedMessageUrgency {
             "steer" => Ok(QueuedMessageUrgency::Steer),
             "interrupt" => Ok(QueuedMessageUrgency::Interrupt),
             other => Err(QueueStoreError::Message(format!(
-                "corrupt queue row: unknown urgency {other:?}"
+                "corrupt queue row: unknown urgency {:?}",
+                crate::bound_store_echo(other)
             ))),
         }
     }
@@ -244,7 +246,10 @@ pub fn assert_valid_recipient_id(recipient_id: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("Invalid agent queue recipient id: {recipient_id}"))
+        Err(format!(
+            "Invalid agent queue recipient id: {}",
+            agents_text::log_sanitize::log_field_capped(recipient_id, crate::MAX_STORE_ECHO_BYTES)
+        ))
     }
 }
 
@@ -255,14 +260,18 @@ fn encode_text(value: &str) -> String {
 fn decode_text(json: &str, field: &str) -> Result<String, QueueStoreError> {
     serde_json::from_str(json).map_err(|e| {
         QueueStoreError::Message(format!(
-            "corrupt queue row: {field} is not a JSON string: {e}"
+            "corrupt queue row: {field} is not a JSON string: {}",
+            crate::bound_store_parse_error(&e)
         ))
     })
 }
 
 fn decode_value(json: &str, field: &str) -> Result<Value, QueueStoreError> {
     serde_json::from_str(json).map_err(|e| {
-        QueueStoreError::Message(format!("corrupt queue row: {field} is not valid JSON: {e}"))
+        QueueStoreError::Message(format!(
+            "corrupt queue row: {field} is not valid JSON: {}",
+            crate::bound_store_parse_error(&e)
+        ))
     })
 }
 
@@ -1639,6 +1648,47 @@ mod corrupt_row_tests {
             assert!(store.withdraw("agent1", "m1").is_err(), "{column}");
             assert!(store.enqueue(input("m1")).is_err(), "{column}");
         }
+    }
+
+    #[test]
+    fn corrupt_row_echoes_are_capped() {
+        // Long corrupt state/urgency values bound in the
+        // error; short ones render exactly as before.
+        for (column, needle) in [("state", "unknown state"), ("urgency", "unknown urgency")] {
+            let store = SqliteAgentMessageQueueStore::open_in_memory().unwrap();
+            store.enqueue(input("m1")).unwrap();
+            store
+                .connection()
+                .execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    &format!("UPDATE agent_message_queue_items SET {column} = ?1"),
+                    params!["x".repeat(4096)],
+                )
+                .unwrap();
+            let err = store.list_by_recipient("agent1").unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+            assert!(err.contains("[truncated, 4096 bytes total]"), "{err}");
+            assert!(err.len() < 512, "{} bytes: {err}", err.len());
+        }
+        let err = QueuedMessageState::from_str("bogus")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "corrupt queue row: unknown state \"bogus\"");
+        // Parse errors cap too, and a hostile recipient id
+        // cannot forge log lines.
+        let parse_err = decode_text("{bad", "text").unwrap_err().to_string();
+        assert!(parse_err.contains("corrupt queue row: text"), "{parse_err}");
+        let err = assert_valid_recipient_id(&format!("a\u{1b}\n{}", "b".repeat(4096))).unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(!err.contains('\n'), "{err}");
+        assert!(err.len() < 256, "{} bytes: {err}", err.len());
+        assert_eq!(
+            assert_valid_recipient_id("bad id").unwrap_err(),
+            "Invalid agent queue recipient id: bad id"
+        );
     }
 
     #[test]

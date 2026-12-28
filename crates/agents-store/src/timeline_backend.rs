@@ -1803,7 +1803,10 @@ impl StagedTimelineReplace<'_> {
                         )
                     })?;
                 let source: Value = serde_json::from_str(&row_json).map_err(|e| {
-                    TimelineError::Message(format!("corrupt staged timeline row JSON: {e}"))
+                    TimelineError::Message(format!(
+                        "corrupt staged timeline row JSON: {}",
+                        crate::bound_store_parse_error(&e)
+                    ))
                 })?;
                 if seq_of(&source, "seq") != Some(seq) {
                     return Err(TimelineError::Message(format!(
@@ -1856,9 +1859,17 @@ impl Drop for StagedTimelineReplace<'_> {
 }
 
 fn unknown_message(scope: &TimelineScope) -> TimelineError {
+    // Caller-supplied ids: bounded + sanitized like every
+    // other log field, so a planted id cannot forge log
+    // lines or build a megabyte error.
+    let agent_id =
+        agents_text::log_sanitize::log_field_capped(&scope.agent_id, crate::MAX_STORE_ECHO_BYTES);
     let message = match &scope.subagent_id {
-        None => format!("Unknown agent '{}'", scope.agent_id),
-        Some(subagent_id) => format!("Unknown timeline '{}/{}'", scope.agent_id, subagent_id),
+        None => format!("Unknown agent '{agent_id}'"),
+        Some(subagent_id) => format!(
+            "Unknown timeline '{agent_id}/{}'",
+            agents_text::log_sanitize::log_field_capped(subagent_id, crate::MAX_STORE_ECHO_BYTES)
+        ),
     };
     TimelineError::UnknownTimeline(message)
 }
@@ -1868,16 +1879,24 @@ fn json_string(value: &Value) -> String {
 }
 
 fn parse_json(text: &str) -> Result<Value> {
-    serde_json::from_str(text)
-        .map_err(|e| TimelineError::Message(format!("corrupt timeline scope JSON: {e}")))
+    serde_json::from_str(text).map_err(|e| {
+        TimelineError::Message(format!(
+            "corrupt timeline scope JSON: {}",
+            crate::bound_store_parse_error(&e)
+        ))
+    })
 }
 
 /// Fail-closed parse for stored timeline rows: corrupt JSON (or
 /// a non-object row) is an error, never a silent `Null` row that
 /// later reads as an empty/missing timeline entry.
 fn parse_row_json(text: &str) -> Result<Value> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|e| TimelineError::Message(format!("corrupt timeline row JSON: {e}")))?;
+    let value: Value = serde_json::from_str(text).map_err(|e| {
+        TimelineError::Message(format!(
+            "corrupt timeline row JSON: {}",
+            crate::bound_store_parse_error(&e)
+        ))
+    })?;
     if !value.is_object() {
         return Err(TimelineError::Message(
             "corrupt timeline row JSON: row is not an object".into(),
@@ -1960,7 +1979,10 @@ fn find_scope(sql: &Connection, scope: &TimelineScope) -> Result<Option<ScopeRec
         if !valid {
             return Err(TimelineError::Message(format!(
                 "corrupt timeline scope counters for '{}'",
-                scope.agent_id
+                agents_text::log_sanitize::log_field_capped(
+                    &scope.agent_id,
+                    crate::MAX_STORE_ECHO_BYTES
+                )
             )));
         }
     }
@@ -2243,8 +2265,12 @@ fn with_text_batch(sql: &Connection, scope_id: i64, mut rows: Vec<Value>) -> Res
         })?;
         for chunk_row in chunks {
             let (seq_start, text_json) = chunk_row?;
-            let text: String = serde_json::from_str(&text_json)
-                .map_err(|e| TimelineError::Message(format!("corrupt timeline text JSON: {e}")))?;
+            let text: String = serde_json::from_str(&text_json).map_err(|e| {
+                TimelineError::Message(format!(
+                    "corrupt timeline text JSON: {}",
+                    crate::bound_store_parse_error(&e)
+                ))
+            })?;
             text_by_seq_start
                 .entry(seq_start)
                 .or_default()
@@ -3706,6 +3732,29 @@ mod corrupt_tests {
             .execute("UPDATE timeline_rows SET row = 'null'", [])
             .unwrap();
         assert!(b.read_rows(&TimelineScope::root("agent")).is_err());
+    }
+
+    #[test]
+    fn corrupt_and_unknown_echoes_are_capped() {
+        // Unknown-id echoes bound + sanitize caller ids;
+        // ordinary ids render exactly as before.
+        let err = unknown_message(&TimelineScope::root("agent")).to_string();
+        assert_eq!(err, "Unknown agent 'agent'");
+        let err = unknown_message(&TimelineScope::child(
+            format!("a\u{1b}\n{}", "b".repeat(4096)),
+            "c".repeat(4096),
+        ))
+        .to_string();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(!err.contains('\n'), "{err}");
+        assert!(err.contains("[truncated]"), "{err}");
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
+        // Corrupt-row parse errors cap at the parse sites.
+        let err = parse_row_json("{bad").unwrap_err().to_string();
+        assert!(err.contains("corrupt timeline row JSON:"), "{err}");
+        let long = format!("{{\"k\": {}", "9".repeat(4096));
+        let err = parse_row_json(&long).unwrap_err().to_string();
+        assert!(err.len() < 512, "{} bytes: {err}", err.len());
     }
 
     #[test]
